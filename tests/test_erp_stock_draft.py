@@ -1,0 +1,651 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from adapters.erp import erp_stock_draft as mod  # noqa: E402
+
+CALLER = {"principal": "wh_op", "contact_id": "dws:uid_wh", "account": {"newnuvo": "zly"}}
+
+
+def _setup_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    fake_session = tmp_path / "erp-zly-newnuvo.json"
+    fake_session.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-draft-secret-456")
+    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.delenv("NUVO_ERP_ALLOWED_EVENTS", raising=False)
+    monkeypatch.setattr(mod, "ensure_session", lambda bh, db: fake_session)
+    return fake_session
+
+
+def test_describe_protocol_exposes_three_tools() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(Path(mod.__file__).resolve()), "--describe"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    names = {t["name"]: t for t in data["tools"]}
+    assert set(names.keys()) == {"check_stock", "stock_out_2001", "stock_draft"}
+
+    assert names["check_stock"]["action"] == "check_stock"
+    assert names["check_stock"]["lock"] == "erp_read"
+
+    assert names["stock_out_2001"]["action"] == "stock_out_2001"
+    assert names["stock_out_2001"]["lock"] == "erp_stock_out"
+    assert names["stock_out_2001"]["dry_run_when"] == {"commit": False}
+
+    draft = names["stock_draft"]
+    assert draft["action"] == "stock_draft"
+    assert draft["lock"] == "erp_stock_draft"
+    assert draft["dry_run_when"] == {"commit": False}
+    schema = draft["inputSchema"]
+    assert set(schema["required"]) == {"event_no", "warehouse", "items"}
+    assert schema["properties"]["event_no"]["enum"] == [
+        "1002",
+        "1003",
+        "1005",
+        "1013",
+        "2001",
+        "2005",
+        "2007",
+        "2009",
+    ]
+    assert "po_no" in schema["properties"]
+    assert "dept_no" in schema["properties"]
+
+
+@pytest.mark.parametrize("bad_event", ["1008", "2008", "1009", "9999", "0000", "", None, True])
+def test_forbidden_and_unknown_events_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_event: Any
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    with pytest.raises(mod.AdapterError) as exc:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": bad_event,
+                    "warehouse": "10",
+                    "items": [{"item_no": "ITEM01", "qty": 1}],
+                },
+            }
+        )
+    assert exc.value.code == "EVENT_NOT_ALLOWED"
+
+
+def test_runtime_event_allowlist_subset_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+
+    # Subset allowlist permits configured safe events and blocks others
+    monkeypatch.setenv("NUVO_ERP_ALLOWED_EVENTS", "1005, 2001")
+    assert mod.get_allowed_events() == frozenset({"1005", "2001"})
+    assert mod.resolve_event("1005").menu_no == "011005"
+    assert mod.resolve_event("2001").menu_no == "011012"
+    with pytest.raises(mod.AdapterError) as exc_disabled:
+        mod.resolve_event("2007")
+    assert exc_disabled.value.code == "EVENT_NOT_ALLOWED"
+
+    # Attempting to enable forbidden transfer events alongside safe event never allows forbidden
+    monkeypatch.setenv("NUVO_ERP_ALLOWED_EVENTS", "2001,1008,2008,1009")
+    assert mod.get_allowed_events() == frozenset({"2001"})
+    for forbidden in ("1008", "2008", "1009"):
+        with pytest.raises(mod.AdapterError) as exc_forb:
+            mod.resolve_event(forbidden)
+        assert exc_forb.value.code == "EVENT_NOT_ALLOWED"
+
+    # Only forbidden/unknown events configured -> MUST fail closed (empty allowlist, never default to all 8)
+    monkeypatch.setenv("NUVO_ERP_ALLOWED_EVENTS", "1008,2008,9999")
+    assert mod.get_allowed_events() == frozenset()
+    for ev in ("1008", "2001", "1005"):
+        with pytest.raises(mod.AdapterError) as exc_closed:
+            mod.resolve_event(ev)
+        assert exc_closed.value.code == "EVENT_NOT_ALLOWED"
+
+
+def test_inbound_receipt_skips_shortage_block_but_verifies_item_and_supports_po_no(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    # Stock is 0 (and pending_out=2 -> available=-2); inbound 1002 MUST NOT be blocked.
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "02ACM5PR01AQ": mod.StockSnapshot("02ACM5PR01AQ", Decimal("0"), Decimal("2")),
+        },
+    )
+    captured: list[dict[str, Any]] = []
+
+    def _fake_write(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return {"account_no": "s2026000123" if kwargs["commit"] else "", "raw_output": "OK s2026000123"}
+
+    monkeypatch.setattr(mod, "run_stock_new", _fake_write)
+
+    base_args = {
+        "database": "newnuvo",
+        "event_no": "1002",
+        "warehouse": "10",
+        "po_no": "MO20261211",
+        "items": [{"item_no": "02ACM5PR01AQ", "qty": 50}],
+    }
+
+    dry_res = mod.handle_request({"action": "stock_draft", "caller": CALLER, "arguments": {**base_args, "commit": False}})
+    assert dry_res["ok"] is True
+    assert dry_res["mode"] == "dry_run"
+    assert dry_res["event_no"] == "1002"
+    assert dry_res["direction"] == "in"
+    assert dry_res["menu_no"] == "011002"
+    assert dry_res["stock_check"] == "snapshot_only"
+    assert dry_res["po_no"] == "MO20261211"
+    assert dry_res["dept_no"] == ""
+    assert dry_res["inventory_check"][0]["available"] == "-2"
+    token = dry_res["preview_token"]
+    assert token.startswith("pstock.")
+
+    commit_res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {**base_args, "commit": True, "preview_token": token, "note": "车间确认产成品入库"},
+        }
+    )
+    assert commit_res["ok"] is True
+    assert commit_res["mode"] == "commit"
+    assert commit_res["account_no"] == "s2026000123"
+    assert captured[-1]["event_no"] == "1002"
+    assert captured[-1]["po_no"] == "MO20261211"
+    assert captured[-1]["dept_no"] == ""
+
+
+def test_inbound_receipt_fails_loud_on_ghost_sku(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+
+    def _query_missing(sf: Path, db: str, wh: str, items: list[str]) -> dict[str, mod.StockSnapshot]:
+        return mod.parse_stock_query_output("NUVO_STK~EXISTING01~5~0~END\n", items)
+
+    monkeypatch.setattr(mod, "query_stock", _query_missing)
+    called_write = False
+
+    def _boom(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal called_write
+        called_write = True
+        return {}
+
+    monkeypatch.setattr(mod, "run_stock_new", _boom)
+
+    with pytest.raises(mod.AdapterError) as exc:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "1005",
+                    "warehouse": "10",
+                    "items": [{"item_no": "GHOST999", "qty": 3}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc.value.code == "ITEM_NOT_FOUND"
+    assert called_write is False
+
+
+@pytest.mark.parametrize("out_event", ["2001", "2005", "2007", "2009"])
+def test_all_outbound_events_enforce_stock_sufficiency(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, out_event: str
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    # stock_now=10, pending_out=6 -> available=4; requesting 5 MUST block
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "ITEM01": mod.StockSnapshot("ITEM01", Decimal("10"), Decimal("6")),
+        },
+    )
+    called_write = False
+
+    def _boom(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal called_write
+        called_write = True
+        return {}
+
+    monkeypatch.setattr(mod, "run_stock_new", _boom)
+
+    with pytest.raises(mod.AdapterError) as exc:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": out_event,
+                    "warehouse": "20",
+                    "items": [{"item_no": "ITEM01", "qty": 5}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc.value.code == "INSUFFICIENT_STOCK"
+    assert exc.value.details["event_no"] == out_event
+    assert exc.value.details["shortages"][0]["shortage"] == "1"
+    assert called_write is False
+
+
+def test_preview_token_binds_event_no_and_po_no_and_blocks_cross_event_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "ITEM01": mod.StockSnapshot("ITEM01", Decimal("100"), Decimal("0")),
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kwargs: {
+            "account_no": ("s2026000001" if kwargs["event_no"].startswith("1") else "f2026000001")
+            if kwargs["commit"]
+            else "",
+            "raw_output": "OK",
+        },
+    )
+
+    base = {
+        "database": "newnuvo",
+        "warehouse": "10",
+        "po_no": "PO-100",
+        "items": [{"item_no": "ITEM01", "qty": 2}],
+    }
+    dry_1005 = mod.handle_request(
+        {"action": "stock_draft", "caller": CALLER, "arguments": {**base, "event_no": "1005", "commit": False}}
+    )
+    tok_1005 = dry_1005["preview_token"]
+
+    # Replaying 1005 preview token as 2001 or 2007 MUST fail with PREVIEW_MISMATCH
+    for target_event in ("2001", "2007"):
+        with pytest.raises(mod.AdapterError) as exc_ev:
+            mod.handle_request(
+                {
+                    "action": "stock_draft",
+                    "caller": CALLER,
+                    "arguments": {
+                        **base,
+                        "event_no": target_event,
+                        "commit": True,
+                        "preview_token": tok_1005,
+                        "note": "尝试跨事件重放",
+                    },
+                }
+            )
+        assert exc_ev.value.code == "PREVIEW_MISMATCH"
+
+    # Tampering po_no MUST fail with PREVIEW_MISMATCH
+    with pytest.raises(mod.AdapterError) as exc_po:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    **base,
+                    "event_no": "1005",
+                    "po_no": "PO-999",
+                    "commit": True,
+                    "preview_token": tok_1005,
+                    "note": "尝试篡改订单号",
+                },
+            }
+        )
+    assert exc_po.value.code == "PREVIEW_MISMATCH"
+
+    # Replaying pstock token into stock_out_2001 MUST fail with PREVIEW_MISMATCH
+    with pytest.raises(mod.AdapterError) as exc_tool:
+        mod.handle_request(
+            {
+                "action": "stock_out_2001",
+                "caller": CALLER,
+                "arguments": {
+                    "database": "newnuvo",
+                    "warehouse": "10",
+                    "dept_no": "0113",
+                    "po_no": "PO-100",
+                    "items": [{"item_no": "ITEM01", "qty": 2}],
+                    "commit": True,
+                    "preview_token": tok_1005,
+                    "note": "尝试跨工具重放",
+                },
+            }
+        )
+    assert exc_tool.value.code == "PREVIEW_MISMATCH"
+
+    # Original 1005 commit still works once, and second replay is blocked
+    ok = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {
+                **base,
+                "event_no": "1005",
+                "commit": True,
+                "preview_token": tok_1005,
+                "note": "仓库确认其他入库",
+            },
+        }
+    )
+    assert ok["ok"] is True
+    assert ok["account_no"] == "s2026000001"
+    # Atomic update should leave no orphaned .tmp files
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    with pytest.raises(mod.AdapterError) as exc_dup:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    **base,
+                    "event_no": "1005",
+                    "commit": True,
+                    "preview_token": tok_1005,
+                    "note": "仓库确认其他入库",
+                },
+            }
+        )
+    assert exc_dup.value.code == "PREVIEW_ALREADY_USED"
+
+
+def test_stock_draft_requires_warehouse_and_validates_po_no_injection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    with pytest.raises(mod.AdapterError) as exc_wh:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "1005",
+                    "items": [{"item_no": "ITEM01", "qty": 1}],
+                },
+            }
+        )
+    assert exc_wh.value.code == "INVALID_ARG"
+
+    for bad_po in ("-Commit", "PO..123", "PO'1", "PO;1", "PO:1"):
+        with pytest.raises(mod.AdapterError) as exc_po:
+            mod.handle_request(
+                {
+                    "action": "stock_draft",
+                    "caller": CALLER,
+                    "arguments": {
+                        "event_no": "2009",
+                        "warehouse": "01",
+                        "po_no": bad_po,
+                        "items": [{"item_no": "ITEM01", "qty": 1}],
+                    },
+                }
+            )
+        assert exc_po.value.code == "INVALID_ARG"
+
+
+def test_run_stock_new_args_doc_prefix_and_fail_loud_error_lines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    erp_root = tmp_path / "sksoft-erp"
+    erp_root.mkdir()
+    (erp_root / "erp.ps1").write_text("# stub", encoding="utf-8")
+    session_file = tmp_path / "erp-zly-newnuvo.json"
+    session_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("NUVO_ERP_ROOT", str(erp_root))
+    monkeypatch.delenv("NUVO_ERP_ALLOWED_EVENTS", raising=False)
+
+    recorded_args: list[list[str]] = []
+
+    def _fake_ps(script: Path, args: list[str], *, timeout_sec: float = 25.0) -> tuple[int, str, str]:
+        recorded_args.append(args)
+        return 0, "Created draft s2026000456 (status=新单)\n", ""
+
+    monkeypatch.setattr(mod, "run_powershell", _fake_ps)
+
+    res = mod.run_stock_new(
+        event_no="1013",
+        session_file=session_file,
+        database="newnuvo",
+        warehouse="05",
+        dept_no="",
+        items_arg="ITEM01:10",
+        dj_no="REF-01",
+        by_man="OpB",
+        po_no="WW-2026-01",
+        commit=True,
+        note="外协退料确认",
+    )
+    assert res["account_no"] == "s2026000456"
+    ps_args = recorded_args[-1]
+    assert "-Event" in ps_args and ps_args[ps_args.index("-Event") + 1] == "1013"
+    assert "-DeptNo" not in ps_args
+    assert "-PoNo" in ps_args and ps_args[ps_args.index("-PoNo") + 1] == "WW-2026-01"
+    assert "-Commit" in ps_args
+
+    # Fail-loud even if rc == 0 when output contains [deny / [reject / [err
+    for err_line in ("[deny] xt_yhqx missing 011004", "[reject] bad warehouse", "[err] db failed"):
+        monkeypatch.setattr(mod, "run_powershell", lambda _s, _a, **_k: (0, err_line, ""))
+        with pytest.raises(mod.AdapterError) as exc_err:
+            mod.run_stock_new(
+                event_no="1013",
+                session_file=session_file,
+                database="newnuvo",
+                warehouse="05",
+                dept_no="",
+                items_arg="ITEM01:10",
+                dj_no="",
+                by_man="",
+                po_no="",
+                commit=False,
+                note="",
+            )
+        assert exc_err.value.code == "ERP_STOCK_NEW_FAILED"
+
+
+def test_stock_out_2001_action_in_stock_draft_adapter_preserves_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "02ACM5PR01AQ": mod.StockSnapshot("02ACM5PR01AQ", Decimal("10"), Decimal("0")),
+        },
+    )
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kwargs: (captured.append(kwargs), {"account_no": "f2026000777" if kwargs["commit"] else "", "raw_output": "OK"})[1],
+    )
+
+    dry = mod.handle_request(
+        {
+            "action": "stock_out_2001",
+            "caller": CALLER,
+            "arguments": {"items": [{"item_no": "02ACM5PR01AQ", "qty": 3}], "commit": False},
+        }
+    )
+    assert dry["warehouse"] == "10"
+    assert dry["dept_no"] == "0113"
+    assert dry["event_no"] == "2001"
+    assert dry["preview_token"].startswith("p2001.")
+    assert captured[-1]["event_no"] == "2001"
+    assert captured[-1]["warehouse"] == "10"
+    assert captured[-1]["dept_no"] == "0113"
+
+
+@pytest.mark.parametrize(
+    ("event_no", "expected_menu"),
+    [("1002", "011002"), ("1003", "011002"), ("1005", "011005"), ("1013", "011004")],
+)
+def test_all_four_inbound_events_succeed_with_expected_menu_and_prefix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event_no: str, expected_menu: str
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {"ITEM01": mod.StockSnapshot("ITEM01", Decimal("0"), Decimal("0"))},
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kwargs: {
+            "account_no": "s2026000888" if kwargs["commit"] else "",
+            "raw_output": "OK s2026000888",
+        },
+    )
+    args = {"event_no": event_no, "warehouse": "02", "items": [{"item_no": "ITEM01", "qty": 5}]}
+    dry = mod.handle_request({"action": "stock_draft", "caller": CALLER, "arguments": {**args, "commit": False}})
+    assert dry["menu_no"] == expected_menu
+    assert dry["direction"] == "in"
+    assert dry["stock_check"] == "snapshot_only"
+    commit = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {
+                **args,
+                "commit": True,
+                "preview_token": dry["preview_token"],
+                "note": "确认入库草稿",
+            },
+        }
+    )
+    assert commit["account_no"] == "s2026000888"
+
+
+def test_preview_token_expiry_signature_and_store_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    store = tmp_path / "used.json"
+    store.write_text(json.dumps({"stale_hash": 100}), encoding="utf-8")
+
+    tok, exp = mod.mint_preview_token(
+        caller=CALLER,
+        database="newnuvo",
+        bh="zly",
+        event_no="2005",
+        warehouse="10",
+        dept_no="",
+        dj_no="",
+        by_man="",
+        po_no="PO-1",
+        items_arg="ITEM01:2",
+        now_ts=10000,
+    )
+    assert exp == 10000 + mod.PREVIEW_TTL_SEC
+
+    # Expired token rejected
+    with pytest.raises(mod.AdapterError) as exc_exp:
+        mod.verify_and_consume_preview_token(
+            tok,
+            caller=CALLER,
+            database="newnuvo",
+            bh="zly",
+            event_no="2005",
+            warehouse="10",
+            dept_no="",
+            dj_no="",
+            by_man="",
+            po_no="PO-1",
+            items_arg="ITEM01:2",
+            now_ts=exp + 1,
+        )
+    assert exc_exp.value.code == "PREVIEW_EXPIRED"
+
+    # Bad signature rejected
+    bad_sig_tok = tok[:-4] + "0000"
+    with pytest.raises(mod.AdapterError) as exc_sig:
+        mod.verify_and_consume_preview_token(
+            bad_sig_tok,
+            caller=CALLER,
+            database="newnuvo",
+            bh="zly",
+            event_no="2005",
+            warehouse="10",
+            dept_no="",
+            dj_no="",
+            by_man="",
+            po_no="PO-1",
+            items_arg="ITEM01:2",
+            now_ts=10005,
+        )
+    assert exc_sig.value.code == "PREVIEW_INVALID"
+
+    # Valid consume prunes stale entries from store
+    mod.verify_and_consume_preview_token(
+        tok,
+        caller=CALLER,
+        database="newnuvo",
+        bh="zly",
+        event_no="2005",
+        warehouse="10",
+        dept_no="",
+        dj_no="",
+        by_man="",
+        po_no="PO-1",
+        items_arg="ITEM01:2",
+        now_ts=10005,
+    )
+    persisted = json.loads(store.read_text(encoding="utf-8"))
+    assert "stale_hash" not in persisted
+    assert len(persisted) == 1
+
+
+def test_check_stock_action_and_max_items_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "ITEM01": mod.StockSnapshot("ITEM01", Decimal("12"), Decimal("2")),
+        },
+    )
+    res = mod.handle_request(
+        {
+            "action": "check_stock",
+            "caller": CALLER,
+            "arguments": {"warehouse": "10", "items": ["item01", "ITEM01"]},
+        }
+    )
+    assert res["ok"] is True
+    assert res["items"] == [{"item_no": "ITEM01", "stock_now": "12", "pending_out": "2", "available": "10"}]
+
+    with pytest.raises(mod.AdapterError) as exc_max:
+        mod.handle_request(
+            {
+                "action": "check_stock",
+                "caller": CALLER,
+                "arguments": {"warehouse": "10", "items": [f"ITEM{i:02d}" for i in range(51)]},
+            }
+        )
+    assert exc_max.value.code == "INVALID_ARG"
+

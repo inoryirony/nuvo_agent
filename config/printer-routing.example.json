@@ -1,0 +1,41 @@
+{
+  "comment": "Nuvo cloud printer routing configuration (non-sensitive example; copy to config/printer-routing.json on the Windows host and replace placeholder contact IDs with real DingTalk/WeCom UIDs).",
+  "printers": {
+    "HPC01803AAD1FF": {
+      "label": "办公室 HP 黑白机",
+      "location": "二楼办公区",
+      "department": "综合办公",
+      "aliases": ["二楼黑白机", "办公室HP", "HP黑白机", "office-hp"]
+    },
+    "EPSON_QA_L3250": {
+      "label": "品管部爱普生彩喷",
+      "location": "三楼品管办公室",
+      "department": "品管部",
+      "aliases": ["品管打印机", "QA彩喷", "qa-epson"]
+    },
+    "ZEBRA_IQC_LABEL": {
+      "label": "IQC 来料标签机",
+      "location": "一楼来料检验区",
+      "department": "IQC",
+      "aliases": ["IQC标签机", "来料标签机", "iqc-zebra"]
+    },
+    "TSC_WH_BARCODE": {
+      "label": "成品仓条码机",
+      "location": "一楼成品仓发料台",
+      "department": "仓储部",
+      "aliases": ["仓库条码机", "成品仓打印机", "wh-tsc"]
+    }
+  },
+  "by_contact_id": {
+    "dws:<REPLACE_QA_LEAD_UID>": "EPSON_QA_L3250",
+    "<REPLACE_IQC_INSPECTOR_UID>": "ZEBRA_IQC_LABEL",
+    "dws:<REPLACE_WAREHOUSE_OP_UID>": "TSC_WH_BARCODE"
+  },
+  "by_role": {
+    "iqc": "ZEBRA_IQC_LABEL",
+    "qa": "EPSON_QA_L3250",
+    "warehouse": "TSC_WH_BARCODE",
+    "office": "HPC01803AAD1FF"
+  },
+  "fallback_printer": "HPC01803AAD1FF"
+}

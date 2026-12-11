@@ -19,6 +19,8 @@
 |---|---|
 | 身份绑定 / 多账套 / 角色锁配置 | `config/permissions.example.json` |
 | 网关 `exec` 服务注册 | `config/tool-gateway.example.json` |
-| ERP 2001 成品出库适配器 | `adapters/erp/erp_stock_out_2001.py` |
-| ERP 2001 业务提示词 | `prompts/stock-out-2001.md` |
-| 适配器离线单测 | `tests/test_erp_stock_out_2001.py` |
+| ERP 通用单边出入库草稿（8 种单据 + 2001 兼容） | `adapters/erp/erp_stock_draft.py` / `adapters/erp/erp_stock_out_2001.py` / `prompts/erp-stock-draft.md` |
+| QMS QA 成品最终检验单草稿（SQL + GB18030 `.txt`） | `adapters/qms/qms_qa_draft.py` / `adapters/qms/qms_qa_exec.ps1` / `prompts/qms-qa-draft.md` |
+| QMS 原材料质量跟踪单下半段回写与 OA 审批映射 | `adapters/qms/qms_tracking_write.py` / `adapters/qms/qms_tracking_exec.ps1` / `prompts/qms-tracking-oa.md` |
+| 云打印按部门/人员自动路由与明确回执 | `adapters/printer/printer_route.py` / `config/printer-routing.example.json` |
+| 适配器离线单测 | `tests/test_*.py` |

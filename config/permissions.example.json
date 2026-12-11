@@ -44,7 +44,14 @@
           "newnuvo": "zly"
         }
       },
-      "roles": ["erp_reader", "erp_stock_out"]
+      "roles": ["erp_reader", "erp_stock_out", "erp_stock_draft"]
+    },
+    "op_qa_example": {
+      "ids": ["dws:<REPLACE_QA_UID>"],
+      "accounts": {
+        "qms": "wj"
+      },
+      "roles": ["qms_qa_read", "qms_qa_write", "qms_tracking_read", "qms_tracking_write"]
     }
   },
   "locks": {
@@ -60,6 +67,37 @@
       "tools": ["mcp__erp__stock_out_2001"],
       "confirm_tools": [],
       "allow": ["owner", "role:erp_stock_out"],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "erp_stock_draft": {
+      "description": "ERP single-sided stock draft (1002/1003/1005/1013/2001/2005/2007/2009; DM-only; upstream xt_yhqx enforced live per operator)",
+      "tools": ["mcp__erp__stock_draft"],
+      "confirm_tools": [],
+      "allow": ["owner", "role:erp_stock_draft"],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "qms_read": {
+      "description": "Read-only QMS QA inspection and material tracking queries",
+      "tools": ["mcp__qms_qa__qms_qa_lookup", "mcp__qms_tracking__qms_tracking_lookup", "mcp__qms_tracking__qms_tracking_parse_oa"],
+      "allow": ["owner", "role:qms_reader", "role:qms_qa_write", "role:qms_tracking_write"],
+      "allow_groups": ["*"],
+      "allow_synthetic": true
+    },
+    "qms_qa_write": {
+      "description": "QMS QA final inspection unaudited draft write (DM-only, two-phase preview_token)",
+      "tools": ["mcp__qms_qa__qms_qa_draft", "mcp__qms_qa__qms_qa_import_template"],
+      "confirm_tools": [],
+      "allow": ["owner", "role:qms_qa_write"],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "qms_tracking_write": {
+      "description": "QMS material tracking form bottom-half section write (DM-only, oa_sync or self_sign, two-phase preview_token)",
+      "tools": ["mcp__qms_tracking__qms_tracking_write"],
+      "confirm_tools": [],
+      "allow": ["owner", "role:qms_tracking_write"],
       "allow_groups": [],
       "allow_synthetic": false
     }
