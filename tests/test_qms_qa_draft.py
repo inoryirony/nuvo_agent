@@ -83,6 +83,7 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
         [sys.executable, str(Path(mod.__file__).resolve()), "--describe"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     data = json.loads(proc.stdout)
@@ -594,6 +595,7 @@ def test_lookup_handler_and_cli_error_shape(monkeypatch: pytest.MonkeyPatch) -> 
         input=json.dumps({"action": "lookup", "caller": {}, "arguments": {}}),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 1

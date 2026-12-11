@@ -19,6 +19,7 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
         [sys.executable, str(Path(mod.__file__).resolve()), "--describe"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     data = json.loads(proc.stdout)

@@ -179,6 +179,7 @@ def test_cli_resolve_and_format_receipt_stdin_stdout() -> None:
         input=json.dumps(req, ensure_ascii=False),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     out = json.loads(proc.stdout)

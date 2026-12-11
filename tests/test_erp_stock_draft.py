@@ -30,6 +30,7 @@ def test_describe_protocol_exposes_three_tools() -> None:
         [sys.executable, str(Path(mod.__file__).resolve()), "--describe"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     data = json.loads(proc.stdout)

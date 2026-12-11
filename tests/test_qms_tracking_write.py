@@ -31,6 +31,7 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
         [sys.executable, str(Path(mod.__file__).resolve()), "--describe"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     data = json.loads(proc.stdout)
@@ -643,6 +644,7 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
         ),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     cli_out = json.loads(proc.stdout)
