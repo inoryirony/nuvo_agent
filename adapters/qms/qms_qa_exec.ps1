@@ -355,7 +355,7 @@ WHERE 订单号 = @order_no
             if ($reqQaNo) {
                 if ($reqQaNo -notmatch '^QA\d{8}$') {
                     $tx.Rollback()
-                    Fail-Json -Code "INVALID_QA_NO" -Message "qa_no must match ^QA\d{8}$: $reqQaNo"
+                    Fail-Json -Code "INVALID_QA_NO" -Message ('qa_no must match ^QA\d{8}$: ' + $reqQaNo)
                 }
                 $seqNo = [int]$reqQaNo.Substring(2)
                 $monthInt = [int]$reqQaNo.Substring(2, 4)
