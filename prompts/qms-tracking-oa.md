@@ -1,45 +1,42 @@
-# QMS 原材料试用跟踪单（下半部分）回写与钉钉 OA 审批解析规范
+# 原材料质量跟踪单（NK-QR-16-03）钉钉实名接力会签 + 自动存档打印
 
-当你被要求查询、解析或回写 QMS 表 `NUVOSQL.dbo.试用跟踪记录` 的下半部分字段时，必须严格遵守以下流程与安全红线：
+适用工具：`qms_tracking_lookup`、`qms_tracking_parse_oa`、`qms_tracking_write`（均为受治理工具，严禁绕过直接执行 SQL）。
 
-## 1. 先查后写，严防「同单号多行」误改
+## 1. 公司最终拍板口径（2026-12-11）
 
-1. **必须先调 `qms_tracking_lookup`**：传入 `tracking_no`（跟踪单号，如 `NG20260904`）拉取全部匹配行。
-2. **明确锁定主键 `record_id`（`ID`）**：实库中 `跟踪单号` **不唯一**（例如 `NG20260904` 有 `ID=1315, 1316, 1317` 三行不同物料/规格）。只要返回超过 1 行，必须向用户列明每行的 `ID`、`物料编码`、`型号规格` 与已填下半部分字段，确认目标 `record_id` 后才能进入写入；未传 `record_id` 时工具会自动拦截（`RECORD_ID_REQUIRED`）。
+1. **钉钉实名留痕写库替代纸质手签**：所有签字本质是往 `NUVOSQL.dbo.试用跟踪记录` 对应栏写「意见 + 姓名 + 日期」；通过钉钉实名身份按岗位分栏接力会签，**严禁代签、全程留痕**。
+2. **自动催下一棒**：每完成一个环节落库后，查看工具返回的 `relay_status.next_section`，主动提醒当前用户或私聊通知下一棒责任人继续签字。
+3. **签完自动云打印存档**：当 6 个必填环节从“未完签”首次全部签完（即本次提交使 `relay_status.all_required_signed` 首次变为 `true`）且 `commit=true` 时，工具会自动生成 A4 电子会签存档 PDF（`NK-QR-16-03`）并提交 1 份到云打印机存档（按 QA/办公 A4 路由并回传中文机位回执；后续补签可选栏或修改不会重复自动出纸）。如需补打已签单据，可调用 `qms_tracking_lookup(render_archive_pdf=true)` 生成 PDF 后用 `print_file` 打印。
+4. **双轨兼容**：除主推的钉钉内实名接力会签（`mode="self_sign"`）外，同样保留钉钉 OA 通用审批回写（`mode="oa_sync"`）。
 
-## 2. 钉钉 OA 审批回写流程（`mode="oa_sync"`）
+## 2. 8 环节签核名单（各栏列 100% 互斥）
 
-1. **先用 `qms_tracking_parse_oa` 纯解析**（绝不触库）：传入钉钉 OA 的 `oa_instance_id`、`operation_records`（`user_name` / `user_id` / `operation_type` / `remark` / `date`）及可选 `form_values`。
-2. **逐项核查解析结果**：
-   - 若 `has_rejection=true`（存在驳回/拒绝/终止记录）：**禁止回写**，立即向用户汇报驳回人与意见。
-   - 若存在 `unrecognized_signers`（未在签核人白名单中）：向用户列出异常签核人，切勿猜测或代填。
-   - 若存在 `missing_required_sections`：向用户提示尚未完成签核的环节，确认是否只回写已完成环节。
-   - 若 `quality_dept_opinion`（蔡谓明）与 `track_result_review`（沈曙光）同时出现：两环节共用 `部品审核` / `部品部` / `部品日期` 三列，须请用户确认合并文案或仅回写其一。
-3. **两阶段干跑 + `preview_token` 确认**：
-   - 调用 `qms_tracking_write(..., mode="oa_sync", oa_instance_id="...", commit=false)` 执行 SQL `Serializable` 事务干跑（自动 `ROLLBACK`，返回 before/after 差异与 5 分钟有效的 `preview_token`）。
-   - 将目标 `跟踪单号`、`ID`、`物料编码`、`型号规格` 及逐列 `before → after` 发给用户，要求**私聊明确确认**。
-   - 收到确认后调用 `qms_tracking_write(..., commit=true, preview_token="<干跑token>", note="<用户确认摘要>")` 正式提交并写 `tracking-write-audit.jsonl` 审计日志。
+| 序号 | 环节 `section` | 名称 | 默认实名责任人 | 必填 | 对应 QMS 表列 |
+|---|---|---|---|---|---|
+| 1 | `warehouse_issue` | 仓库 | **赵利燕** | 是 | `料单流水号, 实发数, 发料员, 仓库, 仓库日期` |
+| 2 | `workshop_track` | 制造部 | **韩建波** | 是 | `跟踪日期, 跟踪数量, 不良数, 产品序号, 车间负责人, 制造部, 制造日期` |
+| 3 | `outsource_track` | 外包 | **柯尚水** | 否（外协件才填） | `外包跟踪数量, 外包不良数, 外包流水号, 外包跟踪结果, 外包单位, 外包日期` |
+| 4 | `iqc_review` | IQC | **沈曙光** | 是 | `部品审核, 部品部, 部品日期, 下批试用性质` |
+| 5 | `qa_verify` | QA | **庄海燕** | 是 | `质管部意见, 使用订单号, 整机型号, 试用结果, 质管部, 质管日期` |
+| 6 | `tech_review` | 技术部审核 | **杨洪** | 是 | `技术部意见, 技术部, 技术日期` |
+| 7 | `quality_director_approval` | 质量总监批准 | **蔡谓明** | 是 | `副总审批` |
+| 8 | `applicant_opinion` | 申请部门 | 开放（采购/申请部门） | 否 | `申请部门意见` |
 
-## 3. 本人自签流程（`mode="self_sign"`）
+> **实库注意**：部分单据在开单上半段已预填 `技术部意见`（如 `NG20261106`）、`使用订单号`/`整机型号` 或默认 `0` 的数量。技术部审核时若不想覆盖原有 `技术部意见`，可直接填写 `技术部` 与 `技术日期`（或确认后传 `allow_overwrite=true` 更新意见）。
 
-- 仅当当前发言人本人要签写**自己权限对应环节**时使用 `mode="self_sign"`。
-- 适配器严格以网关注入的 `caller` 绑定 QMS 实名为准，**零代签**：非该环节授权签核人或 `signer_name` 与本人不符时直接拒绝。
-- 同样必须走 `commit=false` 干跑 → 展示 before/after → 私聊确认 → `commit=true` + `preview_token` + `note` 闭环。
+## 3. 两种写入模式
 
-## 4. 下半部分 7 环节与默认授权签核人
+- **`mode="self_sign"`（主流程：钉钉实名接力会签）**：
+  - 谁在私聊发起，就只能签本人有权的环节；严禁冒充他人或代签（底层按 caller 实名强拦截）。
+- **`mode="oa_sync"`（兼容流程：钉钉 OA 审批回写）**：
+  - 必须先用 `dws` 查审批实例详情并调用 `qms_tracking_parse_oa` 校验；有 `REFUSE/TERMINATE` 时禁止回写；仅质量/管理管理员（庄海燕/蔡谓明/沈曙光/杨洪/马凌良）可执行。
 
-| 环节键 (`section`) | 中文名称 | 默认签核人（可由 `NUVO_QMS_TRACKING_SIGNERS` 覆盖） | 允许写入列 |
-|---|---|---|---|
-| `warehouse_issue` | 仓库发料 | 何建军、赵利燕、吴丽英 | `料单流水号`, `实发数`, `发料员`, `仓库`, `仓库日期` |
-| `workshop_track` | 车间跟踪 | 韩建波、蒋宇安、洪辉 | `跟踪日期`(datetime), `跟踪数量`, `不良数`(smallint), `产品序号`, `车间负责人`, `制造部`, `制造日期` |
-| `outsource_track` | 外包跟踪（可选） | 开放（采购/QA 可录入） | `外包跟踪数量`, `外包不良数`(smallint), `外包流水号`, `外包跟踪结果`, `外包单位`, `外包日期` |
-| `qa_verify` | 质量部门QA成品验证 | 庄海燕、王建 | `质管部意见`, `使用订单号`, `整机型号`, `试用结果`, `质管部`, `质管日期` |
-| `quality_dept_opinion` | 质量部意见 | 蔡谓明 | `部品审核`, `部品部`, `部品日期`, `下批试用性质` |
-| `track_result_review` | 跟踪结果审核 | 沈曙光 | `部品审核`, `部品部`, `部品日期` |
-| `vp_approval` | 批准意见（技术质量副总） | 杨洪、马凌良 | `副总审批` |
-| `applicant_opinion` | 申请部门意见（可选） | 开放（申请人/采购） | `申请部门意见` |
+## 4. 写库五条铁律（缺一不可）
 
-## 5. 签核文案与防覆盖约定
-
-- **签核文案格式**：沿用实库 `NG20260904` 习惯 `<意见> <签核人> <YYYY.MM.DD>`（例如 `建议扩大批量试用 蔡谓明 2026.11.13`、`同意扩大批量 杨洪 2026.12.11`、`无异常 王建 12.11`）。
-- **默认禁止覆盖已有值**：`allow_overwrite` 默认为 `false`，若目标列数据库内已有非空值会被 `COLUMN_ALREADY_FILLED` 拦截；仅在向用户展示原值与新值并获得明确覆盖授权后，才可显式传 `allow_overwrite=true` 重新干跑并提交。
+1. **先查再写（多行必选 `record_id`）**：`跟踪单号` 在库里不唯一（一单多料），必须先调 `qms_tracking_lookup`，多行时列出 `ID + 物料编码 + 型号规格 + 当前签核进度` 请用户明确指定 `record_id`。
+2. **先预演再提交（两段式确认）**：先调 `qms_tracking_write(..., commit=false)` 展示字段 before/after diff、`relay_status` 下一棒提醒，以及 `archive_print_plan`（若本步签完将触发自动存档打印，提前告知将出纸的打印机位置）；用户私聊明确确认后，再带 `preview_token + note` 调 `commit=true`。
+3. **禁止盲覆非空列**：默认 `allow_overwrite=false`；命中非空列须先向用户展示原值与新值，确认覆盖后再显式传 `allow_overwrite=true`。
+4. **私聊写库**：严禁在群聊里执行 `commit=true`。
+5. **落库后接力收口**：
+   - 若 `relay_status.all_required_signed == false`：告知用户已落库，并明确提示下一棒是 `relay_status.next_section`（环节名 + 责任人），询问是否需要立即发钉钉催签。
+   - 若 `relay_status.all_required_signed == true`：告知用户全流程会签已完成，并回传 `archive_pdf_path` 与 `archive_print.human_summary`（明确打印份数与物理取件机位）；若打印失败，明示数据库已成功落库、存档 PDF 已保留并给出补打提示。

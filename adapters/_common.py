@@ -28,6 +28,8 @@ DEFAULT_QMS_SHORT_NAME_MAP: dict[str, str] = {
     "hjj": "何建军",
     "zly": "赵利燕",
     "wly": "吴丽英",
+    "kss": "柯尚水",
+    "ygt": "叶贵桃",
     "yjf": "杨建芳",
     "yh": "杨洪",
     "mll": "马凌良",

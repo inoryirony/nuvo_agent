@@ -79,11 +79,19 @@ $AllowedWriteColumns = [ordered]@{
     "部品部"       = "nvarchar"
     "部品日期"     = "nvarchar"
     "下批试用性质" = "nvarchar"
+    "技术部意见"   = "nvarchar"
+    "技术部"       = "nvarchar"
+    "技术日期"     = "nvarchar"
     "副总审批"     = "nvarchar"
     "申请部门意见" = "nvarchar"
 }
 
-$HeaderColumns = @("ID", "跟踪单号", "物料编码", "型号规格")
+$HeaderColumns = @(
+    "ID", "跟踪单号", "供应商名称", "物料编码", "物料名称", "型号规格", "分类",
+    "计划用料", "计划员", "到货数量", "检验日期", "检验结果", "RoHS结论",
+    "上线意见", "部品意见", "跟踪要求", "部品经理", "检验员", "开单部门", "开单人",
+    "跟踪属性", "安全件确认", "备注"
+)
 
 function Write-FramedJson {
     param([Parameter(Mandatory = $true)][hashtable]$Payload)
@@ -439,6 +447,7 @@ function Invoke-Write {
 
     $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
     $tx = $null
+    $committed = $false
     try {
         $conn.Open()
         $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
@@ -537,7 +546,6 @@ function Invoke-Write {
             })
         }
 
-        $committed = $false
         $auditWarning = ""
         if ($DoCommit) {
             $tx.Commit()
@@ -584,6 +592,8 @@ function Invoke-Write {
             rowcount    = $affected
             before      = $beforeSubset
             after       = $afterSubset
+            before_row  = $beforeRow
+            after_row   = $afterRow
             diff        = $diffList
             audit_log   = if ($DoCommit) { $AuditPath } else { "" }
         }

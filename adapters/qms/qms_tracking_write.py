@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,6 +55,7 @@ from _common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
+from printer import printer_route as _printer_route  # noqa: E402
 
 DEFAULT_OA_SYNC_OPERATORS: frozenset[str] = frozenset({"庄海燕", "蔡谓明", "沈曙光", "马凌良", "杨洪"})
 
@@ -77,80 +80,94 @@ class SectionSpec:
     primary_opinion_col: str = ""
     signer_col: str = ""
     date_col: str = ""
+    completion_cols: tuple[str, ...] = ()
 
 
+# Finalized 8-section roster approved by 马凌良 (2026-12-11):
+# 仓库(赵利燕) / 制造部(韩建波) / 外包(柯尚水) / IQC(沈曙光) /
+# QA(庄海燕) / 技术部审核(杨洪) / 质量总监批准(蔡谓明) / 申请部门(开放)
+# All 8 sections map to 100% disjoint columns in NUVOSQL.dbo.试用跟踪记录.
 SECTION_SPECS: dict[str, SectionSpec] = {
     "warehouse_issue": SectionSpec(
         key="warehouse_issue",
-        label="仓库发料",
-        default_signers=("何建军", "赵利燕", "吴丽英"),
+        label="仓库",
+        default_signers=("赵利燕",),
         columns=("料单流水号", "实发数", "发料员", "仓库", "仓库日期"),
         required_for_oa=True,
         signer_col="发料员",
         date_col="仓库日期",
+        completion_cols=("发料员", "仓库日期"),
     ),
     "workshop_track": SectionSpec(
         key="workshop_track",
-        label="车间跟踪",
-        default_signers=("韩建波", "蒋宇安", "洪辉"),
+        label="制造部",
+        default_signers=("韩建波",),
         columns=("跟踪日期", "跟踪数量", "不良数", "产品序号", "车间负责人", "制造部", "制造日期"),
         required_for_oa=True,
         signer_col="车间负责人",
         date_col="制造日期",
+        completion_cols=("车间负责人", "制造部", "制造日期"),
     ),
     "outsource_track": SectionSpec(
         key="outsource_track",
-        label="外包跟踪",
-        default_signers=(),
+        label="外包",
+        default_signers=("柯尚水",),
         columns=("外包跟踪数量", "外包不良数", "外包流水号", "外包跟踪结果", "外包单位", "外包日期"),
         required_for_oa=False,
+        primary_opinion_col="外包跟踪结果",
         date_col="外包日期",
+        completion_cols=("外包跟踪结果", "外包流水号", "外包单位", "外包日期"),
     ),
-    "qa_verify": SectionSpec(
-        key="qa_verify",
-        label="质量部门QA成品验证",
-        default_signers=("庄海燕", "王建"),
-        columns=("质管部意见", "使用订单号", "整机型号", "试用结果", "质管部", "质管日期"),
-        required_for_oa=True,
-        primary_opinion_col="质管部意见",
-        signer_col="质管部",
-        date_col="质管日期",
-    ),
-    "quality_dept_opinion": SectionSpec(
-        key="quality_dept_opinion",
-        label="质量部意见",
-        default_signers=("蔡谓明",),
+    "iqc_review": SectionSpec(
+        key="iqc_review",
+        label="IQC",
+        default_signers=("沈曙光",),
         columns=("部品审核", "部品部", "部品日期", "下批试用性质"),
         required_for_oa=True,
         primary_opinion_col="部品审核",
         signer_col="部品部",
         date_col="部品日期",
+        completion_cols=("部品审核", "部品部", "部品日期"),
     ),
-    "track_result_review": SectionSpec(
-        key="track_result_review",
-        label="跟踪结果审核",
-        default_signers=("沈曙光",),
-        columns=("部品审核", "部品部", "部品日期"),
+    "qa_verify": SectionSpec(
+        key="qa_verify",
+        label="QA",
+        default_signers=("庄海燕",),
+        columns=("质管部意见", "使用订单号", "整机型号", "试用结果", "质管部", "质管日期"),
         required_for_oa=True,
-        primary_opinion_col="部品审核",
-        signer_col="部品部",
-        date_col="部品日期",
+        primary_opinion_col="质管部意见",
+        signer_col="质管部",
+        date_col="质管日期",
+        completion_cols=("质管部意见", "质管部", "质管日期"),
     ),
-    "vp_approval": SectionSpec(
-        key="vp_approval",
-        label="批准意见（技术质量副总）",
-        default_signers=("杨洪", "马凌良"),
+    "tech_review": SectionSpec(
+        key="tech_review",
+        label="技术部审核",
+        default_signers=("杨洪",),
+        columns=("技术部意见", "技术部", "技术日期"),
+        required_for_oa=True,
+        primary_opinion_col="技术部意见",
+        signer_col="技术部",
+        date_col="技术日期",
+        completion_cols=("技术部", "技术日期"),
+    ),
+    "quality_director_approval": SectionSpec(
+        key="quality_director_approval",
+        label="质量总监批准",
+        default_signers=("蔡谓明",),
         columns=("副总审批",),
         required_for_oa=True,
         primary_opinion_col="副总审批",
+        completion_cols=("副总审批",),
     ),
     "applicant_opinion": SectionSpec(
         key="applicant_opinion",
-        label="申请部门意见",
+        label="申请部门",
         default_signers=(),
         columns=("申请部门意见",),
         required_for_oa=False,
         primary_opinion_col="申请部门意见",
+        completion_cols=("申请部门意见",),
     ),
 }
 
@@ -218,12 +235,17 @@ def describe_tools() -> dict[str, Any]:
                     "properties": {
                         "tracking_no": {
                             "type": "string",
-                            "description": "Tracking form number (跟踪单号), e.g. 'NG20260904'.",
+                            "description": "Tracking form number (跟踪单号), e.g. 'NG20261106'.",
                         },
                         "record_id": {
                             "type": "integer",
                             "minimum": 1,
                             "description": "Optional specific primary key ID to filter.",
+                        },
+                        "render_archive_pdf": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "If true (requires unique matching row or record_id), renders the NK-QR-16-03 archival A4 PDF locally without printing.",
                         },
                     },
                     "required": ["tracking_no"],
@@ -235,7 +257,7 @@ def describe_tools() -> dict[str, Any]:
                 "lock": "qms_read",
                 "description": (
                     "Pure parser that maps DingTalk OA approval operation_records and optional "
-                    "form_values to the 7 QMS bottom-half sections using the configured signer map. "
+                    "form_values to the 8 QMS tracking sign-off sections using the configured signer map. "
                     "Flags unrecognized signers, missing required sections, and rejected tasks. Never writes to DB."
                 ),
                 "inputSchema": {
@@ -277,9 +299,10 @@ def describe_tools() -> dict[str, Any]:
                 "lock": "qms_tracking_write",
                 "dry_run_when": {"commit": False},
                 "description": (
-                    "Safely write bottom-half fields to NUVOSQL.dbo.试用跟踪记录 with strict multi-row "
+                    "Safely write bottom-half/review sign-off fields to NUVOSQL.dbo.试用跟踪记录 with strict multi-row "
                     "ID disambiguation, signer authorization (oa_sync or self_sign), overwrite protection, "
-                    "Serializable SQL transaction, and two-phase HMAC preview_token confirmation."
+                    "Serializable SQL transaction, relay progress tracking, automatic A4 archival PDF + cloud print "
+                    "upon final required sign-off (commit=true only), and two-phase HMAC preview_token confirmation."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -319,6 +342,15 @@ def describe_tools() -> dict[str, Any]:
                             "type": "boolean",
                             "default": False,
                             "description": "False (default) refuses overwriting non-empty DB columns.",
+                        },
+                        "auto_print": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "When true (default) and commit=true completes all required sign-off sections, automatically generates the NK-QR-16-03 archival A4 PDF and submits 1 copy to the routed cloud printer. Never prints on commit=false.",
+                        },
+                        "archive_printer": {
+                            "type": "string",
+                            "description": "Optional printer name or Chinese alias override for archival auto-print.",
                         },
                         "commit": {
                             "type": "boolean",
@@ -738,18 +770,31 @@ def parse_oa_records(
             except AdapterError as exc:
                 warnings.append(f"OA 外包字段 {col} 校验失败已跳过：{exc.message}")
     if outsource_fields and "outsource_track" not in matched_sections:
-        matched_sections["outsource_track"] = {
-            "section": "outsource_track",
-            "section_label": SECTION_SPECS["outsource_track"].label,
-            "signer_name": "",
-            "user_id": "",
-            "operation_type": "FORM_VALUE",
-            "operation_kind": "form",
-            "remark": "",
-            "date": str(outsource_fields.get("外包日期") or ""),
-            "signoff_text": "",
-            "fields": outsource_fields,
-        }
+        outsource_signers = signers_map.get("outsource_track", ())
+        if outsource_signers:
+            meaningful = {
+                k: v
+                for k, v in outsource_fields.items()
+                if not (k in ("外包跟踪数量", "外包不良数") and str(v).strip() == "0")
+            }
+            if meaningful:
+                warnings.append(
+                    f"OA 表单包含外包字段（{', '.join(meaningful.keys())}），但未见外包签核人"
+                    f"（{'/'.join(outsource_signers)}）审批记录，已跳过外包栏回写。"
+                )
+        else:
+            matched_sections["outsource_track"] = {
+                "section": "outsource_track",
+                "section_label": SECTION_SPECS["outsource_track"].label,
+                "signer_name": "",
+                "user_id": "",
+                "operation_type": "FORM_VALUE",
+                "operation_kind": "form",
+                "remark": "",
+                "date": str(outsource_fields.get("外包日期") or ""),
+                "signoff_text": "",
+                "fields": outsource_fields,
+            }
 
     # Check applicant_opinion from form_values if not already captured
     if "applicant_opinion" not in matched_sections:
@@ -770,12 +815,6 @@ def parse_oa_records(
 
     required_keys = [k for k, spec in SECTION_SPECS.items() if spec.required_for_oa]
     missing_required = [k for k in required_keys if k not in matched_sections]
-
-    if "quality_dept_opinion" in matched_sections and "track_result_review" in matched_sections:
-        warnings.append(
-            "quality_dept_opinion（蔡谓明）与 track_result_review（沈曙光）均对应列 [部品审核/部品部/部品日期]，"
-            "回写前请确认是否合并文本或仅回写其一，避免同次写入列冲突。"
-        )
 
     has_rejection = len(rejected_records) > 0
     if has_rejection:
@@ -955,6 +994,11 @@ def _preview_payload_digest(
     allow_overwrite: bool,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
+    auto_print: bool = True,
+    archive_printer: str = "",
+    will_auto_print: bool = False,
+    resolved_printer: str = "",
+    overwrite_before: dict[str, Any] | None = None,
 ) -> str:
     canonical = json.dumps(
         {
@@ -966,6 +1010,11 @@ def _preview_payload_digest(
             "mode": mode,
             "oa_instance_id": oa_instance_id,
             "allow_overwrite": allow_overwrite,
+            "auto_print": auto_print,
+            "archive_printer": archive_printer,
+            "will_auto_print": will_auto_print,
+            "resolved_printer": resolved_printer,
+            "overwrite_before": overwrite_before if allow_overwrite else None,
             "sections": [
                 {"section": s["section"], "signer_name": s["signer_name"], "fields": s["fields"]}
                 for s in sections
@@ -990,6 +1039,11 @@ def mint_preview_token(
     allow_overwrite: bool,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
+    auto_print: bool = True,
+    archive_printer: str = "",
+    will_auto_print: bool = False,
+    resolved_printer: str = "",
+    overwrite_before: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> tuple[str, int]:
     now = int(time.time()) if now_ts is None else int(now_ts)
@@ -1004,6 +1058,11 @@ def mint_preview_token(
         allow_overwrite=allow_overwrite,
         sections=sections,
         updates=updates,
+        auto_print=auto_print,
+        archive_printer=archive_printer,
+        will_auto_print=will_auto_print,
+        resolved_printer=resolved_printer,
+        overwrite_before=overwrite_before,
     )
     body = f"{PREVIEW_PREFIX}.{exp}.{digest}"
     sig = hmac.new(_preview_secret().encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
@@ -1076,6 +1135,11 @@ def verify_and_consume_preview_token(
     allow_overwrite: bool,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
+    auto_print: bool = True,
+    archive_printer: str = "",
+    will_auto_print: bool = False,
+    resolved_printer: str = "",
+    overwrite_before: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> None:
     now = int(time.time()) if now_ts is None else int(now_ts)
@@ -1090,6 +1154,11 @@ def verify_and_consume_preview_token(
         allow_overwrite=allow_overwrite,
         sections=sections,
         updates=updates,
+        auto_print=auto_print,
+        archive_printer=archive_printer,
+        will_auto_print=will_auto_print,
+        resolved_printer=resolved_printer,
+        overwrite_before=overwrite_before,
     )
     if not hmac.compare_digest(tok_digest, expected_digest):
         raise AdapterError(
@@ -1342,6 +1411,475 @@ def check_overwrite_protection(
         )
 
 
+def _merge_row_with_updates(row: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(row)
+    bottom = dict(row.get("bottom_half")) if isinstance(row.get("bottom_half"), dict) else {}
+    for col, val in updates.items():
+        bottom[col] = val
+    merged["bottom_half"] = bottom
+    return merged
+
+
+def compute_relay_status(
+    row: dict[str, Any],
+    signers_map: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, Any]:
+    """Compute per-section sign-off completion and next relay signer from a tracking row."""
+    smap = get_section_signers() if signers_map is None else signers_map
+    bottom = row.get("bottom_half") if isinstance(row.get("bottom_half"), dict) else row
+
+    completed_sections: list[str] = []
+    completed_details: list[dict[str, Any]] = []
+    remaining_required: list[dict[str, Any]] = []
+    optional_pending: list[dict[str, Any]] = []
+
+    for sec_key, spec in SECTION_SPECS.items():
+        check_cols = spec.completion_cols or spec.columns
+        is_done = any(
+            bottom.get(col) is not None and str(bottom.get(col)).strip() != ""
+            for col in check_cols
+        )
+        item = {
+            "section": sec_key,
+            "label": spec.label,
+            "signers": list(smap.get(sec_key, spec.default_signers)),
+        }
+        if is_done:
+            completed_sections.append(sec_key)
+            completed_details.append(item)
+        elif spec.required_for_oa:
+            remaining_required.append(item)
+        else:
+            optional_pending.append(item)
+
+    return {
+        "completed_sections": completed_sections,
+        "completed_details": completed_details,
+        "remaining_required_sections": remaining_required,
+        "optional_pending_sections": optional_pending,
+        "next_section": remaining_required[0] if remaining_required else None,
+        "all_required_signed": len(remaining_required) == 0,
+    }
+
+
+def _validate_archive_printer(raw: Any) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if (
+        len(val) > 128
+        or val.startswith("-")
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch in {"'", '"', "`", "$", ";", "|", "&", "\r", "\n"} for ch in val)
+    ):
+        raise AdapterError("INVALID_ARG", f"Invalid archive_printer: {raw!r}")
+    return val
+
+
+def _archive_output_dir() -> Path:
+    explicit = str(os.environ.get("NUVO_QMS_TRACKING_ARCHIVE_DIR") or "").strip()
+    if explicit:
+        return Path(explicit)
+    qms_root = str(os.environ.get("NUVO_QMS_ROOT") or "").strip()
+    if qms_root:
+        return Path(qms_root) / "exports" / "tracking-archive"
+    return Path(tempfile.gettempdir()) / "nuvo-qms-tracking-archive"
+
+
+def _edge_exe_path() -> str:
+    explicit = str(os.environ.get("NUVO_EDGE_EXE") or "").strip()
+    if explicit:
+        return explicit
+    for cand in (
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ):
+        if Path(cand).exists():
+            return cand
+    return r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+
+def _print_script_path() -> Path:
+    explicit = str(os.environ.get("NUVO_PRINT_SCRIPT") or "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path(r"D:\work\dws-chat-agent\scripts\print_job.ps1")
+
+
+def _printer_routing_config_path() -> str:
+    explicit = str(os.environ.get("NUVO_PRINTER_ROUTING_CONFIG") or "").strip()
+    if explicit:
+        return explicit
+    default_path = Path(r"D:\work\erp-pilot\printer-routing.json")
+    if default_path.exists():
+        return str(default_path)
+    return ""
+
+
+def resolve_archive_printer(
+    *,
+    requested_printer: str = "",
+) -> dict[str, Any]:
+    """Resolve an A4 archival printer without falling back to caller's personal barcode/label printer."""
+    explicit_cfg = str(os.environ.get("NUVO_PRINTER_ROUTING_CONFIG") or "").strip()
+    cfg_path = explicit_cfg or _printer_routing_config_path()
+    config: dict[str, Any] = {}
+    config_error = ""
+    if cfg_path:
+        p = Path(cfg_path)
+        if not p.exists():
+            if explicit_cfg:
+                config_error = f"Printer routing config not found: {cfg_path}"
+        else:
+            try:
+                config = _printer_route.load_routing_config(p)
+            except Exception as exc:
+                config_error = f"Failed to load printer routing config ({cfg_path}): {exc}"
+
+    eff_req = (
+        str(requested_printer or "").strip()
+        or str(os.environ.get("NUVO_QMS_TRACKING_ARCHIVE_PRINTER") or "").strip()
+    )
+    # Intentionally omit caller contact_id so A4 ISO forms never get routed to an individual's
+    # barcode/label printer (e.g. Zebra/TSC). Only explicit override -> QA/office role -> fallback.
+    route_info = _printer_route.resolve_printer(
+        config,
+        requested_printer=eff_req,
+        contact_id="",
+        roles=("qa", "office"),
+    )
+    if config_error:
+        route_info["config_error"] = config_error
+    return route_info
+
+
+def _format_section_heading(num: str, sec_key: str, signers_map: dict[str, tuple[str, ...]], suffix: str = "") -> str:
+    spec = SECTION_SPECS[sec_key]
+    names = signers_map.get(sec_key, spec.default_signers)
+    parts: list[str] = []
+    if names:
+        parts.append("/".join(names))
+    if suffix:
+        parts.append(suffix)
+    bracket = f"（{'，'.join(parts)}）" if parts else ""
+    return html.escape(f"{num}、{spec.label}{bracket}")
+
+
+def render_tracking_archive_html(
+    row: dict[str, Any],
+    *,
+    audit_meta: dict[str, Any] | None = None,
+    relay_status: dict[str, Any] | None = None,
+    signers_map: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    """Render an A4 NK-QR-16-03 archival/draft HTML page from a NUVOSQL tracking row."""
+    smap = get_section_signers() if signers_map is None else signers_map
+    rstatus = compute_relay_status(row, smap) if relay_status is None else relay_status
+    is_final_archive = bool(rstatus.get("all_required_signed"))
+    bottom = row.get("bottom_half") if isinstance(row.get("bottom_half"), dict) else {}
+
+    def _val(key: str) -> str:
+        raw = bottom.get(key) if key in bottom else row.get(key)
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        return html.escape(text).replace("\r\n", "<br>").replace("\n", "<br>")
+
+    meta = audit_meta or {}
+    generated_at = html.escape(str(meta.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    operator = html.escape(str(meta.get("operator") or ""))
+    write_mode = html.escape(str(meta.get("write_mode") or ("电子会签存档" if is_final_archive else "草稿预览")))
+    oa_id = html.escape(str(meta.get("oa_instance_id") or ""))
+    oa_part = f" | OA单号：{oa_id}" if oa_id else ""
+
+    if is_final_archive:
+        doc_badge = "表单编号：NK-QR-16-03（钉钉实名电子会签存档件）"
+        draft_banner = ""
+        footer_statement = (
+            "<strong>电子会签归档声明：</strong>本存档件由钉钉实名接力会签写库系统自动生成，"
+            "依据公司审批口径替代纸质手签用于 ISO 质量体系归档。"
+        )
+    else:
+        rem = rstatus.get("remaining_required_sections") or []
+        rem_text = html.escape("、".join(f"{item['label']}({'/'.join(item.get('signers') or [])})" for item in rem) or "未知环节")
+        doc_badge = "表单编号：NK-QR-16-03（草稿预览件 — 会签未完成）"
+        draft_banner = (
+            f'<div class="draft-banner">草稿预览 — 会签未完成（待签：{rem_text}），不可用于正式 ISO 归档</div>'
+        )
+        footer_statement = (
+            f"<strong>草稿提示：</strong>本单尚有必填环节未完成签核（{rem_text}），仅作核对预览，"
+            "不可替代纸质手签用于正式 ISO 归档。"
+        )
+
+    h1 = _format_section_heading("一", "warehouse_issue", smap)
+    h2 = _format_section_heading("二", "workshop_track", smap)
+    h3 = _format_section_heading("三", "outsource_track", smap, "可选")
+    h4 = _format_section_heading("四", "iqc_review", smap)
+    h5 = _format_section_heading("五", "qa_verify", smap)
+    h6 = _format_section_heading("六", "tech_review", smap)
+    h7 = _format_section_heading("七", "quality_director_approval", smap)
+    h8 = _format_section_heading("八", "applicant_opinion", smap, "可选")
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>原材料质量跟踪单 {_val("跟踪单号")}</title>
+<style>
+  @page {{ size: A4 portrait; margin: 10mm 12mm; }}
+  body {{ font-family: "Microsoft YaHei", "SimSun", sans-serif; font-size: 11px; color: #111; margin: 0; }}
+  .doc-head {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }}
+  .doc-title {{ text-align: center; font-size: 17px; font-weight: 700; letter-spacing: 2px; margin: 2px 0 6px; }}
+  .sub-meta {{ font-size: 10px; color: #333; }}
+  .draft-banner {{ border: 1.5px solid #b91c1c; background: #fef2f2; color: #991b1b; padding: 5px 8px; margin-bottom: 6px; font-weight: 700; text-align: center; }}
+  table {{ width: 100%; border-collapse: collapse; table-layout: fixed; margin-bottom: 6px; }}
+  th, td {{ border: 1px solid #333; padding: 4px 6px; vertical-align: top; word-break: break-all; line-height: 1.4; }}
+  th {{ background: #f2f4f7; font-weight: 700; text-align: left; width: 13%; }}
+  .sec-hd {{ background: #e6ebf2; font-weight: 700; font-size: 11.5px; text-align: left; }}
+  .footer {{ border: 1px dashed #666; background: #fafafa; padding: 6px 8px; font-size: 10px; color: #222; line-height: 1.5; }}
+</style>
+</head>
+<body>
+  <div class="doc-head">
+    <div class="sub-meta">{doc_badge}</div>
+    <div class="sub-meta">记录 ID：{_val("ID")} &nbsp;|&nbsp; 跟踪单号：<strong>{_val("跟踪单号")}</strong></div>
+  </div>
+  <div class="doc-title">原材料质量跟踪单</div>
+  {draft_banner}
+
+  <table>
+    <tr>
+      <th>供应商名称</th><td colspan="3">{_val("供应商名称")}</td>
+      <th>开单部门/人</th><td>{_val("开单部门")} / {_val("开单人")}</td>
+    </tr>
+    <tr>
+      <th>物料编码</th><td>{_val("物料编码")}</td>
+      <th>物料名称</th><td>{_val("物料名称")}</td>
+      <th>型号规格</th><td>{_val("型号规格")}</td>
+    </tr>
+    <tr>
+      <th>分类 / 属性</th><td>{_val("分类")} / {_val("跟踪属性")}</td>
+      <th>到货数量</th><td>{_val("到货数量")}</td>
+      <th>计划用料 / 计划员</th><td>{_val("计划用料")} / {_val("计划员")}</td>
+    </tr>
+    <tr>
+      <th>检验日期 / 检验员</th><td>{_val("检验日期")} / {_val("检验员")}</td>
+      <th>检验结果 / RoHS</th><td>{_val("检验结果")} / {_val("RoHS结论")}</td>
+      <th>上线意见 / 部品经理</th><td>{_val("上线意见")} / {_val("部品经理")}</td>
+    </tr>
+    <tr>
+      <th>部品检验意见</th><td colspan="5">{_val("部品意见")}</td>
+    </tr>
+    <tr>
+      <th>跟踪要求</th><td colspan="2">{_val("跟踪要求")}</td>
+      <th>安全件确认 / 备注</th><td colspan="2">{_val("安全件确认")} {_val("备注")}</td>
+    </tr>
+  </table>
+
+  <table>
+    <tr><td class="sec-hd" colspan="6">{h1}</td></tr>
+    <tr>
+      <th>料单流水号</th><td>{_val("料单流水号")}</td>
+      <th>实发数</th><td>{_val("实发数")}</td>
+      <th>发料员 / 仓库 / 日期</th><td>{_val("发料员")} / {_val("仓库")} / {_val("仓库日期")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h2}</td></tr>
+    <tr>
+      <th>跟踪日期</th><td>{_val("跟踪日期")}</td>
+      <th>跟踪数量 / 不良数</th><td>{_val("跟踪数量")} / {_val("不良数")}</td>
+      <th>产品序号</th><td>{_val("产品序号")}</td>
+    </tr>
+    <tr>
+      <th>车间负责人</th><td colspan="2">{_val("车间负责人")}</td>
+      <th>制造部 / 日期</th><td colspan="2">{_val("制造部")} / {_val("制造日期")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h3}</td></tr>
+    <tr>
+      <th>外包流水号 / 单位</th><td>{_val("外包流水号")} / {_val("外包单位")}</td>
+      <th>外包数量 / 不良数</th><td>{_val("外包跟踪数量")} / {_val("外包不良数")}</td>
+      <th>外包日期</th><td>{_val("外包日期")}</td>
+    </tr>
+    <tr>
+      <th>外包跟踪结果</th><td colspan="5">{_val("外包跟踪结果")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h4}</td></tr>
+    <tr>
+      <th>部品审核意见</th><td colspan="3">{_val("部品审核")}</td>
+      <th>下批试用性质</th><td>{_val("下批试用性质")}</td>
+    </tr>
+    <tr>
+      <th>部品部 / 日期</th><td colspan="5">{_val("部品部")} / {_val("部品日期")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h5}</td></tr>
+    <tr>
+      <th>使用订单号</th><td>{_val("使用订单号")}</td>
+      <th>整机型号</th><td>{_val("整机型号")}</td>
+      <th>试用结果</th><td>{_val("试用结果")}</td>
+    </tr>
+    <tr>
+      <th>质管部意见</th><td colspan="3">{_val("质管部意见")}</td>
+      <th>质管部 / 日期</th><td>{_val("质管部")} / {_val("质管日期")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h6}</td></tr>
+    <tr>
+      <th>技术部意见</th><td colspan="3">{_val("技术部意见")}</td>
+      <th>技术部 / 日期</th><td>{_val("技术部")} / {_val("技术日期")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h7}</td></tr>
+    <tr>
+      <th>质量总监批准意见</th><td colspan="5">{_val("副总审批")}</td>
+    </tr>
+
+    <tr><td class="sec-hd" colspan="6">{h8}</td></tr>
+    <tr>
+      <th>申请部门意见</th><td colspan="5">{_val("申请部门意见")}</td>
+    </tr>
+  </table>
+
+  <div class="footer">
+    {footer_statement}<br>
+    归档生成时间：{generated_at} | 触发人：{operator} | 模式：{write_mode}{oa_part}
+  </div>
+</body>
+</html>
+"""
+
+
+def render_html_to_pdf(html_content: str, pdf_path: Path) -> Path:
+    """Render HTML string to A4 PDF via Microsoft Edge headless with an isolated profile."""
+    edge_exe = _edge_exe_path()
+    if not Path(edge_exe).exists():
+        raise AdapterError("ARCHIVE_RENDER_ERROR", f"Edge executable not found for PDF rendering: {edge_exe}")
+    abs_pdf = pdf_path.resolve()
+    abs_pdf.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_html: Path | None = None
+    tmp_profile: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".html",
+            prefix="nuvo_trk_arch_",
+            dir=str(abs_pdf.parent),
+            delete=False,
+        ) as fh:
+            fh.write(html_content)
+            tmp_html = Path(fh.name)
+        tmp_profile = Path(tempfile.mkdtemp(prefix="nuvo_edge_prof_"))
+
+        cmd = [
+            edge_exe,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--no-pdf-header-footer",
+            f"--user-data-dir={tmp_profile}",
+            f"--print-to-pdf={abs_pdf}",
+            tmp_html.resolve().as_uri(),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, timeout=25, shell=False, check=False)
+        if proc.returncode != 0 or not abs_pdf.exists() or abs_pdf.stat().st_size == 0:
+            err_msg = _decode_ps_bytes(proc.stderr) or _decode_ps_bytes(proc.stdout)
+            raise AdapterError(
+                "ARCHIVE_RENDER_ERROR",
+                f"Edge PDF render failed (rc={proc.returncode}): {err_msg[:300]}",
+            )
+        return abs_pdf
+    finally:
+        if tmp_html is not None:
+            try:
+                tmp_html.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if tmp_profile is not None:
+            shutil.rmtree(tmp_profile, ignore_errors=True)
+
+
+def build_archive_pdf_path(tracking_no: str, record_id: int) -> Path:
+    safe_no = re.sub(r"[^A-Za-z0-9_.-]+", "_", tracking_no).strip("_") or "tracking"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return _archive_output_dir() / f"{safe_no}-ID{record_id}-{stamp}.pdf"
+
+
+def _parse_print_job_json(stdout: str) -> dict[str, Any] | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            parsed = json.loads(text[first_brace : last_brace + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
+def submit_archive_print(pdf_path: Path, route_info: dict[str, Any]) -> dict[str, Any]:
+    """Submit a rendered archive PDF to Windows cloud printer via print_job.ps1 and format receipt."""
+    printer_name = str(route_info.get("printer") or "").strip()
+    if not printer_name:
+        reason = route_info.get("config_error") or "未解析到可用的 A4 存档打印机，已中止自动打印（避免误打到默认/标签机），存档 PDF 已保留。"
+        return _printer_route.format_print_receipt(
+            {"ok": False, "file": str(pdf_path), "copies": 1, "error": reason},
+            route_info,
+        )
+
+    script = _print_script_path()
+    if not script.exists():
+        return _printer_route.format_print_receipt(
+            {"ok": False, "file": str(pdf_path), "copies": 1, "error": f"Print script not found: {script}"},
+            route_info,
+        )
+
+    ps_args = ["-Action", "print", "-Path", str(pdf_path), "-Printer", printer_name, "-Copies", "1"]
+    rc, out, err = run_powershell(script, ps_args, timeout_sec=25.0)
+    parsed = _parse_print_job_json(out)
+    if parsed is None:
+        raw_receipt: dict[str, Any] = {
+            "ok": False,
+            "file": str(pdf_path),
+            "copies": 1,
+            "error": f"print_job.ps1 未返回合法 JSON 回执 (rc={rc}): {(err or out)[:240]}",
+        }
+    else:
+        raw_receipt = dict(parsed)
+        if rc != 0:
+            raw_receipt["ok"] = False
+            raw_receipt.setdefault("error", (err or out or f"print_job.ps1 exited with code {rc}")[:240])
+        elif "ok" not in raw_receipt:
+            raw_receipt["ok"] = False
+            raw_receipt.setdefault("error", "print_job.ps1 回执缺少 ok 字段")
+
+    raw_receipt.setdefault("file", str(pdf_path))
+    raw_receipt.setdefault("copies", 1)
+    return _printer_route.format_print_receipt(raw_receipt, route_info)
+
+
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
     args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
@@ -1352,16 +1890,40 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     if action == "lookup":
         tracking_no = _validate_tracking_no(args.get("tracking_no"))
         record_id = _validate_record_id(args.get("record_id"))
+        raw_render = args.get("render_archive_pdf", False)
+        if not isinstance(raw_render, bool):
+            raise AdapterError("INVALID_ARG", "render_archive_pdf must be a boolean")
+
         rows = lookup_tracking_rows(tracking_no, record_id=record_id)
-        return {
+        signers_map = get_section_signers()
+        enriched_rows = [{**row, "relay_status": compute_relay_status(row, signers_map)} for row in rows]
+
+        res: dict[str, Any] = {
             "ok": True,
             "action": "lookup",
             "operator": operator,
             "tracking_no": tracking_no,
-            "row_count": len(rows),
-            "requires_record_id": len(rows) > 1,
-            "rows": rows,
+            "row_count": len(enriched_rows),
+            "requires_record_id": len(enriched_rows) > 1,
+            "rows": enriched_rows,
         }
+        if raw_render:
+            target = _select_target_row(enriched_rows, tracking_no=tracking_no, record_id=record_id)
+            rec_id = int(target["ID"])
+            target_relay = target["relay_status"]
+            html_str = render_tracking_archive_html(
+                target,
+                audit_meta={
+                    "operator": operator,
+                    "write_mode": "存档件导出（未打印）" if target_relay["all_required_signed"] else "草稿预览导出（未打印）",
+                },
+                relay_status=target_relay,
+                signers_map=signers_map,
+            )
+            pdf_path = render_html_to_pdf(html_str, build_archive_pdf_path(tracking_no, rec_id))
+            res["archive_pdf_path"] = str(pdf_path)
+            res["archive_is_draft"] = not bool(target_relay["all_required_signed"])
+        return res
 
     if action == "parse_oa":
         res = parse_oa_records(
@@ -1385,6 +1947,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_allow_overwrite, bool):
             raise AdapterError("INVALID_ARG", "allow_overwrite must be a boolean")
         allow_overwrite = raw_allow_overwrite
+
+        raw_auto_print = args.get("auto_print", True)
+        if not isinstance(raw_auto_print, bool):
+            raise AdapterError("INVALID_ARG", "auto_print must be a boolean")
+        auto_print = raw_auto_print
+        archive_printer = _validate_archive_printer(args.get("archive_printer"))
 
         raw_commit = args.get("commit", False)
         if not isinstance(raw_commit, bool):
@@ -1417,6 +1985,20 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             record_id=resolved_record_id,
         )
 
+        # Compute pre-write relay status, projected print transition, and A4 archive route
+        # so preview_token binds exact print decision + printer + overwrite old values (anti-TOCTOU).
+        before_relay_pre = compute_relay_status(target_row, signers_map)
+        projected_relay = compute_relay_status(_merge_row_with_updates(target_row, updates), signers_map)
+        route_info = resolve_archive_printer(requested_printer=archive_printer)
+        resolved_printer_name = str(route_info.get("printer") or "").strip()
+        will_auto_print_plan = bool(
+            auto_print
+            and not before_relay_pre["all_required_signed"]
+            and projected_relay["all_required_signed"]
+        )
+        target_bottom = target_row.get("bottom_half") if isinstance(target_row.get("bottom_half"), dict) else target_row
+        overwrite_before = {col: target_bottom.get(col) for col in updates} if allow_overwrite else None
+
         if commit:
             verify_and_consume_preview_token(
                 str(args.get("preview_token") or ""),
@@ -1429,6 +2011,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 allow_overwrite=allow_overwrite,
                 sections=sections,
                 updates=updates,
+                auto_print=auto_print,
+                archive_printer=archive_printer,
+                will_auto_print=will_auto_print_plan,
+                resolved_printer=resolved_printer_name,
+                overwrite_before=overwrite_before,
             )
 
         exec_res = execute_tracking_write(
@@ -1445,6 +2032,26 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             commit=commit,
         )
 
+        before_row_tx = (
+            exec_res["before_row"]
+            if isinstance(exec_res.get("before_row"), dict)
+            else target_row
+        )
+        after_row = (
+            exec_res["after_row"]
+            if isinstance(exec_res.get("after_row"), dict)
+            else _merge_row_with_updates(before_row_tx, updates)
+        )
+        before_relay_tx = compute_relay_status(before_row_tx, signers_map)
+        relay_status = compute_relay_status(after_row, signers_map)
+        # Only auto-print on exact transition from incomplete -> all required signed
+        # AND consistent with the previewed will_auto_print_plan.
+        will_auto_print = bool(
+            auto_print
+            and not before_relay_tx["all_required_signed"]
+            and relay_status["all_required_signed"]
+        )
+
         result: dict[str, Any] = {
             "ok": True,
             "action": "write",
@@ -1457,17 +2064,22 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "material_code": target_row.get("物料编码"),
             "model_spec": target_row.get("型号规格"),
             "allow_overwrite": allow_overwrite,
+            "auto_print": auto_print,
             "sections": sections,
             "before": exec_res.get("before", {}),
             "after": exec_res.get("after", {}),
             "diff": exec_res.get("diff", []),
+            "relay_status": relay_status,
             "audit_log": exec_res.get("audit_log", ""),
             "status_hint": (
                 "已正式落库（Serializable 事务提交，已写入 tracking-write-audit.jsonl 审计日志）"
                 if commit
-                else "预演通过（SQL 事务已 ROLLBACK，未落库）"
+                else "预演通过（SQL 事务已 ROLLBACK，未落库，未触发打印）"
             ),
         }
+        if exec_res.get("audit_warning"):
+            result["audit_warning"] = str(exec_res["audit_warning"])
+
         if not commit:
             preview_token, exp_ts = mint_preview_token(
                 caller=caller,
@@ -1479,9 +2091,67 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 allow_overwrite=allow_overwrite,
                 sections=sections,
                 updates=updates,
+                auto_print=auto_print,
+                archive_printer=archive_printer,
+                will_auto_print=will_auto_print_plan,
+                resolved_printer=resolved_printer_name,
+                overwrite_before=overwrite_before,
             )
             result["preview_token"] = preview_token
             result["preview_expires_at"] = exp_ts
+            result["archive_print_plan"] = {
+                "will_auto_print_on_commit": will_auto_print_plan,
+                "already_all_required_signed_before": before_relay_pre["all_required_signed"],
+                "all_required_signed_after": relay_status["all_required_signed"],
+                "resolved_printer": resolved_printer_name,
+                "printer_label": route_info.get("label", ""),
+                "printer_location": route_info.get("location", ""),
+                "receipt_notice": route_info.get("receipt_notice", ""),
+                **({"config_error": route_info["config_error"]} if route_info.get("config_error") else {}),
+            }
+            return result
+
+        # Post-commit auto archival PDF + cloud print (NEVER fails the already-committed DB write)
+        if will_auto_print:
+            try:
+                html_str = render_tracking_archive_html(
+                    after_row,
+                    audit_meta={
+                        "operator": operator,
+                        "write_mode": mode,
+                        "oa_instance_id": oa_instance_id,
+                    },
+                    relay_status=relay_status,
+                    signers_map=signers_map,
+                )
+                pdf_path = render_html_to_pdf(html_str, build_archive_pdf_path(tracking_no, resolved_record_id))
+                result["archive_pdf_path"] = str(pdf_path)
+                print_receipt = submit_archive_print(pdf_path, route_info)
+                result["archive_print"] = print_receipt
+                if print_receipt.get("ok") is True:
+                    result["status_hint"] += f"；全流程会签已完成，存档件已自动提交云打印（{print_receipt.get('human_summary', '')}）"
+                else:
+                    result["status_hint"] += f"；全流程会签已完成且存档 PDF 已保存至 {pdf_path}，但云打印失败：{print_receipt.get('error') or print_receipt.get('human_summary', '')}"
+            except Exception as exc:
+                result["archive_print"] = {
+                    "ok": False,
+                    "error": str(exc),
+                    "resolved_printer": resolved_printer_name,
+                    "human_summary": f"数据库签核已成功提交，但存档 PDF 生成/自动打印失败：{exc}",
+                }
+                result["status_hint"] += f"；数据库已提交，但存档自动打印失败：{exc}"
+        else:
+            if not auto_print:
+                reason = "auto_print_disabled"
+            elif before_relay_tx["all_required_signed"]:
+                reason = "already_printed_on_prior_final_signoff"
+            else:
+                reason = "waiting_remaining_required_sections"
+            result["archive_print"] = {
+                "triggered": False,
+                "reason": reason,
+                "next_section": relay_status.get("next_section"),
+            }
         return result
 
     raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}")

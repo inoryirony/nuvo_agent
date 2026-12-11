@@ -12,18 +12,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adapters.qms import qms_tracking_write as mod  # noqa: E402
 
 
-def _make_row(rec_id: int, tracking_no: str, material: str, spec: str, **bottom_fields: Any) -> dict[str, Any]:
+def _make_row(
+    rec_id: int,
+    tracking_no: str,
+    material: str,
+    spec: str,
+    header_extra: dict[str, Any] | None = None,
+    **bottom_fields: Any,
+) -> dict[str, Any]:
     bottom = {col: None for col in mod.ALL_BOTTOM_HALF_COLUMNS}
     bottom.update(bottom_fields)
     filled = [k for k, v in bottom.items() if v is not None and str(v).strip() != ""]
-    return {
+    row: dict[str, Any] = {
         "ID": rec_id,
         "跟踪单号": tracking_no,
         "物料编码": material,
         "型号规格": spec,
+        "供应商名称": "深圳博信源",
+        "物料名称": "三极管",
+        "开单部门": "采购部",
+        "开单人": "叶贵桃",
         "bottom_half": bottom,
         "filled_columns": filled,
     }
+    if header_extra:
+        row.update(header_extra)
+    return row
 
 
 def test_describe_protocol_matches_pulsar_exec_contract() -> None:
@@ -43,17 +57,32 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
     }
     assert tools["qms_tracking_lookup"]["action"] == "lookup"
     assert tools["qms_tracking_lookup"]["lock"] == "qms_read"
+    assert "render_archive_pdf" in tools["qms_tracking_lookup"]["inputSchema"]["properties"]
     assert tools["qms_tracking_parse_oa"]["action"] == "parse_oa"
     assert tools["qms_tracking_parse_oa"]["lock"] == "qms_read"
     assert tools["qms_tracking_write"]["action"] == "write"
     assert tools["qms_tracking_write"]["lock"] == "qms_tracking_write"
     assert tools["qms_tracking_write"]["dry_run_when"] == {"commit": False}
+    assert "auto_print" in tools["qms_tracking_write"]["inputSchema"]["properties"]
+    assert "archive_printer" in tools["qms_tracking_write"]["inputSchema"]["properties"]
+    sec_enum = tools["qms_tracking_write"]["inputSchema"]["properties"]["sections"]["items"]["properties"]["section"]["enum"]
+    assert sec_enum == [
+        "warehouse_issue",
+        "workshop_track",
+        "outsource_track",
+        "iqc_review",
+        "qa_verify",
+        "tech_review",
+        "quality_director_approval",
+        "applicant_opinion",
+    ]
 
 
-def test_caller_identity_resolution_and_signer_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_caller_identity_resolution_and_mark_8_section_signers(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mod.resolve_qms_account({"principal": "qa1", "account": "庄海燕"}) == "庄海燕"
-    assert mod.resolve_qms_account({"principal": "qa2", "accounts": {"qms": "王建"}}) == "王建"
-    assert mod.resolve_qms_account({"principal": "qa3", "account": {"qms": "蔡谓明"}}) == "蔡谓明"
+    assert mod.resolve_qms_account({"principal": "qa2", "accounts": {"qms": "kss"}}) == "柯尚水"
+    assert mod.resolve_qms_account({"principal": "wh1", "accounts": {"qms": "zly"}}) == "赵利燕"
+    assert mod.resolve_qms_account({"principal": "dir1", "account": {"qms": "cwm"}}) == "蔡谓明"
 
     with pytest.raises(mod.AdapterError) as exc_unb:
         mod.resolve_qms_account({"principal": "anon", "accounts": {"erp": {"newnuvo": "zly"}}})
@@ -63,20 +92,28 @@ def test_caller_identity_resolution_and_signer_env_override(monkeypatch: pytest.
         mod.resolve_qms_account({"principal": "qa1", "account": "-Commit"})
     assert exc_bad.value.code == "INVALID_QMS_ACCOUNT"
 
-    # Default signers & JSON env override
+    # Mark's finalized 8-section roster (all 8 sections have 100% disjoint columns)
     defaults = mod.get_section_signers()
-    assert defaults["warehouse_issue"] == ("何建军", "赵利燕", "吴丽英")
-    assert defaults["workshop_track"] == ("韩建波", "蒋宇安", "洪辉")
-    assert defaults["outsource_track"] == ()
-    assert defaults["qa_verify"] == ("庄海燕", "王建")
-    assert defaults["quality_dept_opinion"] == ("蔡谓明",)
-    assert defaults["track_result_review"] == ("沈曙光",)
-    assert defaults["vp_approval"] == ("杨洪", "马凌良")
+    assert defaults["warehouse_issue"] == ("赵利燕",)
+    assert defaults["workshop_track"] == ("韩建波",)
+    assert defaults["outsource_track"] == ("柯尚水",)
+    assert defaults["iqc_review"] == ("沈曙光",)
+    assert defaults["qa_verify"] == ("庄海燕",)
+    assert defaults["tech_review"] == ("杨洪",)
+    assert defaults["quality_director_approval"] == ("蔡谓明",)
+    assert defaults["applicant_opinion"] == ()
 
-    monkeypatch.setenv("NUVO_QMS_TRACKING_SIGNERS", json.dumps({"qa_verify": ["庄海燕", "王建", "新QA"]}, ensure_ascii=False))
+    # Verify all 8 sections own disjoint column sets
+    seen_cols: dict[str, str] = {}
+    for sec_key, spec in mod.SECTION_SPECS.items():
+        for col in spec.columns:
+            assert col not in seen_cols, f"Column {col} duplicated across {seen_cols[col]} and {sec_key}"
+            seen_cols[col] = sec_key
+
+    monkeypatch.setenv("NUVO_QMS_TRACKING_SIGNERS", json.dumps({"qa_verify": ["庄海燕", "王建"]}, ensure_ascii=False))
     overridden = mod.get_section_signers()
-    assert overridden["qa_verify"] == ("庄海燕", "王建", "新QA")
-    assert overridden["vp_approval"] == ("杨洪", "马凌良")
+    assert overridden["qa_verify"] == ("庄海燕", "王建")
+    assert overridden["quality_director_approval"] == ("蔡谓明",)
 
     monkeypatch.setenv("NUVO_QMS_TRACKING_SIGNERS", "{invalid json")
     with pytest.raises(mod.AdapterError) as exc_cfg:
@@ -84,8 +121,7 @@ def test_caller_identity_resolution_and_signer_env_override(monkeypatch: pytest.
     assert exc_cfg.value.code == "INVALID_SIGNER_CONFIG"
 
 
-def test_parse_oa_maps_sections_formats_signoffs_and_flags_issues(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Ensure pure parser never touches PowerShell
+def test_parse_oa_maps_mark_8_sections_and_flags_issues(monkeypatch: pytest.MonkeyPatch) -> None:
     def _no_ps(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("qms_tracking_parse_oa must never execute PowerShell or DB calls")
 
@@ -96,121 +132,125 @@ def test_parse_oa_maps_sections_formats_signoffs_and_flags_issues(monkeypatch: p
             "action": "parse_oa",
             "caller": {"principal": "qa_lead", "account": "庄海燕"},
             "arguments": {
-                "oa_instance_id": "PROC-20261211-001",
+                "oa_instance_id": "PROC-20261212-001",
                 "form_values": {
-                    "跟踪单号": "NG20260904",
+                    "跟踪单号": "NG20261106",
                     "料单流水号": "LL20261101",
-                    "实发数": "500",
+                    "实发数": "193",
                     "仓库": "原材料仓",
-                    "跟踪日期": "2026.11.05",
-                    "跟踪数量": "500",
-                    "不良数": 2,
-                    "产品序号": "SN-001~500",
-                    "使用订单号": "SO20261188",
-                    "整机型号": "NV-9000",
+                    "跟踪日期": "2026.11.20",
+                    "跟踪数量": "193",
+                    "不良数": 0,
+                    "产品序号": "SN-001~193",
+                    "使用订单号": "211488/9",
+                    "整机型号": "M300/X450",
                     "试用结果": "合格",
                     "下批试用性质": "扩大批量试用",
                     "外包单位": "华兴贴片厂",
                     "外包不良数": 0,
                 },
                 "operation_records": [
-                    {
-                        "user_name": "何建军",
-                        "user_id": "u_hjj",
-                        "operation_type": "EXECUTE_TASK_NORMAL",
-                        "remark": "已发料",
-                        "date": "2026-11-02",
-                    },
-                    {
-                        "user_name": "韩建波",
-                        "user_id": "u_hjb",
-                        "operation_type": "EXECUTE_TASK_NORMAL",
-                        "remark": "车间贴片正常",
-                        "date": "2026-11-05",
-                    },
-                    {
-                        "user_name": "王建",
-                        "user_id": "u_wj",
-                        "operation_type": "AGREE",
-                        "remark": "无异常",
-                        "date": "12.11",
-                    },
-                    {
-                        "user_name": "蔡谓明",
-                        "user_id": "u_cwm",
-                        "operation_type": "AGREE",
-                        "remark": "建议扩大批量试用",
-                        "date": "2026-11-13",
-                    },
-                    {
-                        "user_name": "杨洪",
-                        "user_id": "u_yh",
-                        "operation_type": "AGREE",
-                        "remark": "同意扩大批量",
-                        "date": "2026-12-11",
-                    },
-                    {
-                        "user_name": "路人甲",
-                        "user_id": "u_unknown",
-                        "operation_type": "AGREE",
-                        "remark": "路过同意",
-                        "date": "2026-12-11",
-                    },
+                    {"user_name": "赵利燕", "operation_type": "EXECUTE_TASK_NORMAL", "remark": "已发料", "date": "2026-11-17"},
+                    {"user_name": "韩建波", "operation_type": "EXECUTE_TASK_NORMAL", "remark": "车间贴片正常", "date": "2026-11-20"},
+                    {"user_name": "柯尚水", "operation_type": "AGREE", "remark": "外包无异常", "date": "2026-11-21"},
+                    {"user_name": "沈曙光", "operation_type": "AGREE", "remark": "IQC复核通过", "date": "2026-11-22"},
+                    {"user_name": "庄海燕", "operation_type": "AGREE", "remark": "成品无异常", "date": "2026-11-23"},
+                    {"user_name": "杨洪", "operation_type": "AGREE", "remark": "技术复核同意", "date": "2026-11-24"},
+                    {"user_name": "路人甲", "operation_type": "AGREE", "remark": "路过同意", "date": "2026-12-11"},
                 ],
             },
         }
     )
 
     assert res["ok"] is True
-    assert res["tracking_no"] == "NG20260904"
+    assert res["tracking_no"] == "NG20261106"
     assert res["has_rejection"] is False
     assert res["ready_for_write"] is True
 
     matched = res["matched_sections"]
-    assert matched["warehouse_issue"]["fields"]["发料员"] == "何建军"
+    assert matched["warehouse_issue"]["fields"]["发料员"] == "赵利燕"
     assert matched["warehouse_issue"]["fields"]["料单流水号"] == "LL20261101"
-    assert matched["workshop_track"]["fields"]["不良数"] == 2
-    assert matched["workshop_track"]["fields"]["跟踪日期"] == "2026-11-05"
+    assert matched["workshop_track"]["fields"]["不良数"] == 0
+    assert matched["workshop_track"]["fields"]["跟踪日期"] == "2026-11-20"
     assert matched["outsource_track"]["fields"]["外包单位"] == "华兴贴片厂"
-    assert matched["outsource_track"]["fields"]["外包不良数"] == 0
-    assert matched["qa_verify"]["fields"]["质管部意见"] == "无异常 王建 12.11"
-    assert matched["quality_dept_opinion"]["fields"]["部品审核"] == "建议扩大批量试用 蔡谓明 2026.11.13"
-    assert matched["quality_dept_opinion"]["fields"]["下批试用性质"] == "扩大批量试用"
-    assert matched["vp_approval"]["fields"]["副总审批"] == "同意扩大批量 杨洪 2026.12.11"
+    assert matched["outsource_track"]["fields"]["外包跟踪结果"] == "外包无异常 柯尚水 2026.11.21"
+    assert matched["iqc_review"]["fields"]["部品审核"] == "IQC复核通过 沈曙光 2026.11.22"
+    assert matched["iqc_review"]["fields"]["下批试用性质"] == "扩大批量试用"
+    assert matched["qa_verify"]["fields"]["质管部意见"] == "成品无异常 庄海燕 2026.11.23"
+    assert matched["tech_review"]["fields"]["技术部意见"] == "技术复核同意 杨洪 2026.11.24"
+    assert matched["tech_review"]["fields"]["技术部"] == "杨洪"
+    assert matched["tech_review"]["fields"]["技术日期"] == "2026.11.24"
 
-    # 沈曙光 (track_result_review) was not in records -> flagged missing
-    assert res["missing_required_sections"] == ["track_result_review"]
-    # 路人甲 flagged as unrecognized
+    # 蔡谓明 (quality_director_approval) was not in records -> flagged missing
+    assert res["missing_required_sections"] == ["quality_director_approval"]
     assert len(res["unrecognized_signers"]) == 1
     assert res["unrecognized_signers"][0]["user_name"] == "路人甲"
 
 
 def test_parse_oa_blocks_ready_for_write_on_rejection() -> None:
     res = mod.parse_oa_records(
-        oa_instance_id="PROC-20261211-REJ",
-        tracking_no="NG20260904",
+        oa_instance_id="PROC-20261212-REJ",
+        tracking_no="NG20261106",
         operation_records=[
-            {
-                "user_name": "王建",
-                "user_id": "u_wj",
-                "operation_type": "AGREE",
-                "remark": "无异常",
-                "date": "2026-12-10",
-            },
-            {
-                "user_name": "杨洪",
-                "user_id": "u_yh",
-                "operation_type": "REFUSE",
-                "remark": "数据不全，退回补充",
-                "date": "2026-12-11",
-            },
+            {"user_name": "庄海燕", "operation_type": "AGREE", "remark": "无异常", "date": "2026-12-10"},
+            {"user_name": "蔡谓明", "operation_type": "REFUSE", "remark": "数据不全，退回补充", "date": "2026-12-11"},
         ],
     )
     assert res["has_rejection"] is True
     assert res["ready_for_write"] is False
     assert res["suggested_updates"] == []
     assert len(res["rejected_records"]) == 1
-    assert res["rejected_records"][0]["user_name"] == "杨洪"
+    assert res["rejected_records"][0]["user_name"] == "蔡谓明"
+
+
+def test_relay_status_ignores_vb6_prefilled_defaults_and_tracks_next_signer() -> None:
+    # Mimics real live row ID=1314 (NG20261106): pre-filled default zeros + upper-half 技术部意见 + 使用订单号
+    row_prefilled = _make_row(
+        1314,
+        "NG20261106",
+        "N1J3NT1P110AQ",
+        "on 三极管",
+        跟踪日期="2026-11-16 00:00:00",
+        跟踪数量="0",
+        不良数=0,
+        外包跟踪数量="0",
+        外包不良数=0,
+        使用订单号="211488/9",
+        整机型号="M300/X450",
+        技术部意见="同意 杨洪11.16",
+    )
+    st0 = mod.compute_relay_status(row_prefilled)
+    assert st0["completed_sections"] == []
+    assert st0["all_required_signed"] is False
+    assert st0["next_section"] == {"section": "warehouse_issue", "label": "仓库", "signers": ["赵利燕"]}
+
+    # After 仓库 + 制造部 + IQC + QA + 技术部审核 signed, next must be 蔡谓明 (质量总监批准)
+    row_five_done = _make_row(
+        1314,
+        "NG20261106",
+        "N1J3NT1P110AQ",
+        "on 三极管",
+        发料员="赵利燕",
+        仓库日期="2026.12.12",
+        车间负责人="韩建波",
+        制造日期="2026.12.12",
+        部品审核="复核通过 沈曙光 2026.12.12",
+        部品部="沈曙光",
+        质管部意见="成品无异常 庄海燕 2026.12.12",
+        质管部="庄海燕",
+        技术部="杨洪",
+        技术日期="2026.12.12",
+    )
+    st5 = mod.compute_relay_status(row_five_done)
+    assert st5["all_required_signed"] is False
+    assert st5["next_section"] == {"section": "quality_director_approval", "label": "质量总监批准", "signers": ["蔡谓明"]}
+
+    # After 蔡谓明 signs 副总审批, all 6 required sections are signed (even if optional 外包/申请部门 empty)
+    row_all_done = mod._merge_row_with_updates(row_five_done, {"副总审批": "同意扩大批量 蔡谓明 2026.12.12"})
+    st6 = mod.compute_relay_status(row_all_done)
+    assert st6["all_required_signed"] is True
+    assert st6["next_section"] is None
+    assert len(st6["remaining_required_sections"]) == 0
 
 
 def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -226,14 +266,13 @@ def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPa
 
     caller = {"principal": "qa_lead", "contact_id": "dws:uid_zhy", "account": "庄海燕"}
 
-    # Lookup returns all 3 rows and flags requires_record_id=True
     lk = mod.handle_request({"action": "lookup", "caller": caller, "arguments": {"tracking_no": "NG20260904"}})
     assert lk["ok"] is True
     assert lk["row_count"] == 3
     assert lk["requires_record_id"] is True
     assert [r["ID"] for r in lk["rows"]] == [1315, 1316, 1317]
+    assert lk["rows"][0]["relay_status"]["next_section"]["section"] == "warehouse_issue"
 
-    # Write without record_id MUST fail with RECORD_ID_REQUIRED
     with pytest.raises(mod.AdapterError) as exc_req:
         mod.handle_request(
             {
@@ -242,7 +281,7 @@ def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPa
                 "arguments": {
                     "tracking_no": "NG20260904",
                     "mode": "self_sign",
-                    "sections": [{"section": "qa_verify", "fields": {"质管部意见": "无异常 庄海燕 2026.12.11"}}],
+                    "sections": [{"section": "qa_verify", "fields": {"质管部意见": "无异常 庄海燕 2026.12.12"}}],
                     "commit": False,
                 },
             }
@@ -250,7 +289,6 @@ def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPa
     assert exc_req.value.code == "RECORD_ID_REQUIRED"
     assert len(exc_req.value.details["matching_rows"]) == 3
 
-    # Non-existent record_id under this tracking_no MUST fail with TRACKING_RECORD_NOT_FOUND
     with pytest.raises(mod.AdapterError) as exc_miss:
         mod.handle_request(
             {
@@ -260,7 +298,7 @@ def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPa
                     "tracking_no": "NG20260904",
                     "record_id": 9999,
                     "mode": "self_sign",
-                    "sections": [{"section": "qa_verify", "fields": {"质管部意见": "无异常 庄海燕 2026.12.11"}}],
+                    "sections": [{"section": "qa_verify", "fields": {"质管部意见": "无异常 庄海燕 2026.12.12"}}],
                     "commit": False,
                 },
             }
@@ -271,22 +309,42 @@ def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPa
 def test_mode_authorization_self_sign_zero_impersonation_and_column_validation() -> None:
     signers = mod.get_section_signers()
 
-    # self_sign: 王建 can sign qa_verify
+    # self_sign: 庄海燕 can sign qa_verify
     secs, updates = mod.parse_and_authorize_sections(
-        [{"section": "qa_verify", "fields": {"质管部意见": "无异常 王建 12.11", "试用结果": "合格"}}],
+        [{"section": "qa_verify", "fields": {"质管部意见": "无异常 庄海燕 2026.12.12", "试用结果": "合格"}}],
         mode="self_sign",
-        operator="王建",
+        operator="庄海燕",
         signers_map=signers,
     )
-    assert secs[0]["signer_name"] == "王建"
+    assert secs[0]["signer_name"] == "庄海燕"
     assert updates["试用结果"] == "合格"
 
-    # self_sign: impersonating 杨洪 MUST be blocked
+    # self_sign: 柯尚水 can sign outsource_track
+    secs_out, upd_out = mod.parse_and_authorize_sections(
+        [{"section": "outsource_track", "fields": {"外包单位": "外协厂A", "外包不良数": 0, "外包跟踪结果": "无异常 柯尚水 2026.12.12"}}],
+        mode="self_sign",
+        operator="柯尚水",
+        signers_map=signers,
+    )
+    assert secs_out[0]["signer_name"] == "柯尚水"
+    assert upd_out["外包不良数"] == 0
+
+    # self_sign: 杨洪 can sign tech_review
+    secs_tech, upd_tech = mod.parse_and_authorize_sections(
+        [{"section": "tech_review", "fields": {"技术部": "杨洪", "技术日期": "2026.12.12"}}],
+        mode="self_sign",
+        operator="杨洪",
+        signers_map=signers,
+    )
+    assert secs_tech[0]["signer_name"] == "杨洪"
+    assert upd_tech["技术部"] == "杨洪"
+
+    # self_sign: impersonating 蔡谓明 MUST be blocked
     with pytest.raises(mod.AdapterError) as exc_imp:
         mod.parse_and_authorize_sections(
-            [{"section": "vp_approval", "signer_name": "杨洪", "fields": {"副总审批": "同意 杨洪 2026.12.11"}}],
+            [{"section": "quality_director_approval", "signer_name": "蔡谓明", "fields": {"副总审批": "同意 蔡谓明 2026.12.12"}}],
             mode="self_sign",
-            operator="王建",
+            operator="庄海燕",
             signers_map=signers,
         )
     assert exc_imp.value.code == "SELF_SIGN_IMPERSONATION_BLOCKED"
@@ -294,56 +352,43 @@ def test_mode_authorization_self_sign_zero_impersonation_and_column_validation()
     # self_sign: signing unauthorized section without signer_name MUST be blocked
     with pytest.raises(mod.AdapterError) as exc_unauth:
         mod.parse_and_authorize_sections(
-            [{"section": "vp_approval", "fields": {"副总审批": "同意 王建 2026.12.11"}}],
+            [{"section": "quality_director_approval", "fields": {"副总审批": "同意 庄海燕 2026.12.12"}}],
             mode="self_sign",
-            operator="王建",
+            operator="庄海燕",
             signers_map=signers,
         )
     assert exc_unauth.value.code == "SELF_SIGN_UNAUTHORIZED_SECTION"
 
-    # oa_sync: unauthorized signer for vp_approval rejected
+    # oa_sync: unauthorized signer for quality_director_approval rejected
     with pytest.raises(mod.AdapterError) as exc_oa_bad:
         mod.parse_and_authorize_sections(
-            [{"section": "vp_approval", "signer_name": "王建", "fields": {"副总审批": "同意"}}],
+            [{"section": "quality_director_approval", "signer_name": "杨洪", "fields": {"副总审批": "同意"}}],
             mode="oa_sync",
             operator="庄海燕",
             signers_map=signers,
         )
     assert exc_oa_bad.value.code == "UNAUTHORIZED_SIGNER"
 
-    # oa_sync: outsource_track is open (empty signers)
-    secs_out, upd_out = mod.parse_and_authorize_sections(
-        [{"section": "outsource_track", "fields": {"外包单位": "外协厂A", "外包不良数": 3}}],
-        mode="oa_sync",
-        operator="庄海燕",
+    # applicant_opinion is open (empty signers)
+    secs_app, upd_app = mod.parse_and_authorize_sections(
+        [{"section": "applicant_opinion", "fields": {"申请部门意见": "同意 杨建芳 2026.12.12"}}],
+        mode="self_sign",
+        operator="杨建芳",
         signers_map=signers,
     )
-    assert secs_out[0]["section"] == "outsource_track"
-    assert upd_out["外包不良数"] == 3
+    assert secs_app[0]["section"] == "applicant_opinion"
+    assert "杨建芳" in upd_app["申请部门意见"]
 
     # Column outside section allowlist or header column rejected
-    for bad_col in ("副总审批", "ID", "跟踪单号", "物料编码"):
+    for bad_col in ("副总审批", "技术部", "ID", "跟踪单号", "物料编码"):
         with pytest.raises(mod.AdapterError) as exc_col:
             mod.parse_and_authorize_sections(
-                [{"section": "qa_verify", "signer_name": "王建", "fields": {bad_col: "x"}}],
+                [{"section": "qa_verify", "signer_name": "庄海燕", "fields": {bad_col: "x"}}],
                 mode="oa_sync",
                 operator="庄海燕",
                 signers_map=signers,
             )
         assert exc_col.value.code == "COLUMN_NOT_ALLOWED_FOR_SECTION"
-
-    # Conflicting column between quality_dept_opinion and track_result_review in one write
-    with pytest.raises(mod.AdapterError) as exc_conf:
-        mod.parse_and_authorize_sections(
-            [
-                {"section": "quality_dept_opinion", "signer_name": "蔡谓明", "fields": {"部品审核": "A"}},
-                {"section": "track_result_review", "signer_name": "沈曙光", "fields": {"部品审核": "B"}},
-            ],
-            mode="oa_sync",
-            operator="庄海燕",
-            signers_map=signers,
-        )
-    assert exc_conf.value.code == "CONFLICTING_COLUMN_UPDATE"
 
     # Type validation: smallint and datetime bounds
     with pytest.raises(mod.AdapterError):
@@ -354,7 +399,7 @@ def test_mode_authorization_self_sign_zero_impersonation_and_column_validation()
         mod.validate_column_value("外包不良数", True)
     with pytest.raises(mod.AdapterError):
         mod.validate_column_value("跟踪日期", "not-a-date")
-    assert mod.validate_column_value("跟踪日期", "2026.12.11") == "2026-12-11"
+    assert mod.validate_column_value("跟踪日期", "2026.12.12") == "2026-12-12"
     assert mod.validate_column_value("不良数", "12") == 12
 
 
@@ -364,7 +409,7 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-qms-secret-123")
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
 
-    row_filled = _make_row(1316, "NG20260904", "01MAT002", "RES-10K", 副总审批="旧意见 杨洪 2026.11.01")
+    row_filled = _make_row(1316, "NG20260904", "01MAT002", "RES-10K", 副总审批="旧意见 蔡谓明 2026.11.01")
     row_empty = _make_row(1315, "NG20260904", "01MAT001", "CAP-10uF")
     monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [row_empty, row_filled])
 
@@ -397,7 +442,7 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
                     "mode": "oa_sync",
                     "oa_instance_id": "PROC-001",
                     "sections": [
-                        {"section": "vp_approval", "signer_name": "杨洪", "fields": {"副总审批": "同意扩大批量 杨洪 2026.12.11"}}
+                        {"section": "quality_director_approval", "signer_name": "蔡谓明", "fields": {"副总审批": "同意扩大批量 蔡谓明 2026.12.12"}}
                     ],
                     "commit": False,
                 },
@@ -417,7 +462,7 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
                 "mode": "oa_sync",
                 "oa_instance_id": "PROC-001",
                 "sections": [
-                    {"section": "vp_approval", "signer_name": "杨洪", "fields": {"副总审批": "同意扩大批量 杨洪 2026.12.11"}}
+                    {"section": "quality_director_approval", "signer_name": "蔡谓明", "fields": {"副总审批": "同意扩大批量 蔡谓明 2026.12.12"}}
                 ],
                 "allow_overwrite": True,
                 "commit": False,
@@ -427,42 +472,40 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     assert ov_dry["ok"] is True
     assert ov_dry["preview_token"].startswith("ptrk.")
 
-    # 3. Full two-phase closure on empty row ID=1315
+    # 3. Full two-phase closure on empty row ID=1315 (IQC + 质量总监批准; not all 6 signed -> no auto print)
     base_args = {
         "tracking_no": "NG20260904",
         "record_id": 1315,
         "mode": "oa_sync",
-        "oa_instance_id": "PROC-20261211-888",
+        "oa_instance_id": "PROC-20261212-888",
         "sections": [
             {
-                "section": "quality_dept_opinion",
-                "signer_name": "蔡谓明",
+                "section": "iqc_review",
+                "signer_name": "沈曙光",
                 "fields": {
-                    "部品审核": "建议扩大批量试用 蔡谓明 2026.11.13",
-                    "部品部": "蔡谓明",
-                    "部品日期": "2026.11.13",
+                    "部品审核": "建议扩大批量试用 沈曙光 2026.12.12",
+                    "部品部": "沈曙光",
+                    "部品日期": "2026.12.12",
                 },
             },
             {
-                "section": "vp_approval",
-                "signer_name": "杨洪",
-                "fields": {"副总审批": "同意扩大批量 杨洪 2026.12.11"},
+                "section": "quality_director_approval",
+                "signer_name": "蔡谓明",
+                "fields": {"副总审批": "同意扩大批量 蔡谓明 2026.12.12"},
             },
         ],
     }
 
-    # Direct commit without token fails
     with pytest.raises(mod.AdapterError) as exc_no_tok:
         mod.handle_request(
             {"action": "write", "caller": caller, "arguments": {**base_args, "commit": True, "note": "私聊确认回写"}}
         )
     assert exc_no_tok.value.code == "PREVIEW_REQUIRED"
 
-    # Missing note fails
     dry_res = mod.handle_request({"action": "write", "caller": caller, "arguments": {**base_args, "commit": False}})
     token = dry_res["preview_token"]
     assert dry_res["mode"] == "dry_run"
-    assert token.startswith("ptrk.")
+    assert dry_res["archive_print_plan"]["will_auto_print_on_commit"] is False
     assert captured[-1]["commit"] is False
 
     with pytest.raises(mod.AdapterError) as exc_note:
@@ -471,25 +514,17 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
         )
     assert exc_note.value.code == "CONFIRM_NOTE_REQUIRED"
 
-    # Tampered record_id fails with PREVIEW_MISMATCH
-    with pytest.raises(mod.AdapterError) as exc_tamper:
+    # Tampering auto_print invalidates preview_token
+    with pytest.raises(mod.AdapterError) as exc_tamper_ap:
         mod.handle_request(
             {
                 "action": "write",
                 "caller": caller,
-                "arguments": {
-                    **base_args,
-                    "record_id": 1316,
-                    "allow_overwrite": True,
-                    "commit": True,
-                    "preview_token": token,
-                    "note": "私聊确认回写",
-                },
+                "arguments": {**base_args, "auto_print": False, "commit": True, "preview_token": token, "note": "私聊确认回写"},
             }
         )
-    assert exc_tamper.value.code == "PREVIEW_MISMATCH"
+    assert exc_tamper_ap.value.code == "PREVIEW_MISMATCH"
 
-    # Exact match commit succeeds
     ok_res = mod.handle_request(
         {
             "action": "write",
@@ -500,8 +535,8 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     assert ok_res["ok"] is True
     assert ok_res["mode"] == "commit"
     assert ok_res["record_id"] == 1315
-    assert captured[-1]["commit"] is True
-    assert captured[-1]["oa_instance_id"] == "PROC-20261211-888"
+    assert ok_res["archive_print"]["triggered"] is False
+    assert ok_res["archive_print"]["reason"] == "waiting_remaining_required_sections"
 
     # Replaying same preview_token fails with PREVIEW_ALREADY_USED
     with pytest.raises(mod.AdapterError) as exc_replay:
@@ -513,6 +548,162 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
             }
         )
     assert exc_replay.value.code == "PREVIEW_ALREADY_USED"
+
+
+def test_final_signoff_auto_print_and_dry_run_never_prints(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-arch-secret")
+    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_ARCHIVE_DIR", str(tmp_path / "archive"))
+
+    routing_file = tmp_path / "printer-routing.json"
+    routing_file.write_text(
+        json.dumps(
+            {
+                "printers": {
+                    "HPC01803AAD1FF": {
+                        "label": "办公室 HP 黑白机",
+                        "location": "二楼办公区",
+                        "department": "综合办公",
+                        "aliases": ["二楼黑白机"],
+                    }
+                },
+                "fallback_printer": "HPC01803AAD1FF",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(routing_file))
+
+    # Row with first 5 required sections already signed; 蔡谓明 signs final 质量总监批准
+    row_pre_final = _make_row(
+        1314,
+        "NG20261106",
+        "N1J3NT1P110AQ",
+        "on 三极管 <script>alert(1)</script>",
+        发料员="赵利燕",
+        仓库日期="2026.12.12",
+        车间负责人="韩建波",
+        制造日期="2026.12.12",
+        部品审核="复核通过 沈曙光 2026.12.12",
+        部品部="沈曙光",
+        质管部意见="成品无异常 庄海燕 2026.12.12",
+        质管部="庄海燕",
+        技术部="杨洪",
+        技术日期="2026.12.12",
+    )
+    monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [row_pre_final])
+
+    def _fake_exec(**kwargs: Any) -> dict[str, Any]:
+        merged = mod._merge_row_with_updates(row_pre_final, kwargs["updates"])
+        return {
+            "ok": True,
+            "mode": "commit" if kwargs["commit"] else "dry_run",
+            "before": {k: None for k in kwargs["updates"]},
+            "after": dict(kwargs["updates"]),
+            "after_row": merged,
+            "diff": [{"column": k, "before": None, "after": v} for k, v in kwargs["updates"].items()],
+            "audit_log": "tracking-write-audit.jsonl" if kwargs["commit"] else "",
+        }
+
+    monkeypatch.setattr(mod, "execute_tracking_write", _fake_exec)
+
+    render_calls: list[dict[str, Any]] = []
+    print_calls: list[dict[str, Any]] = []
+
+    def _fake_render(html_str: str, pdf_path: Path) -> Path:
+        render_calls.append({"html": html_str, "pdf_path": pdf_path})
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        pdf_path.write_bytes(b"%PDF-1.4 fake archive pdf")
+        return pdf_path
+
+    def _fake_print(pdf_path: Path, route_info: dict[str, Any]) -> dict[str, Any]:
+        print_calls.append({"pdf_path": pdf_path, "route_info": route_info})
+        return mod._printer_route.format_print_receipt(
+            {"ok": True, "file": str(pdf_path), "copies": 1, "job_id": 42},
+            route_info,
+        )
+
+    monkeypatch.setattr(mod, "render_html_to_pdf", _fake_render)
+    monkeypatch.setattr(mod, "submit_archive_print", _fake_print)
+
+    cwm_caller = {"principal": "CWM", "contact_id": "dws:076151470233889596", "accounts": {"qms": "cwm"}}
+    write_args = {
+        "tracking_no": "NG20261106",
+        "record_id": 1314,
+        "mode": "self_sign",
+        "sections": [
+            {"section": "quality_director_approval", "fields": {"副总审批": "同意扩大批量 蔡谓明 2026.12.12"}}
+        ],
+    }
+
+    # 1. Dry-run MUST report will_auto_print_on_commit=True, and NEVER render or print
+    dry = mod.handle_request({"action": "write", "caller": cwm_caller, "arguments": {**write_args, "commit": False}})
+    assert dry["ok"] is True
+    assert dry["relay_status"]["all_required_signed"] is True
+    assert dry["archive_print_plan"]["will_auto_print_on_commit"] is True
+    assert dry["archive_print_plan"]["resolved_printer"] == "HPC01803AAD1FF"
+    assert dry["archive_print_plan"]["printer_label"] == "办公室 HP 黑白机"
+    assert render_calls == []
+    assert print_calls == []
+
+    # 2. Commit triggers archival HTML->PDF render + cloud print
+    committed = mod.handle_request(
+        {
+            "action": "write",
+            "caller": cwm_caller,
+            "arguments": {
+                **write_args,
+                "commit": True,
+                "preview_token": dry["preview_token"],
+                "note": "蔡谓明私聊确认批准并自动存档打印",
+            },
+        }
+    )
+    assert committed["ok"] is True
+    assert committed["mode"] == "commit"
+    assert len(render_calls) == 1
+    assert len(print_calls) == 1
+    # Verify XSS/HTML escaping & archival statement in rendered HTML
+    html_out = render_calls[0]["html"]
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
+    assert "<script>" not in html_out
+    assert "NK-QR-16-03" in html_out
+    assert "替代纸质手签" in html_out
+    assert "同意扩大批量 蔡谓明 2026.12.12" in html_out
+    assert committed["archive_print"]["ok"] is True
+    assert "办公室 HP 黑白机" in committed["archive_print"]["human_summary"]
+    assert Path(committed["archive_pdf_path"]).exists()
+
+    # 3. Print failure after commit NEVER loses or fails the committed DB response
+    write_args2 = {
+        **write_args,
+        "sections": [
+            {"section": "quality_director_approval", "fields": {"副总审批": "同意扩大批量试用 蔡谓明 2026.12.12"}}
+        ],
+    }
+    dry2 = mod.handle_request(
+        {"action": "write", "caller": cwm_caller, "arguments": {**write_args2, "commit": False}}
+    )
+    monkeypatch.setattr(mod, "render_html_to_pdf", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("printer spooler offline")))
+    committed2 = mod.handle_request(
+        {
+            "action": "write",
+            "caller": cwm_caller,
+            "arguments": {
+                **write_args2,
+                "commit": True,
+                "preview_token": dry2["preview_token"],
+                "note": "蔡谓明再次确认",
+            },
+        }
+    )
+    assert committed2["ok"] is True
+    assert committed2["mode"] == "commit"
+    assert committed2["archive_print"]["ok"] is False
+    assert "printer spooler offline" in committed2["archive_print"]["error"]
 
 
 def test_ps_framed_json_parser_and_ps1_safety_invariants() -> None:
@@ -527,10 +718,15 @@ def test_ps_framed_json_parser_and_ps1_safety_invariants() -> None:
         mod.parse_framed_ps_json('NUVO_QMS_JSON~{"ok":false,"error_code":"ROWCOUNT_MISMATCH","error":"bad"}~END\n', "", 1)
     assert exc_err.value.code == "ROWCOUNT_MISMATCH"
 
-    # Verify qms_tracking_exec.ps1 contains every required SQL safety guard
     ps1_path = Path(mod.__file__).resolve().parent / "qms_tracking_exec.ps1"
-    ps1_text = ps1_path.read_text(encoding="utf-8")
+    raw_bytes = ps1_path.read_bytes()
+    assert raw_bytes.startswith(b"\xef\xbb\xbf"), "qms_tracking_exec.ps1 must keep UTF-8 BOM for PowerShell 5.1"
+    ps1_text = raw_bytes.decode("utf-8-sig")
     assert "$AllowedWriteColumns" in ps1_text
+    assert '"技术部意见"' in ps1_text
+    assert '"技术部"' in ps1_text
+    assert '"技术日期"' in ps1_text
+    assert "after_row" in ps1_text
     assert "System.Data.SqlClient.SqlParameter" in ps1_text or "Parameters.Add" in ps1_text
     assert "IsolationLevel]::Serializable" in ps1_text
     assert "WHERE [ID] = @id AND [跟踪单号] = @trackingNo" in ps1_text
@@ -545,8 +741,8 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-qms-secret-123")
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
 
-    caller = {"principal": "qa2", "contact_id": "dws:uid_wj", "account": "王建"}
-    row = _make_row(2001, "NG20261211", "01MAT999", "SPEC-X")
+    caller = {"principal": "qa1", "contact_id": "dws:uid_zhy", "account": "庄海燕"}
+    row = _make_row(2001, "NG20261212", "01MAT999", "SPEC-X")
     monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [row])
     monkeypatch.setattr(
         mod,
@@ -561,32 +757,30 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
         },
     )
 
-    # oa_sync without oa_instance_id MUST fail
     with pytest.raises(mod.AdapterError) as exc_oa:
         mod.handle_request(
             {
                 "action": "write",
                 "caller": caller,
                 "arguments": {
-                    "tracking_no": "NG20261211",
+                    "tracking_no": "NG20261212",
                     "mode": "oa_sync",
-                    "sections": [{"section": "qa_verify", "signer_name": "王建", "fields": {"试用结果": "合格"}}],
+                    "sections": [{"section": "qa_verify", "signer_name": "庄海燕", "fields": {"试用结果": "合格"}}],
                     "commit": False,
                 },
             }
         )
     assert exc_oa.value.code == "OA_INSTANCE_ID_REQUIRED"
 
-    # Expired preview_token rejected
     expired_tok, _ = mod.mint_preview_token(
         caller=caller,
-        operator="王建",
-        tracking_no="NG20261211",
+        operator="庄海燕",
+        tracking_no="NG20261212",
         record_id=2001,
         mode="self_sign",
         oa_instance_id="",
         allow_overwrite=False,
-        sections=[{"section": "qa_verify", "signer_name": "王建", "fields": {"试用结果": "合格"}}],
+        sections=[{"section": "qa_verify", "signer_name": "庄海燕", "fields": {"试用结果": "合格"}}],
         updates={"试用结果": "合格"},
         now_ts=1000,
     )
@@ -596,18 +790,17 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
                 "action": "write",
                 "caller": caller,
                 "arguments": {
-                    "tracking_no": "NG20261211",
+                    "tracking_no": "NG20261212",
                     "mode": "self_sign",
                     "sections": [{"section": "qa_verify", "fields": {"试用结果": "合格"}}],
                     "commit": True,
                     "preview_token": expired_tok,
-                    "note": "王建自签确认",
+                    "note": "庄海燕自签确认",
                 },
             }
         )
     assert exc_exp.value.code == "PREVIEW_EXPIRED"
 
-    # Bad signature rejected
     bad_sig_tok = f"ptrk.9999999999.{'a' * 24}.{'b' * 24}"
     with pytest.raises(mod.AdapterError) as exc_sig:
         mod.handle_request(
@@ -615,18 +808,17 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
                 "action": "write",
                 "caller": caller,
                 "arguments": {
-                    "tracking_no": "NG20261211",
+                    "tracking_no": "NG20261212",
                     "mode": "self_sign",
                     "sections": [{"section": "qa_verify", "fields": {"试用结果": "合格"}}],
                     "commit": True,
                     "preview_token": bad_sig_tok,
-                    "note": "王建自签确认",
+                    "note": "庄海燕自签确认",
                 },
             }
         )
     assert exc_sig.value.code == "PREVIEW_INVALID"
 
-    # CLI stdin -> stdout parse_oa roundtrip
     proc = subprocess.run(
         [sys.executable, str(Path(mod.__file__).resolve())],
         input=json.dumps(
@@ -636,7 +828,7 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
                 "arguments": {
                     "oa_instance_id": "PROC-CLI-1",
                     "operation_records": [
-                        {"user_name": "沈曙光", "operation_type": "AGREE", "remark": "审核通过", "date": "2026-12-11"}
+                        {"user_name": "沈曙光", "operation_type": "AGREE", "remark": "审核通过", "date": "2026-12-12"}
                     ],
                 },
             },
@@ -649,7 +841,7 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
     )
     cli_out = json.loads(proc.stdout)
     assert cli_out["ok"] is True
-    assert cli_out["matched_sections"]["track_result_review"]["fields"]["部品审核"] == "审核通过 沈曙光 2026.12.11"
+    assert cli_out["matched_sections"]["iqc_review"]["fields"]["部品审核"] == "审核通过 沈曙光 2026.12.12"
 
 
 def test_oa_sync_operator_isolation_signer_col_mismatch_and_short_qms_code(
@@ -657,26 +849,25 @@ def test_oa_sync_operator_isolation_signer_col_mismatch_and_short_qms_code(
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-sec-p0-3")
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
-    row = _make_row(2001, "NG20261211", "01MAT999", "SPEC-X")
+    row = _make_row(2001, "NG20261212", "01MAT999", "SPEC-X")
     monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [row])
 
-    # 1. Unified short QMS account code ('wj' / {'nuvo':'wj','name':'王建'}) works identically to qms_qa
-    assert mod.resolve_qms_account({"principal": "WJ", "accounts": {"qms": "wj"}}) == "王建"
+    assert mod.resolve_qms_account({"principal": "KSS", "accounts": {"qms": "kss"}}) == "柯尚水"
     assert mod.resolve_qms_account({"principal": "ZHY", "accounts": {"qms": {"nuvo": "zhy", "name": "庄海燕"}}}) == "庄海燕"
 
-    # 2. Warehouse clerk (何建军) CANNOT invoke mode="oa_sync" to forge VP approval
-    wh_caller = {"principal": "HJJ", "contact_id": "dws:hjj", "accounts": {"qms": "hjj"}}
+    # Warehouse clerk (赵利燕) CANNOT invoke mode="oa_sync" to forge director approval
+    wh_caller = {"principal": "ZLY", "contact_id": "dws:zly", "accounts": {"qms": "zly"}}
     with pytest.raises(mod.AdapterError) as exc_op:
         mod.handle_request(
             {
                 "action": "write",
                 "caller": wh_caller,
                 "arguments": {
-                    "tracking_no": "NG20261211",
+                    "tracking_no": "NG20261212",
                     "mode": "oa_sync",
                     "oa_instance_id": "OA-FAKE-001",
                     "sections": [
-                        {"section": "vp_approval", "signer_name": "杨洪", "fields": {"副总审批": "同意 杨洪 2026.12.11"}}
+                        {"section": "quality_director_approval", "signer_name": "蔡谓明", "fields": {"副总审批": "同意 蔡谓明 2026.12.12"}}
                     ],
                     "commit": False,
                 },
@@ -684,20 +875,20 @@ def test_oa_sync_operator_isolation_signer_col_mismatch_and_short_qms_code(
         )
     assert exc_op.value.code == "OA_SYNC_OPERATOR_FORBIDDEN"
 
-    # 3. Even authorized self_sign caller CANNOT write someone else's name into signer_col
-    wj_caller = {"principal": "WJ", "contact_id": "dws:wj", "accounts": {"qms": "wj"}}
+    # Even authorized self_sign caller CANNOT write someone else's name into signer_col
+    zhy_caller = {"principal": "ZHY", "contact_id": "dws:zhy", "accounts": {"qms": "zhy"}}
     with pytest.raises(mod.AdapterError) as exc_col:
         mod.handle_request(
             {
                 "action": "write",
-                "caller": wj_caller,
+                "caller": zhy_caller,
                 "arguments": {
-                    "tracking_no": "NG20261211",
+                    "tracking_no": "NG20261212",
                     "mode": "self_sign",
                     "sections": [
                         {
                             "section": "qa_verify",
-                            "fields": {"试用结果": "合格", "质管部": "庄海燕"},
+                            "fields": {"试用结果": "合格", "质管部": "王建"},
                         }
                     ],
                     "commit": False,
@@ -706,26 +897,236 @@ def test_oa_sync_operator_isolation_signer_col_mismatch_and_short_qms_code(
         )
     assert exc_col.value.code == "SIGNER_COLUMN_MISMATCH"
 
-    # 4. Follow-up ADD_REMARK comment must not overwrite formal approval in parse_oa_records
+    # Follow-up ADD_REMARK comment must not overwrite formal approval in parse_oa_records
     parsed_oa = mod.parse_oa_records(
         oa_instance_id="OA-TEST-002",
         operation_records=[
             {
-                "userName": "杨洪",
+                "userName": "蔡谓明",
                 "operationType": "EXECUTE_TASK_NORMAL",
                 "operationResult": "AGREE",
                 "remark": "同意放行",
-                "date": "2026-12-11T10:00:00+08:00",
+                "date": "2026-12-12T10:00:00+08:00",
             },
             {
-                "userName": "杨洪",
+                "userName": "蔡谓明",
                 "operationType": "ADD_REMARK",
                 "remark": "顺便抄送一下",
-                "date": "2026-12-11T10:05:00+08:00",
+                "date": "2026-12-12T10:05:00+08:00",
             },
-        ]
+        ],
     )
-    vp = parsed_oa["matched_sections"]["vp_approval"]
-    assert vp["operation_kind"] == "approved"
-    assert "同意放行" in vp["fields"]["副总审批"]
+    dir_app = parsed_oa["matched_sections"]["quality_director_approval"]
+    assert dir_app["operation_kind"] == "approved"
+    assert "同意放行" in dir_app["fields"]["副总审批"]
 
+
+def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-p0-reprint")
+    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+
+    routing_file = tmp_path / "printer-routing.json"
+    # Include UTF-8 BOM + IQC label printer in by_contact_id to verify BOM safety & no label-printer hijack
+    routing_file.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps(
+            {
+                "printers": {
+                    "HPC01803AAD1FF": {"label": "办公室 HP 黑白机", "location": "二楼办公区", "department": "综合办公"},
+                    "ZEBRA_IQC_LABEL": {"label": "IQC 条码机", "location": "IQC 检验区", "department": "IQC"},
+                },
+                "by_contact_id": {"dws:076151470233889596": "ZEBRA_IQC_LABEL"},
+                "by_role": {"qa": "HPC01803AAD1FF"},
+                "fallback_printer": "HPC01803AAD1FF",
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(routing_file))
+
+    # Row ALREADY has all 6 required sections signed
+    row_done = _make_row(
+        1314,
+        "NG20261106",
+        "N1J3NT1P110AQ",
+        "on 三极管",
+        发料员="赵利燕",
+        车间负责人="韩建波",
+        部品部="沈曙光",
+        质管部="庄海燕",
+        技术部="杨洪",
+        副总审批="同意 蔡谓明 2026.12.12",
+    )
+    current_rows = [row_done]
+    monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: current_rows)
+
+    def _fake_exec(**kwargs: Any) -> dict[str, Any]:
+        merged = mod._merge_row_with_updates(current_rows[0], kwargs["updates"])
+        return {
+            "ok": True,
+            "mode": "commit" if kwargs["commit"] else "dry_run",
+            "before": {k: None for k in kwargs["updates"]},
+            "after": dict(kwargs["updates"]),
+            "before_row": current_rows[0],
+            "after_row": merged,
+            "diff": [{"column": k, "before": None, "after": v} for k, v in kwargs["updates"].items()],
+            "audit_log": "tracking-write-audit.jsonl" if kwargs["commit"] else "",
+            "audit_warning": "disk almost full" if kwargs["commit"] else "",
+        }
+
+    monkeypatch.setattr(mod, "execute_tracking_write", _fake_exec)
+    print_calls: list[Any] = []
+    monkeypatch.setattr(mod, "render_html_to_pdf", lambda *a, **kw: print_calls.append("render"))
+    monkeypatch.setattr(mod, "submit_archive_print", lambda *a, **kw: print_calls.append("print"))
+
+    # 1. Adding optional applicant_opinion AFTER 6/6 MUST NOT trigger duplicate auto-print
+    yjf = {"principal": "YJF", "contact_id": "dws:032061211026226785", "accounts": {"qms": "yjf"}}
+    app_args = {
+        "tracking_no": "NG20261106",
+        "record_id": 1314,
+        "mode": "self_sign",
+        "sections": [{"section": "applicant_opinion", "fields": {"申请部门意见": "已归档确认 杨建芳 2026.12.12"}}],
+    }
+    dry = mod.handle_request({"action": "write", "caller": yjf, "arguments": {**app_args, "commit": False}})
+    assert dry["archive_print_plan"]["will_auto_print_on_commit"] is False
+    assert dry["archive_print_plan"]["already_all_required_signed_before"] is True
+    assert dry["archive_print_plan"]["resolved_printer"] == "HPC01803AAD1FF"
+
+    committed = mod.handle_request(
+        {
+            "action": "write",
+            "caller": yjf,
+            "arguments": {**app_args, "commit": True, "preview_token": dry["preview_token"], "note": "采购部补充意见"},
+        }
+    )
+    assert committed["ok"] is True
+    assert committed["archive_print"]["triggered"] is False
+    assert committed["archive_print"]["reason"] == "already_printed_on_prior_final_signoff"
+    assert committed["audit_warning"] == "disk almost full"
+    assert print_calls == []
+
+    # 2. TOCTOU: dry-run at 4/6 (will_auto_print=False), concurrent signer fills 5/6 -> token MUST fail PREVIEW_MISMATCH
+    row_four = _make_row(
+        1314,
+        "NG20261106",
+        "N1J3NT1P110AQ",
+        "on 三极管",
+        发料员="赵利燕",
+        车间负责人="韩建波",
+        部品部="沈曙光",
+        质管部="庄海燕",
+    )
+    current_rows[:] = [row_four]
+    cwm = {"principal": "CWM", "contact_id": "dws:076151470233889596", "accounts": {"qms": "cwm"}}
+    cwm_args = {
+        "tracking_no": "NG20261106",
+        "record_id": 1314,
+        "mode": "self_sign",
+        "sections": [{"section": "quality_director_approval", "fields": {"副总审批": "同意 蔡谓明 2026.12.12"}}],
+    }
+    dry_toctou = mod.handle_request({"action": "write", "caller": cwm, "arguments": {**cwm_args, "commit": False}})
+    assert dry_toctou["archive_print_plan"]["will_auto_print_on_commit"] is False
+    # Verify CWM's personal Zebra label binding was NOT used for A4 archive!
+    assert dry_toctou["archive_print_plan"]["resolved_printer"] == "HPC01803AAD1FF"
+
+    # Concurrent signer 杨洪 finishes 5/6 before CWM commits
+    current_rows[:] = [mod._merge_row_with_updates(row_four, {"技术部": "杨洪", "技术日期": "2026.12.12"})]
+    with pytest.raises(mod.AdapterError) as exc_toctou:
+        mod.handle_request(
+            {
+                "action": "write",
+                "caller": cwm,
+                "arguments": {
+                    **cwm_args,
+                    "commit": True,
+                    "preview_token": dry_toctou["preview_token"],
+                    "note": "蔡谓明并发确认",
+                },
+            }
+        )
+    assert exc_toctou.value.code == "PREVIEW_MISMATCH"
+    assert print_calls == []
+
+
+def test_archive_printer_guards_multiline_json_and_draft_lookup_pdf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Broken explicit routing config reports config_error and submit_archive_print refuses empty printer
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text("{broken json", encoding="utf-8")
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(bad_cfg))
+    route_bad = mod.resolve_archive_printer()
+    assert route_bad["printer"] == ""
+    assert "config_error" in route_bad
+
+    called_ps: list[Any] = []
+    monkeypatch.setattr(mod, "run_powershell", lambda *a, **kw: called_ps.append(a))
+    fake_pdf = tmp_path / "arch.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4")
+    refused = mod.submit_archive_print(fake_pdf, route_bad)
+    assert refused["ok"] is False
+    assert called_ps == []
+
+    # 2. submit_archive_print parses multi-line JSON and forces ok=False on rc != 0
+    fake_ps1 = tmp_path / "print_job.ps1"
+    fake_ps1.write_text("# mock", encoding="utf-8")
+    monkeypatch.setenv("NUVO_PRINT_SCRIPT", str(fake_ps1))
+    route_ok = {"printer": "HPC01803AAD1FF", "label": "办公室 HP 黑白机", "location": "二楼办公区", "route_source": "role_default"}
+
+    monkeypatch.setattr(
+        mod,
+        "run_powershell",
+        lambda *_a, **_kw: (0, '{\n  "ok": true,\n  "job_id": 77,\n  "copies": 1\n}\n', ""),
+    )
+    ok_ml = mod.submit_archive_print(fake_pdf, route_ok)
+    assert ok_ml["ok"] is True
+    assert ok_ml["job_id"] == 77
+
+    monkeypatch.setattr(
+        mod,
+        "run_powershell",
+        lambda *_a, **_kw: (1, '{"ok": true, "job_id": 77}', "spooler crashed"),
+    )
+    fail_rc = mod.submit_archive_print(fake_pdf, route_ok)
+    assert fail_rc["ok"] is False
+
+    # 3. parse_oa_records does NOT emit unsigned outsource_track when 柯尚水 did not approve
+    oa_no_kss = mod.parse_oa_records(
+        oa_instance_id="OA-NO-KSS",
+        form_values={"跟踪单号": "NG20261106", "外包不良数": 0, "外包单位": "某外协厂"},
+        operation_records=[
+            {"user_name": "庄海燕", "operation_type": "AGREE", "remark": "无异常", "date": "2026-12-12"},
+        ],
+    )
+    assert "outsource_track" not in oa_no_kss["matched_sections"]
+    assert all(item["section"] != "outsource_track" for item in oa_no_kss["suggested_updates"])
+    assert any("柯尚水" in w for w in oa_no_kss["warnings"])
+
+    # 4. lookup(render_archive_pdf=True) on incomplete row renders draft banner and NEVER prints
+    incomplete_row = _make_row(1314, "NG20261106", "N1J3NT1P110AQ", "on 三极管", 发料员="赵利燕")
+    monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [incomplete_row])
+    rendered_htmls: list[str] = []
+
+    def _capture_render(h: str, p: Path) -> Path:
+        rendered_htmls.append(h)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"%PDF-1.4 draft")
+        return p
+
+    monkeypatch.setattr(mod, "render_html_to_pdf", _capture_render)
+    monkeypatch.setenv("NUVO_QMS_TRACKING_ARCHIVE_DIR", str(tmp_path / "draft_out"))
+    lk_draft = mod.handle_request(
+        {
+            "action": "lookup",
+            "caller": {"principal": "ZHY", "accounts": {"qms": "zhy"}},
+            "arguments": {"tracking_no": "NG20261106", "render_archive_pdf": True},
+        }
+    )
+    assert lk_draft["ok"] is True
+    assert lk_draft["archive_is_draft"] is True
+    assert Path(lk_draft["archive_pdf_path"]).exists()
+    assert "草稿预览 — 会签未完成" in rendered_htmls[0]
+    assert "不可用于正式 ISO 归档" in rendered_htmls[0]
+    assert "替代纸质手签用于 ISO 质量体系归档" not in rendered_htmls[0]

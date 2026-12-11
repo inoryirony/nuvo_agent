@@ -33,7 +33,7 @@
         "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET",
         "NUVO_QMS_QA_INSPECTORS": "王建,庄海燕,蔡谓明,马凌良"
       },
-      "timeout_sec": 60
+      "timeout_sec": 120
     },
     "qms_tracking": {
       "kind": "exec",
@@ -43,10 +43,14 @@
       "discover": true,
       "env": {
         "NUVO_QMS_ROOT": "D:/work/kustom-qms",
+        "NUVO_QMS_TRACKING_ARCHIVE_DIR": "D:/work/kustom-qms/exports/tracking-archive",
+        "NUVO_PRINTER_ROUTING_CONFIG": "D:/work/erp-pilot/printer-routing.json",
+        "NUVO_PRINT_SCRIPT": "D:/work/dws-chat-agent/scripts/print_job.ps1",
+        "NUVO_EDGE_EXE": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
         "NUVO_POWERSHELL_BIN": "powershell.exe",
         "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET"
       },
-      "timeout_sec": 60
+      "timeout_sec": 120
     }
   }
 }

@@ -36,7 +36,7 @@ ROUTE_SOURCE_LABELS: dict[str, str] = {
 
 def load_routing_config(path: str | Path) -> dict[str, Any]:
     file_path = Path(path)
-    data = json.loads(file_path.read_text(encoding="utf-8"))
+    data = json.loads(file_path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError(f"Printer routing config must be a JSON object: {file_path}")
     return data
