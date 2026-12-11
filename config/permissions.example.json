@@ -51,7 +51,7 @@
       "accounts": {
         "qms": "wj"
       },
-      "roles": ["qms_qa_read", "qms_qa_write", "qms_tracking_read", "qms_tracking_write"]
+      "roles": ["qms_reader", "qms_qa_write", "qms_tracking_write"]
     }
   },
   "locks": {
