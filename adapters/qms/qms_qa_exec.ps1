@@ -317,7 +317,8 @@ FROM dbo.QA检验单 WITH (UPDLOCK, HOLDLOCK)
 WHERE 订单号 = @order_no
   AND 型号规格 = @model_spec
   AND 送检数 = @inspected_qty
-  AND CONVERT(date, 检验日期) = CONVERT(date, @inspect_date)
+  AND 检验日期 >= @inspect_date_start
+  AND 检验日期 < @inspect_date_end
 '@
                 $cmdDup = $conn.CreateCommand()
                 $cmdDup.Transaction = $tx
@@ -325,7 +326,8 @@ WHERE 订单号 = @order_no
                 Add-SqlParam $cmdDup "@order_no" ([System.Data.SqlDbType]::NVarChar) $orderNo 64 | Out-Null
                 Add-SqlParam $cmdDup "@model_spec" ([System.Data.SqlDbType]::NVarChar) $modelSpecVal 100 | Out-Null
                 Add-SqlParam $cmdDup "@inspected_qty" ([System.Data.SqlDbType]::Int) $inspectedQty | Out-Null
-                Add-SqlParam $cmdDup "@inspect_date" ([System.Data.SqlDbType]::Date) $inspectDate | Out-Null
+                Add-SqlParam $cmdDup "@inspect_date_start" ([System.Data.SqlDbType]::DateTime) $inspectDate.Date | Out-Null
+                Add-SqlParam $cmdDup "@inspect_date_end" ([System.Data.SqlDbType]::DateTime) $inspectDate.Date.AddDays(1) | Out-Null
 
                 $dupReader = $cmdDup.ExecuteReader()
                 $dupFound = $null
