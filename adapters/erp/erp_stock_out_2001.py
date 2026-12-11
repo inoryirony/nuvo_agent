@@ -558,24 +558,30 @@ def _build_stock_query_sql(warehouse: str, item_nos: list[str]) -> str:
     quoted = ",".join(f"'{code}'" for code in item_nos)
     # Use pure-ASCII NCHAR(26032)+NCHAR(21333) for '新单' to stay immune to Windows CP936 / collation issues,
     # and frame each row with a sentinel prefix & suffix so 80-col wrapping/truncation fails loud.
+    # Verified against SKSoft ERP (erp.ps1 / kcgl_w.pbd): master item table is jc_itemdata,
+    # warehouse ledger qty column is kc_kczz.amount_now, and stock doc join key is m.id=d.id.
     return (
         "SELECT 'NUVO_STK~' + UPPER(RTRIM(i.item_no)) + '~' + "
-        "CAST(ISNULL(z.stock_now, 0) AS varchar(30)) + '~' + "
-        "CAST(ISNULL((SELECT SUM(d.amount) FROM kc_account_master m "
-        "JOIN kc_account_detail d ON m.account_no=d.account_no "
-        f"WHERE m.warehouse='{warehouse}' AND d.item_no=i.item_no "
+        "CAST(ISNULL((SELECT SUM(ISNULL(z.amount_now, 0)) FROM kc_kczz z "
+        f"WHERE z.item_no=i.item_no AND RTRIM(z.warehouse)='{warehouse}'), 0) AS varchar(30)) + '~' + "
+        "CAST(ISNULL((SELECT SUM(ISNULL(d.amount, 0)) FROM kc_account_master m "
+        "JOIN kc_account_detail d ON m.id=d.id "
+        f"WHERE RTRIM(m.warehouse)='{warehouse}' AND d.item_no=i.item_no "
         "AND m.sf_flag='f' AND RTRIM(ISNULL(m.status,''))=NCHAR(26032)+NCHAR(21333)), 0) AS varchar(30)) + '~END' "
-        "FROM kc_item i "
-        f"LEFT JOIN kc_kczz z ON z.item_no=i.item_no AND z.warehouse='{warehouse}' "
-        f"WHERE UPPER(RTRIM(i.item_no)) IN ({quoted})"
+        f"FROM jc_itemdata i WHERE UPPER(RTRIM(i.item_no)) IN ({quoted})"
     )
 
 
 def parse_stock_query_output(stdout: str, item_nos: list[str]) -> dict[str, StockSnapshot]:
-    """Parse sentinel-framed stock rows strictly (fail-loud on truncation or corrupt values)."""
+    """Parse sentinel-framed stock rows strictly (fail-loud on truncation, errors, or corrupt values)."""
     snapshots: dict[str, StockSnapshot] = {}
     for line in stdout.splitlines():
         text = line.strip()
+        if not text:
+            continue
+        low = text.lower()
+        if low.startswith("[err") or low.startswith("[reject") or low.startswith("[deny"):
+            raise AdapterError("ERP_QUERY_ERROR", f"ERP query error: {text[:300]}")
         if _SENTINEL_PREFIX not in text:
             continue
         payload = text[text.index(_SENTINEL_PREFIX) :]
@@ -600,7 +606,7 @@ def parse_stock_query_output(stdout: str, item_nos: list[str]) -> dict[str, Stoc
     if missing:
         raise AdapterError(
             "ITEM_NOT_FOUND",
-            f"Item number(s) not found in ERP kc_item master: {', '.join(missing)}",
+            f"Item number(s) not found in ERP jc_itemdata master: {', '.join(missing)}",
             details={"missing_items": missing},
         )
     return snapshots
@@ -613,7 +619,7 @@ def query_stock(session_file: Path, database: str, warehouse: str, item_nos: lis
     sql = _build_stock_query_sql(warehouse, item_nos)
     rc, out, err = run_powershell(
         erp_ps1,
-        ["sql", sql, "-Database", database, "-SessionFile", str(session_file)],
+        ["query", "-Sql", sql, "-Database", database, "-SessionFile", str(session_file)],
     )
     if rc != 0:
         raise AdapterError("ERP_QUERY_ERROR", f"Stock query failed: {(err or out).strip()[:300]}")
@@ -679,8 +685,12 @@ def run_stock_new_2001(
         ps_args.extend(["-Commit", "-Note", note])
 
     rc, out, err = run_powershell(erp_ps1, ps_args)
-    combined = (out or err).strip()
-    if rc != 0:
+    combined = "\n".join(x for x in (out, err) if x).strip()
+    has_err_line = any(
+        ln.strip().lower().startswith(("[err", "[reject", "[deny"))
+        for ln in combined.splitlines()
+    )
+    if rc != 0 or has_err_line:
         raise AdapterError("ERP_STOCK_NEW_FAILED", combined[:500] or f"erp.ps1 exited with code {rc}")
     doc_match = re.search(r"\b(f\d{8,12})\b", combined)
     return {
