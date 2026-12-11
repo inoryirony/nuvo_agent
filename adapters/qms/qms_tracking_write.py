@@ -55,7 +55,6 @@ from _common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
-from printer import printer_route as _printer_route  # noqa: E402
 
 DEFAULT_OA_SYNC_OPERATORS: frozenset[str] = frozenset({"庄海燕", "蔡谓明", "沈曙光", "马凌良", "杨洪"})
 
@@ -301,8 +300,9 @@ def describe_tools() -> dict[str, Any]:
                 "description": (
                     "Safely write bottom-half/review sign-off fields to NUVOSQL.dbo.试用跟踪记录 with strict multi-row "
                     "ID disambiguation, signer authorization (oa_sync or self_sign), overwrite protection, "
-                    "Serializable SQL transaction, relay progress tracking, automatic A4 archival PDF + cloud print "
-                    "upon final required sign-off (commit=true only), and two-phase HMAC preview_token confirmation."
+                    "Serializable SQL transaction, relay progress tracking, and two-phase HMAC preview_token confirmation. "
+                    "This tool ONLY writes to the QMS database and returns relay/archival next_action_hint; "
+                    "PDF export is done via qms_tracking_lookup(render_archive_pdf=true) and printing via the agent's printer tools."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -342,15 +342,6 @@ def describe_tools() -> dict[str, Any]:
                             "type": "boolean",
                             "default": False,
                             "description": "False (default) refuses overwriting non-empty DB columns.",
-                        },
-                        "auto_print": {
-                            "type": "boolean",
-                            "default": True,
-                            "description": "When true (default) and commit=true completes all required sign-off sections, automatically generates the NK-QR-16-03 archival A4 PDF and submits 1 copy to the routed cloud printer. Never prints on commit=false.",
-                        },
-                        "archive_printer": {
-                            "type": "string",
-                            "description": "Optional printer name or Chinese alias override for archival auto-print.",
                         },
                         "commit": {
                             "type": "boolean",
@@ -994,10 +985,7 @@ def _preview_payload_digest(
     allow_overwrite: bool,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
-    auto_print: bool = True,
-    archive_printer: str = "",
-    will_auto_print: bool = False,
-    resolved_printer: str = "",
+    completes_all_required: bool = False,
     overwrite_before: dict[str, Any] | None = None,
 ) -> str:
     canonical = json.dumps(
@@ -1010,10 +998,7 @@ def _preview_payload_digest(
             "mode": mode,
             "oa_instance_id": oa_instance_id,
             "allow_overwrite": allow_overwrite,
-            "auto_print": auto_print,
-            "archive_printer": archive_printer,
-            "will_auto_print": will_auto_print,
-            "resolved_printer": resolved_printer,
+            "completes_all_required": completes_all_required,
             "overwrite_before": overwrite_before if allow_overwrite else None,
             "sections": [
                 {"section": s["section"], "signer_name": s["signer_name"], "fields": s["fields"]}
@@ -1039,10 +1024,7 @@ def mint_preview_token(
     allow_overwrite: bool,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
-    auto_print: bool = True,
-    archive_printer: str = "",
-    will_auto_print: bool = False,
-    resolved_printer: str = "",
+    completes_all_required: bool = False,
     overwrite_before: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> tuple[str, int]:
@@ -1058,10 +1040,7 @@ def mint_preview_token(
         allow_overwrite=allow_overwrite,
         sections=sections,
         updates=updates,
-        auto_print=auto_print,
-        archive_printer=archive_printer,
-        will_auto_print=will_auto_print,
-        resolved_printer=resolved_printer,
+        completes_all_required=completes_all_required,
         overwrite_before=overwrite_before,
     )
     body = f"{PREVIEW_PREFIX}.{exp}.{digest}"
@@ -1135,10 +1114,7 @@ def verify_and_consume_preview_token(
     allow_overwrite: bool,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
-    auto_print: bool = True,
-    archive_printer: str = "",
-    will_auto_print: bool = False,
-    resolved_printer: str = "",
+    completes_all_required: bool = False,
     overwrite_before: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> None:
@@ -1154,10 +1130,7 @@ def verify_and_consume_preview_token(
         allow_overwrite=allow_overwrite,
         sections=sections,
         updates=updates,
-        auto_print=auto_print,
-        archive_printer=archive_printer,
-        will_auto_print=will_auto_print,
-        resolved_printer=resolved_printer,
+        completes_all_required=completes_all_required,
         overwrite_before=overwrite_before,
     )
     if not hmac.compare_digest(tok_digest, expected_digest):
@@ -1462,19 +1435,6 @@ def compute_relay_status(
     }
 
 
-def _validate_archive_printer(raw: Any) -> str:
-    val = str(raw or "").strip()
-    if not val:
-        return ""
-    if (
-        len(val) > 128
-        or val.startswith("-")
-        or any(ord(ch) < 32 or ord(ch) == 127 or ch in {"'", '"', "`", "$", ";", "|", "&", "\r", "\n"} for ch in val)
-    ):
-        raise AdapterError("INVALID_ARG", f"Invalid archive_printer: {raw!r}")
-    return val
-
-
 def _archive_output_dir() -> Path:
     explicit = str(os.environ.get("NUVO_QMS_TRACKING_ARCHIVE_DIR") or "").strip()
     if explicit:
@@ -1496,60 +1456,6 @@ def _edge_exe_path() -> str:
         if Path(cand).exists():
             return cand
     return r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-
-
-def _print_script_path() -> Path:
-    explicit = str(os.environ.get("NUVO_PRINT_SCRIPT") or "").strip()
-    if explicit:
-        return Path(explicit)
-    return Path(r"D:\work\dws-chat-agent\scripts\print_job.ps1")
-
-
-def _printer_routing_config_path() -> str:
-    explicit = str(os.environ.get("NUVO_PRINTER_ROUTING_CONFIG") or "").strip()
-    if explicit:
-        return explicit
-    default_path = Path(r"D:\work\erp-pilot\printer-routing.json")
-    if default_path.exists():
-        return str(default_path)
-    return ""
-
-
-def resolve_archive_printer(
-    *,
-    requested_printer: str = "",
-) -> dict[str, Any]:
-    """Resolve an A4 archival printer without falling back to caller's personal barcode/label printer."""
-    explicit_cfg = str(os.environ.get("NUVO_PRINTER_ROUTING_CONFIG") or "").strip()
-    cfg_path = explicit_cfg or _printer_routing_config_path()
-    config: dict[str, Any] = {}
-    config_error = ""
-    if cfg_path:
-        p = Path(cfg_path)
-        if not p.exists():
-            if explicit_cfg:
-                config_error = f"Printer routing config not found: {cfg_path}"
-        else:
-            try:
-                config = _printer_route.load_routing_config(p)
-            except Exception as exc:
-                config_error = f"Failed to load printer routing config ({cfg_path}): {exc}"
-
-    eff_req = (
-        str(requested_printer or "").strip()
-        or str(os.environ.get("NUVO_QMS_TRACKING_ARCHIVE_PRINTER") or "").strip()
-    )
-    # Intentionally omit caller contact_id so A4 ISO forms never get routed to an individual's
-    # barcode/label printer (e.g. Zebra/TSC). Only explicit override -> QA/office role -> fallback.
-    route_info = _printer_route.resolve_printer(
-        config,
-        requested_printer=eff_req,
-        contact_id="",
-        roles=("qa", "office"),
-    )
-    if config_error:
-        route_info["config_error"] = config_error
-    return route_info
 
 
 def _format_section_heading(num: str, sec_key: str, signers_map: dict[str, tuple[str, ...]], suffix: str = "") -> str:
@@ -1808,78 +1714,6 @@ def build_archive_pdf_path(tracking_no: str, record_id: int) -> Path:
     return _archive_output_dir() / f"{safe_no}-ID{record_id}-{stamp}.pdf"
 
 
-def _parse_print_job_json(stdout: str) -> dict[str, Any] | None:
-    text = (stdout or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        try:
-            parsed = json.loads(text[first_brace : last_brace + 1])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    for line in reversed(text.splitlines()):
-        s = line.strip()
-        if s.startswith("{") and s.endswith("}"):
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-    return None
-
-
-def submit_archive_print(pdf_path: Path, route_info: dict[str, Any]) -> dict[str, Any]:
-    """Submit a rendered archive PDF to Windows cloud printer via print_job.ps1 and format receipt."""
-    printer_name = str(route_info.get("printer") or "").strip()
-    if not printer_name:
-        reason = route_info.get("config_error") or "未解析到可用的 A4 存档打印机，已中止自动打印（避免误打到默认/标签机），存档 PDF 已保留。"
-        return _printer_route.format_print_receipt(
-            {"ok": False, "file": str(pdf_path), "copies": 1, "error": reason},
-            route_info,
-        )
-
-    script = _print_script_path()
-    if not script.exists():
-        return _printer_route.format_print_receipt(
-            {"ok": False, "file": str(pdf_path), "copies": 1, "error": f"Print script not found: {script}"},
-            route_info,
-        )
-
-    ps_args = ["-Action", "print", "-Path", str(pdf_path), "-Printer", printer_name, "-Copies", "1"]
-    rc, out, err = run_powershell(script, ps_args, timeout_sec=25.0)
-    parsed = _parse_print_job_json(out)
-    if parsed is None:
-        raw_receipt: dict[str, Any] = {
-            "ok": False,
-            "file": str(pdf_path),
-            "copies": 1,
-            "error": f"print_job.ps1 未返回合法 JSON 回执 (rc={rc}): {(err or out)[:240]}",
-        }
-    else:
-        raw_receipt = dict(parsed)
-        if rc != 0:
-            raw_receipt["ok"] = False
-            raw_receipt.setdefault("error", (err or out or f"print_job.ps1 exited with code {rc}")[:240])
-        elif "ok" not in raw_receipt:
-            raw_receipt["ok"] = False
-            raw_receipt.setdefault("error", "print_job.ps1 回执缺少 ok 字段")
-
-    raw_receipt.setdefault("file", str(pdf_path))
-    raw_receipt.setdefault("copies", 1)
-    return _printer_route.format_print_receipt(raw_receipt, route_info)
-
-
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
     args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
@@ -1913,16 +1747,23 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             target_relay = target["relay_status"]
             html_str = render_tracking_archive_html(
                 target,
-                audit_meta={
-                    "operator": operator,
-                    "write_mode": "存档件导出（未打印）" if target_relay["all_required_signed"] else "草稿预览导出（未打印）",
-                },
+                audit_meta={"operator": operator},
                 relay_status=target_relay,
                 signers_map=signers_map,
             )
             pdf_path = render_html_to_pdf(html_str, build_archive_pdf_path(tracking_no, rec_id))
             res["archive_pdf_path"] = str(pdf_path)
             res["archive_is_draft"] = not bool(target_relay["all_required_signed"])
+            if target_relay["all_required_signed"]:
+                res["next_action_hint"] = (
+                    f"正式 ISO 归档 PDF 已生成：{pdf_path}。"
+                    "若为本次完签首次归档或用户明确要求补打，请使用打印功能（先用 printers 确认可用的 A4 办公或品管打印机、避开条码/标签机，再用 print_file 打印 1 份存档）并反馈物理机位；"
+                    "若打印失败，请告知用户切换其他可用 A4 打印机或交付该 PDF 手动打印。"
+                )
+            else:
+                res["next_action_hint"] = (
+                    f"草稿预览 PDF 已生成：{pdf_path}（会签尚未完成，不可作正式 ISO 归档，仅限核对预览）。"
+                )
         return res
 
     if action == "parse_oa":
@@ -1947,12 +1788,6 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_allow_overwrite, bool):
             raise AdapterError("INVALID_ARG", "allow_overwrite must be a boolean")
         allow_overwrite = raw_allow_overwrite
-
-        raw_auto_print = args.get("auto_print", True)
-        if not isinstance(raw_auto_print, bool):
-            raise AdapterError("INVALID_ARG", "auto_print must be a boolean")
-        auto_print = raw_auto_print
-        archive_printer = _validate_archive_printer(args.get("archive_printer"))
 
         raw_commit = args.get("commit", False)
         if not isinstance(raw_commit, bool):
@@ -1985,15 +1820,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             record_id=resolved_record_id,
         )
 
-        # Compute pre-write relay status, projected print transition, and A4 archive route
-        # so preview_token binds exact print decision + printer + overwrite old values (anti-TOCTOU).
+        # Compute pre-write relay status & projected completion transition so preview_token
+        # binds exact sign-off completion transition + overwrite old values (anti-TOCTOU).
         before_relay_pre = compute_relay_status(target_row, signers_map)
         projected_relay = compute_relay_status(_merge_row_with_updates(target_row, updates), signers_map)
-        route_info = resolve_archive_printer(requested_printer=archive_printer)
-        resolved_printer_name = str(route_info.get("printer") or "").strip()
-        will_auto_print_plan = bool(
-            auto_print
-            and not before_relay_pre["all_required_signed"]
+        completes_all_required_plan = bool(
+            not before_relay_pre["all_required_signed"]
             and projected_relay["all_required_signed"]
         )
         target_bottom = target_row.get("bottom_half") if isinstance(target_row.get("bottom_half"), dict) else target_row
@@ -2011,10 +1843,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 allow_overwrite=allow_overwrite,
                 sections=sections,
                 updates=updates,
-                auto_print=auto_print,
-                archive_printer=archive_printer,
-                will_auto_print=will_auto_print_plan,
-                resolved_printer=resolved_printer_name,
+                completes_all_required=completes_all_required_plan,
                 overwrite_before=overwrite_before,
             )
 
@@ -2043,14 +1872,50 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             else _merge_row_with_updates(before_row_tx, updates)
         )
         before_relay_tx = compute_relay_status(before_row_tx, signers_map)
-        relay_status = compute_relay_status(after_row, signers_map)
-        # Only auto-print on exact transition from incomplete -> all required signed
-        # AND consistent with the previewed will_auto_print_plan.
-        will_auto_print = bool(
-            auto_print
-            and not before_relay_tx["all_required_signed"]
-            and relay_status["all_required_signed"]
+        relay_status_tx = compute_relay_status(after_row, signers_map)
+        just_completed_tx = bool(
+            not before_relay_tx["all_required_signed"]
+            and relay_status_tx["all_required_signed"]
         )
+        # Keep dry-run output fields and preview_token bound to the same pre-tx snapshot;
+        # commit output uses the Serializable transaction's actual before/after rows.
+        relay_status = relay_status_tx if commit else projected_relay
+        just_completed_all_required = just_completed_tx if commit else completes_all_required_plan
+
+        if not commit:
+            if just_completed_all_required:
+                next_action_hint = (
+                    "预演通过。本次提交后 6 个必填环节将全部完签；请待用户确认后传 preview_token + note 正式落库，"
+                    "落库后再调用 qms_tracking_lookup(render_archive_pdf=true) 生成归档 PDF 并使用打印功能（printers / print_file）打印 1 份存档。"
+                )
+            elif relay_status.get("next_section"):
+                nxt = relay_status["next_section"]
+                nxt_signers = "/".join(nxt.get("signers") or []) or "对应责任人"
+                next_action_hint = (
+                    f"预演通过。待用户确认后传 preview_token + note 正式落库；落库后下一棒为 {nxt['label']}（{nxt_signers}）。"
+                )
+            else:
+                next_action_hint = "预演通过。待用户确认后传 preview_token + note 正式落库。"
+        elif just_completed_all_required:
+            next_action_hint = (
+                f"全流程 6 个必填会签已全部落库完成（跟踪单号 {tracking_no}，ID={resolved_record_id}）。"
+                f"请按存档口径执行两步：(1) 调用 qms_tracking_lookup(tracking_no='{tracking_no}', record_id={resolved_record_id}, render_archive_pdf=true) 生成正式 NK-QR-16-03 A4 归档 PDF；"
+                "(2) 调用打印功能（先用 printers 确认可用 A4 办公/品管打印机、避开条码/标签机，再用 print_file 打印 1 份存档）并向用户反馈物理机位。"
+                "若导出或打印失败，请明确告知用户数据库签核已成功落库，尝试切换其他可用 A4 打印机或将归档 PDF 交付给用户手动打印。"
+            )
+        elif before_relay_tx["all_required_signed"]:
+            next_action_hint = (
+                "已正式落库（本单此前已完签，无需重复自动归档打印；如用户要求补打，可调用 "
+                f"qms_tracking_lookup(tracking_no='{tracking_no}', record_id={resolved_record_id}, render_archive_pdf=true) 后使用打印功能）。"
+            )
+        elif relay_status.get("next_section"):
+            nxt = relay_status["next_section"]
+            nxt_signers = "/".join(nxt.get("signers") or []) or "对应责任人"
+            next_action_hint = (
+                f"已正式落库。下一棒待签：{nxt['label']}（{nxt_signers}），请提醒当前用户或私聊催签下一棒责任人。"
+            )
+        else:
+            next_action_hint = "已正式落库。"
 
         result: dict[str, Any] = {
             "ok": True,
@@ -2064,17 +1929,18 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "material_code": target_row.get("物料编码"),
             "model_spec": target_row.get("型号规格"),
             "allow_overwrite": allow_overwrite,
-            "auto_print": auto_print,
             "sections": sections,
             "before": exec_res.get("before", {}),
             "after": exec_res.get("after", {}),
             "diff": exec_res.get("diff", []),
             "relay_status": relay_status,
+            "just_completed_all_required": just_completed_all_required,
+            "next_action_hint": next_action_hint,
             "audit_log": exec_res.get("audit_log", ""),
             "status_hint": (
                 "已正式落库（Serializable 事务提交，已写入 tracking-write-audit.jsonl 审计日志）"
                 if commit
-                else "预演通过（SQL 事务已 ROLLBACK，未落库，未触发打印）"
+                else "预演通过（SQL 事务已 ROLLBACK，未落库）"
             ),
         }
         if exec_res.get("audit_warning"):
@@ -2091,67 +1957,13 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 allow_overwrite=allow_overwrite,
                 sections=sections,
                 updates=updates,
-                auto_print=auto_print,
-                archive_printer=archive_printer,
-                will_auto_print=will_auto_print_plan,
-                resolved_printer=resolved_printer_name,
+                completes_all_required=completes_all_required_plan,
                 overwrite_before=overwrite_before,
             )
             result["preview_token"] = preview_token
             result["preview_expires_at"] = exp_ts
-            result["archive_print_plan"] = {
-                "will_auto_print_on_commit": will_auto_print_plan,
-                "already_all_required_signed_before": before_relay_pre["all_required_signed"],
-                "all_required_signed_after": relay_status["all_required_signed"],
-                "resolved_printer": resolved_printer_name,
-                "printer_label": route_info.get("label", ""),
-                "printer_location": route_info.get("location", ""),
-                "receipt_notice": route_info.get("receipt_notice", ""),
-                **({"config_error": route_info["config_error"]} if route_info.get("config_error") else {}),
-            }
             return result
 
-        # Post-commit auto archival PDF + cloud print (NEVER fails the already-committed DB write)
-        if will_auto_print:
-            try:
-                html_str = render_tracking_archive_html(
-                    after_row,
-                    audit_meta={
-                        "operator": operator,
-                        "write_mode": mode,
-                        "oa_instance_id": oa_instance_id,
-                    },
-                    relay_status=relay_status,
-                    signers_map=signers_map,
-                )
-                pdf_path = render_html_to_pdf(html_str, build_archive_pdf_path(tracking_no, resolved_record_id))
-                result["archive_pdf_path"] = str(pdf_path)
-                print_receipt = submit_archive_print(pdf_path, route_info)
-                result["archive_print"] = print_receipt
-                if print_receipt.get("ok") is True:
-                    result["status_hint"] += f"；全流程会签已完成，存档件已自动提交云打印（{print_receipt.get('human_summary', '')}）"
-                else:
-                    result["status_hint"] += f"；全流程会签已完成且存档 PDF 已保存至 {pdf_path}，但云打印失败：{print_receipt.get('error') or print_receipt.get('human_summary', '')}"
-            except Exception as exc:
-                result["archive_print"] = {
-                    "ok": False,
-                    "error": str(exc),
-                    "resolved_printer": resolved_printer_name,
-                    "human_summary": f"数据库签核已成功提交，但存档 PDF 生成/自动打印失败：{exc}",
-                }
-                result["status_hint"] += f"；数据库已提交，但存档自动打印失败：{exc}"
-        else:
-            if not auto_print:
-                reason = "auto_print_disabled"
-            elif before_relay_tx["all_required_signed"]:
-                reason = "already_printed_on_prior_final_signoff"
-            else:
-                reason = "waiting_remaining_required_sections"
-            result["archive_print"] = {
-                "triggered": False,
-                "reason": reason,
-                "next_section": relay_status.get("next_section"),
-            }
         return result
 
     raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}")

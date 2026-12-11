@@ -63,8 +63,8 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
     assert tools["qms_tracking_write"]["action"] == "write"
     assert tools["qms_tracking_write"]["lock"] == "qms_tracking_write"
     assert tools["qms_tracking_write"]["dry_run_when"] == {"commit": False}
-    assert "auto_print" in tools["qms_tracking_write"]["inputSchema"]["properties"]
-    assert "archive_printer" in tools["qms_tracking_write"]["inputSchema"]["properties"]
+    assert "auto_print" not in tools["qms_tracking_write"]["inputSchema"]["properties"]
+    assert "archive_printer" not in tools["qms_tracking_write"]["inputSchema"]["properties"]
     sec_enum = tools["qms_tracking_write"]["inputSchema"]["properties"]["sections"]["items"]["properties"]["section"]["enum"]
     assert sec_enum == [
         "warehouse_issue",
@@ -505,7 +505,7 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     dry_res = mod.handle_request({"action": "write", "caller": caller, "arguments": {**base_args, "commit": False}})
     token = dry_res["preview_token"]
     assert dry_res["mode"] == "dry_run"
-    assert dry_res["archive_print_plan"]["will_auto_print_on_commit"] is False
+    assert dry_res["just_completed_all_required"] is False
     assert captured[-1]["commit"] is False
 
     with pytest.raises(mod.AdapterError) as exc_note:
@@ -514,16 +514,16 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
         )
     assert exc_note.value.code == "CONFIRM_NOTE_REQUIRED"
 
-    # Tampering auto_print invalidates preview_token
-    with pytest.raises(mod.AdapterError) as exc_tamper_ap:
+    # Tampering allow_overwrite invalidates preview_token
+    with pytest.raises(mod.AdapterError) as exc_tamper_ov:
         mod.handle_request(
             {
                 "action": "write",
                 "caller": caller,
-                "arguments": {**base_args, "auto_print": False, "commit": True, "preview_token": token, "note": "私聊确认回写"},
+                "arguments": {**base_args, "allow_overwrite": True, "commit": True, "preview_token": token, "note": "私聊确认回写"},
             }
         )
-    assert exc_tamper_ap.value.code == "PREVIEW_MISMATCH"
+    assert exc_tamper_ov.value.code == "PREVIEW_MISMATCH"
 
     ok_res = mod.handle_request(
         {
@@ -535,8 +535,9 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     assert ok_res["ok"] is True
     assert ok_res["mode"] == "commit"
     assert ok_res["record_id"] == 1315
-    assert ok_res["archive_print"]["triggered"] is False
-    assert ok_res["archive_print"]["reason"] == "waiting_remaining_required_sections"
+    assert ok_res["just_completed_all_required"] is False
+    assert "下一棒待签" in ok_res["next_action_hint"]
+    assert "archive_print" not in ok_res
 
     # Replaying same preview_token fails with PREVIEW_ALREADY_USED
     with pytest.raises(mod.AdapterError) as exc_replay:
@@ -550,32 +551,17 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     assert exc_replay.value.code == "PREVIEW_ALREADY_USED"
 
 
-def test_final_signoff_auto_print_and_dry_run_never_prints(
+def test_final_signoff_emits_hint_without_printing_and_lookup_renders_formal_pdf(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-arch-secret")
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
     monkeypatch.setenv("NUVO_QMS_TRACKING_ARCHIVE_DIR", str(tmp_path / "archive"))
 
-    routing_file = tmp_path / "printer-routing.json"
-    routing_file.write_text(
-        json.dumps(
-            {
-                "printers": {
-                    "HPC01803AAD1FF": {
-                        "label": "办公室 HP 黑白机",
-                        "location": "二楼办公区",
-                        "department": "综合办公",
-                        "aliases": ["二楼黑白机"],
-                    }
-                },
-                "fallback_printer": "HPC01803AAD1FF",
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(routing_file))
+    # Schema invariant: write tool is single-action DB write (no hard-coded printer params)
+    write_schema = next(t for t in mod.describe_tools()["tools"] if t["name"] == "qms_tracking_write")
+    assert "auto_print" not in write_schema["inputSchema"]["properties"]
+    assert "archive_printer" not in write_schema["inputSchema"]["properties"]
 
     # Row with first 5 required sections already signed; 蔡谓明 signs final 质量总监批准
     row_pre_final = _make_row(
@@ -594,15 +580,21 @@ def test_final_signoff_auto_print_and_dry_run_never_prints(
         技术部="杨洪",
         技术日期="2026.12.12",
     )
-    monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [row_pre_final])
+    current_row = row_pre_final
+    monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [current_row])
 
     def _fake_exec(**kwargs: Any) -> dict[str, Any]:
-        merged = mod._merge_row_with_updates(row_pre_final, kwargs["updates"])
+        nonlocal current_row
+        merged = mod._merge_row_with_updates(current_row, kwargs["updates"])
+        before_snap = current_row
+        if kwargs["commit"]:
+            current_row = merged
         return {
             "ok": True,
             "mode": "commit" if kwargs["commit"] else "dry_run",
             "before": {k: None for k in kwargs["updates"]},
             "after": dict(kwargs["updates"]),
+            "before_row": before_snap,
             "after_row": merged,
             "diff": [{"column": k, "before": None, "after": v} for k, v in kwargs["updates"].items()],
             "audit_log": "tracking-write-audit.jsonl" if kwargs["commit"] else "",
@@ -611,7 +603,6 @@ def test_final_signoff_auto_print_and_dry_run_never_prints(
     monkeypatch.setattr(mod, "execute_tracking_write", _fake_exec)
 
     render_calls: list[dict[str, Any]] = []
-    print_calls: list[dict[str, Any]] = []
 
     def _fake_render(html_str: str, pdf_path: Path) -> Path:
         render_calls.append({"html": html_str, "pdf_path": pdf_path})
@@ -619,15 +610,7 @@ def test_final_signoff_auto_print_and_dry_run_never_prints(
         pdf_path.write_bytes(b"%PDF-1.4 fake archive pdf")
         return pdf_path
 
-    def _fake_print(pdf_path: Path, route_info: dict[str, Any]) -> dict[str, Any]:
-        print_calls.append({"pdf_path": pdf_path, "route_info": route_info})
-        return mod._printer_route.format_print_receipt(
-            {"ok": True, "file": str(pdf_path), "copies": 1, "job_id": 42},
-            route_info,
-        )
-
     monkeypatch.setattr(mod, "render_html_to_pdf", _fake_render)
-    monkeypatch.setattr(mod, "submit_archive_print", _fake_print)
 
     cwm_caller = {"principal": "CWM", "contact_id": "dws:076151470233889596", "accounts": {"qms": "cwm"}}
     write_args = {
@@ -639,17 +622,15 @@ def test_final_signoff_auto_print_and_dry_run_never_prints(
         ],
     }
 
-    # 1. Dry-run MUST report will_auto_print_on_commit=True, and NEVER render or print
+    # 1. Dry-run reports just_completed_all_required=True + guidance, NEVER renders or prints
     dry = mod.handle_request({"action": "write", "caller": cwm_caller, "arguments": {**write_args, "commit": False}})
     assert dry["ok"] is True
     assert dry["relay_status"]["all_required_signed"] is True
-    assert dry["archive_print_plan"]["will_auto_print_on_commit"] is True
-    assert dry["archive_print_plan"]["resolved_printer"] == "HPC01803AAD1FF"
-    assert dry["archive_print_plan"]["printer_label"] == "办公室 HP 黑白机"
+    assert dry["just_completed_all_required"] is True
+    assert "print_file" in dry["next_action_hint"]
     assert render_calls == []
-    assert print_calls == []
 
-    # 2. Commit triggers archival HTML->PDF render + cloud print
+    # 2. Commit ONLY writes DB and emits next_action_hint guiding the model to export PDF + call print_file
     committed = mod.handle_request(
         {
             "action": "write",
@@ -658,52 +639,40 @@ def test_final_signoff_auto_print_and_dry_run_never_prints(
                 **write_args,
                 "commit": True,
                 "preview_token": dry["preview_token"],
-                "note": "蔡谓明私聊确认批准并自动存档打印",
+                "note": "蔡谓明私聊确认批准",
             },
         }
     )
     assert committed["ok"] is True
     assert committed["mode"] == "commit"
+    assert committed["just_completed_all_required"] is True
+    assert "render_archive_pdf=true" in committed["next_action_hint"]
+    assert "print_file" in committed["next_action_hint"]
+    assert "archive_print" not in committed
+    assert render_calls == []
+
+    # 3. Model follows hint and calls lookup(render_archive_pdf=True) to generate formal archival PDF
+    lk_formal = mod.handle_request(
+        {
+            "action": "lookup",
+            "caller": cwm_caller,
+            "arguments": {"tracking_no": "NG20261106", "record_id": 1314, "render_archive_pdf": True},
+        }
+    )
+    assert lk_formal["ok"] is True
+    assert lk_formal["archive_is_draft"] is False
+    assert Path(lk_formal["archive_pdf_path"]).exists()
+    assert "若为本次完签首次归档或用户明确要求补打" in lk_formal["next_action_hint"]
+    assert "print_file" in lk_formal["next_action_hint"]
     assert len(render_calls) == 1
-    assert len(print_calls) == 1
-    # Verify XSS/HTML escaping & archival statement in rendered HTML
     html_out = render_calls[0]["html"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
     assert "<script>" not in html_out
     assert "NK-QR-16-03" in html_out
     assert "替代纸质手签" in html_out
+    assert "模式：电子会签存档" in html_out
+    assert "（未打印）" not in html_out
     assert "同意扩大批量 蔡谓明 2026.12.12" in html_out
-    assert committed["archive_print"]["ok"] is True
-    assert "办公室 HP 黑白机" in committed["archive_print"]["human_summary"]
-    assert Path(committed["archive_pdf_path"]).exists()
-
-    # 3. Print failure after commit NEVER loses or fails the committed DB response
-    write_args2 = {
-        **write_args,
-        "sections": [
-            {"section": "quality_director_approval", "fields": {"副总审批": "同意扩大批量试用 蔡谓明 2026.12.12"}}
-        ],
-    }
-    dry2 = mod.handle_request(
-        {"action": "write", "caller": cwm_caller, "arguments": {**write_args2, "commit": False}}
-    )
-    monkeypatch.setattr(mod, "render_html_to_pdf", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("printer spooler offline")))
-    committed2 = mod.handle_request(
-        {
-            "action": "write",
-            "caller": cwm_caller,
-            "arguments": {
-                **write_args2,
-                "commit": True,
-                "preview_token": dry2["preview_token"],
-                "note": "蔡谓明再次确认",
-            },
-        }
-    )
-    assert committed2["ok"] is True
-    assert committed2["mode"] == "commit"
-    assert committed2["archive_print"]["ok"] is False
-    assert "printer spooler offline" in committed2["archive_print"]["error"]
 
 
 def test_ps_framed_json_parser_and_ps1_safety_invariants() -> None:
@@ -921,30 +890,11 @@ def test_oa_sync_operator_isolation_signer_col_mismatch_and_short_qms_code(
     assert "同意放行" in dir_app["fields"]["副总审批"]
 
 
-def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
+def test_no_duplicate_archive_hint_after_final_signoff_and_toctou_binding(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-p0-reprint")
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
-
-    routing_file = tmp_path / "printer-routing.json"
-    # Include UTF-8 BOM + IQC label printer in by_contact_id to verify BOM safety & no label-printer hijack
-    routing_file.write_bytes(
-        b"\xef\xbb\xbf"
-        + json.dumps(
-            {
-                "printers": {
-                    "HPC01803AAD1FF": {"label": "办公室 HP 黑白机", "location": "二楼办公区", "department": "综合办公"},
-                    "ZEBRA_IQC_LABEL": {"label": "IQC 条码机", "location": "IQC 检验区", "department": "IQC"},
-                },
-                "by_contact_id": {"dws:076151470233889596": "ZEBRA_IQC_LABEL"},
-                "by_role": {"qa": "HPC01803AAD1FF"},
-                "fallback_printer": "HPC01803AAD1FF",
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-    )
-    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(routing_file))
 
     # Row ALREADY has all 6 required sections signed
     row_done = _make_row(
@@ -977,11 +927,8 @@ def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
         }
 
     monkeypatch.setattr(mod, "execute_tracking_write", _fake_exec)
-    print_calls: list[Any] = []
-    monkeypatch.setattr(mod, "render_html_to_pdf", lambda *a, **kw: print_calls.append("render"))
-    monkeypatch.setattr(mod, "submit_archive_print", lambda *a, **kw: print_calls.append("print"))
 
-    # 1. Adding optional applicant_opinion AFTER 6/6 MUST NOT trigger duplicate auto-print
+    # 1. Adding optional applicant_opinion AFTER 6/6 emits just_completed_all_required=False
     yjf = {"principal": "YJF", "contact_id": "dws:032061211026226785", "accounts": {"qms": "yjf"}}
     app_args = {
         "tracking_no": "NG20261106",
@@ -990,9 +937,7 @@ def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
         "sections": [{"section": "applicant_opinion", "fields": {"申请部门意见": "已归档确认 杨建芳 2026.12.12"}}],
     }
     dry = mod.handle_request({"action": "write", "caller": yjf, "arguments": {**app_args, "commit": False}})
-    assert dry["archive_print_plan"]["will_auto_print_on_commit"] is False
-    assert dry["archive_print_plan"]["already_all_required_signed_before"] is True
-    assert dry["archive_print_plan"]["resolved_printer"] == "HPC01803AAD1FF"
+    assert dry["just_completed_all_required"] is False
 
     committed = mod.handle_request(
         {
@@ -1002,12 +947,11 @@ def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
         }
     )
     assert committed["ok"] is True
-    assert committed["archive_print"]["triggered"] is False
-    assert committed["archive_print"]["reason"] == "already_printed_on_prior_final_signoff"
+    assert committed["just_completed_all_required"] is False
+    assert "无需重复自动归档打印" in committed["next_action_hint"]
     assert committed["audit_warning"] == "disk almost full"
-    assert print_calls == []
 
-    # 2. TOCTOU: dry-run at 4/6 (will_auto_print=False), concurrent signer fills 5/6 -> token MUST fail PREVIEW_MISMATCH
+    # 2. TOCTOU: dry-run at 4/6 (completes_all_required=False), concurrent signer fills 5/6 -> token MUST fail PREVIEW_MISMATCH
     row_four = _make_row(
         1314,
         "NG20261106",
@@ -1027,9 +971,7 @@ def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
         "sections": [{"section": "quality_director_approval", "fields": {"副总审批": "同意 蔡谓明 2026.12.12"}}],
     }
     dry_toctou = mod.handle_request({"action": "write", "caller": cwm, "arguments": {**cwm_args, "commit": False}})
-    assert dry_toctou["archive_print_plan"]["will_auto_print_on_commit"] is False
-    # Verify CWM's personal Zebra label binding was NOT used for A4 archive!
-    assert dry_toctou["archive_print_plan"]["resolved_printer"] == "HPC01803AAD1FF"
+    assert dry_toctou["just_completed_all_required"] is False
 
     # Concurrent signer 杨洪 finishes 5/6 before CWM commits
     current_rows[:] = [mod._merge_row_with_updates(row_four, {"技术部": "杨洪", "技术日期": "2026.12.12"})]
@@ -1047,52 +989,12 @@ def test_no_duplicate_reprint_after_final_signoff_and_toctou_binding(
             }
         )
     assert exc_toctou.value.code == "PREVIEW_MISMATCH"
-    assert print_calls == []
 
 
-def test_archive_printer_guards_multiline_json_and_draft_lookup_pdf(
+def test_parse_oa_outsource_guard_and_draft_lookup_pdf(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # 1. Broken explicit routing config reports config_error and submit_archive_print refuses empty printer
-    bad_cfg = tmp_path / "bad.json"
-    bad_cfg.write_text("{broken json", encoding="utf-8")
-    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(bad_cfg))
-    route_bad = mod.resolve_archive_printer()
-    assert route_bad["printer"] == ""
-    assert "config_error" in route_bad
-
-    called_ps: list[Any] = []
-    monkeypatch.setattr(mod, "run_powershell", lambda *a, **kw: called_ps.append(a))
-    fake_pdf = tmp_path / "arch.pdf"
-    fake_pdf.write_bytes(b"%PDF-1.4")
-    refused = mod.submit_archive_print(fake_pdf, route_bad)
-    assert refused["ok"] is False
-    assert called_ps == []
-
-    # 2. submit_archive_print parses multi-line JSON and forces ok=False on rc != 0
-    fake_ps1 = tmp_path / "print_job.ps1"
-    fake_ps1.write_text("# mock", encoding="utf-8")
-    monkeypatch.setenv("NUVO_PRINT_SCRIPT", str(fake_ps1))
-    route_ok = {"printer": "HPC01803AAD1FF", "label": "办公室 HP 黑白机", "location": "二楼办公区", "route_source": "role_default"}
-
-    monkeypatch.setattr(
-        mod,
-        "run_powershell",
-        lambda *_a, **_kw: (0, '{\n  "ok": true,\n  "job_id": 77,\n  "copies": 1\n}\n', ""),
-    )
-    ok_ml = mod.submit_archive_print(fake_pdf, route_ok)
-    assert ok_ml["ok"] is True
-    assert ok_ml["job_id"] == 77
-
-    monkeypatch.setattr(
-        mod,
-        "run_powershell",
-        lambda *_a, **_kw: (1, '{"ok": true, "job_id": 77}', "spooler crashed"),
-    )
-    fail_rc = mod.submit_archive_print(fake_pdf, route_ok)
-    assert fail_rc["ok"] is False
-
-    # 3. parse_oa_records does NOT emit unsigned outsource_track when 柯尚水 did not approve
+    # 1. parse_oa_records does NOT emit unsigned outsource_track when 柯尚水 did not approve
     oa_no_kss = mod.parse_oa_records(
         oa_instance_id="OA-NO-KSS",
         form_values={"跟踪单号": "NG20261106", "外包不良数": 0, "外包单位": "某外协厂"},
@@ -1104,7 +1006,7 @@ def test_archive_printer_guards_multiline_json_and_draft_lookup_pdf(
     assert all(item["section"] != "outsource_track" for item in oa_no_kss["suggested_updates"])
     assert any("柯尚水" in w for w in oa_no_kss["warnings"])
 
-    # 4. lookup(render_archive_pdf=True) on incomplete row renders draft banner and NEVER prints
+    # 2. lookup(render_archive_pdf=True) on incomplete row renders draft banner and warns not formal archive
     incomplete_row = _make_row(1314, "NG20261106", "N1J3NT1P110AQ", "on 三极管", 发料员="赵利燕")
     monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [incomplete_row])
     rendered_htmls: list[str] = []
@@ -1126,6 +1028,7 @@ def test_archive_printer_guards_multiline_json_and_draft_lookup_pdf(
     )
     assert lk_draft["ok"] is True
     assert lk_draft["archive_is_draft"] is True
+    assert "不可作正式 ISO 归档" in lk_draft["next_action_hint"]
     assert Path(lk_draft["archive_pdf_path"]).exists()
     assert "草稿预览 — 会签未完成" in rendered_htmls[0]
     assert "不可用于正式 ISO 归档" in rendered_htmls[0]
