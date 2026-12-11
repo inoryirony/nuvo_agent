@@ -1,0 +1,67 @@
+{
+  "comment": "Nuvo unified identity & AI capability gate (non-sensitive example; copy to config/permissions.json on the production host). Business-level ERP/QMS permissions are ALWAYS enforced live by upstream xt_yhqx / QX.",
+  "gateway": {
+    "url": "http://127.0.0.1:8891",
+    "signing_key_env": "PULSAR_GATEWAY_SIGNING_KEY",
+    "token_ttl_sec": 300
+  },
+  "identities": {
+    "admin_primary": {
+      "ids": ["dws:<REPLACE_ADMIN_PRIMARY_UID>"],
+      "accounts": {
+        "erp": {
+          "newnuvo": "mll",
+          "nuvo": "mll",
+          "maixu": "mll",
+          "hangka": "mll"
+        },
+        "qms": "<REPLACE_ADMIN_QMS_NAME>"
+      },
+      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader"]
+    },
+    "admin_ops": {
+      "ids": ["dws:<REPLACE_ADMIN_OPS_UID>"],
+      "accounts": {
+        "erp": {
+          "newnuvo": "<REPLACE_DEDICATED_ERP_OP>"
+        }
+      },
+      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader"]
+    },
+    "op_reader_example": {
+      "ids": ["dws:<REPLACE_READER_UID>"],
+      "accounts": {
+        "erp": {
+          "newnuvo": "wly"
+        }
+      },
+      "roles": ["erp_reader"]
+    },
+    "op_export_example": {
+      "ids": ["dws:<REPLACE_EXPORT_UID>"],
+      "accounts": {
+        "erp": {
+          "newnuvo": "zly"
+        }
+      },
+      "roles": ["erp_reader", "erp_stock_out"]
+    }
+  },
+  "locks": {
+    "erp_read": {
+      "description": "Read-only ERP queries (inventory, BOM, orders) via caller's own ERP account",
+      "tools": ["mcp__erp__check_stock", "mcp__erp__query_*"],
+      "allow": ["owner", "role:erp_reader"],
+      "allow_groups": ["*"],
+      "allow_synthetic": true
+    },
+    "erp_stock_out": {
+      "description": "ERP 2001 finished-goods stock-out draft (DM-only, manual confirmation via adapter two-phase preview_token; always creates unapproved status='新单')",
+      "tools": ["mcp__erp__stock_out_2001"],
+      "confirm_tools": [],
+      "allow": ["owner", "role:erp_stock_out"],
+      "allow_groups": [],
+      "allow_synthetic": false
+    }
+  }
+}

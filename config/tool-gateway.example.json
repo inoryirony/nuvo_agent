@@ -1,0 +1,22 @@
+{
+  "comment": "Nuvo ToolGatewayServer config example (copy to config/tool-gateway.json on the Windows host and run inside Interactive Session 1 so \\\\SMB shares / pipes / WPS COM stay reachable).",
+  "host": "127.0.0.1",
+  "port": 8891,
+  "signing_key_env": "PULSAR_GATEWAY_SIGNING_KEY",
+  "board_db": "D:/work/erp-pilot/aide-board.db",
+  "services": {
+    "erp": {
+      "kind": "exec",
+      "lock": "erp_read",
+      "command": ["python", "D:/work/nuvo_agent/adapters/erp/erp_stock_out_2001.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "NUVO_ERP_ROOT": "D:/work/sksoft-erp",
+        "NUVO_POWERSHELL_BIN": "powershell.exe",
+        "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET"
+      },
+      "timeout_sec": 90
+    }
+  }
+}

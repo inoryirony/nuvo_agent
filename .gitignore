@@ -1,0 +1,24 @@
+# Runtime secrets & machine-local configs
+config/*.json
+!config/*.example.json
+*secret*
+*token*
+*.key
+*.pem
+.env
+.env.*
+pilot-env.json
+sessions/
+.stock_out_2001_used.json
+
+# Python / Node / OS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.bak
+*.bak-*
