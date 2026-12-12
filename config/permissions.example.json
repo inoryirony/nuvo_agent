@@ -24,7 +24,8 @@
       "accounts": {
         "erp": {
           "newnuvo": "<REPLACE_DEDICATED_ERP_OP>"
-        }
+        },
+        "qms": "<REPLACE_ADMIN_OPS_QMS_NAME>"
       },
       "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader"]
     },
@@ -52,6 +53,16 @@
         "qms": "wj"
       },
       "roles": ["qms_reader", "qms_qa_write", "qms_tracking_write"]
+    },
+    "op_process_example": {
+      "ids": ["dws:<REPLACE_PROCESS_UID>"],
+      "accounts": {
+        "erp": {
+          "newnuvo": "wxl"
+        },
+        "qms": "wxl"
+      },
+      "roles": ["erp_reader", "erp_stock_draft", "qms_reader", "qms_process_write"]
     }
   },
   "locks": {
@@ -71,7 +82,7 @@
       "allow_synthetic": false
     },
     "erp_stock_draft": {
-      "description": "ERP single-sided stock draft (1002/1003/1005/1013/2001/2005/2007/2009; DM-only; upstream xt_yhqx enforced live per operator)",
+      "description": "ERP single-sided stock draft (1002/1003/1005/1013/2001/2002/2003/2005/2007/2009/2013; DM-only; upstream xt_yhqx enforced live per operator)",
       "tools": ["mcp__erp__stock_draft"],
       "confirm_tools": [],
       "allow": ["owner", "role:erp_stock_draft"],
@@ -79,9 +90,14 @@
       "allow_synthetic": false
     },
     "qms_read": {
-      "description": "Read-only QMS QA inspection and material tracking queries",
-      "tools": ["mcp__qms_qa__qms_qa_lookup", "mcp__qms_tracking__qms_tracking_lookup", "mcp__qms_tracking__qms_tracking_parse_oa"],
-      "allow": ["owner", "role:qms_reader", "role:qms_qa_write", "role:qms_tracking_write"],
+      "description": "Read-only QMS QA inspection, material tracking, and process inspection queries",
+      "tools": [
+        "mcp__qms_qa__qms_qa_lookup",
+        "mcp__qms_tracking__qms_tracking_lookup",
+        "mcp__qms_tracking__qms_tracking_parse_oa",
+        "mcp__qms_process__qms_process_lookup"
+      ],
+      "allow": ["owner", "role:qms_reader", "role:qms_qa_write", "role:qms_tracking_write", "role:qms_process_write"],
       "allow_groups": ["*"],
       "allow_synthetic": true
     },
@@ -98,6 +114,14 @@
       "tools": ["mcp__qms_tracking__qms_tracking_write"],
       "confirm_tools": [],
       "allow": ["owner", "role:qms_tracking_write"],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "qms_process_write": {
+      "description": "QMS process inspection create + repair result write into NUVOSQL.dbo.过程失效 (DM-only, line-scoped, two-phase preview_token)",
+      "tools": ["mcp__qms_process__qms_process_create", "mcp__qms_process__qms_process_repair"],
+      "confirm_tools": [],
+      "allow": ["owner", "role:qms_process_write"],
       "allow_groups": [],
       "allow_synthetic": false
     }

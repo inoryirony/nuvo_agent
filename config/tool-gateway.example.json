@@ -15,7 +15,7 @@
         "NUVO_ERP_ROOT": "D:/work/sksoft-erp",
         "NUVO_POWERSHELL_BIN": "powershell.exe",
         "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET",
-        "NUVO_ERP_ALLOWED_EVENTS": "1002,1003,1005,1013,2001,2005,2007,2009"
+        "NUVO_ERP_ALLOWED_EVENTS": "1002,1003,1005,1013,2001,2002,2003,2005,2007,2009,2013"
       },
       "timeout_sec": 90
     },
@@ -48,6 +48,20 @@
         "NUVO_EDGE_EXE": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
         "NUVO_POWERSHELL_BIN": "powershell.exe",
         "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET"
+      },
+      "timeout_sec": 90
+    },
+    "qms_process": {
+      "kind": "exec",
+      "lock": "qms_read",
+      "command": ["python", "D:/work/nuvo_agent/adapters/qms/qms_process_write.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "NUVO_QMS_ROOT": "D:/work/kustom-qms",
+        "NUVO_POWERSHELL_BIN": "powershell.exe",
+        "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET",
+        "NUVO_QMS_PROCESS_LINES": "二工段装配一,二工段装配二,三工段"
       },
       "timeout_sec": 90
     }

@@ -56,9 +56,12 @@ def test_describe_protocol_exposes_three_tools() -> None:
         "1005",
         "1013",
         "2001",
+        "2002",
+        "2003",
         "2005",
         "2007",
         "2009",
+        "2013",
     ]
     assert "po_no" in schema["properties"]
     assert "dept_no" in schema["properties"]
@@ -649,4 +652,154 @@ def test_check_stock_action_and_max_items_limit(
             }
         )
     assert exc_max.value.code == "INVALID_ARG"
+
+
+@pytest.mark.parametrize(
+    ("event_no", "expected_menu"),
+    [("2002", "011008"), ("2003", "011009"), ("2013", "011011")],
+)
+def test_material_issue_events_support_dry_run_and_enforce_shortage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event_no: str, expected_menu: str
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    spec = mod.resolve_event(event_no)
+    assert spec.direction == "out"
+    assert spec.menu_no == expected_menu
+    assert spec.doc_prefix == "f"
+
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "MAT01": mod.StockSnapshot("MAT01", Decimal("10"), Decimal("2")),
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {"raw_output": f"dry-run {kw['event_no']}", "account_no": None},
+    )
+
+    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    # Shortage blocked
+    with pytest.raises(mod.AdapterError) as exc_short:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": event_no,
+                    "warehouse": "01",
+                    "items": [{"item_no": "MAT01", "qty": 9}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_short.value.code == "INSUFFICIENT_STOCK"
+
+    # Sufficient stock succeeds dry-run with preview_token
+    res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": event_no,
+                "warehouse": "01",
+                "items": [{"item_no": "MAT01", "qty": 5}],
+                "commit": False,
+            },
+        }
+    )
+    assert res["ok"] is True
+    assert res["operator"] == "wxl"
+    assert res["event_no"] == event_no
+    assert res["preview_token"].startswith("pstock.")
+
+    # Commit succeeds once with f... account_no and workshop review status_hint
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {
+            "raw_output": f"created f20261212001 for {kw['event_no']}",
+            "account_no": "f20261212001",
+        },
+    )
+    commit_res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": event_no,
+                "warehouse": "01",
+                "items": [{"item_no": "MAT01", "qty": 5}],
+                "commit": True,
+                "preview_token": res["preview_token"],
+                "note": f"王晓连私聊确认提交{event_no}领料单",
+            },
+        }
+    )
+    assert commit_res["ok"] is True
+    assert commit_res["mode"] == "commit"
+    assert commit_res["account_no"] == "f20261212001"
+    assert "姚虎" in commit_res["status_hint"]
+
+    # Replay with same token blocked
+    with pytest.raises(mod.AdapterError) as exc_replay:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": event_no,
+                    "warehouse": "01",
+                    "items": [{"item_no": "MAT01", "qty": 5}],
+                    "commit": True,
+                    "preview_token": res["preview_token"],
+                    "note": "重复提交测试",
+                },
+            }
+        )
+    assert exc_replay.value.code == "PREVIEW_ALREADY_USED"
+
+
+def test_stock_draft_propagates_account_no_warning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "MAT01": mod.StockSnapshot("MAT01", Decimal("10"), Decimal("0")),
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {"raw_output": "committed without doc no", "account_no": None, "account_no_warning": "doc no missing"},
+    )
+    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    dry = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {"event_no": "2003", "warehouse": "01", "items": [{"item_no": "MAT01", "qty": 2}], "commit": False},
+        }
+    )
+    res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": "2003",
+                "warehouse": "01",
+                "items": [{"item_no": "MAT01", "qty": 2}],
+                "commit": True,
+                "preview_token": dry["preview_token"],
+                "note": "确认测试单号告警透传",
+            },
+        }
+    )
+    assert res["account_no_warning"] == "doc no missing"
+
 

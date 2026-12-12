@@ -16,7 +16,7 @@ Security invariants:
      so no user accidentally gains cross-database access.
   3. All ERP calls execute under that caller's own ERP operator session (`erp-bridge.ps1
      ensure` -> `erp.ps1`), so ERP's native `xt_yhqx` enforces per-event menu permissions.
-  4. Event allowlist is fail-closed: only the 8 verified single-sided events are ever
+  4. Event allowlist is fail-closed: only the 11 verified single-sided events are ever
      allowed; dual-sided / transfer events (`1008`, `2008`, `1009`) and unknown codes are
      hard-forbidden even if listed in `NUVO_ERP_ALLOWED_EVENTS`.
   5. Pre-flight inventory check:
@@ -102,9 +102,12 @@ SAFE_EVENTS: dict[str, EventSpec] = {
     "1005": EventSpec("1005", "in", "其他/杂项入库", "011005", "s"),
     "1013": EventSpec("1013", "in", "委外/外协退料入库", "011004", "s"),
     "2001": EventSpec("2001", "out", "成品/销售出库", "011012", "f"),
+    "2002": EventSpec("2002", "out", "车间生产领料出库", "011008", "f"),
+    "2003": EventSpec("2003", "out", "车间生产补领料出库", "011009", "f"),
     "2005": EventSpec("2005", "out", "其他/杂项出库", "011013", "f"),
     "2007": EventSpec("2007", "out", "报废出库", "011013", "f"),
     "2009": EventSpec("2009", "out", "采购/来料退货出库", "011010", "f"),
+    "2013": EventSpec("2013", "out", "外协加工领料出库", "011011", "f"),
 }
 
 
@@ -132,9 +135,9 @@ class StockSnapshot:
 def get_allowed_events() -> frozenset[str]:
     """Return the active runtime allowlist of safe single-sided event codes.
 
-    When `NUVO_ERP_ALLOWED_EVENTS` is unset or empty, defaults to all 8 safe events.
+    When `NUVO_ERP_ALLOWED_EVENTS` is unset or empty, defaults to all 11 safe events.
     When set, strictly intersects with `SAFE_EVENTS` (never enables forbidden or unknown
-    events, and never falls back to all 8 if the configured subset contains no safe events).
+    events, and never falls back to all 11 if the configured subset contains no safe events).
     """
     raw = os.environ.get("NUVO_ERP_ALLOWED_EVENTS")
     if raw is None or raw == "":
@@ -286,7 +289,8 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
         "Single-sided ERP warehouse event code. "
         "Inbound receipts (1xxx): 1002=产成品入库, 1003=半成品/车间入库, 1005=其他/杂项入库, 1013=委外/外协退料入库. "
         "Outbound issues (2xxx, enforce real-time stock sufficiency): "
-        "2001=成品/销售出库, 2005=其他/杂项出库, 2007=报废出库, 2009=采购/来料退货出库."
+        "2001=成品/销售出库, 2002=车间生产领料出库, 2003=车间生产补领料出库, "
+        "2005=其他/杂项出库, 2007=报废出库, 2009=采购/来料退货出库, 2013=外协加工领料出库."
     )
     return {
         "name": "stock_draft",
@@ -1068,6 +1072,8 @@ def _handle_stock_draft(
 
     if not commit:
         status_hint = "预演通过（未落库）"
+    elif spec.event_no in ("2002", "2003", "2013"):
+        status_hint = "新单（未审核，不扣库存；请交由姚虎复核审批后在桌面 011014 人工审单过账）"
     elif spec.direction == "out":
         status_hint = "新单（未审核，不扣库存；请在桌面 011014 人工复核审单）"
     else:
@@ -1102,6 +1108,8 @@ def _handle_stock_draft(
         ],
         "erp_output": erp_res["raw_output"],
     }
+    if erp_res.get("account_no_warning"):
+        result["account_no_warning"] = str(erp_res["account_no_warning"])
     if not commit:
         preview_token, exp_ts = mint_preview_token(
             caller=caller,
