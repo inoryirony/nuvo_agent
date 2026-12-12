@@ -1,0 +1,56 @@
+{
+  "_comment": "NuVo DingTalk Drive one-way incremental backup config (driven by pulsar workflows.aide.channels.dws.drive). Fill in profile / remote_folder_id and flip enabled=true after running `dws auth login` on the Windows host. Note: 'smart' overwrites a remote file when local mtime is newer; switch to 'skip' for strict append-only semantics.",
+  "dws_bin": "D:\\work\\erp-pilot\\bin\\dws.exe",
+  "profile": "",
+  "default_space_id": "",
+  "default_if_exists": "smart",
+  "http_timeout_sec": 300,
+  "push_timeout_sec": 600,
+  "min_free_bytes": 5368709120,
+  "status_file": "D:\\work\\file-mirror\\drive-backup-status.json",
+  "audit_log": "D:\\work\\file-mirror\\drive-backup-audit.jsonl",
+  "targets": [
+    {
+      "id": "syq_bom",
+      "label": "明细表（SYQ单向备份）",
+      "local_path": "D:\\work\\file-mirror\\syq_bom",
+      "remote_folder_id": "",
+      "if_exists": "smart",
+      "mirror_status_file": "D:\\work\\file-mirror\\mirror-status.json",
+      "mirror_share_id": "syq_bom",
+      "min_file_count": 1,
+      "max_drop_ratio": 0.5,
+      "max_total_bytes": 10737418240,
+      "allow_symlinks": false,
+      "enabled": false
+    },
+    {
+      "id": "syq_ecn",
+      "label": "ECN变更单（SYQ单向备份）",
+      "local_path": "D:\\work\\file-mirror\\syq_ecn",
+      "remote_folder_id": "",
+      "if_exists": "smart",
+      "mirror_status_file": "D:\\work\\file-mirror\\mirror-status.json",
+      "mirror_share_id": "syq_ecn",
+      "min_file_count": 1,
+      "max_drop_ratio": 0.5,
+      "max_total_bytes": 10737418240,
+      "allow_symlinks": false,
+      "enabled": false
+    },
+    {
+      "id": "syq_ecn_index",
+      "label": "ECN登记表（SYQ单向备份）",
+      "local_path": "D:\\work\\file-mirror\\syq_ecn_index",
+      "remote_folder_id": "",
+      "if_exists": "smart",
+      "mirror_status_file": "D:\\work\\file-mirror\\mirror-status.json",
+      "mirror_share_id": "syq_ecn_index",
+      "min_file_count": 1,
+      "max_drop_ratio": 0.5,
+      "max_total_bytes": 1073741824,
+      "allow_symlinks": false,
+      "enabled": false
+    }
+  ]
+}
