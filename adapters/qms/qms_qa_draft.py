@@ -26,6 +26,7 @@ Security invariants:
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
@@ -61,9 +62,11 @@ DEFAULT_INSPECTOR_MAP: dict[str, str] = {
 DEFAULT_PILOT_INSPECTORS: tuple[str, ...] = ("王建", "庄海燕", "蔡谓明", "马凌良")
 DEFAULT_TXT_DIR = r"\\ZLGL\N-质量管理\QA检验记录"
 DEFAULT_TEMPLATE_DIR = r"D:\work\kustom-qms\qa-templates"
+DEFAULT_OFFICIAL_TEMPLATE_DIR = r"\\ZLGL\技术资料\QA模板"
 DEFAULT_ALLOWED_IMPORT_DIRS: tuple[str, ...] = (
     r"D:\work\erp-pilot\robot-inbox",
     r"D:\work\kustom-qms\qa-templates",
+    r"\\ZLGL\技术资料\QA模板",
     r"\\ZLGL\N-质量管理\QA检验记录",
     r"\\ZLGL\N-质量管理\system\data",
 )
@@ -175,7 +178,11 @@ _YYMM_RE = re.compile(r"^\d{4}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DIGITS_RE = re.compile(r"^\d+$")
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-/]{0,47}$")
-_AQL_RE = re.compile(r"^\d+(?:\.\d{1,2})?$")
+_OFFICIAL_SKU_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,47}$")
+_AQL_RE = re.compile(r"^\d+(?:\.\d{1,3})?$")
+_NA_FLAG_TOKENS = frozenset({"—", "——", "-", "--", "－", "–", "―", "/", "∕", "n/a", "na"})
+_OFFICIAL_FLAG_ALLOWED = frozenset({"", "0"}) | _NA_FLAG_TOKENS
+_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 _INVALID_WIN_FILENAME_RE = re.compile(r'[/\\:*?"<>|]')
 _WIN_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -244,8 +251,9 @@ def describe_tools() -> dict[str, Any]:
                 "lock": "qms_read",
                 "description": (
                     "Query historical QMS QA final inspection records (NUVOSQL.dbo.QA检验单) by "
-                    "model_spec, item_no, or qa_no, check template .txt availability, and return "
-                    "the next available QA sequence number for target YYMM."
+                    "model_spec, item_no, or qa_no, check saved / official SKU (\\\\ZLGL\\技术资料\\QA模板) / "
+                    "historical template .txt availability, and return the next available QA sequence "
+                    "number for target YYMM."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -356,8 +364,9 @@ def describe_tools() -> dict[str, Any]:
                         "template_record": {
                             "type": "string",
                             "description": (
-                                "Saved template name (from qa-templates) or historical 检验记录 stem "
-                                "to clone inspection items from."
+                                "Saved template name (tpl:<name>), official Technical Dept SKU template "
+                                "(official:<item_no> from \\\\ZLGL\\技术资料\\QA模板), or historical 检验记录 "
+                                "stem to clone inspection items from."
                             ),
                         },
                         "source_file": {
@@ -446,7 +455,10 @@ def describe_tools() -> dict[str, Any]:
                         },
                         "base_template": {
                             "type": "string",
-                            "description": "Existing saved template name or historical 检验记录 stem to clone from.",
+                            "description": (
+                                "Existing saved template name (tpl:<name>), official Technical Dept SKU "
+                                "template (official:<item_no>), or historical 检验记录 stem to clone from."
+                            ),
                         },
                         "items": {
                             "type": "array",
@@ -653,19 +665,32 @@ def _validate_note(raw: Any) -> str:
     return val
 
 
+def _canonicalize_aql_str(val: str) -> str | None:
+    s = str(val or "").strip()
+    if not s or not _AQL_RE.match(s):
+        return None
+    try:
+        dec = Decimal(s)
+    except InvalidOperation:
+        return None
+    if dec == 0:
+        return "0"
+    for key in AQL_AC_TABLE:
+        if Decimal(key) == dec:
+            return key
+    normalized = format(dec.normalize(), "f")
+    if "." in normalized:
+        normalized = normalized.rstrip("0").rstrip(".")
+    return normalized
+
+
 def _normalize_aql(name: str, raw: Any, default: str) -> str:
     if raw is None or not str(raw).strip():
         return default
-    val = str(raw).strip()
-    if not _AQL_RE.match(val):
+    canon = _canonicalize_aql_str(str(raw).strip())
+    if canon is None:
         raise AdapterError("INVALID_ARG", f"Invalid AQL for {name}: {raw!r}")
-    if val in ("0", "0.0", "0.00"):
-        return "0"
-    if val == "1":
-        return "1.0"
-    if val == "4":
-        return "4.0"
-    return val
+    return canon
 
 
 def lookup_aql_ac(sample_size: int, aql: str) -> str:
@@ -864,6 +889,13 @@ def _template_dir() -> Path:
     return Path(DEFAULT_TEMPLATE_DIR)
 
 
+def _official_template_dir() -> Path:
+    custom = str(os.environ.get("NUVO_QMS_OFFICIAL_TEMPLATE_DIR") or "").strip()
+    if custom:
+        return Path(custom)
+    return Path(DEFAULT_OFFICIAL_TEMPLATE_DIR)
+
+
 def _allowed_import_dirs() -> list[Path]:
     raw = str(os.environ.get("NUVO_QMS_ALLOWED_IMPORT_DIRS") or "").strip()
     if raw:
@@ -874,6 +906,7 @@ def _allowed_import_dirs() -> list[Path]:
         parts = [
             *DEFAULT_ALLOWED_IMPORT_DIRS,
             str(_template_dir()),
+            str(_official_template_dir()),
             str(_txt_dir()),
         ]
     out: list[Path] = []
@@ -904,14 +937,51 @@ def _is_lexical_under(cand_norm: str, base_norm: str) -> bool:
     return cand_norm.startswith(prefix)
 
 
-def _is_under_dir_resolved(resolved_candidate: Path, base: Path) -> bool:
+def _is_under_dir_resolved(candidate: Path, base: Path) -> bool:
     try:
+        resolved_cand = candidate.resolve(strict=False)
         resolved_base = base.resolve(strict=False)
     except OSError:
         return False
-    cand_s = _lexical_norm(str(resolved_candidate))
+    cand_s = _lexical_norm(str(resolved_cand))
     base_s = _lexical_norm(str(resolved_base))
     return _is_lexical_under(cand_s, base_s)
+
+
+def _is_safe_official_sku(code: str) -> bool:
+    c = str(code or "").strip().upper()
+    if not c or ".." in c or c.endswith(".") or not _OFFICIAL_SKU_RE.match(c):
+        return False
+    if c in _WIN_RESERVED_NAMES:
+        return False
+    return True
+
+
+def _read_txt_bytes_safe(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise AdapterError(
+            "TEMPLATE_READ_ERROR",
+            f"Cannot read QA template {path.name!r}: {exc}",
+            details={"path": str(path)},
+        ) from exc
+
+
+def _resolve_file_under_dir(candidate: Path, base_dir: Path) -> Path | None:
+    """Resolve candidate strictly and return it only if it is a regular file inside base_dir."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not _is_under_dir_resolved(resolved, base_dir):
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
 
 
 def _resolve_allowed_import_path(raw_path: Any) -> Path:
@@ -920,8 +990,9 @@ def _resolve_allowed_import_path(raw_path: Any) -> Path:
         raise AdapterError("INVALID_ARG", "source_file is empty")
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in raw):
         raise AdapterError("INVALID_ARG", "source_file contains control characters")
-    # Block Windows device/extended path prefixes before any filesystem or SMB call
-    if raw.startswith("\\\\?\\") or raw.startswith("\\\\.\\") or raw.startswith("//?/") or raw.startswith("//./"):
+    # Block Windows device/extended path prefixes (including mixed slashes like \/?\) before any filesystem/SMB call
+    slash_norm = raw.replace("/", "\\")
+    if slash_norm.startswith("\\\\?\\") or slash_norm.startswith("\\\\.\\"):
         raise AdapterError("SOURCE_FILE_FORBIDDEN", "Device or extended path prefixes are forbidden in source_file.")
 
     # 1. Pure lexical allowlist check BEFORE any disk/SMB access (prevents UNC NTLM leaks & file probing)
@@ -996,7 +1067,13 @@ def _validate_template_name(raw: Any) -> str:
 
 
 def _sanitize_item_text(raw: Any, *, allow_empty: bool = False) -> str:
-    val = str(raw if raw is not None else "").replace("\r", " ").replace("\n", " ").strip()
+    val = (
+        str(raw if raw is not None else "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .strip()
+    )
     if not val:
         if allow_empty:
             return ""
@@ -1127,16 +1204,9 @@ def _normalize_excel_aql_val(raw: str, default: str) -> str:
     val = raw.strip()
     if not val:
         return default
-    if val in ("0", "0.0", "0.00"):
-        return "0"
-    if val in ("1", "1.0"):
-        return "1.0"
-    if val in ("2.5",):
-        return "2.5"
-    if val in ("4", "4.0"):
-        return "4.0"
-    if _AQL_RE.match(val):
-        return val
+    canon = _canonicalize_aql_str(val)
+    if canon is not None:
+        return canon
     return default
 
 
@@ -1187,8 +1257,8 @@ def _cell_at(grid: list[list[str]], row_1based: int, col_1based: int) -> str:
 
 
 def _normalize_flag_cell(raw: str) -> str:
-    s = raw.strip()
-    if s in ("—", "-", "－", "/"):
+    s = str(raw or "").strip().lower()
+    if s in _NA_FLAG_TOKENS:
         return "—"
     return "0"
 
@@ -1284,18 +1354,28 @@ def build_template_lines_from_items(
     return lines, len(slot_map)
 
 
+def _split_txt_lines(text: str) -> list[str]:
+    """Split text strictly on CR/LF boundaries (never on \\v, \\f, \\x85, \\u2028, \\u2029)."""
+    if not text:
+        return []
+    lines = _LINE_SPLIT_RE.split(text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def _decode_qa_txt_bytes(raw: bytes, *, source_name: str = "") -> list[str]:
     """Decode QA .txt file safely (supports both modern UTF-8/BOM and legacy GB18030)."""
     if raw.startswith(b"\xef\xbb\xbf"):
         try:
-            return raw.decode("utf-8-sig").splitlines()
+            return _split_txt_lines(raw.decode("utf-8-sig"))
         except UnicodeDecodeError as exc:
             raise AdapterError("ENCODING_ERROR", f"Cannot decode UTF-8 QA .txt {source_name!r}: {exc}") from exc
     try:
-        return raw.decode("utf-8").splitlines()
+        return _split_txt_lines(raw.decode("utf-8"))
     except UnicodeDecodeError:
         try:
-            return raw.decode("gb18030").splitlines()
+            return _split_txt_lines(raw.decode("gb18030"))
         except UnicodeDecodeError as exc:
             raise AdapterError("ENCODING_ERROR", f"Cannot decode QA .txt {source_name!r} as UTF-8 or GB18030: {exc}") from exc
 
@@ -1321,11 +1401,157 @@ def _reset_middle_item_results(middle: list[str]) -> list[str]:
     return out
 
 
+def _is_official_qa_template_lines(lines: list[str]) -> bool:
+    """Detect official Technical Dept 42-line SKU template format (\\ZLGL\\技术资料\\QA模板\\<SKU>\\<SKU>.txt).
+
+    Empirical factory catalog (1,035 SKUs) has 42-44 lines (VB6 export trailing blank lines);
+    41 lines is also accepted when line [41] is empty without a trailing CRLF.
+    """
+    if len(lines) < 41 or len(lines) > 60:
+        return False
+    if any(str(x).strip() != "" for x in lines[42:]):
+        return False
+    maj = _canonicalize_aql_str(str(lines[1]).strip())
+    minor = _canonicalize_aql_str(str(lines[2]).strip())
+    valid_aqls = set(AQL_AC_TABLE.keys()) | {"0"}
+    if maj not in valid_aqls or minor not in valid_aqls:
+        return False
+    flag_cells = list(lines[38:42])
+    if len(flag_cells) < 4:
+        flag_cells.extend([""] * (4 - len(flag_cells)))
+    if any(str(x).strip().lower() not in _OFFICIAL_FLAG_ALLOWED for x in flag_cells):
+        return False
+    return any(str(x).strip() != "" for x in lines[3:38])
+
+
+def parse_official_qa_template_lines(
+    lines: list[str],
+    *,
+    item_no: str = "",
+    model_spec: str = "",
+) -> dict[str, Any]:
+    """Convert official 42-line factory QA template into standard 162-line QMS QA template data.
+
+    Verified against \\ZLGL\\技术资料\\QA模板\\<SKU>\\<SKU>.txt and live 166-line records:
+      [0]      = default voltage (e.g. '120V' or '/')
+      [1]      = Maj AQL (e.g. '1.0')
+      [2]      = Min AQL (e.g. '4.0' or '2.5')
+      [3..37]  = 35 fixed inspection item slots (blank line = empty slot)
+      [38..39] = Slot 15 (▲抗电强度) [Cr_flag, Maj_flag] ('0', '', or N/A dash/slash)
+      [40..41] = Slot 16 (▲接地电阻) [Cr_flag, Maj_flag] ('0', '', or N/A dash/slash)
+    """
+    if not _is_official_qa_template_lines(lines):
+        raise AdapterError(
+            "INVALID_TEMPLATE",
+            f"File does not match official 42-line QA template layout (lines={len(lines)}).",
+        )
+    raw_volt = str(lines[0]).strip()
+    voltage = "" if raw_volt in ("", "/", "∕") else raw_volt
+    aql_cr = "0"
+    aql_maj = _normalize_excel_aql_val(str(lines[1]), "1.0")
+    aql_min = _normalize_excel_aql_val(str(lines[2]), "2.5")
+
+    flag_cells = list(lines[38:42])
+    if len(flag_cells) < 4:
+        flag_cells.extend([""] * (4 - len(flag_cells)))
+    s15_f1_na = _normalize_flag_cell(str(flag_cells[0])) == "—"
+    s15_f2_na = _normalize_flag_cell(str(flag_cells[1])) == "—"
+    s16_f1_na = _normalize_flag_cell(str(flag_cells[2])) == "—"
+    s16_f2_na = _normalize_flag_cell(str(flag_cells[3])) == "—"
+
+    structured_items: list[dict[str, Any]] = []
+    for slot_no in range(1, 36):
+        text = str(lines[2 + slot_no]).strip()
+        if not text:
+            continue
+        if slot_no == 15:
+            maj_na, min_na = s15_f1_na, s15_f2_na
+        elif slot_no == 16:
+            maj_na, min_na = s16_f1_na, s16_f2_na
+        else:
+            maj_na, min_na = False, False
+        structured_items.append(
+            {
+                "slot": slot_no,
+                "text": text,
+                "maj_na": maj_na,
+                "min_na": min_na,
+            }
+        )
+
+    if not structured_items:
+        raise AdapterError("INVALID_TEMPLATE", "Official QA template contains no inspection items.")
+
+    std_lines, _ = build_template_lines_from_items(
+        structured_items,
+        model_spec=model_spec,
+        voltage=voltage,
+        item_no=item_no,
+        aql_cr=aql_cr,
+        aql_maj=aql_maj,
+        aql_min=aql_min,
+    )
+    return {
+        "lines": std_lines,
+        "model_spec": model_spec,
+        "voltage": voltage,
+        "dest_country": "",
+        "item_no": item_no,
+        "aql": {"cr": aql_cr, "maj": aql_maj, "min": aql_min},
+        "items": extract_slots_summary(std_lines),
+        "source_format": "official_sku_txt",
+    }
+
+
+def _find_official_sku_template(item_no: str) -> Path | None:
+    """Locate \\ZLGL\\技术资料\\QA模板\\<SKU>\\<SKU>.txt for a validated ERP item_no (fail-closed on symlinks)."""
+    code = str(item_no or "").strip().upper()
+    if not _is_safe_official_sku(code):
+        return None
+    odir = _official_template_dir()
+    for cand in (odir / code / f"{code}.txt", odir / f"{code}.txt"):
+        resolved = _resolve_file_under_dir(cand, odir)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _inspect_official_sku_template(item_no: str) -> dict[str, Any] | None:
+    code = str(item_no or "").strip().upper()
+    path = _find_official_sku_template(code)
+    if path is None:
+        return None
+    try:
+        raw_lines = _decode_qa_txt_bytes(_read_txt_bytes_safe(path), source_name=path.name)
+        parsed = parse_official_qa_template_lines(raw_lines, item_no=code)
+    except (OSError, AdapterError) as exc:
+        return {
+            "valid": False,
+            "template_ref": f"official:{code}",
+            "item_no": code,
+            "txt_path": str(path),
+            "error": str(exc),
+        }
+    return {
+        "valid": True,
+        "template_ref": f"official:{code}",
+        "item_no": code,
+        "voltage": parsed["voltage"],
+        "aql": parsed["aql"],
+        "item_count": len(parsed["items"]),
+        "txt_path": str(path),
+    }
+
+
 def parse_qa_source_file(path: Path) -> dict[str, Any]:
     """Parse a user-sent .xls/.xlsx/.txt QA inspection sheet into standard 162-line template data."""
     ext = path.suffix.lower()
     if ext == ".txt":
-        lines = _decode_qa_txt_bytes(path.read_bytes(), source_name=path.name)
+        lines = _decode_qa_txt_bytes(_read_txt_bytes_safe(path), source_name=path.name)
+        if _is_official_qa_template_lines(lines):
+            stem_code = path.stem.strip().upper()
+            inferred_item = stem_code if _is_safe_official_sku(stem_code) else ""
+            return parse_official_qa_template_lines(lines, item_no=inferred_item)
         middle = extract_template_middle_lines(lines)
         if len(middle) != 137:
             raise AdapterError(
@@ -1500,35 +1726,95 @@ def _append_local_audit(event: dict[str, Any]) -> None:
         pass
 
 
-def load_template_lines(txt_dir: Path, template_record: str) -> tuple[Path, list[str]]:
-    """Safely load a template .txt (GB18030) from qa-templates first, then historical txt_dir."""
-    raw = str(template_record or "").strip()
+def _validate_template_ref(raw_tpl: Any, *, field_name: str = "template_record") -> tuple[str, str]:
+    """Validate template reference string and return (prefix_kind, cleaned_body)."""
+    raw = str(raw_tpl or "").strip()
     if not raw:
-        raise AdapterError("TEMPLATE_REQUIRED", "template_record is required when no historical template was resolved.")
-    explicit_tpl = False
-    if raw.lower().startswith("tpl:"):
-        explicit_tpl = True
-        raw = raw[4:].strip()
-    if not raw or ".." in raw or "/" in raw or "\\" in raw or ":" in raw or raw.startswith("-"):
-        raise AdapterError("INVALID_ARG", f"Invalid template_record (path traversal forbidden): {template_record!r}")
-    fname = raw if raw.lower().endswith(".txt") else f"{raw}.txt"
+        raise AdapterError("TEMPLATE_REQUIRED", f"{field_name} is required when no historical template was resolved.")
+    low = raw.lower()
+    prefix = ""
+    body = raw
+    if low.startswith("tpl:"):
+        prefix = "tpl"
+        body = raw[4:].strip()
+    elif low.startswith("official:"):
+        prefix = "official"
+        body = raw[9:].strip()
+    if (
+        not body
+        or len(body) > 120
+        or body.startswith("-")
+        or ".." in body
+        or "/" in body
+        or "\\" in body
+        or ":" in body
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_TEXT_CHARS for ch in body)
+    ):
+        raise AdapterError("INVALID_ARG", f"Invalid {field_name}: {raw_tpl!r}")
+    return prefix, body
+
+
+def _load_and_normalize_template_file(resolved_path: Path, *, item_no_hint: str = "") -> list[str]:
+    """Decode a resolved .txt template and normalize 42-line official format into 162-line layout."""
+    loaded = _decode_qa_txt_bytes(_read_txt_bytes_safe(resolved_path), source_name=resolved_path.name)
+    if _is_official_qa_template_lines(loaded):
+        stem = item_no_hint or resolved_path.stem.strip().upper()
+        inferred = stem if _is_safe_official_sku(stem) else ""
+        return list(parse_official_qa_template_lines(loaded, item_no=inferred)["lines"])
+    return loaded
+
+
+def load_template_lines(txt_dir: Path, template_record: str) -> tuple[Path, list[str]]:
+    """Safely load a template .txt (GB18030) from qa-templates, official SKU dir, or historical txt_dir.
+
+    Lookup order matches automatic resolution: saved (qa-templates) -> official SKU -> historical (QA检验记录).
+    All resolved file paths are symlink-checked against their base directory (fail-closed).
+    """
+    prefix, body = _validate_template_ref(template_record, field_name="template_record")
+
+    if prefix == "official":
+        sku = body[:-4].strip() if body.lower().endswith(".txt") else body
+        if not _is_safe_official_sku(sku):
+            raise AdapterError("INVALID_ARG", f"Invalid official SKU in template_record: {template_record!r}")
+        opath = _find_official_sku_template(sku)
+        if opath is None:
+            raise AdapterError(
+                "TEMPLATE_NOT_FOUND",
+                f"Official QA template not found for item_no={sku!r}",
+                details={"item_no": sku, "official_template_dir": str(_official_template_dir())},
+            )
+        parsed = parse_official_qa_template_lines(
+            _decode_qa_txt_bytes(_read_txt_bytes_safe(opath), source_name=opath.name),
+            item_no=sku.upper(),
+        )
+        return opath, list(parsed["lines"])
+
+    fname = body if body.lower().endswith(".txt") else f"{body}.txt"
 
     # 1. Check saved template library first
     tdir = _template_dir()
-    tpath = tdir / fname
-    if tpath.exists() and tpath.is_file():
-        return tpath, _decode_qa_txt_bytes(tpath.read_bytes(), source_name=tpath.name)
+    tpath = _resolve_file_under_dir(tdir / fname, tdir)
+    if tpath is not None:
+        return tpath, _load_and_normalize_template_file(tpath)
 
-    # 2. Fallback to historical QA检验记录 dir unless caller explicitly pinned tpl:
-    if not explicit_tpl:
-        path = txt_dir / fname
-        if path.exists() and path.is_file():
-            return path, _decode_qa_txt_bytes(path.read_bytes(), source_name=path.name)
+    # 2. Check official SKU dir, then historical QA检验记录 dir unless caller explicitly pinned tpl:
+    if prefix != "tpl":
+        sku = body[:-4].strip() if body.lower().endswith(".txt") else body
+        opath = _find_official_sku_template(sku)
+        if opath is not None:
+            parsed = parse_official_qa_template_lines(
+                _decode_qa_txt_bytes(_read_txt_bytes_safe(opath), source_name=opath.name),
+                item_no=sku.upper(),
+            )
+            return opath, list(parsed["lines"])
+        hpath = _resolve_file_under_dir(txt_dir / fname, txt_dir)
+        if hpath is not None:
+            return hpath, _load_and_normalize_template_file(hpath)
 
     raise AdapterError(
         "TEMPLATE_NOT_FOUND",
         f"Template .txt not found: {fname}",
-        details={"template_record": raw, "template_dir": str(tdir), "txt_dir": str(txt_dir)},
+        details={"template_record": body, "template_dir": str(tdir), "txt_dir": str(txt_dir)},
     )
 
 
@@ -1710,18 +1996,7 @@ def parse_draft_spec(
     template_record = ""
     if raw_tpl is not None and str(raw_tpl).strip():
         template_record = str(raw_tpl).strip()
-        tpl_check = template_record[4:].strip() if template_record.lower().startswith("tpl:") else template_record
-        if (
-            not tpl_check
-            or len(tpl_check) > 120
-            or tpl_check.startswith("-")
-            or ".." in tpl_check
-            or "/" in tpl_check
-            or "\\" in tpl_check
-            or ":" in tpl_check
-            or any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_TEXT_CHARS for ch in tpl_check)
-        ):
-            raise AdapterError("INVALID_ARG", f"Invalid template_record: {template_record!r}")
+        _validate_template_ref(template_record, field_name="template_record")
 
     raw_src = args.get("source_file")
     source_file = str(raw_src).strip() if raw_src is not None and str(raw_src).strip() else ""
@@ -2055,7 +2330,7 @@ def invoke_qms_exec(
 
 
 def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str], str]:
-    """Resolve template lines from source_file, saved qa-templates, or historical QA检验记录."""
+    """Resolve template lines from source_file, saved qa-templates, official SKU dir, or historical QA检验记录."""
     if spec.source_file:
         src_path = _resolve_allowed_import_path(spec.source_file)
         parsed = parse_qa_source_file(src_path)
@@ -2065,21 +2340,36 @@ def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str],
     tpl_name = spec.template_record
     if tpl_name:
         tpl_path, tpl_lines = load_template_lines(txt_dir, tpl_name)
-        origin = "saved_template" if _is_under_dir_resolved(tpl_path, _template_dir()) else "historical_record"
+        if _is_under_dir_resolved(tpl_path, _template_dir()):
+            origin = "saved_template"
+        elif _is_under_dir_resolved(tpl_path, _official_template_dir()):
+            origin = "official_sku_template"
+        else:
+            origin = "historical_record"
         return tpl_name, tpl_path, tpl_lines, origin
 
-    # Auto-match saved templates by exact/substring model_spec or item_no first
+    # 1. Auto-match saved custom templates by exact/substring model_spec or item_no first
     saved = list_saved_templates(model_spec=spec.model_spec)
     if not saved and spec.item_no:
         saved = list_saved_templates(item_no=spec.item_no)
     if saved:
-        # Prefer exact model_spec match if present
         exact = [s for s in saved if s.get("model_spec", "").strip().lower() == spec.model_spec.strip().lower()]
         chosen = exact[0] if exact else saved[0]
         tpl_path, tpl_lines = load_template_lines(txt_dir, f"tpl:{chosen['template_name']}")
         return f"tpl:{chosen['template_name']}", tpl_path, tpl_lines, "saved_template"
 
-    # Fallback to historical NUVOSQL lookup
+    # 2. Auto-match official Technical Dept SKU template (\\ZLGL\技术资料\QA模板\<SKU>\<SKU>.txt)
+    if spec.item_no:
+        opath = _find_official_sku_template(spec.item_no)
+        if opath is not None:
+            parsed = parse_official_qa_template_lines(
+                _decode_qa_txt_bytes(_read_txt_bytes_safe(opath), source_name=opath.name),
+                item_no=spec.item_no,
+                model_spec=spec.model_spec,
+            )
+            return f"official:{spec.item_no}", opath, list(parsed["lines"]), "official_sku_template"
+
+    # 3. Fallback to historical NUVOSQL lookup
     lookup_res = invoke_qms_exec(
         "lookup",
         {
@@ -2099,7 +2389,7 @@ def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str],
     if not tpl_name:
         raise AdapterError(
             "TEMPLATE_NOT_FOUND",
-            f"No saved or historical template found for model_spec={spec.model_spec!r} / item_no={spec.item_no!r}; "
+            f"No saved, official SKU, or historical template found for model_spec={spec.model_spec!r} / item_no={spec.item_no!r}; "
             "pass source_file (.xls/.xlsx/.txt) or import a template with qms_qa_import_template first.",
             details={"model_spec": spec.model_spec, "item_no": spec.item_no, "txt_dir": str(txt_dir)},
         )
@@ -2160,7 +2450,10 @@ def _handle_import_template(args: dict[str, Any], caller: dict[str, Any], inspec
         meta_item_no = base_lines[13] if len(base_lines) > 13 else ""
         tpl_aql = extract_template_aql(base_lines)
         meta_aql = (tpl_aql[0] or "0", tpl_aql[1] or "1.0", tpl_aql[2] or "2.5")
-        source_desc = f"clone:{base_path.stem}"
+        if raw_base.lower().startswith("official:") or _is_under_dir_resolved(base_path, _official_template_dir()):
+            source_desc = f"clone:official:{base_path.stem}"
+        else:
+            source_desc = f"clone:{base_path.stem}"
     else:
         base_lines, _ = build_template_lines_from_items(raw_items, inspector=inspector)
         source_desc = "items_json"
@@ -2336,6 +2629,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             },
         )
         saved_templates = list_saved_templates(model_spec=model_spec, item_no=item_no)
+        official_template = _inspect_official_sku_template(item_no) if item_no else None
         return {
             "ok": True,
             "action": "lookup",
@@ -2344,6 +2638,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "next_seq": res.get("next_seq"),
             "next_qa_no": res.get("next_qa_no"),
             "saved_templates": saved_templates,
+            "official_template": official_template,
             "rows": res.get("rows", []),
         }
 

@@ -28,7 +28,8 @@
       "env": {
         "NUVO_QMS_ROOT": "D:/work/kustom-qms",
         "NUVO_QMS_QA_TEMPLATE_DIR": "D:/work/kustom-qms/qa-templates",
-        "NUVO_QMS_ALLOWED_IMPORT_DIRS": "D:/work/erp-pilot/robot-inbox;D:/work/kustom-qms/qa-templates;\\\\ZLGL\\N-质量管理\\QA检验记录;\\\\ZLGL\\N-质量管理\\system\\data",
+        "NUVO_QMS_OFFICIAL_TEMPLATE_DIR": "\\\\ZLGL\\技术资料\\QA模板",
+        "NUVO_QMS_ALLOWED_IMPORT_DIRS": "D:/work/erp-pilot/robot-inbox;D:/work/kustom-qms/qa-templates;\\\\ZLGL\\技术资料\\QA模板;\\\\ZLGL\\N-质量管理\\QA检验记录;\\\\ZLGL\\N-质量管理\\system\\data",
         "NUVO_POWERSHELL_BIN": "powershell.exe",
         "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET",
         "NUVO_QMS_QA_INSPECTORS": "王建,庄海燕,蔡谓明,马凌良"

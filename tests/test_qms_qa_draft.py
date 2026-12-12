@@ -1034,3 +1034,309 @@ def test_import_template_from_structured_items_and_direct_source_file_draft(
     assert direct["template_origin"] == "source_file"
     assert direct["txt_line_count"] == 162
     assert direct["summary"]["aql"] == {"cr": "0", "maj": "1.0", "min": "2.5"}
+
+
+def _make_official_42_line_template(
+    *,
+    voltage: str = "120V",
+    aql_maj: str = "1.0",
+    aql_min: str = "4.0",
+    slot15_flags: tuple[str, str] = ("0", "—"),
+    slot16_flags: tuple[str, str] = ("0", "—"),
+) -> list[str]:
+    slots = [""] * 35
+    slots[0] = "1、外观：按《电子产品通用外观检验标准》检验"
+    slots[6] = "7、铭牌及丝印：清晰无误"  # slot 7 (3-line slot)
+    slots[14] = "▲抗电强度：1500VAc/5mA/4秒无爬电报警击穿"  # slot 15
+    slots[15] = "▲接地电阻：25A/5秒测试小于0.1Ω"  # slot 16
+    slots[34] = "35、包装：附件及外箱标签完整"
+    return [voltage, aql_maj, aql_min, *slots, slot15_flags[0], slot15_flags[1], slot16_flags[0], slot16_flags[1], "", ""]
+
+
+def test_official_sku_template_parse_lookup_and_auto_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    official_root = tmp_path / "official-qa-tpl"
+    sku_active = official_root / "02KB100C01AQ"
+    sku_active.mkdir(parents=True)
+    (sku_active / "02KB100C01AQ.txt").write_bytes(
+        ("\r\n".join(_make_official_42_line_template(voltage="120V", aql_maj="1.0", aql_min="4.0")) + "\r\n").encode(
+            "gb18030"
+        )
+    )
+    sku_passive = official_root / "01KQM650G1BQ"
+    sku_passive.mkdir(parents=True)
+    (sku_passive / "01KQM650G1BQ.txt").write_bytes(
+        (
+            "\r\n".join(
+                _make_official_42_line_template(
+                    voltage="/",
+                    aql_maj="1.0",
+                    aql_min="4.0",
+                    slot15_flags=("—", "—"),
+                    slot16_flags=("—", "—"),
+                )
+            )
+            + "\r\n"
+        ).encode("gb18030")
+    )
+
+    monkeypatch.setenv("NUVO_QMS_QA_TXT_DIR", str(tmp_path / "records"))
+    monkeypatch.setenv("NUVO_QMS_QA_TEMPLATE_DIR", str(tmp_path / "saved-templates"))
+    monkeypatch.setenv("NUVO_QMS_OFFICIAL_TEMPLATE_DIR", str(official_root))
+    monkeypatch.setenv("NUVO_QMS_ALLOWED_IMPORT_DIRS", str(official_root))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-official-tpl-secret")
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(tmp_path / "used.json"))
+
+    def _fake_exec(action: str, payload: dict[str, Any], *, commit: bool = False, note: str = "") -> dict[str, Any]:
+        if action == "lookup":
+            return {"ok": True, "yymm": "2612", "next_seq": 26120050, "next_qa_no": "QA26120050", "rows": []}
+        return {
+            "ok": True,
+            "action": "write",
+            "mode": "dry_run",
+            "qa_no": "QA26120050",
+            "seq_no": 26120050,
+            "record_name": "QA26120050-B100C (0FG)",
+        }
+
+    monkeypatch.setattr(mod, "invoke_qms_exec", _fake_exec)
+    caller = {"principal": "WJ", "contact_id": "dws:1126305105941263", "accounts": {"qms": "wj"}}
+
+    # 1. Lookup surfaces official_template metadata including AQL 0/1.0/4.0 and voltage
+    lu = mod.handle_request({"action": "lookup", "caller": caller, "arguments": {"item_no": "02KB100C01AQ"}})
+    assert lu["ok"] is True
+    assert lu["official_template"]["template_ref"] == "official:02KB100C01AQ"
+    assert lu["official_template"]["voltage"] == "120V"
+    assert lu["official_template"]["aql"] == {"cr": "0", "maj": "1.0", "min": "4.0"}
+    assert lu["official_template"]["item_count"] == 5
+
+    # 2. Draft auto-matches official SKU template when no saved template exists & inherits AQL 1.0/4.0
+    draft = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller,
+            "arguments": {
+                "order_no": "12",
+                "product_name": "定阻功放",
+                "model_spec": "B100C (0FG)",
+                "item_no": "02KB100C01AQ",
+                "order_qty": 22,
+                "inspected_qty": 22,
+                "sample_qty": 8,
+                "commit": False,
+            },
+        }
+    )
+    assert draft["ok"] is True
+    assert draft["template_origin"] == "official_sku_template"
+    assert draft["template_record"] == "official:02KB100C01AQ"
+    assert draft["txt_line_count"] == 162
+    assert draft["summary"]["aql"] == {"cr": "0", "maj": "1.0", "min": "4.0"}
+    assert draft["summary"]["ac"] == {"cr": "0", "maj": "0", "min": "1"}
+
+    # 3. Direct parse_qa_source_file on passive speaker official .txt preserves '—'/'—' flags on slots 15 & 16
+    parsed_passive = mod.parse_qa_source_file(sku_passive / "01KQM650G1BQ.txt")
+    assert parsed_passive["source_format"] == "official_sku_txt"
+    assert parsed_passive["voltage"] == ""
+    assert parsed_passive["item_no"] == "01KQM650G1BQ"
+    by_slot = {it["slot"]: it for it in parsed_passive["items"]}
+    assert by_slot[15]["maj"] == "—" and by_slot[15]["min"] == "—"
+    assert by_slot[16]["maj"] == "—" and by_slot[16]["min"] == "—"
+
+    # 4. Explicit template_record="official:<SKU>" works too
+    draft_explicit = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller,
+            "arguments": {
+                "order_no": "13",
+                "product_name": "无源音箱",
+                "model_spec": "QM650G1",
+                "item_no": "01KQM650G1BQ",
+                "order_qty": 10,
+                "inspected_qty": 10,
+                "sample_qty": 3,
+                "template_record": "official:01KQM650G1BQ",
+                "commit": False,
+            },
+        }
+    )
+    assert draft_explicit["ok"] is True
+    assert draft_explicit["template_origin"] == "official_sku_template"
+    assert draft_explicit["summary"]["aql"] == {"cr": "0", "maj": "1.0", "min": "4.0"}
+
+
+def test_official_sku_template_security_edge_cases_and_toctou(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover P0/P1/P2 hardening: symlink escape, flag/AQL/tab/41-line edges, TOCTOU, import_template, payload."""
+    official_dir = tmp_path / "official"
+    tpl_dir = tmp_path / "qa-templates"
+    txt_dir = tmp_path / "txt"
+    outside_dir = tmp_path / "outside"
+    for d in (official_dir, tpl_dir, txt_dir, outside_dir):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("NUVO_QMS_OFFICIAL_TEMPLATE_DIR", str(official_dir))
+    monkeypatch.setenv("NUVO_QMS_QA_TEMPLATE_DIR", str(tpl_dir))
+    monkeypatch.setenv("NUVO_QMS_TXT_DIR", str(txt_dir))
+    monkeypatch.setenv("NUVO_QMS_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-signing-key-official-hardening")
+    monkeypatch.setenv("NUVO_QMS_ALLOWED_IMPORT_DIRS", f"{official_dir};{tpl_dir}")
+
+    # 1. Symlink escape in official_dir & saved tpl_dir MUST be rejected (P0-1)
+    secret_lines = ["120V", "1.0", "4.0"] + ["1.外观" if i == 0 else "" for i in range(35)] + ["0", "—", "0", "—"]
+    outside_file = outside_dir / "EVIL01.txt"
+    outside_file.write_bytes(("\r\n".join(secret_lines) + "\r\n").encode("gb18030"))
+    evil_dir = official_dir / "EVIL01"
+    evil_dir.mkdir()
+    (evil_dir / "EVIL01.txt").symlink_to(outside_file)
+    assert mod._find_official_sku_template("EVIL01") is None
+
+    (tpl_dir / "EVILTPL.txt").symlink_to(outside_file)
+    with pytest.raises(mod.AdapterError) as ei:
+        mod.load_template_lines(txt_dir, "tpl:EVILTPL")
+    assert ei.value.code == "TEMPLATE_NOT_FOUND"
+
+    # Subpath with '/', '..', reserved name CON, and mixed-slash device prefix MUST be rejected (P0-1 / P1-4)
+    sub_dir = official_dir / "SUB"
+    sub_dir.mkdir()
+    (sub_dir / "SECRET.txt").write_bytes(("\r\n".join(secret_lines) + "\r\n").encode("gb18030"))
+    assert mod._find_official_sku_template("SUB/SECRET") is None
+    assert mod._find_official_sku_template("CON") is None
+    assert mod._find_official_sku_template("02KB100C.") is None
+    with pytest.raises(mod.AdapterError) as ei_dev:
+        mod._resolve_allowed_import_path(r"\/?\C:\Windows\win.ini")
+    assert ei_dev.value.code == "SOURCE_FILE_FORBIDDEN"
+    with pytest.raises(mod.AdapterError) as ei_null:
+        mod.load_template_lines(txt_dir, "official:02KB100\x00A")
+    assert ei_null.value.code == "INVALID_ARG"
+
+    # 2. Flag N/A variants ('——', '∕', '–', '―'), '\t' in item text, '1.00'/'4.00' AQL, 41-line EOF (P0-2/P1-1/P1-2)
+    edge_items = [""] * 35
+    edge_items[0] = "1.面板\t丝印清晰"
+    edge_items[6] = "7.Slot7三行步长测试"
+    edge_items[14] = "15.▲抗电强度"
+    edge_items[15] = "16.▲接地电阻"
+    # 41 lines (line 42 empty with no trailing newline) + '——'/'∕'/'–' N/A flags + '1.00'/'4.00' AQL
+    edge_41 = ["120V", "1.00", "4.00", *edge_items, "——", "∕", "–"]
+    assert len(edge_41) == 41
+    parsed_edge = mod.parse_official_qa_template_lines(edge_41, item_no="EDGE01")
+    assert parsed_edge["aql"] == {"cr": "0", "maj": "1.0", "min": "4.0"}
+    by_slot = {it["slot"]: it for it in parsed_edge["items"]}
+    assert by_slot[1]["text"] == "1.面板 丝印清晰"  # tab normalized
+    assert by_slot[7]["text"] == "7.Slot7三行步长测试"
+    assert by_slot[15]["maj"] == "—" and by_slot[15]["min"] == "—"
+    assert by_slot[16]["maj"] == "—" and by_slot[16]["min"] == "0"
+
+    # Non-standard 45-line file with numeric [1]/[2]="100"/"220" or shifted text in [38..41] MUST be rejected (P1-2)
+    bad_aql = ["120V", "100", "220", *edge_items, "0", "0", "0", "0", "", "", ""]
+    assert mod._is_official_qa_template_lines(bad_aql) is False
+    bad_flag = ["120V", "1.0", "4.0", *edge_items, "功能键位置错", "0", "0", "0"]
+    assert mod._is_official_qa_template_lines(bad_flag) is False
+
+    # Broken official file MUST surface valid=False in lookup instead of silent None (P1-1)
+    bad_sku_dir = official_dir / "BAD01"
+    bad_sku_dir.mkdir()
+    (bad_sku_dir / "BAD01.txt").write_bytes(("\r\n".join(bad_flag) + "\r\n").encode("gb18030"))
+    inspected_bad = mod._inspect_official_sku_template("BAD01")
+    assert inspected_bad is not None and inspected_bad["valid"] is False
+    assert "error" in inspected_bad
+
+    # 3. 42-line official template placed inside qa-templates MUST normalize to 162 lines, never truncate (P0-3)
+    good_42 = ["120V", "1.0", "4.0", *edge_items, "0", "—", "—", "—"]
+    (tpl_dir / "MANUAL42.txt").write_bytes(("\r\n".join(good_42) + "\r\n").encode("gb18030"))
+    _, loaded_manual = mod.load_template_lines(txt_dir, "tpl:MANUAL42")
+    assert len(loaded_manual) == 162
+
+    # 4. Full 2-phase commit payload verification + TOCTOU PREVIEW_MISMATCH + import_template clone:official:<SKU>
+    sku_dir = official_dir / "02KB100C01AQ"
+    sku_dir.mkdir()
+    sku_file = sku_dir / "02KB100C01AQ.txt"
+    sku_file.write_bytes(("\r\n".join(good_42) + "\r\n").encode("gb18030"))
+
+    captured_payloads: list[dict[str, object]] = []
+
+    def _capture_exec(action: str, payload: dict[str, object], *, commit: bool = False, note: str = "") -> dict[str, object]:
+        captured_payloads.append({"action": action, "payload": payload, "commit": commit, "note": note})
+        if action == "lookup":
+            return {"ok": True, "rows": [], "next_qa_no": "QA26120088"}
+        return {"ok": True, "qa_no": "QA26120088", "record_name": "QA26120088-B100C (0FG)", "id": 9999}
+
+    monkeypatch.setattr(mod, "invoke_qms_exec", _capture_exec)
+    caller = {"principal": "WJ", "contact_id": "dws:1126305105941263", "accounts": {"qms": "wj"}}
+
+    # import_template from official:<SKU> records clone:official:<SKU>
+    imp_dry = mod.handle_request(
+        {
+            "action": "import_template",
+            "caller": caller,
+            "arguments": {
+                "template_name": "B100C-OFG-TEST",
+                "base_template": "official:02KB100C01AQ",
+                "model_spec": "B100C (0FG)",
+                "commit": False,
+            },
+        }
+    )
+    assert imp_dry["ok"] is True
+    assert imp_dry["source"] == "clone:official:02KB100C01AQ"
+
+    # Draft dry-run -> verify txt_lines in commit payload -> also test TOCTOU if file mutated
+    base_draft_args = {
+        "order_no": "18",
+        "product_name": "定阻功放",
+        "model_spec": "B100C (0FG)",
+        "item_no": "02KB100C01AQ",
+        "order_qty": 22,
+        "inspected_qty": 22,
+        "sample_qty": 8,
+    }
+    dry = mod.handle_request({"action": "draft", "caller": caller, "arguments": {**base_draft_args, "commit": False}})
+    assert dry["ok"] is True
+    token = dry["preview_token"]
+
+    # Commit succeeds and sends exact 162-line txt_lines with slot 7 & slot 15/16 preserved
+    comm = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller,
+            "arguments": {
+                **base_draft_args,
+                "commit": True,
+                "preview_token": token,
+                "note": "王建确认落库官方模板QA单",
+            },
+        }
+    )
+    assert comm["ok"] is True
+    create_calls = [c["payload"] for c in captured_payloads if c["action"] == "write" and c["commit"] is True]
+    assert len(create_calls) == 1
+    sent_lines = create_calls[0]["txt_lines"]
+    assert isinstance(sent_lines, list) and len(sent_lines) == 162
+    assert sent_lines[10:13] == ["0", "1.0", "4.0"]
+    # Slot 7 starts at index 44 (3-line stride)
+    assert sent_lines[44] == "7.Slot7三行步长测试"
+    # Slot 15 starts at index 75 (4-line stride: text, '0', '—', '')
+    assert sent_lines[75:79] == ["15.▲抗电强度", "0", "—", ""]
+    # Slot 16 starts at index 79 (4-line stride: text, '—', '—', '')
+    assert sent_lines[79:83] == ["16.▲接地电阻", "—", "—", ""]
+
+    # TOCTOU: mutate official file after dry-run -> commit MUST fail with PREVIEW_MISMATCH
+    dry2 = mod.handle_request({"action": "draft", "caller": caller, "arguments": {**base_draft_args, "commit": False}})
+    mutated = list(good_42)
+    mutated[3] = "1.面板丝印被篡改"
+    sku_file.write_bytes(("\r\n".join(mutated) + "\r\n").encode("gb18030"))
+    with pytest.raises(mod.AdapterError) as ei_toctou:
+        mod.handle_request(
+            {
+                "action": "draft",
+                "caller": caller,
+                "arguments": {
+                    **base_draft_args,
+                    "commit": True,
+                    "preview_token": dry2["preview_token"],
+                    "note": "王建确认落库官方模板QA单",
+                },
+            }
+        )
+    assert ei_toctou.value.code == "PREVIEW_MISMATCH"
