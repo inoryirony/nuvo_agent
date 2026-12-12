@@ -65,6 +65,17 @@
         "NUVO_QMS_PROCESS_LINES": "二工段装配一,二工段装配二,三工段"
       },
       "timeout_sec": 90
+    },
+    "dws_workspace": {
+      "kind": "exec",
+      "lock": "workspace_read",
+      "command": ["python", "-m", "workflows.aide.channels.dws.workspace"],
+      "cwd": "D:/work/pulsar",
+      "discover": true,
+      "env": {
+        "PULSAR_DWS_WORKSPACE_CONFIG": "D:/work/erp-pilot/workspaces.json"
+      },
+      "timeout_sec": 300
     }
   }
 }

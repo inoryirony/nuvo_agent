@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "corp_id": "<DINGTALK_CORP_ID>",
+  "profile": "<DINGTALK_CORP_ID>:<OPERATOR_USER_ID>",
+  "dws_bin": "D:\\work\\erp-pilot\\bin\\dws.exe",
+  "download_dir": "D:\\work\\erp-pilot\\workspace-cache\\downloads",
+  "allowed_upload_dirs": [
+    "D:\\work\\erp-pilot\\workspace-cache\\uploads",
+    "D:\\work\\kustom-qms\\exports"
+  ],
+  "audit_log_path": "D:\\work\\erp-pilot\\logs\\dws-workspace-audit.jsonl",
+  "max_upload_bytes": 52428800,
+  "max_download_bytes": 104857600,
+  "max_doc_chars": 65536,
+  "http_timeout_sec": 60,
+  "upload_timeout_sec": 300,
+  "departments": {
+    "100001": {
+      "name": "技术部",
+      "members": {
+        "<USER_ID>": "姓名"
+      }
+    }
+  },
+  "spaces": {
+    "tech": {
+      "name": "技术部",
+      "description": "技术部原理图、规范与研发资料",
+      "workspace_id": "",
+      "visibility": "PRIVATE",
+      "allow_in_group": false,
+      "folders": [
+        { "name": "原理图", "node_id": "" },
+        { "name": "技术规范与标准", "node_id": "" }
+      ],
+      "members": [
+        { "type": "DEPT", "id": "100001", "role": "EDITOR", "name": "技术部" }
+      ]
+    }
+  }
+}
