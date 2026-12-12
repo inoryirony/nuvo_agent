@@ -10,6 +10,14 @@
     allocation, hardcoded unaudited draft columns (`审核=0`, `已入库=0`, NULL audit/warehouse fields),
     DRY-RUN default (INSERT + SCOPE_IDENTITY verify + ROLLBACK, no .txt written), and `-Commit`
     mode (atomic GB18030 CRLF .txt write + SQL COMMIT + JSONL audit log, full rollback on failure).
+  - Action `audit`: Serializable transaction with UPDLOCK/HOLDLOCK verifying `审核=0` and
+    non-self-audit (`检验员 != 审核人`), parameterized UPDATE of ONLY `审核=1, 审核人=@auditor`,
+    DRY-RUN rollback default, and `-Commit` mode (atomic .txt 162->165 replace with rollback
+    restore + SQL COMMIT + JSONL audit log).
+  - Action `update_draft`: Serializable transaction with UPDLOCK/HOLDLOCK verifying `审核=0` and
+    `已入库=0`, 100% SqlParameter UPDATE of whitelisted draft fields + KPI stats (never touching
+    identity/audit/warehouse/filename columns), DRY-RUN rollback default, and `-Commit` mode
+    (atomic .txt replace preserving filename with rollback restore + SQL COMMIT + JSONL audit log).
 
   Zero string interpolation is used in any SQL statement: 100% SqlParameter.
 #>
@@ -17,7 +25,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("lookup", "write")]
+    [ValidateSet("lookup", "write", "audit", "update_draft")]
     [string]$Action,
 
     [string]$Config = "D:\work\kustom-qms\qms-db.json",
@@ -149,6 +157,88 @@ function Get-Gb18030Encoding {
     return [System.Text.Encoding]::GetEncoding(54936)
 }
 
+function Get-PropStr {
+    param(
+        $Obj,
+        [string]$Name,
+        [string]$Default = ""
+    )
+    if ($null -eq $Obj) {
+        return $Default
+    }
+    if ($Obj.PSObject.Properties.Name -contains $Name) {
+        $v = $Obj.$Name
+        if ($null -ne $v) {
+            return [string]$v
+        }
+    }
+    return $Default
+}
+
+function Get-BytesSha256Hex {
+    param([byte[]]$Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($Bytes)
+        return ([BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Replace-TxtFileAtomic {
+    param(
+        [string]$TmpPath,
+        [string]$TargetPath,
+        [byte[]]$Bytes
+    )
+    [System.IO.File]::WriteAllBytes($TmpPath, $Bytes)
+    $tmpInfo = Get-Item -LiteralPath $TmpPath
+    if ($tmpInfo.Length -le 0) {
+        throw "Written .tmp file is empty: $TmpPath"
+    }
+    try {
+        [System.IO.File]::Replace($TmpPath, $TargetPath, $null)
+    } catch {
+        Move-Item -LiteralPath $TmpPath -Destination $TargetPath -Force
+    }
+}
+
+function Restore-TxtFileBytes {
+    param(
+        [string]$TargetPath,
+        [byte[]]$OrigBytes
+    )
+    if ($null -eq $OrigBytes -or -not $TargetPath) {
+        return @{ ok = $true; error = "" }
+    }
+    $restoreTmp = ""
+    try {
+        $dir = Split-Path -Parent $TargetPath
+        $leaf = Split-Path -Leaf $TargetPath
+        $restoreTmp = Join-Path $dir ($leaf + "." + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".restore.tmp")
+        [System.IO.File]::WriteAllBytes($restoreTmp, $OrigBytes)
+        try {
+            [System.IO.File]::Replace($restoreTmp, $TargetPath, $null)
+        } catch {
+            Move-Item -LiteralPath $restoreTmp -Destination $TargetPath -Force
+        }
+        return @{ ok = $true; error = "" }
+    } catch {
+        $firstErr = $_.Exception.Message
+        try {
+            [System.IO.File]::WriteAllBytes($TargetPath, $OrigBytes)
+            return @{ ok = $true; error = "" }
+        } catch {
+            return @{ ok = $false; error = "$firstErr; fallback WriteAllBytes failed: $($_.Exception.Message)" }
+        }
+    } finally {
+        if ($restoreTmp -and (Test-Path -LiteralPath $restoreTmp)) {
+            try { Remove-Item -LiteralPath $restoreTmp -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+}
+
 function Build-RecordName {
     param(
         [string]$QaNumber,
@@ -212,9 +302,12 @@ try {
 SELECT TOP (@limit)
     序号, 编号, 检验编号, 订单号, 整机名称, 型号规格, 物料编码, 周期码,
     销往国, 工作电压, CONVERT(varchar(10), 检验日期, 23) AS 检验日期,
-    订单数, 送检数, 抽样数, 抽样数轻, 合格数, 不合格数, 检验结果,
+    订单数, 送检数, 抽样数, 抽样数轻, 合格数, 不合格数, 检验结果, 不合格原因,
     检验员, 检验记录, 月份, 备注, 致命缺陷, 重缺陷, 轻缺陷,
-    cr, maj, min, 审核, 抽检, 全检, 电性能, 附件, 包装
+    cr, maj, min, 审核, 审核人, 已入库,
+    抽检, 全检, 电性能, 附件, 包装,
+    整机批退批, 附件批退批, 包装批退批,
+    CR不合格, Maj不合格, Min不合格, 批退复检
 FROM dbo.QA检验单
 WHERE (@qa_no = N'' OR 检验编号 = @qa_no)
   AND (@item_no = N'' OR 物料编码 = @item_no)
@@ -635,6 +728,578 @@ WHERE 序号 = @id
                 try { Remove-Item -LiteralPath $targetTxtPath -Force -ErrorAction SilentlyContinue } catch {}
             }
             Fail-Json -Code "QMS_WRITE_FAILED" -Message $errMsg
+        }
+    }
+
+    if ($Action -eq "audit") {
+        if ($null -eq $payload) {
+            Fail-Json -Code "PAYLOAD_REQUIRED" -Message "Action 'audit' requires -PayloadFile."
+        }
+        if ($Commit -and ($null -eq $Note -or $Note.Trim().Length -lt 4)) {
+            Fail-Json -Code "CONFIRM_NOTE_REQUIRED" -Message "-Commit requires a non-empty -Note (at least 4 chars)."
+        }
+
+        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+        $committed = $false
+        $tmpPath = ""
+        $targetTxtPath = ""
+        $txtTouchAttempted = $false
+        $origTxtBytes = $null
+
+        try {
+            $seqId = [int64]$payload.seq_id
+            $qaNoVal = (Get-PropStr $payload "qa_no").Trim().ToUpperInvariant()
+            $auditorVal = (Get-PropStr $payload "auditor").Trim()
+            $expectedInspector = (Get-PropStr $payload "expected_inspector").Trim()
+            if (-not $expectedInspector) {
+                $expectedInspector = (Get-PropStr $payload "inspector").Trim()
+            }
+            $expectedRecordName = (Get-PropStr $payload "expected_record_name").Trim()
+            if (-not $expectedRecordName) {
+                $expectedRecordName = (Get-PropStr $payload "record_name").Trim()
+            }
+            $expectedTxtSha256 = (Get-PropStr $payload "expected_txt_sha256").Trim().ToLowerInvariant()
+
+            if ($seqId -le 0 -or $qaNoVal -notmatch '^QA\d{8}$' -or -not $auditorVal) {
+                $tx.Rollback()
+                Fail-Json -Code "INVALID_ARG" -Message "Action 'audit' requires valid seq_id, qa_no, and auditor."
+            }
+
+            # 1. Re-check row under UPDLOCK, HOLDLOCK
+            $sqlCheckAudit = @'
+SELECT 序号, 检验编号, 检验员, 检验记录, 审核, 审核人
+FROM dbo.QA检验单 WITH (UPDLOCK, HOLDLOCK)
+WHERE 序号 = @seq_id AND 检验编号 = @qa_no
+'@
+            $cmdChk = $conn.CreateCommand()
+            $cmdChk.Transaction = $tx
+            $cmdChk.CommandText = $sqlCheckAudit
+            Add-SqlParam $cmdChk "@seq_id" ([System.Data.SqlDbType]::BigInt) $seqId | Out-Null
+            Add-SqlParam $cmdChk "@qa_no" ([System.Data.SqlDbType]::NVarChar) $qaNoVal 32 | Out-Null
+
+            $dbFound = $false
+            $dbInspector = ""
+            $dbRecordName = ""
+            $dbAudited = 0
+            $dbAuditor = ""
+            $chkReader = $cmdChk.ExecuteReader()
+            try {
+                if ($chkReader.Read()) {
+                    $dbFound = $true
+                    $dbInspector = if ($chkReader.IsDBNull(2)) { "" } else { ([string]$chkReader.GetValue(2)).Trim() }
+                    $dbRecordName = if ($chkReader.IsDBNull(3)) { "" } else { ([string]$chkReader.GetValue(3)).Trim() }
+                    $dbAudited = if ($chkReader.IsDBNull(4)) { 0 } else { [Convert]::ToInt32($chkReader.GetValue(4)) }
+                    $dbAuditor = if ($chkReader.IsDBNull(5)) { "" } else { ([string]$chkReader.GetValue(5)).Trim() }
+                }
+            } finally {
+                $chkReader.Close()
+            }
+
+            if (-not $dbFound) {
+                $tx.Rollback()
+                Fail-Json -Code "QA_NOT_FOUND" -Message "QA record not found: $qaNoVal (seq_id=$seqId)"
+            }
+            if ($dbAudited -ne 0) {
+                $tx.Rollback()
+                Fail-Json -Code "ALREADY_AUDITED" -Message "QA record $qaNoVal is already audited." -Details @{ qa_no = $qaNoVal; auditor = $dbAuditor }
+            }
+            if ([string]::IsNullOrWhiteSpace($dbInspector)) {
+                $tx.Rollback()
+                Fail-Json -Code "INVALID_RECORD_INSPECTOR" -Message "QA record $qaNoVal has empty inspector; refusing audit." -Details @{ qa_no = $qaNoVal; seq_id = $seqId }
+            }
+            if ($dbInspector -eq $auditorVal) {
+                $tx.Rollback()
+                Fail-Json -Code "SELF_AUDIT_FORBIDDEN" -Message "Self-audit is forbidden: auditor matches inspector." -Details @{ qa_no = $qaNoVal; inspector = $dbInspector; auditor = $auditorVal }
+            }
+            if ($dbInspector -ne $expectedInspector) {
+                $tx.Rollback()
+                Fail-Json -Code "TOCTOU_CONFLICT" -Message "Inspector changed since dry-run preview." -Details @{ expected = $expectedInspector; actual = $dbInspector }
+            }
+            if ($dbRecordName -ne $expectedRecordName) {
+                $tx.Rollback()
+                Fail-Json -Code "TOCTOU_CONFLICT" -Message "Record filename changed since dry-run preview." -Details @{ expected = $expectedRecordName; actual = $dbRecordName }
+            }
+
+            # 2. Parameterized UPDATE of ONLY 审核 and 审核人 (NEVER touches 已入库 / 入库签单 / 签单日期)
+            $sqlAuditUpd = @'
+UPDATE dbo.QA检验单
+SET 审核 = 1, 审核人 = @auditor
+WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
+'@
+            $cmdUpd = $conn.CreateCommand()
+            $cmdUpd.Transaction = $tx
+            $cmdUpd.CommandText = $sqlAuditUpd
+            Add-SqlParam $cmdUpd "@auditor" ([System.Data.SqlDbType]::NVarChar) $auditorVal 50 | Out-Null
+            Add-SqlParam $cmdUpd "@seq_id" ([System.Data.SqlDbType]::BigInt) $seqId | Out-Null
+            Add-SqlParam $cmdUpd "@qa_no" ([System.Data.SqlDbType]::NVarChar) $qaNoVal 32 | Out-Null
+
+            $rowsAffected = $cmdUpd.ExecuteNonQuery()
+            if ($rowsAffected -ne 1) {
+                throw "Expected 1 row updated for QA audit ($qaNoVal), got $rowsAffected."
+            }
+
+            $recFile = if ($dbRecordName.EndsWith(".txt", [System.StringComparison]::OrdinalIgnoreCase)) { $dbRecordName } else { $dbRecordName + ".txt" }
+            $targetTxtPath = if ($dbRecordName) { Join-Path $TxtDir $recFile } else { "" }
+            $txtExists = if ($targetTxtPath) { Test-Path -LiteralPath $targetTxtPath } else { $false }
+
+            # 3. Dry-run vs Commit
+            if (-not $Commit) {
+                $tx.Rollback()
+                Emit-JsonResult @{
+                    ok            = $true
+                    action        = "audit"
+                    mode          = "dry_run"
+                    rolled_back   = $true
+                    seq_id        = $seqId
+                    qa_no         = $qaNoVal
+                    inspector     = $dbInspector
+                    auditor       = $auditorVal
+                    record_name   = $dbRecordName
+                    txt_path      = $targetTxtPath
+                    txt_exists    = $txtExists
+                    rows_affected = $rowsAffected
+                }
+                exit 0
+            }
+
+            if (-not $targetTxtPath -or -not $txtExists) {
+                throw "Target QA .txt not found for audit: $targetTxtPath"
+            }
+
+            $lines = [string[]]@($payload.txt_lines | ForEach-Object { [string]$_ })
+            if ($lines.Count -lt 28) {
+                throw "Invalid audited txt_lines count ($($lines.Count) < 28)."
+            }
+            if ($lines[$lines.Count - 1] -ne $auditorVal) {
+                throw "Audited .txt trailing auditor line does not match auditor."
+            }
+
+            $gb18030 = Get-Gb18030Encoding
+            $txtContent = ($lines -join "`r`n") + "`r`n"
+            $txtBytes = $gb18030.GetBytes($txtContent)
+            if ($txtBytes.Length -le 0) {
+                throw "Encoded audited QA .txt payload is empty."
+            }
+
+            $origTxtBytes = [System.IO.File]::ReadAllBytes($targetTxtPath)
+            $actualTxtSha256 = Get-BytesSha256Hex -Bytes $origTxtBytes
+            if ((-not $expectedTxtSha256) -or ($actualTxtSha256 -ne $expectedTxtSha256)) {
+                $tx.Rollback()
+                Fail-Json -Code "TOCTOU_CONFLICT" -Message "Target QA .txt changed since dry-run preview." -Details @{ expected_sha256 = $expectedTxtSha256; actual_sha256 = $actualTxtSha256 }
+            }
+
+            $randSuffix = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+            $tmpPath = Join-Path $TxtDir ($dbRecordName + "." + $randSuffix + ".tmp")
+            $txtTouchAttempted = $true
+            Replace-TxtFileAtomic -TmpPath $tmpPath -TargetPath $targetTxtPath -Bytes $txtBytes
+
+            $tx.Commit()
+            $committed = $true
+
+            # Append JSONL audit log (best-effort after commit)
+            $auditLogWritten = $false
+            try {
+                $auditDir = Split-Path -Parent $AuditLog
+                if ($auditDir -and -not (Test-Path -LiteralPath $auditDir)) {
+                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
+                }
+                $callerObj = if ($payload.PSObject.Properties.Name -contains "caller") { $payload.caller } else { $null }
+                $auditEntry = [ordered]@{
+                    ts          = (Get-Date).ToString("o")
+                    action      = "audit"
+                    mode        = "commit"
+                    seq_id      = $seqId
+                    qa_no       = $qaNoVal
+                    record_name = $dbRecordName
+                    inspector   = $dbInspector
+                    auditor     = $auditorVal
+                    principal   = Get-PropStr $callerObj "principal"
+                    contact_id  = Get-PropStr $callerObj "contact_id"
+                    txt_path    = $targetTxtPath
+                    txt_bytes   = $txtBytes.Length
+                    txt_lines   = $lines.Count
+                    note        = $Note.Trim()
+                }
+                $auditLine = ($auditEntry | ConvertTo-Json -Depth 4 -Compress) + "`n"
+                [System.IO.File]::AppendAllText($AuditLog, $auditLine, $Utf8NoBom)
+                $auditLogWritten = $true
+            } catch {}
+
+            Emit-JsonResult @{
+                ok                = $true
+                action            = "audit"
+                mode              = "commit"
+                seq_id            = $seqId
+                qa_no             = $qaNoVal
+                inspector         = $dbInspector
+                auditor           = $auditorVal
+                record_name       = $dbRecordName
+                txt_path          = $targetTxtPath
+                txt_bytes         = $txtBytes.Length
+                txt_lines         = $lines.Count
+                rows_affected     = $rowsAffected
+                audit_log         = $AuditLog
+                audit_log_written = $auditLogWritten
+            }
+            exit 0
+        } catch {
+            $errMsg = $_.Exception.Message
+            $failDetails = @{}
+            if ($null -ne $tx -and -not $committed) {
+                try {
+                    $tx.Rollback()
+                } catch {
+                    $failDetails["tx_rollback_failed"] = $true
+                    $failDetails["tx_rollback_error"] = $_.Exception.Message
+                }
+            }
+            if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
+                try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            if ($txtTouchAttempted -and -not $committed -and $null -ne $origTxtBytes) {
+                $restoreRes = Restore-TxtFileBytes -TargetPath $targetTxtPath -OrigBytes $origTxtBytes
+                if (-not $restoreRes.ok) {
+                    $failDetails["txt_restore_failed"] = $true
+                    $failDetails["txt_restore_error"] = $restoreRes.error
+                }
+            }
+            Fail-Json -Code "QMS_AUDIT_FAILED" -Message $errMsg -Details $failDetails
+        }
+    }
+
+    if ($Action -eq "update_draft") {
+        if ($null -eq $payload) {
+            Fail-Json -Code "PAYLOAD_REQUIRED" -Message "Action 'update_draft' requires -PayloadFile."
+        }
+        if ($Commit -and ($null -eq $Note -or $Note.Trim().Length -lt 4)) {
+            Fail-Json -Code "CONFIRM_NOTE_REQUIRED" -Message "-Commit requires a non-empty -Note (at least 4 chars)."
+        }
+
+        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+        $committed = $false
+        $tmpPath = ""
+        $targetTxtPath = ""
+        $txtTouchAttempted = $false
+        $origTxtBytes = $null
+
+        try {
+            $seqId = [int64]$payload.seq_id
+            $qaNoVal = (Get-PropStr $payload "qa_no").Trim().ToUpperInvariant()
+            $editorVal = (Get-PropStr $payload "editor").Trim()
+            $expectedInspector = (Get-PropStr $payload "expected_inspector").Trim()
+            if (-not $expectedInspector) {
+                $expectedInspector = (Get-PropStr $payload "inspector").Trim()
+            }
+            $expectedRecordName = (Get-PropStr $payload "expected_record_name").Trim()
+            if (-not $expectedRecordName) {
+                $expectedRecordName = (Get-PropStr $payload "record_name").Trim()
+            }
+            $expectedTxtSha256 = (Get-PropStr $payload "expected_txt_sha256").Trim().ToLowerInvariant()
+            $inspectDate = [DateTime]::ParseExact([string]$payload.inspect_date, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)
+
+            if ($seqId -le 0 -or $qaNoVal -notmatch '^QA\d{8}$') {
+                $tx.Rollback()
+                Fail-Json -Code "INVALID_ARG" -Message "Action 'update_draft' requires valid seq_id and qa_no."
+            }
+
+            # 1. Re-check row under UPDLOCK, HOLDLOCK: must be unaudited AND un-warehoused
+            $sqlCheckDraft = @'
+SELECT 序号, 检验编号, 检验员, 检验记录, 审核, 已入库
+FROM dbo.QA检验单 WITH (UPDLOCK, HOLDLOCK)
+WHERE 序号 = @seq_id AND 检验编号 = @qa_no
+'@
+            $cmdChk = $conn.CreateCommand()
+            $cmdChk.Transaction = $tx
+            $cmdChk.CommandText = $sqlCheckDraft
+            Add-SqlParam $cmdChk "@seq_id" ([System.Data.SqlDbType]::BigInt) $seqId | Out-Null
+            Add-SqlParam $cmdChk "@qa_no" ([System.Data.SqlDbType]::NVarChar) $qaNoVal 32 | Out-Null
+
+            $dbFound = $false
+            $dbInspector = ""
+            $dbRecordName = ""
+            $dbAudited = 0
+            $dbWarehoused = 0
+            $chkReader = $cmdChk.ExecuteReader()
+            try {
+                if ($chkReader.Read()) {
+                    $dbFound = $true
+                    $dbInspector = if ($chkReader.IsDBNull(2)) { "" } else { ([string]$chkReader.GetValue(2)).Trim() }
+                    $dbRecordName = if ($chkReader.IsDBNull(3)) { "" } else { ([string]$chkReader.GetValue(3)).Trim() }
+                    $dbAudited = if ($chkReader.IsDBNull(4)) { 0 } else { [Convert]::ToInt32($chkReader.GetValue(4)) }
+                    $dbWarehoused = if ($chkReader.IsDBNull(5)) { 0 } else { [Convert]::ToInt32($chkReader.GetValue(5)) }
+                }
+            } finally {
+                $chkReader.Close()
+            }
+
+            if (-not $dbFound) {
+                $tx.Rollback()
+                Fail-Json -Code "QA_NOT_FOUND" -Message "QA record not found: $qaNoVal (seq_id=$seqId)"
+            }
+            if ($dbAudited -ne 0) {
+                $tx.Rollback()
+                Fail-Json -Code "ALREADY_AUDITED" -Message "QA record $qaNoVal is already audited and cannot be edited."
+            }
+            if ($dbWarehoused -ne 0) {
+                $tx.Rollback()
+                Fail-Json -Code "ALREADY_WAREHOUSED" -Message "QA record $qaNoVal is already warehoused and cannot be edited."
+            }
+            if ($dbInspector -ne $expectedInspector) {
+                $tx.Rollback()
+                Fail-Json -Code "TOCTOU_CONFLICT" -Message "Inspector changed since dry-run preview." -Details @{ expected = $expectedInspector; actual = $dbInspector }
+            }
+            if ($dbRecordName -ne $expectedRecordName) {
+                $tx.Rollback()
+                Fail-Json -Code "TOCTOU_CONFLICT" -Message "Record filename changed since dry-run preview." -Details @{ expected = $expectedRecordName; actual = $dbRecordName }
+            }
+
+            # 2. Parameterized UPDATE of whitelisted editable columns + KPI stats ONLY
+            # NEVER touches 序号, 编号, 检验编号, 检验员, 录入日期, 检验记录, 月份, 审核, 审核人, 车间意见, 车间签字, 已入库, 入库签单, 签单日期
+            $sqlDraftUpd = @'
+UPDATE dbo.QA检验单
+SET 订单号 = @order_no,
+    整机名称 = @product_name,
+    型号规格 = @model_spec,
+    物料编码 = @item_no,
+    周期码 = @cycle_code,
+    销往国 = @dest_country,
+    工作电压 = @voltage,
+    检验日期 = @inspect_date,
+    订单数 = @order_qty,
+    送检数 = @inspected_qty,
+    抽样数 = @sample_qty,
+    抽样数轻 = @sample_qty_minor,
+    合格数 = @pass_qty,
+    不合格数 = @defect_qty,
+    检验结果 = @result,
+    不合格原因 = @defect_reason,
+    备注 = @remark,
+    致命缺陷 = @ac_cr,
+    重缺陷 = @ac_maj,
+    轻缺陷 = @ac_min,
+    cr = @aql_cr,
+    maj = @aql_maj,
+    min = @aql_min,
+    抽检 = @f_choujian,
+    全检 = @f_quanjian,
+    电性能 = @f_dian,
+    附件 = @f_fujian,
+    包装 = @f_baozhuang,
+    总检验批 = @f_total_lot,
+    总抽检批 = @f_sample_lot,
+    整机抽检批 = @f_elec_sample,
+    附件抽检批 = @f_acc_sample,
+    包装抽检批 = @f_pkg_sample,
+    总合格批 = @f_pass_lot,
+    总批退批 = @f_rej_lot,
+    整机合格批 = @f_elec_pass,
+    整机批退批 = @f_elec_rej,
+    附件合格批 = @f_acc_pass,
+    附件批退批 = @f_acc_rej,
+    包装合格批 = @f_pkg_pass,
+    包装批退批 = @f_pkg_rej,
+    总全检批 = @f_full_lot,
+    全检合格批 = @f_full_pass,
+    全检不合格批 = @f_full_fail,
+    CR不合格 = @f_cr_fail,
+    Maj不合格 = @f_maj_fail,
+    Min不合格 = @f_min_fail,
+    批退复检 = @f_recheck_flag,
+    复检批 = @f_recheck_lot
+WHERE 序号 = @seq_id
+  AND 检验编号 = @qa_no
+  AND ISNULL(审核, 0) = 0
+  AND ISNULL(已入库, 0) = 0
+'@
+            $st = $payload.stats
+            $cmdUpd = $conn.CreateCommand()
+            $cmdUpd.Transaction = $tx
+            $cmdUpd.CommandText = $sqlDraftUpd
+
+            Add-SqlParam $cmdUpd "@seq_id" ([System.Data.SqlDbType]::BigInt) $seqId | Out-Null
+            Add-SqlParam $cmdUpd "@qa_no" ([System.Data.SqlDbType]::NVarChar) $qaNoVal 32 | Out-Null
+            Add-SqlParam $cmdUpd "@order_no" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.order_no) 64 | Out-Null
+            Add-SqlParam $cmdUpd "@product_name" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.product_name) 100 | Out-Null
+            Add-SqlParam $cmdUpd "@model_spec" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.model_spec) 100 | Out-Null
+            Add-SqlParam $cmdUpd "@item_no" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.item_no) 64 | Out-Null
+            Add-SqlParam $cmdUpd "@cycle_code" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.cycle_code) 40 | Out-Null
+            Add-SqlParam $cmdUpd "@dest_country" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.dest_country) 60 | Out-Null
+            Add-SqlParam $cmdUpd "@voltage" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.voltage) 40 | Out-Null
+            Add-SqlParam $cmdUpd "@inspect_date" ([System.Data.SqlDbType]::DateTime) $inspectDate | Out-Null
+            Add-SqlParam $cmdUpd "@order_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.order_qty) | Out-Null
+            Add-SqlParam $cmdUpd "@inspected_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.inspected_qty) | Out-Null
+            Add-SqlParam $cmdUpd "@sample_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.sample_qty) | Out-Null
+            Add-SqlParam $cmdUpd "@sample_qty_minor" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.sample_qty_minor) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@pass_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.pass_qty) | Out-Null
+            Add-SqlParam $cmdUpd "@defect_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.defect_qty) | Out-Null
+            Add-SqlParam $cmdUpd "@result" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.result) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@defect_reason" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.defect_reason) 200 | Out-Null
+            Add-SqlParam $cmdUpd "@remark" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.remark) 200 | Out-Null
+            Add-SqlParam $cmdUpd "@ac_cr" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.ac_cr) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@ac_maj" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.ac_maj) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@ac_min" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.ac_min) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@aql_cr" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.aql_cr) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@aql_maj" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.aql_maj) 20 | Out-Null
+            Add-SqlParam $cmdUpd "@aql_min" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.aql_min) 20 | Out-Null
+
+            Add-SqlParam $cmdUpd "@f_choujian" ([System.Data.SqlDbType]::Int) ([int]$st.'抽检') | Out-Null
+            Add-SqlParam $cmdUpd "@f_quanjian" ([System.Data.SqlDbType]::Int) ([int]$st.'全检') | Out-Null
+            Add-SqlParam $cmdUpd "@f_dian" ([System.Data.SqlDbType]::Int) ([int]$st.'电性能') | Out-Null
+            Add-SqlParam $cmdUpd "@f_fujian" ([System.Data.SqlDbType]::Int) ([int]$st.'附件') | Out-Null
+            Add-SqlParam $cmdUpd "@f_baozhuang" ([System.Data.SqlDbType]::Int) ([int]$st.'包装') | Out-Null
+            Add-SqlParam $cmdUpd "@f_total_lot" ([System.Data.SqlDbType]::Int) ([int]$st.'总检验批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_sample_lot" ([System.Data.SqlDbType]::Int) ([int]$st.'总抽检批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_elec_sample" ([System.Data.SqlDbType]::Int) ([int]$st.'整机抽检批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_acc_sample" ([System.Data.SqlDbType]::Int) ([int]$st.'附件抽检批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_pkg_sample" ([System.Data.SqlDbType]::Int) ([int]$st.'包装抽检批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_pass_lot" ([System.Data.SqlDbType]::Int) ([int]$st.'总合格批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_rej_lot" ([System.Data.SqlDbType]::Int) ([int]$st.'总批退批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_elec_pass" ([System.Data.SqlDbType]::Int) ([int]$st.'整机合格批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_elec_rej" ([System.Data.SqlDbType]::Int) ([int]$st.'整机批退批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_acc_pass" ([System.Data.SqlDbType]::Int) ([int]$st.'附件合格批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_acc_rej" ([System.Data.SqlDbType]::Int) ([int]$st.'附件批退批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_pkg_pass" ([System.Data.SqlDbType]::Int) ([int]$st.'包装合格批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_pkg_rej" ([System.Data.SqlDbType]::Int) ([int]$st.'包装批退批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_full_lot" ([System.Data.SqlDbType]::Int) ([int]$st.'总全检批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_full_pass" ([System.Data.SqlDbType]::Int) ([int]$st.'全检合格批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_full_fail" ([System.Data.SqlDbType]::Int) ([int]$st.'全检不合格批') | Out-Null
+            Add-SqlParam $cmdUpd "@f_cr_fail" ([System.Data.SqlDbType]::Int) ([int]$st.'CR不合格') | Out-Null
+            Add-SqlParam $cmdUpd "@f_maj_fail" ([System.Data.SqlDbType]::Int) ([int]$st.'Maj不合格') | Out-Null
+            Add-SqlParam $cmdUpd "@f_min_fail" ([System.Data.SqlDbType]::Int) ([int]$st.'Min不合格') | Out-Null
+            Add-SqlParam $cmdUpd "@f_recheck_flag" ([System.Data.SqlDbType]::Int) ([int]$st.'批退复检') | Out-Null
+            Add-SqlParam $cmdUpd "@f_recheck_lot" ([System.Data.SqlDbType]::Int) ([int]$st.'复检批') | Out-Null
+
+            $rowsAffected = $cmdUpd.ExecuteNonQuery()
+            if ($rowsAffected -ne 1) {
+                throw "Expected 1 row updated for QA update_draft ($qaNoVal), got $rowsAffected."
+            }
+
+            $recFile = if ($dbRecordName.EndsWith(".txt", [System.StringComparison]::OrdinalIgnoreCase)) { $dbRecordName } else { $dbRecordName + ".txt" }
+            $targetTxtPath = if ($dbRecordName) { Join-Path $TxtDir $recFile } else { "" }
+            $txtExists = if ($targetTxtPath) { Test-Path -LiteralPath $targetTxtPath } else { $false }
+
+            # 3. Dry-run vs Commit
+            if (-not $Commit) {
+                $tx.Rollback()
+                Emit-JsonResult @{
+                    ok            = $true
+                    action        = "update_draft"
+                    mode          = "dry_run"
+                    rolled_back   = $true
+                    seq_id        = $seqId
+                    qa_no         = $qaNoVal
+                    inspector     = $dbInspector
+                    editor        = $editorVal
+                    record_name   = $dbRecordName
+                    txt_path      = $targetTxtPath
+                    txt_exists    = $txtExists
+                    rows_affected = $rowsAffected
+                }
+                exit 0
+            }
+
+            if (-not $targetTxtPath -or -not $txtExists) {
+                throw "Target QA .txt not found for update_draft: $targetTxtPath"
+            }
+
+            $lines = [string[]]@($payload.txt_lines | ForEach-Object { [string]$_ })
+            if ($lines.Count -lt 25) {
+                throw "Invalid updated txt_lines count ($($lines.Count) < 25)."
+            }
+            $lines[0] = $qaNoVal
+
+            $gb18030 = Get-Gb18030Encoding
+            $txtContent = ($lines -join "`r`n") + "`r`n"
+            $txtBytes = $gb18030.GetBytes($txtContent)
+            if ($txtBytes.Length -le 0) {
+                throw "Encoded updated QA .txt payload is empty."
+            }
+
+            $origTxtBytes = [System.IO.File]::ReadAllBytes($targetTxtPath)
+            $actualTxtSha256 = Get-BytesSha256Hex -Bytes $origTxtBytes
+            if ((-not $expectedTxtSha256) -or ($actualTxtSha256 -ne $expectedTxtSha256)) {
+                $tx.Rollback()
+                Fail-Json -Code "TOCTOU_CONFLICT" -Message "Target QA .txt changed since dry-run preview." -Details @{ expected_sha256 = $expectedTxtSha256; actual_sha256 = $actualTxtSha256 }
+            }
+
+            $randSuffix = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+            $tmpPath = Join-Path $TxtDir ($dbRecordName + "." + $randSuffix + ".tmp")
+            $txtTouchAttempted = $true
+            Replace-TxtFileAtomic -TmpPath $tmpPath -TargetPath $targetTxtPath -Bytes $txtBytes
+
+            $tx.Commit()
+            $committed = $true
+
+            # Append JSONL audit log (best-effort after commit)
+            $auditLogWritten = $false
+            try {
+                $auditDir = Split-Path -Parent $AuditLog
+                if ($auditDir -and -not (Test-Path -LiteralPath $auditDir)) {
+                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
+                }
+                $callerObj = if ($payload.PSObject.Properties.Name -contains "caller") { $payload.caller } else { $null }
+                $changedFieldsVal = if ($payload.PSObject.Properties.Name -contains "changed_fields" -and $null -ne $payload.changed_fields) { @($payload.changed_fields) } else { @() }
+                $auditEntry = [ordered]@{
+                    ts             = (Get-Date).ToString("o")
+                    action         = "update_draft"
+                    mode           = "commit"
+                    seq_id         = $seqId
+                    qa_no          = $qaNoVal
+                    record_name    = $dbRecordName
+                    inspector      = $dbInspector
+                    editor         = $editorVal
+                    changed_fields = $changedFieldsVal
+                    principal      = Get-PropStr $callerObj "principal"
+                    contact_id     = Get-PropStr $callerObj "contact_id"
+                    txt_path       = $targetTxtPath
+                    txt_bytes      = $txtBytes.Length
+                    txt_lines      = $lines.Count
+                    note           = $Note.Trim()
+                }
+                $auditLine = ($auditEntry | ConvertTo-Json -Depth 4 -Compress) + "`n"
+                [System.IO.File]::AppendAllText($AuditLog, $auditLine, $Utf8NoBom)
+                $auditLogWritten = $true
+            } catch {}
+
+            Emit-JsonResult @{
+                ok                = $true
+                action            = "update_draft"
+                mode              = "commit"
+                seq_id            = $seqId
+                qa_no             = $qaNoVal
+                inspector         = $dbInspector
+                editor            = $editorVal
+                record_name       = $dbRecordName
+                txt_path          = $targetTxtPath
+                txt_bytes         = $txtBytes.Length
+                txt_lines         = $lines.Count
+                rows_affected     = $rowsAffected
+                audit_log         = $AuditLog
+                audit_log_written = $auditLogWritten
+            }
+            exit 0
+        } catch {
+            $errMsg = $_.Exception.Message
+            $failDetails = @{}
+            if ($null -ne $tx -and -not $committed) {
+                try {
+                    $tx.Rollback()
+                } catch {
+                    $failDetails["tx_rollback_failed"] = $true
+                    $failDetails["tx_rollback_error"] = $_.Exception.Message
+                }
+            }
+            if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
+                try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            if ($txtTouchAttempted -and -not $committed -and $null -ne $origTxtBytes) {
+                $restoreRes = Restore-TxtFileBytes -TargetPath $targetTxtPath -OrigBytes $origTxtBytes
+                if (-not $restoreRes.ok) {
+                    $failDetails["txt_restore_failed"] = $true
+                    $failDetails["txt_restore_error"] = $restoreRes.error
+                }
+            }
+            Fail-Json -Code "QMS_UPDATE_DRAFT_FAILED" -Message $errMsg -Details $failDetails
         }
     }
 } catch {

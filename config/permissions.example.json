@@ -102,8 +102,13 @@
       "allow_synthetic": true
     },
     "qms_qa_write": {
-      "description": "QMS QA final inspection unaudited draft write (DM-only, two-phase preview_token)",
-      "tools": ["mcp__qms_qa__qms_qa_draft", "mcp__qms_qa__qms_qa_import_template"],
+      "description": "QMS QA final inspection draft, template import, unaudited draft update, and real-name audit (DM-only, two-phase preview_token)",
+      "tools": [
+        "mcp__qms_qa__qms_qa_draft",
+        "mcp__qms_qa__qms_qa_import_template",
+        "mcp__qms_qa__qms_qa_update_draft",
+        "mcp__qms_qa__qms_qa_audit"
+      ],
       "confirm_tools": [],
       "allow": ["owner", "role:qms_qa_write"],
       "allow_groups": [],

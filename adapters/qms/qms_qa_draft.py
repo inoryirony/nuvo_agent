@@ -60,6 +60,46 @@ DEFAULT_INSPECTOR_MAP: dict[str, str] = {
     "Maxu": "马凌良",
 }
 DEFAULT_PILOT_INSPECTORS: tuple[str, ...] = ("王建", "庄海燕", "蔡谓明", "马凌良")
+DEFAULT_QA_AUDITORS: tuple[str, ...] = ("庄海燕", "蔡谓明", "马凌良")
+DEFAULT_QA_AUDITOR_MAP: dict[str, tuple[str, ...]] = {
+    "王建": ("庄海燕", "蔡谓明", "马凌良"),
+    "庄海燕": ("蔡谓明", "马凌良"),
+    "蔡谓明": ("马凌良",),
+    "马凌良": ("蔡谓明",),
+}
+ALLOWED_UPDATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "order_no",
+        "product_name",
+        "model_spec",
+        "item_no",
+        "cycle_code",
+        "dest_country",
+        "voltage",
+        "inspect_date",
+        "order_qty",
+        "inspected_qty",
+        "sample_qty",
+        "sample_qty_minor",
+        "pass_qty",
+        "defect_qty",
+        "result",
+        "defect_reason",
+        "remark",
+        "aql_cr",
+        "aql_maj",
+        "aql_min",
+        "cr_defects",
+        "maj_defects",
+        "min_defects",
+        "is_full_inspect",
+        "check_elec",
+        "check_acc",
+        "check_pkg",
+        "reject_categories",
+        "is_recheck",
+    }
+)
 DEFAULT_TXT_DIR = r"\\ZLGL\N-质量管理\QA检验记录"
 DEFAULT_TEMPLATE_DIR = r"D:\work\kustom-qms\qa-templates"
 DEFAULT_OFFICIAL_TEMPLATE_DIR = r"\\ZLGL\技术资料\QA模板"
@@ -515,6 +555,102 @@ def describe_tools() -> dict[str, Any]:
                     "required": ["template_name"],
                 },
             },
+            {
+                "name": "qms_qa_audit",
+                "action": "audit",
+                "lock": "qms_qa_write",
+                "dry_run_when": {"commit": False},
+                "description": (
+                    "Real-name QA review/sign-off on an unaudited record in NUVOSQL.dbo.QA检验单 "
+                    "(sets 审核=1 and 审核人=<caller real name>, extends matching GB18030 .txt from "
+                    "162 to 165 lines). Enforces caller-derived auditor identity (never overridable), "
+                    "auditor allowlist, per-inspector review chain, anti-self-audit (严禁自检自审), "
+                    "and two-phase preview_token (pqaa.*). Never touches warehouse columns."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "qa_no": {
+                            "type": "string",
+                            "description": "Exact QA inspection number matching ^QA\\d{8}$, e.g. 'QA26120057'.",
+                        },
+                        "commit": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "False = dry-run returning preview_token (pqaa.*); True = commit audit.",
+                        },
+                        "preview_token": {
+                            "type": "string",
+                            "description": "Required when commit=true; exact pqaa.* token returned by dry-run.",
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "Required when commit=true (>= 4 chars); auditor's confirmation summary.",
+                        },
+                    },
+                    "required": ["qa_no"],
+                },
+            },
+            {
+                "name": "qms_qa_update_draft",
+                "action": "update_draft",
+                "lock": "qms_qa_write",
+                "dry_run_when": {"commit": False},
+                "description": (
+                    "Partially update whitelisted fields and/or inspection item overrides on an existing "
+                    "unaudited, un-warehoused QMS QA draft (审核=0 AND 已入库=0), updating both "
+                    "NUVOSQL.dbo.QA检验单 and its existing GB18030 .txt file (keeping 检验记录 filename "
+                    "stable and preserving untouched 35-slot inspection items). Enforces editor identity "
+                    "(original inspector or QA auditor) and two-phase preview_token (pqau.*)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "qa_no": {
+                            "type": "string",
+                            "description": "Exact QA inspection number matching ^QA\\d{8}$, e.g. 'QA26120057'.",
+                        },
+                        "updates": {
+                            "type": "object",
+                            "description": (
+                                "Whitelisted partial field updates (order_no, product_name, model_spec, item_no, "
+                                "cycle_code, dest_country, voltage, inspect_date, order_qty, inspected_qty, "
+                                "sample_qty, sample_qty_minor, pass_qty, defect_qty, result, defect_reason, "
+                                "remark, aql_cr, aql_maj, aql_min, cr_defects, maj_defects, min_defects, "
+                                "is_full_inspect, check_elec, check_acc, check_pkg, reject_categories, is_recheck). "
+                                "Identity, audit, warehouse, and filename fields are strictly forbidden."
+                            ),
+                        },
+                        "item_overrides": {
+                            "type": "array",
+                            "description": "Optional targeted overrides to individual inspection items (slots 1..35).",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "slot": {"type": "integer", "minimum": 1, "maximum": 35},
+                                    "match": {"type": "string"},
+                                    "text": {"type": "string"},
+                                },
+                                "required": ["text"],
+                            },
+                        },
+                        "commit": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "False = dry-run returning preview_token (pqau.*); True = commit update.",
+                        },
+                        "preview_token": {
+                            "type": "string",
+                            "description": "Required when commit=true; exact pqau.* token returned by dry-run.",
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "Required when commit=true (>= 4 chars); editor's confirmation summary.",
+                        },
+                    },
+                    "required": ["qa_no"],
+                },
+            },
         ]
     }
 
@@ -542,6 +678,92 @@ def _pilot_inspectors() -> set[str]:
     if not raw:
         return set(DEFAULT_PILOT_INSPECTORS)
     return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _qa_auditors() -> set[str]:
+    raw = str(os.environ.get("NUVO_QMS_QA_AUDITORS") or "").strip()
+    if not raw:
+        return set(DEFAULT_QA_AUDITORS)
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _qa_auditor_map() -> dict[str, tuple[str, ...]]:
+    amap: dict[str, tuple[str, ...]] = dict(DEFAULT_QA_AUDITOR_MAP)
+    raw = str(os.environ.get("NUVO_QMS_QA_AUDITOR_MAP") or "").strip()
+    if not raw:
+        return amap
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AdapterError(
+            "INVALID_CONFIG",
+            f"Invalid JSON in NUVO_QMS_QA_AUDITOR_MAP: {exc}",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise AdapterError("INVALID_CONFIG", "NUVO_QMS_QA_AUDITOR_MAP must be a JSON object mapping inspector to auditor list.")
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, list):
+            raise AdapterError(
+                "INVALID_CONFIG",
+                f"Invalid entry in NUVO_QMS_QA_AUDITOR_MAP for key {k!r}: value must be a list of auditor names.",
+            )
+        chain: list[str] = []
+        for item in v:
+            if not isinstance(item, str) or not item.strip():
+                raise AdapterError(
+                    "INVALID_CONFIG",
+                    f"Invalid auditor name in NUVO_QMS_QA_AUDITOR_MAP[{k!r}]: {item!r}",
+                )
+            s = item.strip()
+            if s not in chain:
+                chain.append(s)
+        amap[k.strip()] = tuple(chain)
+    return amap
+
+
+def enforce_qa_auditor(auditor: str, inspector: str) -> None:
+    """Enforce auditor allowlist, non-empty inspector, anti-self-audit, and per-inspector review chain."""
+    allowed = _qa_auditors()
+    if auditor not in allowed:
+        raise AdapterError(
+            "AUDITOR_NOT_ALLOWED",
+            f"User {auditor!r} is not in the authorized QMS QA auditors allowlist.",
+            details={"auditor": auditor, "allowed_auditors": sorted(allowed)},
+        )
+    insp = str(inspector or "").strip()
+    if not insp:
+        raise AdapterError(
+            "INVALID_RECORD_INSPECTOR",
+            "QA 检验单缺少有效检验员（检验员为空），拒绝审核以防绕过自检自审校验。",
+            details={"auditor": auditor, "inspector": insp},
+        )
+    if auditor == insp:
+        raise AdapterError(
+            "SELF_AUDIT_FORBIDDEN",
+            f"严禁自检自审：审核人（{auditor}）不能与该检验单的检验员（{insp}）为同一人。",
+            details={"auditor": auditor, "inspector": insp},
+        )
+    amap = _qa_auditor_map()
+    if insp in amap:
+        chain = amap[insp]
+        if auditor not in chain:
+            raise AdapterError(
+                "AUDITOR_CHAIN_MISMATCH",
+                f"审核链不匹配：检验员 {insp} 的检验单仅允许由 {', '.join(chain)} 审核，当前审核人 {auditor} 不在该审核链中。",
+                details={"auditor": auditor, "inspector": insp, "allowed_chain": list(chain)},
+            )
+
+
+def enforce_draft_editor(editor: str, inspector: str) -> None:
+    """Allow only the original inspector or an authorized QA auditor to edit an unaudited draft."""
+    insp = str(inspector or "").strip()
+    auditors = _qa_auditors()
+    if editor != insp and editor not in auditors:
+        raise AdapterError(
+            "DRAFT_EDIT_NOT_ALLOWED",
+            f"User {editor!r} is neither the original inspector ({insp!r}) nor an authorized QA auditor.",
+            details={"editor": editor, "inspector": insp, "allowed_auditors": sorted(auditors)},
+        )
 
 
 def resolve_qms_inspector(caller: dict[str, Any]) -> str:
@@ -1066,14 +1288,14 @@ def _validate_template_name(raw: Any) -> str:
     return val
 
 
+_LINE_BREAK_CHARS: tuple[str, ...] = ("\r", "\n", "\x85", "\u2028", "\u2029")
+
+
 def _sanitize_item_text(raw: Any, *, allow_empty: bool = False) -> str:
-    val = (
-        str(raw if raw is not None else "")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .replace("\t", " ")
-        .strip()
-    )
+    raw_str = str(raw if raw is not None else "")
+    if any(ch in raw_str for ch in _LINE_BREAK_CHARS):
+        raise AdapterError("INVALID_ARG", "Inspection item text must not contain line breaks.")
+    val = raw_str.replace("\t", " ").strip()
     if not val:
         if allow_empty:
             return ""
@@ -1101,7 +1323,10 @@ def _parse_item_overrides(raw: Any) -> tuple[tuple[str, str, str], ...]:
         if not isinstance(entry, dict):
             raise AdapterError("INVALID_ARG", f"item_overrides[{idx}] must be an object")
         has_slot = entry.get("slot") is not None
-        has_match = entry.get("match") is not None and str(entry.get("match")).strip() != ""
+        raw_match = entry.get("match")
+        if raw_match is not None and not isinstance(raw_match, str):
+            raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].match must be a string.")
+        has_match = isinstance(raw_match, str) and raw_match.strip() != ""
         if has_slot == has_match:
             raise AdapterError(
                 "INVALID_ARG",
@@ -1109,12 +1334,14 @@ def _parse_item_overrides(raw: Any) -> tuple[tuple[str, str, str], ...]:
             )
         if "text" not in entry or entry["text"] is None:
             raise AdapterError("INVALID_ARG", f"item_overrides[{idx}] requires 'text' (use '' to clear slot).")
+        if not isinstance(entry["text"], str):
+            raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].text must be a string.")
         new_text = _sanitize_item_text(entry["text"], allow_empty=True)
         if has_slot:
             slot_no = _validate_positive_int(f"item_overrides[{idx}].slot", entry["slot"], min_val=1, max_val=35)
             parsed.append(("slot", str(slot_no), new_text))
         else:
-            match_key = _sanitize_item_text(entry["match"], allow_empty=False)
+            match_key = _sanitize_item_text(raw_match, allow_empty=False)
             parsed.append(("match", match_key, new_text))
     return tuple(parsed)
 
@@ -1139,6 +1366,8 @@ def extract_slots_summary(lines: list[str]) -> list[dict[str, Any]]:
 def apply_item_overrides(
     template_lines: list[str],
     overrides: tuple[tuple[str, str, str], ...],
+    *,
+    preserve_defect_notes: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Apply targeted slot/substring overrides to a standard 162/165-line template."""
     if not overrides:
@@ -1176,6 +1405,8 @@ def apply_item_overrides(
                 )
             target_slot, start_idx, stride = hits[0]
         old_text = new_lines[start_idx]
+        if old_text == new_text:
+            continue
         new_lines[start_idx] = new_text
         if not new_text:
             for offset in range(1, stride):
@@ -1185,7 +1416,8 @@ def apply_item_overrides(
                 new_lines[start_idx + 1] = "0"
             if stride == 4 and not new_lines[start_idx + 2]:
                 new_lines[start_idx + 2] = "0"
-            new_lines[start_idx + stride - 1] = ""
+            if not preserve_defect_notes:
+                new_lines[start_idx + stride - 1] = ""
         changes.append({"slot": target_slot, "before": old_text, "after": new_text})
     return new_lines, changes
 
@@ -1866,6 +2098,129 @@ def encode_qa_txt_bytes(lines: list[str]) -> bytes:
         return content.encode("gb18030")
     except UnicodeEncodeError as exc:
         raise AdapterError("ENCODING_ERROR", f"Cannot encode QA .txt as GB18030: {exc}") from exc
+
+
+def render_audited_txt_lines(existing_lines: list[str], auditor: str) -> list[str]:
+    """Transform an unaudited QA .txt (162 lines) into audited format (165 lines).
+
+    Preserves lines 0..161 verbatim, keeps existing workshop comment/signature at 162..163
+    if present (else ''), and writes auditor real name at line 164.
+    Refuses to overwrite an already-populated different auditor on line 165.
+    """
+    total = len(existing_lines)
+    if total < 25:
+        raise AdapterError(
+            "INVALID_TEMPLATE",
+            f"Existing QA .txt has too few lines ({total}); minimum valid length is 25.",
+        )
+    if total == 162:
+        return [*existing_lines, "", "", auditor]
+    if total == 165:
+        existing_auditor = existing_lines[164].strip()
+        if existing_auditor and existing_auditor != auditor:
+            raise AdapterError(
+                "TXT_ALREADY_AUDITED",
+                f"Existing QA .txt already has auditor {existing_auditor!r} on line 165; refusing to overwrite.",
+                details={"existing_auditor": existing_auditor, "requested_auditor": auditor},
+            )
+        return [*existing_lines[:162], existing_lines[162], existing_lines[163], auditor]
+    if total in (163, 164):
+        comment = existing_lines[162] if total >= 163 else ""
+        sign = existing_lines[163] if total >= 164 else ""
+        return [*existing_lines[:162], comment, sign, auditor]
+
+    def _three_digits(slice_lines: list[str]) -> bool:
+        return len(slice_lines) == 3 and all(_DIGITS_RE.match(s.strip()) for s in slice_lines)
+
+    if total >= 28 and _three_digits(existing_lines[-8:-5]) and not _three_digits(existing_lines[-5:-2]):
+        existing_auditor = existing_lines[-1].strip()
+        if existing_auditor and existing_auditor != auditor:
+            raise AdapterError(
+                "TXT_ALREADY_AUDITED",
+                f"Existing QA .txt already has auditor {existing_auditor!r} on trailing line; refusing to overwrite.",
+                details={"existing_auditor": existing_auditor, "requested_auditor": auditor},
+            )
+        return [*existing_lines[:-1], auditor]
+    return [*existing_lines, "", "", auditor]
+
+
+def render_updated_draft_txt_lines(
+    existing_lines: list[str],
+    *,
+    qa_no: str,
+    merged: dict[str, Any],
+    inspector: str,
+    item_overrides: tuple[tuple[str, str, str], ...] = (),
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Update header (0..19), footer (157..161), and optional slot overrides while preserving untouched items & workshop lines."""
+    total = len(existing_lines)
+    preserved_trailing: list[str] = []
+    if total == 165:
+        existing_auditor = existing_lines[164].strip()
+        if existing_auditor:
+            raise AdapterError(
+                "TXT_ALREADY_AUDITED",
+                f"Existing QA .txt already has auditor {existing_auditor!r} on line 165; cannot edit draft.",
+                details={"existing_auditor": existing_auditor},
+            )
+        if existing_lines[162].strip() or existing_lines[163].strip():
+            preserved_trailing = [existing_lines[162], existing_lines[163], ""]
+        middle = list(existing_lines[20:157])
+    elif total in (163, 164):
+        comment = existing_lines[162]
+        sign = existing_lines[163] if total >= 164 else ""
+        if comment.strip() or sign.strip():
+            preserved_trailing = [comment, sign] if total == 164 else [comment]
+        middle = list(existing_lines[20:157])
+    else:
+        middle = extract_template_middle_lines(existing_lines, audited_hint=False)
+
+    mode_line = "□抽检  ■全检" if merged["is_full_inspect"] else "■抽检  □全检"
+    items_line = (
+        f"{'■' if merged['check_elec'] else '□'}电性能"
+        f"{'■' if merged['check_pkg'] else '□'}包装"
+        f"{'■' if merged['check_acc'] else '□'}附件"
+    )
+    header = [
+        qa_no,  # [0]
+        merged["model_spec"],  # [1]
+        merged["voltage"],  # [2]
+        merged["dest_country"],  # [3]
+        merged["order_no"],  # [4]
+        str(merged["order_qty"]),  # [5]
+        merged["cycle_code"] or "∕",  # [6]
+        merged["inspect_date"],  # [7]
+        str(merged["inspected_qty"]),  # [8]
+        str(merged["sample_qty"]),  # [9]
+        merged["aql_cr"],  # [10]
+        merged["aql_maj"],  # [11]
+        merged["aql_min"],  # [12]
+        merged["item_no"],  # [13]
+        mode_line,  # [14]
+        items_line,  # [15]
+        merged["ac_cr"],  # [16]
+        merged["ac_maj"],  # [17]
+        merged["ac_min"],  # [18]
+        merged["result"],  # [19]
+    ]
+    footer = [
+        str(merged["cr_defects"]),  # [157]
+        str(merged["maj_defects"]),  # [158]
+        str(merged["min_defects"]),  # [159]
+        merged["remark"] or "∕",  # [160]
+        inspector,  # [161] original inspector preserved
+    ]
+    updated = header + list(middle) + footer
+    override_changes: list[dict[str, Any]] = []
+    if item_overrides:
+        updated, override_changes = apply_item_overrides(
+            updated,
+            item_overrides,
+            preserve_defect_notes=True,
+        )
+    if preserved_trailing:
+        updated = updated + preserved_trailing
+    return updated, override_changes
 
 
 def extract_template_aql(template_lines: list[str]) -> tuple[str | None, str | None, str | None]:
@@ -2605,6 +2960,723 @@ def _handle_import_template(args: dict[str, Any], caller: dict[str, Any], inspec
     return res
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _row_str(row: dict[str, Any], key: str, default: str = "") -> str:
+    val = row.get(key)
+    if val is None:
+        return default
+    return str(val).strip()
+
+
+def _row_int(row: dict[str, Any], key: str, default: int = 0) -> int:
+    val = row.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except (ValueError, TypeError):
+        return default
+
+
+def _lookup_single_qa_row(qa_no: str) -> dict[str, Any]:
+    res = invoke_qms_exec(
+        "lookup",
+        {
+            "model_spec": "",
+            "item_no": "",
+            "qa_no": qa_no,
+            "yymm": qa_no[2:6],
+            "limit": 5,
+        },
+    )
+    rows = res.get("rows") if isinstance(res.get("rows"), list) else []
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("检验编号") or "").strip().upper() == qa_no:
+            return row
+    raise AdapterError(
+        "QA_NOT_FOUND",
+        f"QA inspection record {qa_no} not found.",
+        details={"qa_no": qa_no},
+    )
+
+
+def _resolve_record_txt_path(record_name: str, *, qa_no: str) -> Path:
+    rec = str(record_name or "").strip()
+    if (
+        not rec
+        or ".." in rec
+        or "/" in rec
+        or "\\" in rec
+        or ":" in rec
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in rec)
+    ):
+        raise AdapterError(
+            "TXT_MISSING",
+            f"QA record {qa_no} has missing or invalid 检验记录 filename: {record_name!r}",
+            details={"qa_no": qa_no, "record_name": record_name},
+        )
+    txt_dir = _txt_dir()
+    fname = rec if rec.lower().endswith(".txt") else f"{rec}.txt"
+    resolved = _resolve_file_under_dir(txt_dir / fname, txt_dir)
+    if resolved is None:
+        raise AdapterError(
+            "TXT_MISSING",
+            f"QA record .txt file not found for {qa_no}: {fname}",
+            details={"qa_no": qa_no, "record_name": rec, "txt_dir": str(txt_dir)},
+        )
+    return resolved
+
+
+def _audit_preview_digest(
+    *,
+    caller: dict[str, Any],
+    qa_no: str,
+    seq_id: int,
+    inspector: str,
+    auditor: str,
+    record_name: str,
+    row_snapshot: dict[str, Any],
+    existing_txt_sha256: str,
+    content_sha256: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "action": "audit",
+            "principal": str(caller.get("principal") or ""),
+            "contact_id": str(caller.get("contact_id") or ""),
+            "qa_no": qa_no,
+            "seq_id": seq_id,
+            "inspector": inspector,
+            "auditor": auditor,
+            "record_name": record_name,
+            "snapshot": row_snapshot,
+            "existing_txt_sha256": existing_txt_sha256,
+            "content_sha256": content_sha256,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def _update_draft_preview_digest(
+    *,
+    caller: dict[str, Any],
+    editor: str,
+    qa_no: str,
+    seq_id: int,
+    inspector: str,
+    record_name: str,
+    before_snapshot: dict[str, Any],
+    after_fields: dict[str, Any],
+    existing_txt_sha256: str,
+    new_txt_sha256: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "action": "update_draft",
+            "principal": str(caller.get("principal") or ""),
+            "contact_id": str(caller.get("contact_id") or ""),
+            "editor": editor,
+            "qa_no": qa_no,
+            "seq_id": seq_id,
+            "inspector": inspector,
+            "record_name": record_name,
+            "before_snapshot": before_snapshot,
+            "after_fields": after_fields,
+            "existing_txt_sha256": existing_txt_sha256,
+            "new_txt_sha256": new_txt_sha256,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def _handle_audit(args: dict[str, Any], caller: dict[str, Any], auditor: str) -> dict[str, Any]:
+    raw_auditor_arg = args.get("auditor")
+    if raw_auditor_arg is not None and str(raw_auditor_arg).strip() != "":
+        raise AdapterError(
+            "AUDITOR_OVERRIDE_FORBIDDEN",
+            "Auditor identity is strictly bound to verified caller identity and cannot be supplied via arguments.",
+            details={"caller_auditor": auditor, "requested_auditor": str(raw_auditor_arg).strip()},
+        )
+
+    commit_raw = args.get("commit", False)
+    if not isinstance(commit_raw, bool):
+        raise AdapterError("INVALID_ARG", "commit must be a boolean")
+    commit = commit_raw
+
+    qa_no = _validate_qa_no(args.get("qa_no"))
+    if not qa_no:
+        raise AdapterError("INVALID_ARG", "qa_no is required and must match ^QA\\d{8}$.")
+
+    # Early allowlist check before touching DB
+    allowed_auditors = _qa_auditors()
+    if auditor not in allowed_auditors:
+        raise AdapterError(
+            "AUDITOR_NOT_ALLOWED",
+            f"User {auditor!r} is not in the authorized QMS QA auditors allowlist.",
+            details={"auditor": auditor, "allowed_auditors": sorted(allowed_auditors)},
+        )
+
+    row = _lookup_single_qa_row(qa_no)
+    if _is_truthy_flag(row.get("审核")):
+        raise AdapterError(
+            "ALREADY_AUDITED",
+            f"QA inspection record {qa_no} is already audited (审核人={_row_str(row, '审核人')}).",
+            details={"qa_no": qa_no, "auditor": _row_str(row, "审核人")},
+        )
+
+    seq_id = _row_int(row, "序号")
+    if seq_id <= 0:
+        raise AdapterError("QA_NOT_FOUND", f"QA record {qa_no} has invalid 序号: {row.get('序号')!r}")
+    inspector = _row_str(row, "检验员")
+    record_name = _row_str(row, "检验记录")
+
+    enforce_qa_auditor(auditor, inspector)
+
+    txt_path = _resolve_record_txt_path(record_name, qa_no=qa_no)
+    existing_raw = _read_txt_bytes_safe(txt_path)
+    existing_txt_sha256 = hashlib.sha256(existing_raw).hexdigest()
+    existing_lines = _decode_qa_txt_bytes(existing_raw, source_name=txt_path.name)
+    audited_lines = render_audited_txt_lines(existing_lines, auditor)
+    audited_bytes = encode_qa_txt_bytes(audited_lines)
+    content_sha256 = hashlib.sha256(audited_bytes).hexdigest()
+    warehoused = _is_truthy_flag(row.get("已入库"))
+
+    row_snapshot = {
+        "result": _row_str(row, "检验结果"),
+        "order_no": _row_str(row, "订单号"),
+        "product_name": _row_str(row, "整机名称"),
+        "model_spec": _row_str(row, "型号规格"),
+        "item_no": _row_str(row, "物料编码"),
+        "inspect_date": _row_str(row, "检验日期"),
+        "order_qty": _row_int(row, "订单数"),
+        "inspected_qty": _row_int(row, "送检数"),
+        "sample_qty": _row_int(row, "抽样数"),
+        "pass_qty": _row_int(row, "合格数"),
+        "defect_qty": _row_int(row, "不合格数"),
+        "defect_reason": _row_str(row, "不合格原因"),
+        "remark": _row_str(row, "备注"),
+        "warehoused": warehoused,
+        "aql": {
+            "cr": _row_str(row, "cr"),
+            "maj": _row_str(row, "maj"),
+            "min": _row_str(row, "min"),
+        },
+    }
+
+    digest = _audit_preview_digest(
+        caller=caller,
+        qa_no=qa_no,
+        seq_id=seq_id,
+        inspector=inspector,
+        auditor=auditor,
+        record_name=record_name,
+        row_snapshot=row_snapshot,
+        existing_txt_sha256=existing_txt_sha256,
+        content_sha256=content_sha256,
+    )
+
+    note = ""
+    if commit:
+        note = _validate_note(args.get("note"))
+        _verify_and_consume_generic_token(
+            str(args.get("preview_token") or ""),
+            prefix="pqaa",
+            expected_digest=digest,
+        )
+
+    audit_payload = {
+        "seq_id": seq_id,
+        "qa_no": qa_no,
+        "inspector": inspector,
+        "expected_inspector": inspector,
+        "auditor": auditor,
+        "record_name": record_name,
+        "expected_record_name": record_name,
+        "expected_txt_sha256": existing_txt_sha256,
+        "txt_lines": audited_lines,
+        "caller": {
+            "principal": str(caller.get("principal") or ""),
+            "contact_id": str(caller.get("contact_id") or ""),
+        },
+    }
+    exec_res = invoke_qms_exec("audit", audit_payload, commit=commit, note=note)
+
+    if warehoused:
+        status_hint = (
+            f"QA 检验单 {qa_no} 已实名补签审通过（审核=1，审核人={auditor}，原检验员={inspector}；该单已入库，本次仅补签审不改入库字段；.txt 已同步更新为 {len(audited_lines)} 行）"
+            if commit
+            else f"审核预演通过（SQL 已回滚、未修改 .txt）：{qa_no} 将由 {auditor} 实名补签审（原检验员={inspector}；该单已入库，本次仅补签审不改入库字段），请回复确认后提交"
+        )
+    else:
+        status_hint = (
+            f"QA 检验单 {qa_no} 已实名审核通过（审核=1，审核人={auditor}，原检验员={inspector}；.txt 已同步更新为 {len(audited_lines)} 行，未改动入库字段）"
+            if commit
+            else f"审核预演通过（SQL 已回滚、未修改 .txt）：{qa_no} 将由 {auditor} 实名审核（原检验员={inspector}），请回复确认后提交"
+        )
+
+    res: dict[str, Any] = {
+        "ok": True,
+        "action": "audit",
+        "mode": "commit" if commit else "dry_run",
+        "qa_no": qa_no,
+        "seq_id": seq_id,
+        "inspector": inspector,
+        "auditor": auditor,
+        "audited": commit,
+        "warehoused": warehoused,
+        "record_name": record_name,
+        "txt_path": exec_res.get("txt_path") or str(txt_path),
+        "txt_line_count": len(audited_lines),
+        "txt_line_count_before": len(existing_lines),
+        "txt_bytes": exec_res.get("txt_bytes") or len(audited_bytes),
+        "summary": {
+            **row_snapshot,
+            "inspector": inspector,
+            "auditor": auditor,
+        },
+        "status_hint": status_hint,
+    }
+    if not commit:
+        tok, exp_ts = _mint_generic_token("pqaa", digest)
+        res["preview_token"] = tok
+        res["preview_expires_at"] = exp_ts
+    return res
+
+
+def _extract_existing_reject_categories(row: dict[str, Any]) -> tuple[str, ...]:
+    cats: list[str] = []
+    if _is_truthy_flag(row.get("整机批退批")):
+        cats.append("elec")
+    if _is_truthy_flag(row.get("附件批退批")):
+        cats.append("acc")
+    if _is_truthy_flag(row.get("包装批退批")):
+        cats.append("pkg")
+    return tuple(cats)
+
+
+def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: str) -> dict[str, Any]:
+    for forbidden_op_key in ("editor", "inspector", "auditor"):
+        raw_op = args.get(forbidden_op_key)
+        if raw_op is not None and str(raw_op).strip() != "":
+            raise AdapterError(
+                "OPERATOR_OVERRIDE_FORBIDDEN",
+                f"{forbidden_op_key} identity is strictly bound to verified caller identity and cannot be overridden via arguments.",
+                details={"field": forbidden_op_key, "caller_editor": editor, "requested": str(raw_op).strip()},
+            )
+
+    commit_raw = args.get("commit", False)
+    if not isinstance(commit_raw, bool):
+        raise AdapterError("INVALID_ARG", "commit must be a boolean")
+    commit = commit_raw
+
+    qa_no = _validate_qa_no(args.get("qa_no"))
+    if not qa_no:
+        raise AdapterError("INVALID_ARG", "qa_no is required and must match ^QA\\d{8}$.")
+
+    raw_updates = args.get("updates")
+    if raw_updates is None:
+        updates: dict[str, Any] = {}
+    elif isinstance(raw_updates, dict):
+        updates = dict(raw_updates)
+    else:
+        raise AdapterError("INVALID_ARG", "updates must be a JSON object.")
+
+    forbidden_keys = sorted(k for k in updates.keys() if k not in ALLOWED_UPDATE_FIELDS)
+    if forbidden_keys:
+        raise AdapterError(
+            "FORBIDDEN_UPDATE_FIELD",
+            f"Non-whitelisted field(s) cannot be modified in draft records: {', '.join(forbidden_keys)}",
+            details={"forbidden_fields": forbidden_keys, "allowed_fields": sorted(ALLOWED_UPDATE_FIELDS)},
+        )
+
+    item_overrides = _parse_item_overrides(args.get("item_overrides"))
+    if not updates and not item_overrides:
+        raise AdapterError(
+            "INVALID_ARG",
+            "At least one whitelisted field in updates or item_overrides is required.",
+        )
+
+    row = _lookup_single_qa_row(qa_no)
+    seq_id = _row_int(row, "序号")
+    if seq_id <= 0:
+        raise AdapterError("QA_NOT_FOUND", f"QA record {qa_no} has invalid 序号: {row.get('序号')!r}")
+    inspector = _row_str(row, "检验员")
+    record_name = _row_str(row, "检验记录")
+
+    enforce_draft_editor(editor, inspector)
+
+    if _is_truthy_flag(row.get("审核")):
+        raise AdapterError(
+            "ALREADY_AUDITED",
+            f"QA inspection record {qa_no} is already audited (审核人={_row_str(row, '审核人')}) and cannot be edited.",
+            details={"qa_no": qa_no, "auditor": _row_str(row, "审核人")},
+        )
+    if _is_truthy_flag(row.get("已入库")):
+        raise AdapterError(
+            "ALREADY_WAREHOUSED",
+            f"QA inspection record {qa_no} is already warehoused (已入库=1) and cannot be edited.",
+            details={"qa_no": qa_no},
+        )
+
+    txt_path = _resolve_record_txt_path(record_name, qa_no=qa_no)
+    existing_raw = _read_txt_bytes_safe(txt_path)
+    existing_txt_sha256 = hashlib.sha256(existing_raw).hexdigest()
+    existing_lines = _decode_qa_txt_bytes(existing_raw, source_name=txt_path.name)
+
+    # Preserve raw DB values verbatim in before_snapshot (NEVER silently inject defaults for untouched columns)
+    orig_order_qty = _row_int(row, "订单数", 0)
+    orig_inspected_qty = _row_int(row, "送检数", 0)
+    orig_sample_qty = _row_int(row, "抽样数", 0)
+    orig_sample_minor_raw = _row_str(row, "抽样数轻")
+    orig_inspect_date = _row_str(row, "检验日期")
+    orig_is_full = _is_truthy_flag(row.get("全检"))
+    orig_check_elec = _is_truthy_flag(row.get("电性能")) if row.get("电性能") is not None else True
+    orig_check_acc = _is_truthy_flag(row.get("附件")) if row.get("附件") is not None else True
+    orig_check_pkg = _is_truthy_flag(row.get("包装")) if row.get("包装") is not None else True
+    orig_aql_cr_raw = _row_str(row, "cr")
+    orig_aql_maj_raw = _row_str(row, "maj")
+    orig_aql_min_raw = _row_str(row, "min")
+    orig_aql_cr = _canonicalize_aql_str(orig_aql_cr_raw) or orig_aql_cr_raw
+    orig_aql_maj = _canonicalize_aql_str(orig_aql_maj_raw) or orig_aql_maj_raw
+    orig_aql_min = _canonicalize_aql_str(orig_aql_min_raw) or orig_aql_min_raw
+    orig_reject_cats = _extract_existing_reject_categories(row)
+
+    before_snapshot: dict[str, Any] = {
+        "order_no": _row_str(row, "订单号"),
+        "product_name": _row_str(row, "整机名称"),
+        "model_spec": _row_str(row, "型号规格"),
+        "item_no": _row_str(row, "物料编码").upper(),
+        "cycle_code": _row_str(row, "周期码"),
+        "dest_country": _row_str(row, "销往国"),
+        "voltage": _row_str(row, "工作电压"),
+        "inspect_date": orig_inspect_date,
+        "order_qty": orig_order_qty,
+        "inspected_qty": orig_inspected_qty,
+        "sample_qty": orig_sample_qty,
+        "sample_qty_minor": orig_sample_minor_raw,
+        "pass_qty": _row_int(row, "合格数", 0),
+        "defect_qty": _row_int(row, "不合格数", 0),
+        "result": _row_str(row, "检验结果"),
+        "defect_reason": _row_str(row, "不合格原因"),
+        "remark": _row_str(row, "备注"),
+        "aql_cr": orig_aql_cr,
+        "aql_maj": orig_aql_maj,
+        "aql_min": orig_aql_min,
+        "ac_cr": _row_str(row, "致命缺陷"),
+        "ac_maj": _row_str(row, "重缺陷"),
+        "ac_min": _row_str(row, "轻缺陷"),
+        "cr_defects": _row_int(row, "CR不合格", 0),
+        "maj_defects": _row_int(row, "Maj不合格", 0),
+        "min_defects": _row_int(row, "Min不合格", 0),
+        "is_full_inspect": orig_is_full,
+        "check_elec": orig_check_elec,
+        "check_acc": orig_check_acc,
+        "check_pkg": orig_check_pkg,
+        "reject_categories": list(orig_reject_cats),
+        "is_recheck": _is_truthy_flag(row.get("批退复检")),
+    }
+
+    def _pick(key: str) -> Any:
+        return updates[key] if key in updates else before_snapshot[key]
+
+    # Enforce strict new-rule char validation ONLY on columns actually modified by updates;
+    # untouched legacy columns stay verbatim so editing a remark never breaks on historical text.
+    order_no = _validate_text("order_no", updates["order_no"], required=True, max_len=64) if "order_no" in updates else before_snapshot["order_no"]
+    product_name = _validate_text("product_name", updates["product_name"], required=True, max_len=100) if "product_name" in updates else before_snapshot["product_name"]
+    model_spec = _validate_text("model_spec", updates["model_spec"], required=True, max_len=100) if "model_spec" in updates else before_snapshot["model_spec"]
+    item_no = _validate_code("item_no", updates["item_no"], required=True).upper() if "item_no" in updates else before_snapshot["item_no"]
+    cycle_code = _validate_text("cycle_code", updates["cycle_code"], required=False, max_len=40) if "cycle_code" in updates else before_snapshot["cycle_code"]
+    dest_country = _validate_text("dest_country", updates["dest_country"], required=False, max_len=60) if "dest_country" in updates else before_snapshot["dest_country"]
+    voltage = _validate_text("voltage", updates["voltage"], required=False, max_len=40) if "voltage" in updates else before_snapshot["voltage"]
+
+    if "inspect_date" in updates:
+        inspect_date = _validate_date(updates["inspect_date"])
+    else:
+        if not orig_inspect_date:
+            raise AdapterError(
+                "INVALID_RECORD_DATA",
+                f"QA record {qa_no} has empty 检验日期; explicitly pass updates.inspect_date to repair it.",
+            )
+        inspect_date = _validate_date(orig_inspect_date)
+
+    is_full_inspect = _validate_bool("is_full_inspect", _pick("is_full_inspect"), orig_is_full)
+    order_qty = _validate_positive_int("order_qty", updates["order_qty"], min_val=1) if "order_qty" in updates else orig_order_qty
+    inspected_qty = _validate_positive_int("inspected_qty", updates["inspected_qty"], min_val=1) if "inspected_qty" in updates else orig_inspected_qty
+    sample_qty_min = 0 if is_full_inspect else 1
+    sample_qty = _validate_positive_int("sample_qty", updates["sample_qty"], min_val=sample_qty_min) if "sample_qty" in updates else orig_sample_qty
+
+    if "sample_qty_minor" in updates:
+        raw_minor = updates["sample_qty_minor"]
+        if raw_minor is None or str(raw_minor).strip() == "":
+            minor_n = sample_qty
+            sample_qty_minor = str(sample_qty)
+        else:
+            minor_n = _validate_positive_int("sample_qty_minor", raw_minor, min_val=sample_qty_min)
+            sample_qty_minor = str(minor_n)
+    elif "sample_qty" in updates and (orig_sample_minor_raw == str(orig_sample_qty) or not orig_sample_minor_raw):
+        minor_n = sample_qty
+        sample_qty_minor = str(minor_n)
+    else:
+        sample_qty_minor = orig_sample_minor_raw
+        minor_n = int(orig_sample_minor_raw) if orig_sample_minor_raw.isdigit() else sample_qty
+
+    defect_qty = _validate_positive_int("defect_qty", updates["defect_qty"], min_val=0) if "defect_qty" in updates else before_snapshot["defect_qty"]
+    base_qty = inspected_qty if is_full_inspect else sample_qty
+
+    qty_touched = any(k in updates for k in ("pass_qty", "defect_qty", "sample_qty", "inspected_qty", "is_full_inspect"))
+    if "pass_qty" in updates:
+        pass_qty = _validate_positive_int("pass_qty", updates["pass_qty"], min_val=0)
+        if pass_qty + defect_qty > base_qty:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"pass_qty ({pass_qty}) + defect_qty ({defect_qty}) exceeds "
+                f"{'inspected_qty' if is_full_inspect else 'sample_qty'} ({base_qty}).",
+            )
+    elif qty_touched:
+        if defect_qty > base_qty:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"defect_qty ({defect_qty}) exceeds {'inspected_qty' if is_full_inspect else 'sample_qty'} ({base_qty}).",
+            )
+        pass_qty = base_qty - defect_qty
+    else:
+        pass_qty = before_snapshot["pass_qty"]
+
+    if "result" in updates:
+        result = str(updates["result"] or "").strip()
+        if result not in ALLOWED_RESULTS:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"Invalid result {result!r}; allowed: {', '.join(ALLOWED_RESULTS)}",
+            )
+    else:
+        result = before_snapshot["result"]
+
+    defect_reason = _validate_text("defect_reason", updates["defect_reason"], required=False, max_len=200) if "defect_reason" in updates else before_snapshot["defect_reason"]
+    remark = _validate_text("remark", updates["remark"], required=False, max_len=200) if "remark" in updates else before_snapshot["remark"]
+
+    aql_cr = _normalize_aql("aql_cr", updates["aql_cr"], orig_aql_cr or "0") if "aql_cr" in updates else orig_aql_cr
+    aql_maj = _normalize_aql("aql_maj", updates["aql_maj"], orig_aql_maj or "1.0") if "aql_maj" in updates else orig_aql_maj
+    aql_min = _normalize_aql("aql_min", updates["aql_min"], orig_aql_min or "2.5") if "aql_min" in updates else orig_aql_min
+
+    def _compute_updated_ac(aql_val: str, n_size: int, existing_ac: str, touched: bool) -> str:
+        if not touched:
+            return existing_ac
+        if not aql_val or n_size <= 0:
+            return existing_ac
+        return lookup_aql_ac(n_size, aql_val)
+
+    ac_cr = _compute_updated_ac(aql_cr, sample_qty, before_snapshot["ac_cr"], "aql_cr" in updates or "sample_qty" in updates)
+    ac_maj = _compute_updated_ac(aql_maj, sample_qty, before_snapshot["ac_maj"], "aql_maj" in updates or "sample_qty" in updates)
+    ac_min = _compute_updated_ac(
+        aql_min,
+        minor_n,
+        before_snapshot["ac_min"],
+        "aql_min" in updates or "sample_qty" in updates or "sample_qty_minor" in updates,
+    )
+
+    cr_defects = _validate_positive_int("cr_defects", updates["cr_defects"], min_val=0) if "cr_defects" in updates else before_snapshot["cr_defects"]
+    maj_defects = _validate_positive_int("maj_defects", updates["maj_defects"], min_val=0) if "maj_defects" in updates else before_snapshot["maj_defects"]
+    min_defects = _validate_positive_int("min_defects", updates["min_defects"], min_val=0) if "min_defects" in updates else before_snapshot["min_defects"]
+
+    check_elec = _validate_bool("check_elec", _pick("check_elec"), orig_check_elec)
+    check_acc = _validate_bool("check_acc", _pick("check_acc"), orig_check_acc)
+    check_pkg = _validate_bool("check_pkg", _pick("check_pkg"), orig_check_pkg)
+    if not (check_elec or check_acc or check_pkg):
+        raise AdapterError("INVALID_ARG", "At least one of check_elec, check_acc, check_pkg must be true.")
+
+    enabled_map = {"elec": check_elec, "acc": check_acc, "pkg": check_pkg}
+    reject_categories: tuple[str, ...] = ()
+    if "reject_categories" in updates and updates["reject_categories"] is not None:
+        raw_rej = updates["reject_categories"]
+        if not isinstance(raw_rej, list):
+            raise AdapterError("INVALID_ARG", "reject_categories must be a list of strings")
+        cleaned: list[str] = []
+        for cat in raw_rej:
+            c = str(cat).strip().lower()
+            if c not in ALLOWED_REJECT_CATEGORIES:
+                raise AdapterError(
+                    "INVALID_ARG",
+                    f"Invalid reject category {cat!r}; allowed: {', '.join(ALLOWED_REJECT_CATEGORIES)}",
+                )
+            if c not in cleaned:
+                cleaned.append(c)
+        if not is_full_inspect and result != "合格":
+            for c in cleaned:
+                if not enabled_map[c]:
+                    raise AdapterError(
+                        "INVALID_ARG",
+                        f"reject_categories contains {c!r}, but that inspection category is disabled.",
+                    )
+        reject_categories = tuple(cleaned)
+    elif not is_full_inspect and result != "合格":
+        kept = tuple(c for c in orig_reject_cats if enabled_map[c])
+        if kept:
+            reject_categories = kept
+        elif check_elec:
+            reject_categories = ("elec",)
+        elif check_acc:
+            reject_categories = ("acc",)
+        else:
+            reject_categories = ("pkg",)
+
+    is_recheck = _validate_bool("is_recheck", _pick("is_recheck"), before_snapshot["is_recheck"])
+
+    stats = compute_stats_flags(
+        is_full_inspect=is_full_inspect,
+        result=result,
+        check_elec=check_elec,
+        check_acc=check_acc,
+        check_pkg=check_pkg,
+        reject_categories=reject_categories,
+        cr_defects=cr_defects,
+        maj_defects=maj_defects,
+        min_defects=min_defects,
+        is_recheck=is_recheck,
+    )
+
+    after_fields: dict[str, Any] = {
+        "order_no": order_no,
+        "product_name": product_name,
+        "model_spec": model_spec,
+        "item_no": item_no,
+        "cycle_code": cycle_code,
+        "dest_country": dest_country,
+        "voltage": voltage,
+        "inspect_date": inspect_date,
+        "order_qty": order_qty,
+        "inspected_qty": inspected_qty,
+        "sample_qty": sample_qty,
+        "sample_qty_minor": sample_qty_minor,
+        "pass_qty": pass_qty,
+        "defect_qty": defect_qty,
+        "result": result,
+        "defect_reason": defect_reason,
+        "remark": remark,
+        "aql_cr": aql_cr,
+        "aql_maj": aql_maj,
+        "aql_min": aql_min,
+        "ac_cr": ac_cr,
+        "ac_maj": ac_maj,
+        "ac_min": ac_min,
+        "cr_defects": cr_defects,
+        "maj_defects": maj_defects,
+        "min_defects": min_defects,
+        "is_full_inspect": is_full_inspect,
+        "check_elec": check_elec,
+        "check_acc": check_acc,
+        "check_pkg": check_pkg,
+        "reject_categories": list(reject_categories),
+        "is_recheck": is_recheck,
+    }
+
+    updated_lines, override_changes = render_updated_draft_txt_lines(
+        existing_lines,
+        qa_no=qa_no,
+        merged=after_fields,
+        inspector=inspector,
+        item_overrides=item_overrides,
+    )
+    updated_bytes = encode_qa_txt_bytes(updated_lines)
+    new_txt_sha256 = hashlib.sha256(updated_bytes).hexdigest()
+
+    field_diffs: dict[str, dict[str, Any]] = {}
+    for k, after_v in after_fields.items():
+        before_v = before_snapshot.get(k)
+        if before_v != after_v:
+            field_diffs[k] = {"before": before_v, "after": after_v}
+
+    if not field_diffs and not override_changes:
+        raise AdapterError("NO_CHANGES", "No effective field or inspection item changes detected.")
+
+    digest = _update_draft_preview_digest(
+        caller=caller,
+        editor=editor,
+        qa_no=qa_no,
+        seq_id=seq_id,
+        inspector=inspector,
+        record_name=record_name,
+        before_snapshot=before_snapshot,
+        after_fields=after_fields,
+        existing_txt_sha256=existing_txt_sha256,
+        new_txt_sha256=new_txt_sha256,
+    )
+
+    note = ""
+    if commit:
+        note = _validate_note(args.get("note"))
+        _verify_and_consume_generic_token(
+            str(args.get("preview_token") or ""),
+            prefix="pqau",
+            expected_digest=digest,
+        )
+
+    update_payload = {
+        "seq_id": seq_id,
+        "qa_no": qa_no,
+        "editor": editor,
+        "inspector": inspector,
+        "expected_inspector": inspector,
+        "record_name": record_name,
+        "expected_record_name": record_name,
+        "expected_txt_sha256": existing_txt_sha256,
+        "changed_fields": sorted(field_diffs.keys()),
+        **after_fields,
+        "stats": stats,
+        "txt_lines": updated_lines,
+        "caller": {
+            "principal": str(caller.get("principal") or ""),
+            "contact_id": str(caller.get("contact_id") or ""),
+        },
+    }
+    exec_res = invoke_qms_exec("update_draft", update_payload, commit=commit, note=note)
+
+    res: dict[str, Any] = {
+        "ok": True,
+        "action": "update_draft",
+        "mode": "commit" if commit else "dry_run",
+        "qa_no": qa_no,
+        "seq_id": seq_id,
+        "inspector": inspector,
+        "editor": editor,
+        "audited": False,
+        "record_name": record_name,
+        "txt_path": exec_res.get("txt_path") or str(txt_path),
+        "txt_line_count": len(updated_lines),
+        "txt_bytes": exec_res.get("txt_bytes") or len(updated_bytes),
+        "changes": field_diffs,
+        "override_changes": override_changes,
+        "before_snapshot": before_snapshot,
+        "after_fields": after_fields,
+        "stats": stats,
+        "status_hint": (
+            f"未审核草稿 {qa_no} 已更新（变更字段：{', '.join(sorted(field_diffs.keys())) or '仅检验项'}；原检验记录文件名 {record_name}.txt 保持不变，仍为审核=0）"
+            if commit
+            else f"草稿修改预演通过（SQL 已回滚、未修改 .txt）：共 {len(field_diffs)} 项字段变更、{len(override_changes)} 项检验项调整，请回复确认后提交"
+        ),
+    }
+    if not commit:
+        tok, exp_ts = _mint_generic_token("pqau", digest)
+        res["preview_token"] = tok
+        res["preview_expires_at"] = exp_ts
+    return res
+
+
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
     args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
@@ -2644,6 +3716,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
     if action == "import_template":
         return _handle_import_template(args, caller, inspector)
+
+    if action == "audit":
+        return _handle_audit(args, caller, inspector)
+
+    if action == "update_draft":
+        return _handle_update_draft(args, caller, inspector)
 
     if action == "draft":
         enforce_pilot_inspector(inspector)

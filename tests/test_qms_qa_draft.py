@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -88,7 +89,13 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
     )
     data = json.loads(proc.stdout)
     names = {t["name"]: t for t in data["tools"]}
-    assert set(names.keys()) == {"qms_qa_lookup", "qms_qa_draft", "qms_qa_import_template"}
+    assert set(names.keys()) == {
+        "qms_qa_lookup",
+        "qms_qa_draft",
+        "qms_qa_import_template",
+        "qms_qa_audit",
+        "qms_qa_update_draft",
+    }
     assert names["qms_qa_import_template"]["lock"] == "qms_qa_write"
     assert names["qms_qa_import_template"]["dry_run_when"] == {"commit": False}
     assert names["qms_qa_lookup"]["action"] == "lookup"
@@ -96,6 +103,12 @@ def test_describe_protocol_matches_pulsar_exec_contract() -> None:
     assert names["qms_qa_draft"]["action"] == "draft"
     assert names["qms_qa_draft"]["lock"] == "qms_qa_write"
     assert names["qms_qa_draft"]["dry_run_when"] == {"commit": False}
+    assert names["qms_qa_audit"]["action"] == "audit"
+    assert names["qms_qa_audit"]["lock"] == "qms_qa_write"
+    assert names["qms_qa_audit"]["dry_run_when"] == {"commit": False}
+    assert names["qms_qa_update_draft"]["action"] == "update_draft"
+    assert names["qms_qa_update_draft"]["lock"] == "qms_qa_write"
+    assert names["qms_qa_update_draft"]["dry_run_when"] == {"commit": False}
 
 
 def test_caller_identity_resolution_allowlist_and_anti_spoof(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -616,20 +629,39 @@ def test_powershell_exec_script_security_invariants() -> None:
     assert "ConvertTo-SecureString" in text
     assert 'Initial Catalog"] = "NUVOSQL"' in text
 
-    # 2. Uses Serializable tx, UPDLOCK/HOLDLOCK, SCOPE_IDENTITY, atomic Move, GB18030
+    # 2. Uses Serializable tx, UPDLOCK/HOLDLOCK, SCOPE_IDENTITY, atomic Move/Replace, GB18030, DateTime only
+    assert 'ValidateSet("lookup", "write", "audit", "update_draft")' in text
     assert "IsolationLevel]::Serializable" in text
     assert "UPDLOCK, HOLDLOCK" in text
     assert "SCOPE_IDENTITY()" in text
     assert "[System.IO.File]::Move(" in text
+    assert "Restore-TxtFileBytes" in text
+    assert "SHA256]::Create()" in text
+    assert "expected_txt_sha256" in text
+    assert "TOCTOU_CONFLICT" in text
+    assert "INVALID_RECORD_INSPECTOR" in text
+    assert "$txtTouchAttempted = $true" in text
+    assert "txt_restore_failed" in text
+    assert "tx_rollback_failed" in text
+    assert "audit_log_written" in text
+    assert "PSObject.Properties.Name -contains" in text
     assert "54936" in text
+    assert "[System.Data.SqlDbType]::Date]" not in text
+    assert not re.findall(r'"[^"]*\$[A-Za-z_][A-Za-z0-9_]*:[^"]*"', text)
 
     # 3. Every SQL block is in a single-quoted here-string (@' ... '@) with ZERO $variable interpolation
     sql_blocks = re.findall(r"@'\r?\n(.*?)\r?\n'@", text, flags=re.DOTALL)
-    assert len(sql_blocks) >= 5
+    assert len(sql_blocks) >= 10
     for block in sql_blocks:
         assert "$" not in block, f"SQL interpolation found in SQL block: {block[:120]}"
 
-    # 4. INSERT never includes IDENTITY column 序号 and hardcodes unaudited columns
+    # 4. lookup returns 审核人 and 已入库
+    lookup_blocks = [b for b in sql_blocks if "SELECT TOP (@limit)" in b]
+    assert len(lookup_blocks) == 1
+    assert "审核人" in lookup_blocks[0]
+    assert "已入库" in lookup_blocks[0]
+
+    # 5. INSERT never includes IDENTITY column 序号 and hardcodes unaudited columns
     insert_blocks = [b for b in sql_blocks if "INSERT INTO dbo.QA检验单" in b]
     assert len(insert_blocks) == 1
     ins_sql = insert_blocks[0]
@@ -637,6 +669,39 @@ def test_powershell_exec_script_security_invariants() -> None:
     assert "序号" not in col_section
     assert "0, NULL, NULL, NULL, @aql_cr, @aql_maj, @aql_min," in ins_sql
     assert "0, NULL, NULL," in ins_sql
+
+    # 6. Audit & update_draft UPDATE blocks enforce strict column boundaries
+    update_blocks = [b for b in sql_blocks if "UPDATE dbo.QA检验单" in b]
+    assert len(update_blocks) == 2
+    audit_upd = [b for b in update_blocks if "审核人 = @auditor" in b]
+    assert len(audit_upd) == 1
+    assert "审核 = 1, 审核人 = @auditor" in audit_upd[0]
+    for forbidden_wh in ("已入库", "入库签单", "签单日期"):
+        assert forbidden_wh not in audit_upd[0]
+
+    draft_upd = [b for b in update_blocks if "订单号 = @order_no" in b]
+    assert len(draft_upd) == 1
+    set_section = draft_upd[0].split("WHERE")[0]
+    where_section = draft_upd[0].split("WHERE")[1]
+    for immutable_col in (
+        "序号",
+        "编号",
+        "检验编号",
+        "检验员",
+        "录入日期",
+        "检验记录",
+        "月份",
+        "审核",
+        "审核人",
+        "车间意见",
+        "车间签字",
+        "已入库",
+        "入库签单",
+        "签单日期",
+    ):
+        assert immutable_col not in set_section, f"Immutable column {immutable_col} in draft UPDATE SET!"
+    assert "ISNULL(审核, 0) = 0" in where_section
+    assert "ISNULL(已入库, 0) = 0" in where_section
 
 
 def test_template_aql_inheritance_and_explicit_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1340,3 +1405,841 @@ def test_official_sku_template_security_edge_cases_and_toctou(tmp_path: Path, mo
             }
         )
     assert ei_toctou.value.code == "PREVIEW_MISMATCH"
+
+
+def _make_db_qa_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "序号": 5001,
+        "编号": 26120057,
+        "检验编号": "QA26120057",
+        "订单号": "P00956838-MFI",
+        "整机名称": "定阻功放",
+        "型号规格": "B100C (0FG)",
+        "物料编码": "02KB100C01AQ",
+        "周期码": "2649",
+        "销往国": "美国",
+        "工作电压": "120V",
+        "检验日期": "2026-12-11",
+        "订单数": 22,
+        "送检数": 22,
+        "抽样数": 5,
+        "抽样数轻": "5",
+        "合格数": 5,
+        "不合格数": 0,
+        "检验结果": "合格",
+        "不合格原因": "",
+        "检验员": "王建",
+        "检验记录": "QA26120057-B100C (0FG)",
+        "月份": 2612,
+        "备注": "初检正常",
+        "致命缺陷": "0",
+        "重缺陷": "0",
+        "轻缺陷": "0",
+        "cr": "0",
+        "maj": "1.0",
+        "min": "2.5",
+        "审核": 0,
+        "审核人": None,
+        "已入库": 0,
+        "抽检": 1,
+        "全检": 0,
+        "电性能": 1,
+        "附件": 1,
+        "包装": 1,
+        "整机批退批": 0,
+        "附件批退批": 0,
+        "包装批退批": 0,
+        "CR不合格": 0,
+        "Maj不合格": 0,
+        "Min不合格": 0,
+        "批退复检": 0,
+        "txt_exists": True,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_qms_qa_audit_flows_and_security_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    txt_dir = tmp_path / "qa-records"
+    txt_dir.mkdir()
+    lines_162 = _make_standard_template_lines(audited=False)
+    lines_162[0] = "QA26120057"
+    lines_162[160] = "初检正常"
+    lines_162[161] = "王建"
+    txt_file_57 = _write_template(txt_dir, "QA26120057-B100C (0FG)", lines_162)
+
+    lines_zhy = list(lines_162)
+    lines_zhy[0] = "QA26120058"
+    lines_zhy[161] = "庄海燕"
+    _write_template(txt_dir, "QA26120058-B100C (0FG)", lines_zhy)
+
+    monkeypatch.setenv("NUVO_QMS_QA_TXT_DIR", str(txt_dir))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-qa-audit-secret")
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(tmp_path / "used_audit.json"))
+
+    db_rows: dict[str, dict[str, Any]] = {
+        "QA26120057": _make_db_qa_row(序号=5001, 检验编号="QA26120057", 检验员="王建", 检验记录="QA26120057-B100C (0FG)"),
+        "QA26120058": _make_db_qa_row(
+            序号=5002,
+            检验编号="QA26120058",
+            检验员="庄海燕",
+            检验记录="QA26120058-B100C (0FG)",
+            已入库=1,  # Legacy unaudited-but-warehoused row MUST still be auditable
+        ),
+        "QA26120059": _make_db_qa_row(
+            序号=5003,
+            检验编号="QA26120059",
+            检验员="王建",
+            检验记录="QA26120057-B100C (0FG)",
+            审核=1,
+            审核人="庄海燕",
+        ),
+        "QA26120060": _make_db_qa_row(
+            序号=5004,
+            检验编号="QA26120060",
+            检验员="王建",
+            检验记录="QA26120060-MISSING",
+        ),
+    }
+    captured_audit_calls: list[dict[str, Any]] = []
+
+    def _fake_exec(action: str, payload: dict[str, Any], *, commit: bool = False, note: str = "") -> dict[str, Any]:
+        if action == "lookup":
+            qa = str(payload.get("qa_no") or "").upper()
+            row = db_rows.get(qa)
+            return {"ok": True, "action": "lookup", "rows": [dict(row)] if row else []}
+        assert action == "audit"
+        captured_audit_calls.append({"payload": payload, "commit": commit, "note": note})
+        return {
+            "ok": True,
+            "action": "audit",
+            "mode": "commit" if commit else "dry_run",
+            "seq_id": payload["seq_id"],
+            "qa_no": payload["qa_no"],
+            "inspector": payload["inspector"],
+            "auditor": payload["auditor"],
+            "record_name": payload["record_name"],
+            "txt_path": str(txt_dir / f"{payload['record_name']}.txt"),
+            "txt_lines": len(payload["txt_lines"]),
+            "rows_affected": 1,
+        }
+
+    monkeypatch.setattr(mod, "invoke_qms_exec", _fake_exec)
+
+    caller_wj = {"principal": "WJ", "contact_id": "dws:wj", "accounts": {"qms": "wj"}}
+    caller_zhy = {"principal": "ZHY", "contact_id": "dws:zhy", "accounts": {"qms": "zhy"}}
+    caller_cwm = {"principal": "CWM", "contact_id": "dws:cwm", "accounts": {"qms": "cwm"}}
+
+    # 1. Normal 王建 -> 庄海燕 flow (dry-run -> commit -> replay blocked)
+    dry1 = mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120057", "commit": False}})
+    assert dry1["ok"] is True
+    assert dry1["mode"] == "dry_run"
+    assert dry1["inspector"] == "王建"
+    assert dry1["auditor"] == "庄海燕"
+    assert dry1["audited"] is False
+    assert dry1["txt_line_count_before"] == 162
+    assert dry1["txt_line_count"] == 165
+    tok1 = dry1["preview_token"]
+    assert tok1.startswith("pqaa.")
+    assert captured_audit_calls[-1]["commit"] is False
+
+    comm1 = mod.handle_request(
+        {
+            "action": "audit",
+            "caller": caller_zhy,
+            "arguments": {"qa_no": "QA26120057", "commit": True, "preview_token": tok1, "note": "庄海燕复核无误同意审单"},
+        }
+    )
+    assert comm1["ok"] is True
+    assert comm1["mode"] == "commit"
+    assert comm1["audited"] is True
+    assert comm1["auditor"] == "庄海燕"
+    sent_lines = captured_audit_calls[-1]["payload"]["txt_lines"]
+    assert len(sent_lines) == 165
+    assert sent_lines[:162] == lines_162
+    assert sent_lines[162] == ""
+    assert sent_lines[163] == ""
+    assert sent_lines[164] == "庄海燕"
+    # Verify GB18030 CRLF roundtrip on audited 165-line file
+    raw_165 = mod.encode_qa_txt_bytes(sent_lines)
+    assert raw_165.endswith(b"\r\n")
+    assert raw_165.decode("gb18030").splitlines() == sent_lines
+
+    # Replay MUST fail
+    with pytest.raises(mod.AdapterError) as exc_replay:
+        mod.handle_request(
+            {
+                "action": "audit",
+                "caller": caller_zhy,
+                "arguments": {"qa_no": "QA26120057", "commit": True, "preview_token": tok1, "note": "庄海燕复核无误同意审单"},
+            }
+        )
+    assert exc_replay.value.code == "PREVIEW_ALREADY_USED"
+
+    # 2. Normal 庄海燕 -> 蔡谓明 flow (even when legacy 已入库=1)
+    dry2 = mod.handle_request({"action": "audit", "caller": caller_cwm, "arguments": {"qa_no": "QA26120058", "commit": False}})
+    assert dry2["ok"] is True
+    assert dry2["inspector"] == "庄海燕"
+    assert dry2["auditor"] == "蔡谓明"
+    assert dry2["warehoused"] is True
+    comm2 = mod.handle_request(
+        {
+            "action": "audit",
+            "caller": caller_cwm,
+            "arguments": {
+                "qa_no": "QA26120058",
+                "commit": True,
+                "preview_token": dry2["preview_token"],
+                "note": "蔡谓明确认审核通过",
+            },
+        }
+    )
+    assert comm2["ok"] is True
+    assert captured_audit_calls[-1]["payload"]["txt_lines"][164] == "蔡谓明"
+
+    # 3. Self-audit blocked (庄海燕 auditing 庄海燕's own row -> SELF_AUDIT_FORBIDDEN)
+    with pytest.raises(mod.AdapterError) as exc_self:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120058", "commit": False}})
+    assert exc_self.value.code == "SELF_AUDIT_FORBIDDEN"
+
+    # 4. Unauthorized caller blocked (王建 not in auditors allowlist -> AUDITOR_NOT_ALLOWED)
+    with pytest.raises(mod.AdapterError) as exc_unauth:
+        mod.handle_request({"action": "audit", "caller": caller_wj, "arguments": {"qa_no": "QA26120058", "commit": False}})
+    assert exc_unauth.value.code == "AUDITOR_NOT_ALLOWED"
+
+    # 5. Passing auditor in arguments MUST be rejected (no proxy signing)
+    with pytest.raises(mod.AdapterError) as exc_spoof:
+        mod.handle_request(
+            {
+                "action": "audit",
+                "caller": caller_zhy,
+                "arguments": {"qa_no": "QA26120057", "auditor": "蔡谓明", "commit": False},
+            }
+        )
+    assert exc_spoof.value.code == "AUDITOR_OVERRIDE_FORBIDDEN"
+
+    # 6. Chain mismatch blocked (extra env auditor not in DEFAULT_QA_AUDITOR_MAP["王建"])
+    monkeypatch.setenv("NUVO_QMS_QA_AUDITORS", "庄海燕,蔡谓明,马凌良,外审员A")
+    caller_extra = {"principal": "EXT", "contact_id": "dws:ext", "accounts": {"qms": "外审员A"}}
+    with pytest.raises(mod.AdapterError) as exc_chain:
+        mod.handle_request({"action": "audit", "caller": caller_extra, "arguments": {"qa_no": "QA26120057", "commit": False}})
+    assert exc_chain.value.code == "AUDITOR_CHAIN_MISMATCH"
+    monkeypatch.delenv("NUVO_QMS_QA_AUDITORS", raising=False)
+
+    # 7. Already audited, missing QA row, missing .txt all blocked
+    with pytest.raises(mod.AdapterError) as exc_done:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120059", "commit": False}})
+    assert exc_done.value.code == "ALREADY_AUDITED"
+
+    with pytest.raises(mod.AdapterError) as exc_nf:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26129999", "commit": False}})
+    assert exc_nf.value.code == "QA_NOT_FOUND"
+
+    with pytest.raises(mod.AdapterError) as exc_txt:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120060", "commit": False}})
+    assert exc_txt.value.code == "TXT_MISSING"
+
+    # 8. TOCTOU: DB row snapshot changes between dry-run and commit -> PREVIEW_MISMATCH
+    dry_toctou = mod.handle_request(
+        {"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120057", "commit": False}}
+    )
+    db_rows["QA26120057"]["备注"] = "提交前被人悄悄改了备注"
+    with pytest.raises(mod.AdapterError) as exc_toctou:
+        mod.handle_request(
+            {
+                "action": "audit",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120057",
+                    "commit": True,
+                    "preview_token": dry_toctou["preview_token"],
+                    "note": "庄海燕复核无误同意审单",
+                },
+            }
+        )
+    assert exc_toctou.value.code == "PREVIEW_MISMATCH"
+
+    # 9. render_audited_txt_lines preserves existing workshop lines 162..163 if already present
+    existing_with_workshop = list(lines_162) + ["车间同意返工", "车间主任B", ""]
+    out_ws = mod.render_audited_txt_lines(existing_with_workshop, "庄海燕")
+    assert len(out_ws) == 165
+    assert out_ws[162] == "车间同意返工"
+    assert out_ws[163] == "车间主任B"
+    assert out_ws[164] == "庄海燕"
+    assert txt_file_57.is_file()
+
+
+def test_qms_qa_update_draft_flows_and_security_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    txt_dir = tmp_path / "qa-records"
+    txt_dir.mkdir()
+    lines_orig = _make_standard_template_lines(audited=False)
+    lines_orig[0] = "QA26120057"
+    lines_orig[1] = "B100C (0FG)"
+    lines_orig[4] = "P00956838-MFI"
+    lines_orig[5] = "22"
+    lines_orig[6] = "2649"
+    lines_orig[7] = "2026-12-11"
+    lines_orig[8] = "22"
+    lines_orig[9] = "5"
+    # Put an item defect count in slot 1 (untouched) and identifiable text in slot 2 (to override)
+    lines_orig[20] = "1、外观：按标准检验"
+    lines_orig[21] = "1"
+    lines_orig[22] = "0"
+    lines_orig[23] = "保留历史记录备注"
+    lines_orig[24] = "2、软件版本号：B2.0.5"
+    lines_orig[160] = "初检正常"
+    lines_orig[161] = "王建"
+    txt_path = _write_template(txt_dir, "QA26120057-B100C (0FG)", lines_orig)
+
+    monkeypatch.setenv("NUVO_QMS_QA_TXT_DIR", str(txt_dir))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-qa-update-secret")
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(tmp_path / "used_upd.json"))
+
+    db_rows: dict[str, dict[str, Any]] = {
+        "QA26120057": _make_db_qa_row(序号=5001, 检验编号="QA26120057", 检验员="王建", 检验记录="QA26120057-B100C (0FG)"),
+        "QA26120058": _make_db_qa_row(
+            序号=5002,
+            检验编号="QA26120058",
+            检验员="王建",
+            检验记录="QA26120057-B100C (0FG)",
+            审核=1,
+            审核人="庄海燕",
+        ),
+        "QA26120059": _make_db_qa_row(
+            序号=5003,
+            检验编号="QA26120059",
+            检验员="王建",
+            检验记录="QA26120057-B100C (0FG)",
+            审核=0,
+            已入库=1,
+        ),
+    }
+    captured_upd_calls: list[dict[str, Any]] = []
+
+    def _fake_exec(action: str, payload: dict[str, Any], *, commit: bool = False, note: str = "") -> dict[str, Any]:
+        if action == "lookup":
+            qa = str(payload.get("qa_no") or "").upper()
+            row = db_rows.get(qa)
+            return {"ok": True, "action": "lookup", "rows": [dict(row)] if row else []}
+        assert action == "update_draft"
+        captured_upd_calls.append({"payload": payload, "commit": commit, "note": note})
+        return {
+            "ok": True,
+            "action": "update_draft",
+            "mode": "commit" if commit else "dry_run",
+            "seq_id": payload["seq_id"],
+            "qa_no": payload["qa_no"],
+            "inspector": payload["inspector"],
+            "editor": payload["editor"],
+            "record_name": payload["record_name"],
+            "txt_path": str(txt_dir / f"{payload['record_name']}.txt"),
+            "txt_lines": len(payload["txt_lines"]),
+            "rows_affected": 1,
+        }
+
+    monkeypatch.setattr(mod, "invoke_qms_exec", _fake_exec)
+
+    caller_wj = {"principal": "WJ", "contact_id": "dws:wj", "accounts": {"qms": "wj"}}
+    caller_zhy = {"principal": "ZHY", "contact_id": "dws:zhy", "accounts": {"qms": "zhy"}}
+    caller_other = {"principal": "ZL", "contact_id": "dws:zl", "accounts": {"qms": "张林"}}
+
+    # 1. Partial update by original inspector (王建) + item_overrides
+    upd_args = {
+        "qa_no": "QA26120057",
+        "updates": {
+            "sample_qty": 8,
+            "defect_qty": 1,
+            "result": "批退",
+            "defect_reason": "外观划伤",
+            "remark": "已更正抽样数与缺陷数",
+            "aql_min": "4.0",
+            "maj_defects": 1,
+            "reject_categories": ["elec"],
+        },
+        "item_overrides": [
+            {"match": "B2.0.5", "text": "2、软件版本号：B2.0.6"},
+        ],
+    }
+    dry = mod.handle_request({"action": "update_draft", "caller": caller_wj, "arguments": {**upd_args, "commit": False}})
+    assert dry["ok"] is True
+    assert dry["mode"] == "dry_run"
+    assert dry["editor"] == "王建"
+    assert dry["inspector"] == "王建"
+    assert dry["record_name"] == "QA26120057-B100C (0FG)"
+    assert dry["after_fields"]["sample_qty"] == 8
+    assert dry["after_fields"]["sample_qty_minor"] == "8"
+    assert dry["after_fields"]["pass_qty"] == 7
+    assert dry["after_fields"]["defect_qty"] == 1
+    assert dry["after_fields"]["ac_min"] == "1"  # n=8, AQL 4.0 -> Ac=1
+    assert dry["stats"]["总批退批"] == 1
+    assert dry["stats"]["整机批退批"] == 1
+    assert dry["stats"]["Maj不合格"] == 1
+    assert dry["after_fields"]["order_no"] == "P00956838-MFI"  # untouched field preserved
+    tok = dry["preview_token"]
+    assert tok.startswith("pqau.")
+
+    # Verify .txt lines preserve untouched slot 1 (including its defect count/note!) and apply slot 2 override
+    sent_dry_lines = captured_upd_calls[-1]["payload"]["txt_lines"]
+    assert len(sent_dry_lines) == 162
+    assert sent_dry_lines[0] == "QA26120057"
+    assert sent_dry_lines[9] == "8"
+    assert sent_dry_lines[12] == "4.0"
+    assert sent_dry_lines[18] == "1"
+    assert sent_dry_lines[19] == "批退"
+    assert sent_dry_lines[20:24] == ["1、外观：按标准检验", "1", "0", "保留历史记录备注"]
+    assert sent_dry_lines[24] == "2、软件版本号：B2.0.6"
+    assert sent_dry_lines[158] == "1"
+    assert sent_dry_lines[160] == "已更正抽样数与缺陷数"
+    assert sent_dry_lines[161] == "王建"
+
+    # Commit succeeds & replay is blocked
+    comm = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_wj,
+            "arguments": {**upd_args, "commit": True, "preview_token": tok, "note": "王建确认修改未审核草稿"},
+        }
+    )
+    assert comm["ok"] is True
+    assert comm["mode"] == "commit"
+    assert captured_upd_calls[-1]["commit"] is True
+
+    with pytest.raises(mod.AdapterError) as exc_replay:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {**upd_args, "commit": True, "preview_token": tok, "note": "王建确认修改未审核草稿"},
+            }
+        )
+    assert exc_replay.value.code == "PREVIEW_ALREADY_USED"
+
+    # 2. Authorized auditor (庄海燕) editing 王建's draft succeeds and preserves original 检验员="王建"
+    dry_aud = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_zhy,
+            "arguments": {"qa_no": "QA26120057", "updates": {"remark": "审核员协助补齐备注"}, "commit": False},
+        }
+    )
+    assert dry_aud["ok"] is True
+    assert dry_aud["editor"] == "庄海燕"
+    assert dry_aud["inspector"] == "王建"
+    assert captured_upd_calls[-1]["payload"]["txt_lines"][161] == "王建"
+
+    # 3. Non-whitelisted fields strictly rejected
+    for forbidden in ("qa_no", "inspector", "审核", "审核人", "已入库", "入库签单", "签单日期", "检验记录", "序号", "编号"):
+        with pytest.raises(mod.AdapterError) as exc_forb:
+            mod.handle_request(
+                {
+                    "action": "update_draft",
+                    "caller": caller_wj,
+                    "arguments": {"qa_no": "QA26120057", "updates": {forbidden: "tamper"}, "commit": False},
+                }
+            )
+        assert exc_forb.value.code == "FORBIDDEN_UPDATE_FIELD"
+
+    # 4. Already audited & already warehoused rejected
+    with pytest.raises(mod.AdapterError) as exc_aud:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {"qa_no": "QA26120058", "updates": {"remark": "尝试改已审单"}, "commit": False},
+            }
+        )
+    assert exc_aud.value.code == "ALREADY_AUDITED"
+
+    with pytest.raises(mod.AdapterError) as exc_wh:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {"qa_no": "QA26120059", "updates": {"remark": "尝试改已入库单"}, "commit": False},
+            }
+        )
+    assert exc_wh.value.code == "ALREADY_WAREHOUSED"
+
+    # 5. Unauthorized editor rejected
+    with pytest.raises(mod.AdapterError) as exc_editor:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_other,
+                "arguments": {"qa_no": "QA26120057", "updates": {"remark": "非本人非审核员"}, "commit": False},
+            }
+        )
+    assert exc_editor.value.code == "DRAFT_EDIT_NOT_ALLOWED"
+
+    # 6. Business validations: pass_qty + defect_qty > sample_qty, empty updates, no-op
+    with pytest.raises(mod.AdapterError) as exc_qty:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {"qa_no": "QA26120057", "updates": {"pass_qty": 4, "defect_qty": 2}, "commit": False},
+            }
+        )
+    assert exc_qty.value.code == "INVALID_ARG"
+
+    with pytest.raises(mod.AdapterError) as exc_empty:
+        mod.handle_request(
+            {"action": "update_draft", "caller": caller_wj, "arguments": {"qa_no": "QA26120057", "updates": {}, "commit": False}}
+        )
+    assert exc_empty.value.code == "INVALID_ARG"
+
+    with pytest.raises(mod.AdapterError) as exc_noop:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {"qa_no": "QA26120057", "updates": {"remark": "初检正常"}, "commit": False},
+            }
+        )
+    assert exc_noop.value.code == "NO_CHANGES"
+
+    # 7. TOCTOU: DB row OR .txt file mutated between dry-run and commit -> PREVIEW_MISMATCH
+    dry_t1 = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_wj,
+            "arguments": {"qa_no": "QA26120057", "updates": {"remark": "修改备注A"}, "commit": False},
+        }
+    )
+    db_rows["QA26120057"]["订单数"] = 99
+    with pytest.raises(mod.AdapterError) as exc_t_db:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {
+                    "qa_no": "QA26120057",
+                    "updates": {"remark": "修改备注A"},
+                    "commit": True,
+                    "preview_token": dry_t1["preview_token"],
+                    "note": "王建确认修改未审核草稿",
+                },
+            }
+        )
+    assert exc_t_db.value.code == "PREVIEW_MISMATCH"
+
+    dry_t2 = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_wj,
+            "arguments": {"qa_no": "QA26120057", "updates": {"remark": "修改备注B"}, "commit": False},
+        }
+    )
+    mutated_lines = list(lines_orig)
+    mutated_lines[20] = "1、外观：被并发篡改"
+    txt_path.write_bytes(mod.encode_qa_txt_bytes(mutated_lines))
+    with pytest.raises(mod.AdapterError) as exc_t_txt:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {
+                    "qa_no": "QA26120057",
+                    "updates": {"remark": "修改备注B"},
+                    "commit": True,
+                    "preview_token": dry_t2["preview_token"],
+                    "note": "王建确认修改未审核草稿",
+                },
+            }
+        )
+    assert exc_t_txt.value.code == "PREVIEW_MISMATCH"
+
+
+def test_review_hardening_p0_p1_p2_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    txt_dir = tmp_path / "qa-records"
+    txt_dir.mkdir()
+    lines_base = _make_standard_template_lines(audited=False)
+    lines_base[0] = "QA26120070"
+    lines_base[20] = "1、外观：按标准检验"
+    lines_base[21] = "1"
+    lines_base[22] = "0"
+    lines_base[23] = "槽位1原始缺陷备注"
+    lines_base[161] = "王建"
+    txt_70 = _write_template(txt_dir, "QA26120070-B100C (0FG)", lines_base)
+
+    # 165-line file with workshop comment/signature and empty auditor line
+    lines_ws_unaudited = list(lines_base) + ["车间同意返工", "车间主任A", ""]
+    lines_ws_unaudited[0] = "QA26120071"
+    _write_template(txt_dir, "QA26120071-B100C (0FG)", lines_ws_unaudited)
+
+    # 165-line file already having auditor on line 165
+    lines_txt_audited = list(lines_base) + ["", "", "庄海燕"]
+    lines_txt_audited[0] = "QA26120072"
+    _write_template(txt_dir, "QA26120072-B100C (0FG)", lines_txt_audited)
+
+    # Full-inspect legacy draft with sample_qty=0, empty AQL, legacy order_no chars
+    lines_legacy = list(lines_base)
+    lines_legacy[0] = "QA26120073"
+    lines_legacy[9] = "0"
+    _write_template(txt_dir, "QA26120073-LEGACY", lines_legacy)
+
+    monkeypatch.setenv("NUVO_QMS_QA_TXT_DIR", str(txt_dir))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-hardening-secret")
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(tmp_path / "used_hardening.json"))
+
+    db_rows: dict[str, dict[str, Any]] = {
+        "QA26120070": _make_db_qa_row(
+            序号=6001,
+            检验编号="QA26120070",
+            检验员="王建",
+            检验记录="QA26120070-B100C (0FG)",
+            已入库=1,
+        ),
+        "QA26120071": _make_db_qa_row(
+            序号=6002,
+            检验编号="QA26120071",
+            检验员="王建",
+            检验记录="QA26120071-B100C (0FG)",
+        ),
+        "QA26120072": _make_db_qa_row(
+            序号=6003,
+            检验编号="QA26120072",
+            检验员="王建",
+            检验记录="QA26120072-B100C (0FG)",
+        ),
+        "QA26120073": _make_db_qa_row(
+            序号=6004,
+            检验编号="QA26120073",
+            检验员="王建",
+            检验记录="QA26120073-LEGACY",
+            订单号="OLD'PO;01",
+            全检=1,
+            抽检=0,
+            抽样数=0,
+            抽样数轻="",
+            合格数=22,
+            不合格数=0,
+            cr="",
+            maj="",
+            min="",
+            致命缺陷="",
+            重缺陷="",
+            轻缺陷="",
+        ),
+        "QA26120074": _make_db_qa_row(
+            序号=6005,
+            检验编号="QA26120074",
+            检验员="",
+            检验记录="QA26120070-B100C (0FG)",
+        ),
+        "QA26120075": _make_db_qa_row(
+            序号=6006,
+            检验编号="QA26120075",
+            检验员="蔡谓明",
+            检验记录="QA26120070-B100C (0FG)",
+        ),
+        "QA26120076": _make_db_qa_row(
+            序号=6007,
+            检验编号="QA26120076",
+            检验员="马凌良",
+            检验记录="QA26120070-B100C (0FG)",
+        ),
+        "QA26120077": _make_db_qa_row(
+            序号=6008,
+            检验编号="QA26120077",
+            检验员="王建",
+            检验记录="QA26120073-LEGACY",
+            检验日期="",
+        ),
+    }
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_exec(action: str, payload: dict[str, Any], *, commit: bool = False, note: str = "") -> dict[str, Any]:
+        if action == "lookup":
+            qa = str(payload.get("qa_no") or "").upper()
+            row = db_rows.get(qa)
+            return {"ok": True, "action": "lookup", "rows": [dict(row)] if row else []}
+        captured.append({"action": action, "payload": payload, "commit": commit, "note": note})
+        return {
+            "ok": True,
+            "action": action,
+            "mode": "commit" if commit else "dry_run",
+            "seq_id": payload["seq_id"],
+            "qa_no": payload["qa_no"],
+            "record_name": payload["record_name"],
+            "txt_path": str(txt_dir / f"{payload['record_name']}.txt"),
+            "txt_lines": len(payload["txt_lines"]),
+            "rows_affected": 1,
+            "audit_log_written": commit,
+        }
+
+    monkeypatch.setattr(mod, "invoke_qms_exec", _fake_exec)
+
+    caller_wj = {"principal": "WJ", "contact_id": "dws:wj", "accounts": {"qms": "wj"}}
+    caller_zhy = {"principal": "ZHY", "contact_id": "dws:zhy", "accounts": {"qms": "zhy"}}
+    caller_cwm = {"principal": "CWM", "contact_id": "dws:cwm", "accounts": {"qms": "cwm"}}
+    caller_mll = {"principal": "MLL", "contact_id": "dws:mll", "accounts": {"qms": "Maxu"}}
+
+    # P0-3: empty inspector MUST fail closed with INVALID_RECORD_INSPECTOR
+    with pytest.raises(mod.AdapterError) as exc_empty_insp:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120074", "commit": False}})
+    assert exc_empty_insp.value.code == "INVALID_RECORD_INSPECTOR"
+
+    # P0-3: full chain prevents 庄海燕 from auditing 蔡谓明 or 马凌良; 蔡谓明 <-> 马凌良 mutual review allowed
+    with pytest.raises(mod.AdapterError) as exc_rev_cwm:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120075", "commit": False}})
+    assert exc_rev_cwm.value.code == "AUDITOR_CHAIN_MISMATCH"
+    with pytest.raises(mod.AdapterError) as exc_rev_mll:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120076", "commit": False}})
+    assert exc_rev_mll.value.code == "AUDITOR_CHAIN_MISMATCH"
+    ok_mll_cwm = mod.handle_request({"action": "audit", "caller": caller_mll, "arguments": {"qa_no": "QA26120075", "commit": False}})
+    assert ok_mll_cwm["ok"] is True and ok_mll_cwm["auditor"] == "马凌良"
+    ok_cwm_mll = mod.handle_request({"action": "audit", "caller": caller_cwm, "arguments": {"qa_no": "QA26120076", "commit": False}})
+    assert ok_cwm_mll["ok"] is True and ok_cwm_mll["auditor"] == "蔡谓明"
+
+    # P0-3: NUVO_QMS_QA_AUDITOR_MAP env override + invalid JSON fail-closed
+    monkeypatch.setenv("NUVO_QMS_QA_AUDITOR_MAP", json.dumps({"蔡谓明": ["庄海燕", "马凌良"]}))
+    ok_override = mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120075", "commit": False}})
+    assert ok_override["ok"] is True
+    monkeypatch.setenv("NUVO_QMS_QA_AUDITOR_MAP", "{not-json")
+    with pytest.raises(mod.AdapterError) as exc_bad_cfg:
+        mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120075", "commit": False}})
+    assert exc_bad_cfg.value.code == "INVALID_CONFIG"
+    monkeypatch.delenv("NUVO_QMS_QA_AUDITOR_MAP", raising=False)
+
+    # P0-2 + P2: audit payload carries expected_txt_sha256/expected_record_name/expected_inspector,
+    # warehoused=True status_hint warns clearly, and digest binds ALL summary fields & existing_txt_sha256
+    dry_aud = mod.handle_request({"action": "audit", "caller": caller_zhy, "arguments": {"qa_no": "QA26120070", "commit": False}})
+    assert "该单已入库，本次仅补签审不改入库字段" in dry_aud["status_hint"]
+    aud_payload = captured[-1]["payload"]
+    expected_sha = hashlib.sha256(txt_70.read_bytes()).hexdigest()
+    assert aud_payload["expected_txt_sha256"] == expected_sha
+    assert aud_payload["expected_record_name"] == "QA26120070-B100C (0FG)"
+    assert aud_payload["expected_inspector"] == "王建"
+
+    # Mutating product_name / order_qty / warehoused between dry-run & commit breaks audit digest
+    db_rows["QA26120070"]["整机名称"] = "被篡改品名"
+    with pytest.raises(mod.AdapterError) as exc_aud_toctou:
+        mod.handle_request(
+            {
+                "action": "audit",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120070",
+                    "commit": True,
+                    "preview_token": dry_aud["preview_token"],
+                    "note": "庄海燕补签审确认",
+                },
+            }
+        )
+    assert exc_aud_toctou.value.code == "PREVIEW_MISMATCH"
+    db_rows["QA26120070"]["整机名称"] = "定阻功放"
+
+    # P1-1: render_audited_txt_lines refuses overwriting different auditor on line 165
+    with pytest.raises(mod.AdapterError) as exc_txt_aud:
+        mod.handle_request({"action": "audit", "caller": caller_cwm, "arguments": {"qa_no": "QA26120072", "commit": False}})
+    assert exc_txt_aud.value.code == "TXT_ALREADY_AUDITED"
+
+    # P1-1: render_updated_draft_txt_lines refuses 165-line file with auditor on line 165
+    with pytest.raises(mod.AdapterError) as exc_upd_aud:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {"qa_no": "QA26120072", "updates": {"remark": "改备注"}, "commit": False},
+            }
+        )
+    assert exc_upd_aud.value.code == "TXT_ALREADY_AUDITED"
+
+    # P1-1: update_draft preserves workshop lines 162..163 AND preserves slot defect notes on item_overrides
+    dry_ws = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_wj,
+            "arguments": {
+                "qa_no": "QA26120071",
+                "item_overrides": [{"slot": 1, "text": "1、外观：更新检验描述"}],
+                "commit": False,
+            },
+        }
+    )
+    assert dry_ws["ok"] is True
+    sent_ws_lines = captured[-1]["payload"]["txt_lines"]
+    assert len(sent_ws_lines) == 165
+    assert sent_ws_lines[20:24] == ["1、外观：更新检验描述", "1", "0", "槽位1原始缺陷备注"]
+    assert sent_ws_lines[162:165] == ["车间同意返工", "车间主任A", ""]
+    assert captured[-1]["payload"]["expected_txt_sha256"]
+    assert captured[-1]["payload"]["expected_record_name"] == "QA26120071-B100C (0FG)"
+    assert captured[-1]["payload"]["expected_inspector"] == "王建"
+
+    # P1-1: no-op item_override (old_text == new_text) MUST NOT bypass NO_CHANGES
+    with pytest.raises(mod.AdapterError) as exc_noop_ov:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {
+                    "qa_no": "QA26120071",
+                    "item_overrides": [{"slot": 1, "text": "1、外观：按标准检验"}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_noop_ov.value.code == "NO_CHANGES"
+
+    # P1-2: legacy full-inspect draft with sample_qty=0, empty AQL, legacy text chars can edit remark cleanly
+    dry_leg = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_wj,
+            "arguments": {"qa_no": "QA26120073", "updates": {"remark": "仅改备注不碰老字段"}, "commit": False},
+        }
+    )
+    assert dry_leg["ok"] is True
+    assert list(dry_leg["changes"].keys()) == ["remark"]
+    assert dry_leg["after_fields"]["sample_qty"] == 0
+    assert dry_leg["after_fields"]["sample_qty_minor"] == ""
+    assert dry_leg["after_fields"]["aql_cr"] == ""
+    assert dry_leg["after_fields"]["aql_maj"] == ""
+    assert dry_leg["after_fields"]["aql_min"] == ""
+    assert dry_leg["after_fields"]["order_no"] == "OLD'PO;01"
+
+    # P1-2: legacy draft with empty inspect_date MUST fail loud instead of silently writing today
+    with pytest.raises(mod.AdapterError) as exc_empty_date:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_wj,
+                "arguments": {"qa_no": "QA26120077", "updates": {"remark": "补备注"}, "commit": False},
+            }
+        )
+    assert exc_empty_date.value.code == "INVALID_RECORD_DATA"
+
+    # P1-3: item_overrides rejects non-str match/text and line-break chars (\r/\n/\x85/\u2028/\u2029)
+    with pytest.raises(mod.AdapterError) as exc_non_str_text:
+        mod._parse_item_overrides([{"slot": 1, "text": 123}])
+    assert exc_non_str_text.value.code == "INVALID_ARG"
+    with pytest.raises(mod.AdapterError) as exc_non_str_match:
+        mod._parse_item_overrides([{"match": 123, "text": "abc"}])
+    assert exc_non_str_match.value.code == "INVALID_ARG"
+    for bad_nl in ("line1\nline2", "line1\rline2", "line1\x85line2", "line1\u2028line2", "line1\u2029line2"):
+        with pytest.raises(mod.AdapterError) as exc_nl:
+            mod._sanitize_item_text(bad_nl)
+        assert exc_nl.value.code == "INVALID_ARG"
+
+    # P2: update_draft rejects top-level editor/inspector/auditor override args
+    for op_key in ("editor", "inspector", "auditor"):
+        with pytest.raises(mod.AdapterError) as exc_op:
+            mod.handle_request(
+                {
+                    "action": "update_draft",
+                    "caller": caller_wj,
+                    "arguments": {"qa_no": "QA26120071", op_key: "庄海燕", "updates": {"remark": "x"}, "commit": False},
+                }
+            )
+        assert exc_op.value.code == "OPERATOR_OVERRIDE_FORBIDDEN"
+
+    # P1-4: example config files include new tools and NUVO_QMS_QA_AUDITORS
+    repo_root = Path(mod.__file__).resolve().parents[2]
+    perms_cfg = json.loads((repo_root / "config" / "permissions.example.json").read_text(encoding="utf-8"))
+    qa_write_tools = perms_cfg["locks"]["qms_qa_write"]["tools"]
+    assert "mcp__qms_qa__qms_qa_audit" in qa_write_tools
+    assert "mcp__qms_qa__qms_qa_update_draft" in qa_write_tools
+    gw_cfg = json.loads((repo_root / "config" / "tool-gateway.example.json").read_text(encoding="utf-8"))
+    assert "NUVO_QMS_QA_AUDITORS" in gw_cfg["services"]["qms_qa"]["env"]
