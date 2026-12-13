@@ -374,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg_path = (
                     config_cli_path
                     or str(payload.get("config_path") or "").strip()
+                    or str(os.environ.get("PULSAR_PRINTER_ROUTING_CONFIG") or "").strip()
                     or str(os.environ.get("NUVO_PRINTER_ROUTING_CONFIG") or "").strip()
                 )
                 config = load_routing_config(cfg_path) if cfg_path else {}

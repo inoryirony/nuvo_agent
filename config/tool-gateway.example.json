@@ -67,15 +67,15 @@
       "timeout_sec": 90
     },
     "dws_workspace": {
+      "comment": "ToolGatewayServer maps 'python' to sys.executable and injects Pulsar's PYTHONPATH automatically, so no hardcoded Pulsar cwd is needed.",
       "kind": "exec",
       "lock": "workspace_read",
       "command": ["python", "-m", "workflows.aide.channels.dws.workspace"],
-      "cwd": "D:/work/pulsar",
       "discover": true,
       "env": {
         "PULSAR_DWS_WORKSPACE_CONFIG": "D:/work/erp-pilot/workspaces.json"
       },
-      "timeout_sec": 300
+      "timeout_sec": 360.0
     }
   }
 }

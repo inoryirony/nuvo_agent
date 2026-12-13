@@ -15,6 +15,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adapters.qms import qms_qa_draft as mod  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_qms_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Prevent tests from ever falling back to Windows default D:\\work\\kustom-qms on POSIX."""
+    qms_root = tmp_path / "kustom-qms"
+    monkeypatch.setenv("NUVO_QMS_ROOT", str(qms_root))
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(qms_root / "sessions" / ".qms_qa_draft_used.json"))
+
+
 def _make_standard_template_lines(*, audited: bool = False) -> list[str]:
     header = [
         "QA26110010",  # [0]
@@ -1241,10 +1249,12 @@ def test_official_sku_template_security_edge_cases_and_toctou(tmp_path: Path, mo
     for d in (official_dir, tpl_dir, txt_dir, outside_dir):
         d.mkdir(parents=True)
 
+    monkeypatch.setenv("NUVO_QMS_ROOT", str(tmp_path / "kustom-qms"))
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(tmp_path / "used_official.json"))
     monkeypatch.setenv("NUVO_QMS_OFFICIAL_TEMPLATE_DIR", str(official_dir))
     monkeypatch.setenv("NUVO_QMS_QA_TEMPLATE_DIR", str(tpl_dir))
-    monkeypatch.setenv("NUVO_QMS_TXT_DIR", str(txt_dir))
-    monkeypatch.setenv("NUVO_QMS_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("NUVO_QMS_QA_TXT_DIR", str(txt_dir))
+    monkeypatch.setenv("NUVO_QMS_QA_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-signing-key-official-hardening")
     monkeypatch.setenv("NUVO_QMS_ALLOWED_IMPORT_DIRS", f"{official_dir};{tpl_dir}")
 

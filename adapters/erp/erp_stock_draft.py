@@ -33,30 +33,27 @@ Security invariants:
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
-import hmac
 import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
-import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
+_ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
+if _ADAPTERS_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTERS_DIR)
 
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None  # type: ignore[assignment]
+from _common import (  # noqa: E402
+    decode_ps_bytes as _shared_decode_ps_bytes,
+    get_preview_secret as _shared_get_preview_secret,
+    mint_adapter_preview_token as _shared_mint_preview_token,
+    payload_digest as _shared_payload_digest,
+    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
+)
 
 ALLOWED_DATABASES = frozenset({"newnuvo", "nuvo", "maixu", "hangka"})
 DEFAULT_DATABASE = "newnuvo"
@@ -554,13 +551,7 @@ def aggregate_requested_qty(lines: list[StockLine]) -> dict[str, Decimal]:
 
 
 def _preview_secret() -> str:
-    secret = str(os.environ.get("NUVO_PREVIEW_SECRET") or "").strip()
-    if not secret:
-        raise AdapterError(
-            "PREVIEW_SECRET_UNCONFIGURED",
-            "NUVO_PREVIEW_SECRET env var must be configured in tool-gateway.json for two-phase confirmation.",
-        )
-    return secret
+    return _shared_get_preview_secret(AdapterError)
 
 
 def _preview_payload_digest(
@@ -576,7 +567,7 @@ def _preview_payload_digest(
     po_no: str = "",
     items_arg: str,
 ) -> str:
-    canonical = json.dumps(
+    return _shared_payload_digest(
         {
             "principal": str(caller.get("principal") or ""),
             "contact_id": str(caller.get("contact_id") or ""),
@@ -589,12 +580,8 @@ def _preview_payload_digest(
             "by_man": by_man,
             "po_no": po_no,
             "items_arg": items_arg,
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
+        }
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
 def mint_preview_token(
@@ -612,8 +599,6 @@ def mint_preview_token(
     token_prefix: str = "pstock",
     now_ts: int | None = None,
 ) -> tuple[str, int]:
-    now = int(time.time()) if now_ts is None else int(now_ts)
-    exp = now + PREVIEW_TTL_SEC
     digest = _preview_payload_digest(
         caller=caller,
         database=database,
@@ -626,9 +611,13 @@ def mint_preview_token(
         po_no=po_no,
         items_arg=items_arg,
     )
-    body = f"{token_prefix}.{exp}.{digest}"
-    sig = hmac.new(_preview_secret().encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    return f"{body}.{sig}", exp
+    return _shared_mint_preview_token(
+        prefix=token_prefix,
+        digest=digest,
+        ttl_sec=PREVIEW_TTL_SEC,
+        now_ts=now_ts,
+        error_cls=AdapterError,
+    )
 
 
 def _used_token_store_path() -> Path:
@@ -636,57 +625,6 @@ def _used_token_store_path() -> Path:
     if custom:
         return Path(custom)
     return _erp_root() / "sessions" / ".stock_draft_used.json"
-
-
-@contextlib.contextmanager
-def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+b") as lock_file:
-        if fcntl is not None:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        elif msvcrt is not None:  # pragma: no cover - Windows
-            lock_file.seek(0, os.SEEK_END)
-            if lock_file.tell() == 0:
-                lock_file.write(b"0")
-                lock_file.flush()
-            lock_file.seek(0)
-            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-        else:  # pragma: no cover - fallback
-            yield
-
-
-def _atomic_write_json(target: Path, payload: dict[str, int]) -> None:
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            json.dump(payload, tmp_file, ensure_ascii=False)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def verify_and_consume_preview_token(
@@ -705,25 +643,6 @@ def verify_and_consume_preview_token(
     expected_prefix: str = "pstock",
     now_ts: int | None = None,
 ) -> None:
-    raw = str(token or "").strip()
-    parts = raw.split(".")
-    if len(parts) != 4 or parts[0] not in {"pstock", "p2001"}:
-        raise AdapterError(
-            "PREVIEW_REQUIRED",
-            "Formal commit requires a valid preview_token obtained from a dry-run (commit=false) of the exact same order.",
-        )
-    if parts[0] != expected_prefix:
-        raise AdapterError(
-            "PREVIEW_MISMATCH",
-            "preview_token was minted for a different tool/flow; run a fresh dry-run preview before committing.",
-        )
-    try:
-        exp = int(parts[1])
-    except ValueError:
-        raise AdapterError("PREVIEW_INVALID", "Malformed preview_token expiration.")
-    now = int(time.time()) if now_ts is None else int(now_ts)
-    if now > exp:
-        raise AdapterError("PREVIEW_EXPIRED", "preview_token has expired; please run a fresh dry-run preview.")
     expected_digest = _preview_payload_digest(
         caller=caller,
         database=database,
@@ -736,41 +655,15 @@ def verify_and_consume_preview_token(
         po_no=po_no,
         items_arg=items_arg,
     )
-    if not hmac.compare_digest(parts[2], expected_digest):
-        raise AdapterError(
-            "PREVIEW_MISMATCH",
-            "Order parameters, event_no, po_no, or caller changed since dry-run; run a new dry-run preview before committing.",
-        )
-    body = f"{parts[0]}.{parts[1]}.{parts[2]}"
-    expected_sig = hmac.new(_preview_secret().encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    if not hmac.compare_digest(parts[3], expected_sig):
-        raise AdapterError("PREVIEW_INVALID", "Invalid preview_token signature.")
-
-    # Single-use replay / duplicate-submit guard persisted under sessions/ with file lock & atomic replace.
-    tok_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
-    store = _used_token_store_path()
-    lock_path = store.with_name(f"{store.name}.lock")
-    try:
-        store.parent.mkdir(parents=True, exist_ok=True)
-        with _exclusive_file_lock(lock_path):
-            existing: dict[str, int] = {}
-            if store.exists():
-                content = store.read_text(encoding="utf-8").strip()
-                parsed = json.loads(content or "{}")
-                if not isinstance(parsed, dict):
-                    raise AdapterError("PREVIEW_STORE_ERROR", "Corrupt single-use preview token store.")
-                existing = {str(k): int(v) for k, v in parsed.items() if int(v) >= now - 3600}
-            if tok_hash in existing:
-                raise AdapterError(
-                    "PREVIEW_ALREADY_USED",
-                    "This preview_token was already committed; refusing duplicate stock draft.",
-                )
-            existing[tok_hash] = exp
-            _atomic_write_json(store, existing)
-    except AdapterError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise AdapterError("PREVIEW_STORE_ERROR", f"Cannot persist single-use token guard: {exc}")
+    _shared_verify_and_consume_token(
+        token,
+        expected_prefix=expected_prefix,
+        known_prefixes=("pstock", "p2001"),
+        expected_digest=expected_digest,
+        store_path=_used_token_store_path(),
+        now_ts=now_ts,
+        error_cls=AdapterError,
+    )
 
 
 def _erp_root() -> Path:
@@ -782,12 +675,7 @@ def _powershell_bin() -> str:
 
 
 def _decode_ps_bytes(raw: bytes) -> str:
-    if not raw:
-        return ""
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("gb18030", errors="replace")
+    return _shared_decode_ps_bytes(raw)
 
 
 def run_powershell(script_path: Path, args: list[str], *, timeout_sec: float = 25.0) -> tuple[int, str, str]:

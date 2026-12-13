@@ -4,12 +4,12 @@
 
 ## 核心铁律
 
-1. **绝不往本仓塞 `pulsar` 内核代码**：通用网关、鉴权、通道或 Harness 能力一律沉淀到 `pulsar` `main`；本仓只放工厂配置、业务提示词和无状态适配器。
+1. **绝不往本仓塞 `pulsar` 内核代码**：通用网关、鉴权、通道、Harness 或通用 `preview_token` 辅助库一律沉淀到 `pulsar` `main`；本仓只放工厂配置、业务提示词和无状态适配器。
 2. **身份与权限分离**：
    - `config/permissions.json`（由 `permissions.example.json` 实例化）维护单一身份源：`ids` + `accounts`（显式按账套映射）+ `roles` + `locks`。
    - 适配器永远只信任 Pulsar 网关通过 stdin 注入的 `caller`（来自验签 `PULSAR_CAP_TOKEN`），绝不信任模型参数中的身份字段。
-   - 业务级权限（如 ERP `xt_yhqx` 菜单 `011012`、QMS `QX`）必须由适配器用调用者本人的操作员会话实时交由原系统校验。
-3. **两阶段写入闭环**：高风险写入（如 `stock_out_2001`）由适配器内建「干跑签发 `preview_token` → 用户私聊确认 → 凭单次有效 `preview_token` + `note` 正式落草稿」闭环，确保跨 Harness（Pi / Claude Code）均可跑通且防重放/防重单。
+   - 业务级权限（如 ERP `xt_yhqx` 菜单 `011012`、QMS `QX`、钉钉部门知识库成员权限）必须由适配器用调用者本人的操作员会话实时交由原系统校验。
+3. **两阶段写入闭环**：高风险写入（ERP 出入库草稿、QMS QA/过程检验/跟踪单写库）通过 `adapters/_common.py` 复用 Pulsar 的 `workflows.aide.helpers.preview_token`，内建「干跑签发 `preview_token` → 用户私聊确认 → 凭单次有效 `preview_token` + `note` 正式落库」闭环，确保跨 Harness（Pi / Claude Code）均可跑通且防重放/防重单。本地开发与测试需通过 `pip install -e ../pulsar` 或 `PYTHONPATH=../pulsar` 使 `workflows.aide.helpers.preview_token` 可导入。
 4. **Windows Interactive Session 1 铁律**：所有访问内网 SMB 共享、ERP 本地管道或 WPS COM 的 `exec` 适配器必须由跑在 **Session 1** 的 `ToolGatewayServer` 拉起，禁止放进 Session 0 服务。
 5. **零密钥入仓**：真实密钥、账号密码、签名密钥、真实钉钉 UID 列表与会话文件一律通过 `.gitignore` 隔离，仅保存在主机本地。
 
@@ -19,7 +19,11 @@
 |---|---|
 | 身份绑定 / 多账套 / 角色锁配置 | `config/permissions.example.json` |
 | 网关 `exec` 服务注册 | `config/tool-gateway.example.json` |
-| ERP 通用单边出入库草稿（11 种单据 + 2001 兼容） | `adapters/erp/erp_stock_draft.py` / `adapters/erp/erp_stock_out_2001.py` / `prompts/erp-stock-draft.md` |
+| 钉钉部门知识库配置与 NuVo 叠加规范 | `config/workspaces.example.json` / `prompts/dws-workspace.md` |
+| 内网共享盘备份配置 | `config/drive-backup.example.json` |
+| 适配器公共层（解码 + Pulsar `preview_token` 委托） | `adapters/_common.py` |
+| QMS 人员短码映射与操作员解析 | `adapters/qms/_qms_common.py` |
+| ERP 通用单边出入库草稿（11 种单据 + `stock_out_2001` 兼容动作） | `adapters/erp/erp_stock_draft.py` / `prompts/erp-stock-draft.md` |
 | QMS QA 成品最终检验单草稿（SQL + GB18030 `.txt`） | `adapters/qms/qms_qa_draft.py` / `adapters/qms/qms_qa_exec.ps1` / `prompts/qms-qa-draft.md` |
 | QMS 过程检验录入与维修归因回写（`dbo.[过程失效]`） | `adapters/qms/qms_process_write.py` / `adapters/qms/qms_process_exec.ps1` / `prompts/qms-process-write.md` |
 | QMS 原材料质量跟踪单下半段回写与 OA 审批映射 | `adapters/qms/qms_tracking_write.py` / `adapters/qms/qms_tracking_exec.ps1` / `prompts/qms-tracking-oa.md` |

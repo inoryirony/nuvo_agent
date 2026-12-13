@@ -190,3 +190,66 @@ def test_cli_resolve_and_format_receipt_stdin_stdout() -> None:
     assert out["receipt_notice"] == "已路由至：【办公室 HP 黑白机】（二楼办公区，系统名：HPC01803AAD1FF）"
     assert out["receipt"]["resolved_printer"] == "HPC01803AAD1FF"
     assert "办公室 HP 黑白机" in out["receipt"]["human_summary"]
+
+
+def test_cli_env_var_pulsar_preferred_with_nuvo_fallback(tmp_path: Path) -> None:
+    cfg_pulsar = tmp_path / "pulsar-routing.json"
+    cfg_nuvo = tmp_path / "nuvo-routing.json"
+    cfg_pulsar.write_text(
+        json.dumps(
+            {
+                "printers": {"PULSAR_PRN": {"label": "Pulsar 默认机", "location": "A区"}},
+                "fallback_printer": "PULSAR_PRN",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    cfg_nuvo.write_text(
+        json.dumps(
+            {
+                "printers": {"NUVO_PRN": {"label": "NuVo 兼容机", "location": "B区"}},
+                "fallback_printer": "NUVO_PRN",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_with_env(extra_env: dict[str, str]) -> dict[str, object]:
+        import os
+
+        env = dict(os.environ)
+        env.pop("PULSAR_PRINTER_ROUTING_CONFIG", None)
+        env.pop("NUVO_PRINTER_ROUTING_CONFIG", None)
+        env.update(extra_env)
+        proc = subprocess.run(
+            [sys.executable, str(Path(mod.__file__).resolve()), "--resolve"],
+            input=json.dumps({}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    # 1. PULSAR_PRINTER_ROUTING_CONFIG works standalone
+    out_pulsar = _run_with_env({"PULSAR_PRINTER_ROUTING_CONFIG": str(cfg_pulsar)})
+    assert out_pulsar["ok"] is True
+    assert out_pulsar["printer"] == "PULSAR_PRN"
+
+    # 2. NUVO_PRINTER_ROUTING_CONFIG works as seamless fallback
+    out_nuvo = _run_with_env({"NUVO_PRINTER_ROUTING_CONFIG": str(cfg_nuvo)})
+    assert out_nuvo["ok"] is True
+    assert out_nuvo["printer"] == "NUVO_PRN"
+
+    # 3. PULSAR_PRINTER_ROUTING_CONFIG takes precedence when both are set
+    out_both = _run_with_env(
+        {
+            "PULSAR_PRINTER_ROUTING_CONFIG": str(cfg_pulsar),
+            "NUVO_PRINTER_ROUTING_CONFIG": str(cfg_nuvo),
+        }
+    )
+    assert out_both["ok"] is True
+    assert out_both["printer"] == "PULSAR_PRN"

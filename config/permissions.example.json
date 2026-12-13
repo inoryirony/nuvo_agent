@@ -17,7 +17,7 @@
         },
         "qms": "<REPLACE_ADMIN_QMS_NAME>"
       },
-      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader"]
+      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader", "workspace_reader", "workspace_editor"]
     },
     "admin_ops": {
       "ids": ["dws:<REPLACE_ADMIN_OPS_UID>"],
@@ -27,7 +27,7 @@
         },
         "qms": "<REPLACE_ADMIN_OPS_QMS_NAME>"
       },
-      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader"]
+      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader", "workspace_reader", "workspace_editor"]
     },
     "op_reader_example": {
       "ids": ["dws:<REPLACE_READER_UID>"],
@@ -127,6 +127,29 @@
       "tools": ["mcp__qms_process__qms_process_create", "mcp__qms_process__qms_process_repair"],
       "confirm_tools": [],
       "allow": ["owner", "role:qms_process_write"],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "workspace_read": {
+      "description": "Read-only DingTalk department workspace / wiki queries and file downloads (per-space visibility, DM-only private spaces, and READER/DOWNLOADER ACLs are enforced live by dws_workspace)",
+      "tools": [
+        "mcp__dws_workspace__workspace_list_spaces",
+        "mcp__dws_workspace__workspace_browse",
+        "mcp__dws_workspace__workspace_read_doc",
+        "mcp__dws_workspace__workspace_download_file"
+      ],
+      "allow": ["owner", "role:workspace_reader", "role:workspace_editor"],
+      "allow_groups": ["*"],
+      "allow_synthetic": false
+    },
+    "workspace_write": {
+      "description": "DingTalk department workspace / wiki document creation, edits, and file uploads (DM-only; per-space EDITOR/MANAGER ACLs are enforced live by dws_workspace)",
+      "tools": [
+        "mcp__dws_workspace__workspace_write_doc",
+        "mcp__dws_workspace__workspace_upload_file"
+      ],
+      "confirm_tools": [],
+      "allow": ["owner", "role:workspace_editor"],
       "allow_groups": [],
       "allow_synthetic": false
     }

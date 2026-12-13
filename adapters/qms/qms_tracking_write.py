@@ -29,8 +29,6 @@ Security & safety invariants:
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import html
 import json
 import os
@@ -39,20 +37,27 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+_QMS_DIR = str(Path(__file__).resolve().parent)
 _ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
-if _ADAPTERS_DIR not in sys.path:
-    sys.path.insert(0, _ADAPTERS_DIR)
+for _p in (_QMS_DIR, _ADAPTERS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from _common import (  # noqa: E402
-    DEFAULT_QMS_SHORT_NAME_MAP,
-    consume_token_once as _shared_consume_token_once,
     decode_ps_bytes as _shared_decode_ps_bytes,
+    get_preview_secret as _shared_get_preview_secret,
+    mint_adapter_preview_token as _shared_mint_preview_token,
+    payload_digest as _shared_payload_digest,
+    verify_adapter_preview_header as _shared_verify_preview_header,
+    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
+)
+from _qms_common import (  # noqa: E402
+    DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
 
@@ -965,13 +970,7 @@ def parse_and_authorize_sections(
 
 
 def _preview_secret() -> str:
-    secret = str(os.environ.get("NUVO_PREVIEW_SECRET") or "").strip()
-    if not secret:
-        raise AdapterError(
-            "PREVIEW_SECRET_UNCONFIGURED",
-            "NUVO_PREVIEW_SECRET env var must be configured in tool-gateway.json for two-phase confirmation.",
-        )
-    return secret
+    return _shared_get_preview_secret(AdapterError)
 
 
 def _preview_payload_digest(
@@ -988,7 +987,7 @@ def _preview_payload_digest(
     completes_all_required: bool = False,
     overwrite_before: dict[str, Any] | None = None,
 ) -> str:
-    canonical = json.dumps(
+    return _shared_payload_digest(
         {
             "principal": str(caller.get("principal") or ""),
             "contact_id": str(caller.get("contact_id") or ""),
@@ -1005,12 +1004,8 @@ def _preview_payload_digest(
                 for s in sections
             ],
             "updates": updates,
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
+        }
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
 def mint_preview_token(
@@ -1028,8 +1023,6 @@ def mint_preview_token(
     overwrite_before: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> tuple[str, int]:
-    now = int(time.time()) if now_ts is None else int(now_ts)
-    exp = now + PREVIEW_TTL_SEC
     digest = _preview_payload_digest(
         caller=caller,
         operator=operator,
@@ -1043,9 +1036,13 @@ def mint_preview_token(
         completes_all_required=completes_all_required,
         overwrite_before=overwrite_before,
     )
-    body = f"{PREVIEW_PREFIX}.{exp}.{digest}"
-    sig = hmac.new(_preview_secret().encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    return f"{body}.{sig}", exp
+    return _shared_mint_preview_token(
+        prefix=PREVIEW_PREFIX,
+        digest=digest,
+        ttl_sec=PREVIEW_TTL_SEC,
+        now_ts=now_ts,
+        error_cls=AdapterError,
+    )
 
 
 def _used_token_store_path() -> Path:
@@ -1081,25 +1078,12 @@ def _qms_audit_log_path() -> str:
 
 
 def _parse_preview_token_parts(token: str, *, now_ts: int | None = None) -> tuple[str, int, str, str]:
-    raw = str(token or "").strip()
-    parts = raw.split(".")
-    if len(parts) != 4 or parts[0] != PREVIEW_PREFIX:
-        raise AdapterError(
-            "PREVIEW_REQUIRED",
-            "Formal commit requires a valid preview_token obtained from a dry-run (commit=false) of the exact same write.",
-        )
-    try:
-        exp = int(parts[1])
-    except ValueError as exc:
-        raise AdapterError("PREVIEW_INVALID", "Malformed preview_token expiration.") from exc
-    now = int(time.time()) if now_ts is None else int(now_ts)
-    if now > exp:
-        raise AdapterError("PREVIEW_EXPIRED", "preview_token has expired; please run a fresh dry-run preview.")
-    body = f"{parts[0]}.{parts[1]}.{parts[2]}"
-    expected_sig = hmac.new(_preview_secret().encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    if not hmac.compare_digest(parts[3], expected_sig):
-        raise AdapterError("PREVIEW_INVALID", "Invalid preview_token signature.")
-    return raw, exp, parts[2], parts[3]
+    return _shared_verify_preview_header(
+        token,
+        expected_prefix=PREVIEW_PREFIX,
+        now_ts=now_ts,
+        error_cls=AdapterError,
+    )
 
 
 def verify_and_consume_preview_token(
@@ -1118,8 +1102,6 @@ def verify_and_consume_preview_token(
     overwrite_before: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> None:
-    now = int(time.time()) if now_ts is None else int(now_ts)
-    raw, exp, tok_digest, _sig = _parse_preview_token_parts(token, now_ts=now)
     expected_digest = _preview_payload_digest(
         caller=caller,
         operator=operator,
@@ -1133,23 +1115,14 @@ def verify_and_consume_preview_token(
         completes_all_required=completes_all_required,
         overwrite_before=overwrite_before,
     )
-    if not hmac.compare_digest(tok_digest, expected_digest):
-        raise AdapterError(
-            "PREVIEW_MISMATCH",
-            "Write parameters, target record_id, or caller changed since dry-run; run a new dry-run preview before committing.",
-        )
-
-    tok_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
-    store = _used_token_store_path()
-    try:
-        accepted = _shared_consume_token_once(store, tok_hash, now)
-    except OSError as exc:
-        raise AdapterError("PREVIEW_STORE_ERROR", f"Cannot persist single-use token guard: {exc}") from exc
-    if not accepted:
-        raise AdapterError(
-            "PREVIEW_ALREADY_USED",
-            "This preview_token was already committed; refusing duplicate QMS writeback.",
-        )
+    _shared_verify_and_consume_token(
+        token,
+        expected_prefix=PREVIEW_PREFIX,
+        expected_digest=expected_digest,
+        store_path=_used_token_store_path(),
+        now_ts=now_ts,
+        error_cls=AdapterError,
+    )
 
 
 def _powershell_bin() -> str:

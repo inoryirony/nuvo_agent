@@ -1,43 +1,43 @@
 #!/usr/bin/env python3
-"""Shared internal helpers for Nuvo Tool Gateway exec adapters.
+"""Shared internal helpers for NuVo Tool Gateway exec adapters.
 
 Centralizes:
-- Cross-platform atomic one-shot preview token consumption with file locking
 - PowerShell stdout/stderr decoding (BOM-safe UTF-8 with GB18030 fallback)
-- Unified QMS caller operator resolution across qms_qa and qms_tracking
+- Two-phase HMAC preview token mint/verify/consume delegated to Pulsar's
+  `workflows.aide.helpers.preview_token` helper
 """
 
 from __future__ import annotations
 
-import json
 import os
-import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-# Canonical short-code -> QMS Chinese operator name mapping shared by all QMS adapters.
-DEFAULT_QMS_SHORT_NAME_MAP: dict[str, str] = {
-    "wj": "王建",
-    "zhy": "庄海燕",
-    "cwm": "蔡谓明",
-    "ssg": "沈曙光",
-    "wyl": "汪艳玲",
-    "hjb": "韩建波",
-    "jya": "蒋宇安",
-    "hh": "洪辉",
-    "hjj": "何建军",
-    "zly": "赵利燕",
-    "wly": "吴丽英",
-    "kss": "柯尚水",
-    "ygt": "叶贵桃",
-    "yjf": "杨建芳",
-    "yh": "杨洪",
-    "wxl": "王晓连",
-    "yaohu": "姚虎",
-    "zcf": "张春凤",
-    "mll": "马凌良",
-    "maxu": "马凌良",
-    "mall": "马凌良",
+try:
+    from workflows.aide.helpers.preview_token import (
+        PreviewTokenError,
+        consume_token_once,
+        mint_token,
+        payload_digest,
+        verify_and_consume_token,
+        verify_token,
+    )
+except ImportError as exc:  # pragma: no cover - environment misconfiguration
+    raise ImportError(
+        "Pulsar helper 'workflows.aide.helpers.preview_token' is not importable. "
+        "Install pulsar in editable mode (`pip install -e ../pulsar`) or set "
+        "`PYTHONPATH=/path/to/pulsar` before running NuVo adapters or tests."
+    ) from exc
+
+# Map Pulsar's canonical PreviewTokenError codes to NuVo's historical AdapterError codes.
+PREVIEW_ERROR_CODE_MAP: dict[str, str] = {
+    "PREVIEW_SECRET_UNCONFIGURED": "PREVIEW_SECRET_UNCONFIGURED",
+    "PREVIEW_TOKEN_REQUIRED": "PREVIEW_REQUIRED",
+    "PREVIEW_TOKEN_INVALID": "PREVIEW_INVALID",
+    "PREVIEW_TOKEN_EXPIRED": "PREVIEW_EXPIRED",
+    "PREVIEW_TOKEN_MISMATCH": "PREVIEW_MISMATCH",
+    "PREVIEW_TOKEN_REPLAYED": "PREVIEW_ALREADY_USED",
+    "PREVIEW_STORE_ERROR": "PREVIEW_STORE_ERROR",
 }
 
 
@@ -56,128 +56,136 @@ def decode_ps_bytes(raw: bytes | str | None) -> str:
             return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
 
 
-def resolve_qms_operator(
-    caller: dict[str, Any],
+def get_preview_secret(error_cls: Callable[[str, str], Exception]) -> str:
+    """Read `NUVO_PREVIEW_SECRET` or raise `PREVIEW_SECRET_UNCONFIGURED`."""
+    secret = str(os.environ.get("NUVO_PREVIEW_SECRET") or "").strip()
+    if not secret:
+        raise error_cls(
+            "PREVIEW_SECRET_UNCONFIGURED",
+            "NUVO_PREVIEW_SECRET env var must be configured in tool-gateway.json for two-phase confirmation.",
+        )
+    return secret
+
+
+def _raise_mapped_preview_error(
+    exc: PreviewTokenError,
+    error_cls: Callable[[str, str], Exception],
+) -> None:
+    mapped_code = PREVIEW_ERROR_CODE_MAP.get(exc.code, exc.code)
+    raise error_cls(mapped_code, exc.message) from exc
+
+
+def mint_adapter_preview_token(
     *,
-    short_name_map: dict[str, str] | None = None,
-) -> tuple[str, str]:
-    """Extract (raw_account, canonical_chinese_name) from Tool Gateway caller context.
-
-    Supports:
-    - caller["accounts"]["qms"] as str ("wj" or "王建")
-    - caller["accounts"]["qms"] as dict ({"name": "王建", "nuvo": "wj"} / {"qms": ...} / {"nuvosql": ...} / {"*": ...})
-    - legacy caller["account"] fallback
-    Returns ("", "") when no QMS account is bound.
-    """
-    mapping = DEFAULT_QMS_SHORT_NAME_MAP if short_name_map is None else short_name_map
-    accounts = caller.get("accounts")
-    raw_qms: Any = None
-    if isinstance(accounts, dict):
-        raw_qms = accounts.get("qms")
-    if raw_qms is None:
-        raw_qms = caller.get("account")
-
-    raw_str = ""
-    if isinstance(raw_qms, str):
-        raw_str = raw_qms.strip()
-    elif isinstance(raw_qms, dict):
-        for key in ("name", "qms", "nuvosql", "nuvo", "*"):
-            val = raw_qms.get(key)
-            if isinstance(val, str) and val.strip():
-                raw_str = val.strip()
-                break
-
-    if not raw_str:
-        return "", ""
-    canonical = mapping.get(raw_str.lower(), raw_str)
-    return raw_str, canonical
-
-
-def _acquire_file_lock(lock_fp: Any) -> None:
-    if os.name == "nt":
-        import msvcrt
-
-        # Windows msvcrt.locking locks byte ranges; ensure at least 1 byte exists.
-        lock_fp.seek(0, os.SEEK_END)
-        if lock_fp.tell() == 0:
-            lock_fp.write(b"0")
-            lock_fp.flush()
-        lock_fp.seek(0)
-        msvcrt.locking(lock_fp.fileno(), msvcrt.LK_LOCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-
-
-def _release_file_lock(lock_fp: Any) -> None:
+    prefix: str,
+    digest: str,
+    ttl_sec: int = 300,
+    now_ts: int | None = None,
+    error_cls: Callable[[str, str], Exception],
+) -> tuple[str, int]:
+    """Mint an HMAC-signed preview token using `NUVO_PREVIEW_SECRET`."""
+    secret = get_preview_secret(error_cls)
     try:
-        if os.name == "nt":
-            import msvcrt
+        return mint_token(
+            secret=secret,
+            prefix=prefix,
+            digest=digest,
+            ttl_sec=ttl_sec,
+            now_ts=now_ts,
+        )
+    except PreviewTokenError as exc:
+        _raise_mapped_preview_error(exc, error_cls)
+        raise  # unreachable
 
-            lock_fp.seek(0)
-            msvcrt.locking(lock_fp.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
 
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-def consume_token_once(
-    store_path: Path,
-    token_id: str,
-    now: int,
+def verify_adapter_preview_header(
+    token: str,
     *,
-    retention_sec: int = 3600,
-) -> bool:
-    """Atomically record a one-shot preview token under an exclusive file lock.
+    expected_prefix: str,
+    now_ts: int | None = None,
+    error_cls: Callable[[str, str], Exception],
+) -> tuple[str, int, str, str]:
+    """Fast-fail validate token format, prefix, expiry, and HMAC signature before DB access.
 
-    Returns True if the token was unused and is now marked consumed, False if replayed.
+    Full payload digest matching and single-use consumption are performed afterward by
+    `verify_and_consume_adapter_token`.
     """
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = store_path.with_suffix(store_path.suffix + ".lock")
-    with lock_path.open("a+b") as lock_fp:
-        _acquire_file_lock(lock_fp)
-        try:
-            used: dict[str, int] = {}
-            if store_path.exists():
-                try:
-                    raw = json.loads(store_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        used = {
-                            str(k): int(v)
-                            for k, v in raw.items()
-                            if isinstance(v, (int, float))
-                        }
-                except (OSError, ValueError, TypeError):
-                    used = {}
+    raw = str(token or "").strip()
+    parts = raw.split(".")
+    if len(parts) != 4 or parts[0] != expected_prefix:
+        raise error_cls(
+            "PREVIEW_REQUIRED",
+            f"Formal commit requires a valid preview_token ({expected_prefix}.*) obtained from a dry-run (commit=false) of the exact same write.",
+        )
+    secret = get_preview_secret(error_cls)
+    try:
+        _prefix, exp = verify_token(
+            raw,
+            secret=secret,
+            expected_prefix=expected_prefix,
+            expected_digest=parts[2],
+            now_ts=now_ts,
+        )
+    except PreviewTokenError as exc:
+        _raise_mapped_preview_error(exc, error_cls)
+        raise  # unreachable
+    return raw, exp, parts[2], parts[3]
 
-            cutoff = now - retention_sec
-            used = {k: v for k, v in used.items() if v >= cutoff}
-            if token_id in used:
-                return False
 
-            used[token_id] = now
-            payload = json.dumps(used, ensure_ascii=False, sort_keys=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{store_path.name}.",
-                suffix=".tmp",
-                dir=str(store_path.parent),
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as tmp_fp:
-                    tmp_fp.write(payload)
-                    tmp_fp.flush()
-                    os.fsync(tmp_fp.fileno())
-                os.replace(tmp_name, store_path)
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-            return True
-        finally:
-            _release_file_lock(lock_fp)
+def verify_and_consume_adapter_token(
+    token: str,
+    *,
+    expected_prefix: str,
+    known_prefixes: tuple[str, ...] | frozenset[str] | set[str] | None = None,
+    expected_digest: str,
+    store_path: Path,
+    now_ts: int | None = None,
+    retention_sec: int = 3600,
+    error_cls: Callable[[str, str], Exception],
+) -> tuple[str, int]:
+    """Verify HMAC preview token (prefix, expiry, digest, signature) and consume it atomically."""
+    raw = str(token or "").strip()
+    parts = raw.split(".")
+    valid_prefixes = set(known_prefixes) if known_prefixes is not None else {expected_prefix}
+    if len(parts) != 4 or parts[0] not in valid_prefixes:
+        raise error_cls(
+            "PREVIEW_REQUIRED",
+            "Formal commit requires a valid preview_token obtained from a dry-run (commit=false) of the exact same request.",
+        )
+    if parts[0] != expected_prefix:
+        raise error_cls(
+            "PREVIEW_MISMATCH",
+            "preview_token was minted for a different tool/flow; run a fresh dry-run preview before committing.",
+        )
+    secret = get_preview_secret(error_cls)
+    try:
+        return verify_and_consume_token(
+            raw,
+            secret=secret,
+            expected_prefix=expected_prefix,
+            expected_digest=expected_digest,
+            store_path=store_path,
+            now_ts=now_ts,
+            retention_sec=retention_sec,
+        )
+    except PreviewTokenError as exc:
+        _raise_mapped_preview_error(exc, error_cls)
+        raise  # unreachable
+    except (OSError, ValueError) as exc:
+        raise error_cls("PREVIEW_STORE_ERROR", f"Cannot persist single-use token guard: {exc}") from exc
+
+
+__all__ = [
+    "PREVIEW_ERROR_CODE_MAP",
+    "PreviewTokenError",
+    "consume_token_once",
+    "decode_ps_bytes",
+    "get_preview_secret",
+    "mint_adapter_preview_token",
+    "mint_token",
+    "payload_digest",
+    "verify_adapter_preview_header",
+    "verify_and_consume_adapter_token",
+    "verify_and_consume_token",
+    "verify_token",
+]
