@@ -26,8 +26,8 @@ Security invariants:
 from __future__ import annotations
 
 import datetime as dt
-from decimal import Decimal, InvalidOperation
 import hashlib
+import importlib
 import json
 import ntpath
 import os
@@ -36,23 +36,22 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-_QMS_DIR = str(Path(__file__).resolve().parent)
-_ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
-for _p in (_QMS_DIR, _ADAPTERS_DIR):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from _common import (  # noqa: E402
+from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
     mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
-from _qms_common import (  # noqa: E402
+from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
@@ -1179,9 +1178,7 @@ def _is_safe_official_sku(code: str) -> bool:
     c = str(code or "").strip().upper()
     if not c or ".." in c or c.endswith(".") or not _OFFICIAL_SKU_RE.match(c):
         return False
-    if c in _WIN_RESERVED_NAMES:
-        return False
-    return True
+    return c not in _WIN_RESERVED_NAMES
 
 
 def _read_txt_bytes_safe(path: Path) -> bytes:
@@ -1219,7 +1216,7 @@ def _resolve_allowed_import_path(raw_path: Any) -> Path:
         raise AdapterError("INVALID_ARG", "source_file contains control characters")
     # Block Windows device/extended path prefixes (including mixed slashes like \/?\) before any filesystem/SMB call
     slash_norm = raw.replace("/", "\\")
-    if slash_norm.startswith("\\\\?\\") or slash_norm.startswith("\\\\.\\"):
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")):
         raise AdapterError("SOURCE_FILE_FORBIDDEN", "Device or extended path prefixes are forbidden in source_file.")
 
     # 1. Pure lexical allowlist check BEFORE any disk/SMB access (prevents UNC NTLM leaks & file probing)
@@ -1278,7 +1275,7 @@ def _resolve_allowed_import_path(raw_path: Any) -> Path:
 
 def _validate_template_name(raw: Any) -> str:
     val = str(raw or "").strip()
-    if not val or len(val) > 64 or val.startswith("-") or val.startswith("."):
+    if not val or len(val) > 64 or val.startswith(("-", ".")):
         raise AdapterError("INVALID_ARG", f"Invalid template_name: {raw!r}")
     if ".." in val or "/" in val or "\\" in val or ":" in val:
         raise AdapterError("INVALID_ARG", f"Invalid template_name (path chars forbidden): {raw!r}")
@@ -1451,7 +1448,7 @@ def _read_excel_grid(path: Path) -> list[list[str]]:
     ext = path.suffix.lower()
     if ext == ".xls":
         try:
-            import xlrd  # type: ignore[import-untyped]
+            xlrd = importlib.import_module("xlrd")
         except ImportError as exc:
             raise AdapterError(
                 "MISSING_DEPENDENCY",
@@ -1465,7 +1462,7 @@ def _read_excel_grid(path: Path) -> list[list[str]]:
         ]
     if ext == ".xlsx":
         try:
-            import openpyxl  # type: ignore[import-untyped]
+            openpyxl = importlib.import_module("openpyxl")
         except ImportError as exc:
             raise AdapterError(
                 "MISSING_DEPENDENCY",
@@ -1501,7 +1498,7 @@ def _normalize_flag_cell(raw: str) -> str:
 
 
 def build_template_lines_from_items(
-    items: list[Any],
+    items: Any,
     *,
     model_spec: str = "",
     voltage: str = "",
@@ -2702,7 +2699,8 @@ def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str],
             "limit": 5,
         },
     )
-    rows = lookup_res.get("rows") if isinstance(lookup_res.get("rows"), list) else []
+    raw_rows = lookup_res.get("rows")
+    rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
     for row in rows:
         rec = str(row.get("检验记录") or "").strip()
         if rec and (txt_dir / (rec if rec.lower().endswith(".txt") else f"{rec}.txt")).is_file():
@@ -2852,7 +2850,7 @@ def _handle_import_template(args: dict[str, Any], caller: dict[str, Any], inspec
         tmp_txt.write_bytes(txt_bytes)
         os.replace(tmp_txt, target_txt)
 
-        now_iso = dt.datetime.now().isoformat(timespec="seconds")
+        now_iso = dt.datetime.now(dt.UTC).astimezone().isoformat(timespec="seconds")
         meta_obj = {
             "template_name": template_name,
             "model_spec": model_spec,
@@ -2961,7 +2959,8 @@ def _lookup_single_qa_row(qa_no: str) -> dict[str, Any]:
             "limit": 5,
         },
     )
-    rows = res.get("rows") if isinstance(res.get("rows"), list) else []
+    raw_rows = res.get("rows")
+    rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
     for row in rows:
         if isinstance(row, dict) and str(row.get("检验编号") or "").strip().upper() == qa_no:
             return row
@@ -3251,7 +3250,7 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
     else:
         raise AdapterError("INVALID_ARG", "updates must be a JSON object.")
 
-    forbidden_keys = sorted(k for k in updates.keys() if k not in ALLOWED_UPDATE_FIELDS)
+    forbidden_keys = sorted(k for k in updates if k not in ALLOWED_UPDATE_FIELDS)
     if forbidden_keys:
         raise AdapterError(
             "FORBIDDEN_UPDATE_FIELD",
@@ -3634,8 +3633,10 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
 
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
-    args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
-    caller = req.get("caller") if isinstance(req.get("caller"), dict) else {}
+    raw_args = req.get("arguments")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    raw_caller = req.get("caller")
+    caller: dict[str, Any] = raw_caller if isinstance(raw_caller, dict) else {}
 
     inspector = resolve_qms_inspector(caller)
 

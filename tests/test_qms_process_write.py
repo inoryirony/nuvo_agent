@@ -16,11 +16,10 @@ ADAPTER_DIR = REPO_ROOT / "adapters" / "qms"
 SCRIPT_PATH = ADAPTER_DIR / "qms_process_write.py"
 PS1_PATH = ADAPTER_DIR / "qms_process_exec.ps1"
 
-if str(ADAPTER_DIR) not in sys.path:
-    sys.path.insert(0, str(ADAPTER_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import qms_process_write as qpw  # noqa: E402
-
+from adapters.qms import qms_process_write as qpw  # noqa: E402
 
 CALLER_ZW: dict[str, Any] = {
     "principal": "u:zhangwei",

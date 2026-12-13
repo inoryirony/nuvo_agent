@@ -34,13 +34,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-_QMS_DIR = str(Path(__file__).resolve().parent)
-_ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
-for _p in (_QMS_DIR, _ADAPTERS_DIR):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from _common import (  # noqa: E402
+from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
     mint_adapter_preview_token as _shared_mint_preview_token,
@@ -48,7 +46,7 @@ from _common import (  # noqa: E402
     verify_adapter_preview_header as _shared_verify_preview_header,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
-from _qms_common import (  # noqa: E402
+from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
@@ -613,7 +611,7 @@ def _validate_int(field: str, raw: Any, *, min_val: int = 0, max_val: int = 10_0
         if default is not None:
             return default
         raise AdapterError("INVALID_ARG", f"{field} is required and must be an integer.")
-    if isinstance(raw, bool) or isinstance(raw, (dict, list)):
+    if isinstance(raw, (bool, dict, list)):
         raise AdapterError("INVALID_ARG", f"{field} must be an integer, got {type(raw).__name__}.")
     if isinstance(raw, float):
         if not raw.is_integer():
@@ -1331,8 +1329,10 @@ def _resolve_action(req: dict[str, Any]) -> str:
 
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = _resolve_action(req)
-    args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
-    caller = req.get("caller") if isinstance(req.get("caller"), dict) else {}
+    raw_args = req.get("arguments")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    raw_caller = req.get("caller")
+    caller: dict[str, Any] = raw_caller if isinstance(raw_caller, dict) else {}
 
     operator = resolve_qms_operator_name(caller)
 
@@ -1439,8 +1439,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             note=note,
             commit=True,
         )
-        inserted_rows = exec_res.get("rows") if isinstance(exec_res.get("rows"), list) else []
-        process_ids = exec_res.get("process_ids") if isinstance(exec_res.get("process_ids"), list) else []
+        raw_inserted = exec_res.get("rows")
+        inserted_rows: list[Any] = raw_inserted if isinstance(raw_inserted, list) else []
+        raw_pids = exec_res.get("process_ids")
+        process_ids: list[Any] = raw_pids if isinstance(raw_pids, list) else []
         result: dict[str, Any] = {
             "ok": True,
             "action": "create",

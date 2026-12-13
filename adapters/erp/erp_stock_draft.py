@@ -38,16 +38,17 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-_ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
-if _ADAPTERS_DIR not in sys.path:
-    sys.path.insert(0, _ADAPTERS_DIR)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from _common import (  # noqa: E402
+from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
     mint_adapter_preview_token as _shared_mint_preview_token,
@@ -466,8 +467,8 @@ def _parse_decimal(name: str, raw: Any, *, allow_zero: bool, max_val: Decimal) -
         raise AdapterError("INVALID_ARG", f"{name} must be a number")
     try:
         dec = Decimal(str(raw).strip())
-    except (InvalidOperation, ValueError):
-        raise AdapterError("INVALID_ARG", f"Invalid decimal for {name}: {raw!r}")
+    except (InvalidOperation, ValueError) as exc:
+        raise AdapterError("INVALID_ARG", f"Invalid decimal for {name}: {raw!r}") from exc
     if not dec.is_finite():
         raise AdapterError("INVALID_ARG", f"{name} must be finite")
     if allow_zero:
@@ -745,7 +746,7 @@ def parse_stock_query_output(stdout: str, item_nos: list[str]) -> dict[str, Stoc
         if not text:
             continue
         low = text.lower()
-        if low.startswith("[err") or low.startswith("[reject") or low.startswith("[deny"):
+        if low.startswith(("[err", "[reject", "[deny")):
             raise AdapterError("ERP_QUERY_ERROR", f"ERP query error: {text[:300]}")
         if _SENTINEL_PREFIX not in text:
             continue
@@ -1025,8 +1026,10 @@ def handle_request(
     run_stock_new_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
-    args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
-    caller = req.get("caller") if isinstance(req.get("caller"), dict) else {}
+    raw_args = req.get("arguments")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    raw_caller = req.get("caller")
+    caller: dict[str, Any] = raw_caller if isinstance(raw_caller, dict) else {}
 
     database = resolve_database(args.get("database"))
     bh = resolve_erp_bh(caller, database)

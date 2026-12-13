@@ -20,8 +20,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 ROUTE_SOURCE_LABELS: dict[str, str] = {
     "explicit": "用户显式指定打印机",
@@ -193,9 +194,12 @@ def resolve_printer(
 ) -> dict[str, Any]:
     """Resolve target Windows printer and physical metadata with clear receipt notice."""
     cfg = config if isinstance(config, dict) else {}
-    printers_map = cfg.get("printers") if isinstance(cfg.get("printers"), dict) else {}
-    by_contact_id = cfg.get("by_contact_id") if isinstance(cfg.get("by_contact_id"), dict) else {}
-    by_role = cfg.get("by_role") if isinstance(cfg.get("by_role"), dict) else {}
+    raw_printers = cfg.get("printers")
+    printers_map: dict[str, Any] = raw_printers if isinstance(raw_printers, dict) else {}
+    raw_by_contact = cfg.get("by_contact_id")
+    by_contact_id: dict[str, Any] = raw_by_contact if isinstance(raw_by_contact, dict) else {}
+    raw_by_role = cfg.get("by_role")
+    by_role: dict[str, Any] = raw_by_role if isinstance(raw_by_role, dict) else {}
     fallback_printer = str(cfg.get("fallback_printer") or "").strip()
 
     printer = ""

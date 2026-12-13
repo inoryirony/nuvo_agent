@@ -13,6 +13,7 @@
 ```text
 nuvo_agent/
 ├── AGENTS.md                              # 本仓路由表与运行时铁律
+├── pyproject.toml                         # uv / ruff / ty / pytest 配置（零三方运行时依赖）
 ├── config/
 │   ├── permissions.example.json           # 统一身份 / 多账套账号 / 角色锁模板
 │   ├── tool-gateway.example.json          # ToolGatewayServer exec 服务模板
@@ -47,20 +48,29 @@ nuvo_agent/
     └── test_printer_route.py              # 云打印路由离线单测
 ```
 
-## 依赖 Pulsar 公共辅助模块与快速验证
+## 开发环境、静态检查与快速验证
+
+本仓保持**零三方运行时依赖**（仅使用 Python >=3.11 标准库），开发工具统一通过 `uv` 管理（`pytest`、`ruff`、`ty`）。
 
 所有写入类适配器的两阶段 HMAC `preview_token` 签发、验签与单次消费文件锁均通过 `adapters/_common.py` 复用 Pulsar 的 `workflows.aide.helpers.preview_token`。本地运行测试或直接调用适配器前，将 `pulsar` 仓库加入 Python 路径即可（生产环境由 `ToolGatewayServer` 自动注入 `PYTHONPATH`）：
 
 ```bash
-# 方式 A：在虚拟环境中以 editable 模式安装 pulsar
-pip install -e ../pulsar
-pytest -q tests/
+# 初始化开发环境（安装 pytest / ruff / ty，不引入运行时依赖）
+uv sync --extra dev
 
-# 方式 B：临时通过 PYTHONPATH 指向本地 pulsar 仓库
-PYTHONPATH=../pulsar pytest -q tests/
+# 静态检查（Lint + 类型检查）
+uv run ruff check
+uv run ty check
+
+# 运行单元测试（方式 A：临时通过 PYTHONPATH 指向本地 pulsar 仓库）
+PYTHONPATH=../pulsar uv run pytest -q
+
+# 运行单元测试（方式 B：以 editable 模式安装本地 pulsar）
+uv pip install -e ../pulsar
+uv run pytest -q
 
 # 查看适配器自动暴露的工具 Schema
-PYTHONPATH=../pulsar python3 adapters/erp/erp_stock_draft.py --describe
+PYTHONPATH=../pulsar uv run python adapters/erp/erp_stock_draft.py --describe
 ```
 
 ## 生产部署要点（Windows 主机）

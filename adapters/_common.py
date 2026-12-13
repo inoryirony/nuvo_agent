@@ -9,25 +9,27 @@ Centralizes:
 
 from __future__ import annotations
 
+import importlib
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 try:
-    from workflows.aide.helpers.preview_token import (
-        PreviewTokenError,
-        consume_token_once,
-        mint_token,
-        payload_digest,
-        verify_and_consume_token,
-        verify_token,
-    )
+    _preview_token = importlib.import_module("workflows.aide.helpers.preview_token")
 except ImportError as exc:  # pragma: no cover - environment misconfiguration
     raise ImportError(
         "Pulsar helper 'workflows.aide.helpers.preview_token' is not importable. "
-        "Install pulsar in editable mode (`pip install -e ../pulsar`) or set "
+        "Install pulsar in editable mode (`uv pip install -e ../pulsar`) or set "
         "`PYTHONPATH=/path/to/pulsar` before running NuVo adapters or tests."
     ) from exc
+
+PreviewTokenError: Any = _preview_token.PreviewTokenError
+consume_token_once = _preview_token.consume_token_once
+mint_token = _preview_token.mint_token
+payload_digest = _preview_token.payload_digest
+verify_and_consume_token = _preview_token.verify_and_consume_token
+verify_token = _preview_token.verify_token
 
 # Map Pulsar's canonical PreviewTokenError codes to NuVo's historical AdapterError codes.
 PREVIEW_ERROR_CODE_MAP: dict[str, str] = {

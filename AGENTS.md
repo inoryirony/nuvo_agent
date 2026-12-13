@@ -9,7 +9,7 @@
    - `config/permissions.json`（由 `permissions.example.json` 实例化）维护单一身份源：`ids` + `accounts`（显式按账套映射）+ `roles` + `locks`。
    - 适配器永远只信任 Pulsar 网关通过 stdin 注入的 `caller`（来自验签 `PULSAR_CAP_TOKEN`），绝不信任模型参数中的身份字段。
    - 业务级权限（如 ERP `xt_yhqx` 菜单 `011012`、QMS `QX`、钉钉部门知识库成员权限）必须由适配器用调用者本人的操作员会话实时交由原系统校验。
-3. **两阶段写入闭环**：高风险写入（ERP 出入库草稿、QMS QA/过程检验/跟踪单写库）通过 `adapters/_common.py` 复用 Pulsar 的 `workflows.aide.helpers.preview_token`，内建「干跑签发 `preview_token` → 用户私聊确认 → 凭单次有效 `preview_token` + `note` 正式落库」闭环，确保跨 Harness（Pi / Claude Code）均可跑通且防重放/防重单。本地开发与测试需通过 `pip install -e ../pulsar` 或 `PYTHONPATH=../pulsar` 使 `workflows.aide.helpers.preview_token` 可导入。
+3. **两阶段写入闭环**：高风险写入（ERP 出入库草稿、QMS QA/过程检验/跟踪单写库）通过 `adapters/_common.py` 复用 Pulsar 的 `workflows.aide.helpers.preview_token`，内建「干跑签发 `preview_token` → 用户私聊确认 → 凭单次有效 `preview_token` + `note` 正式落库」闭环，确保跨 Harness（Pi / Claude Code）均可跑通且防重放/防重单。本地开发与测试需通过 `uv pip install -e ../pulsar` 或 `PYTHONPATH=../pulsar` 使 `workflows.aide.helpers.preview_token` 可导入。
 4. **Windows Interactive Session 1 铁律**：所有访问内网 SMB 共享、ERP 本地管道或 WPS COM 的 `exec` 适配器必须由跑在 **Session 1** 的 `ToolGatewayServer` 拉起，禁止放进 Session 0 服务。
 5. **零密钥入仓**：真实密钥、账号密码、签名密钥、真实钉钉 UID 列表与会话文件一律通过 `.gitignore` 隔离，仅保存在主机本地。
 
@@ -29,3 +29,14 @@
 | QMS 原材料质量跟踪单下半段回写与 OA 审批映射 | `adapters/qms/qms_tracking_write.py` / `adapters/qms/qms_tracking_exec.ps1` / `prompts/qms-tracking-oa.md` |
 | 云打印按部门/人员自动路由与明确回执 | `adapters/printer/printer_route.py` / `config/printer-routing.example.json` |
 | 适配器离线单测 | `tests/test_*.py` |
+
+## 开发工具链与提交前门禁
+
+本仓保持零三方运行时依赖（`pyproject.toml` 中 `dependencies = []`），使用 `uv` 管理开发依赖（`pytest`、`ruff`、`ty`）。改动提交前需全部通过：
+
+```bash
+uv sync --extra dev
+uv run ruff check
+uv run ty check
+PYTHONPATH=../pulsar uv run pytest -q
+```

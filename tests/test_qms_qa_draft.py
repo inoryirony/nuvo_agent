@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from adapters.qms import qms_qa_draft as mod  # noqa: E402
+from adapters.qms import qms_qa_draft as mod
 
 
 @pytest.fixture(autouse=True)
@@ -1329,9 +1329,9 @@ def test_official_sku_template_security_edge_cases_and_toctou(tmp_path: Path, mo
     sku_file = sku_dir / "02KB100C01AQ.txt"
     sku_file.write_bytes(("\r\n".join(good_42) + "\r\n").encode("gb18030"))
 
-    captured_payloads: list[dict[str, object]] = []
+    captured_payloads: list[dict[str, Any]] = []
 
-    def _capture_exec(action: str, payload: dict[str, object], *, commit: bool = False, note: str = "") -> dict[str, object]:
+    def _capture_exec(action: str, payload: dict[str, Any], *, commit: bool = False, note: str = "") -> dict[str, Any]:
         captured_payloads.append({"action": action, "payload": payload, "commit": commit, "note": note})
         if action == "lookup":
             return {"ok": True, "rows": [], "next_qa_no": "QA26120088"}

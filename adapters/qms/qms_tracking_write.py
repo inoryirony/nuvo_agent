@@ -38,17 +38,15 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_QMS_DIR = str(Path(__file__).resolve().parent)
-_ADAPTERS_DIR = str(Path(__file__).resolve().parent.parent)
-for _p in (_QMS_DIR, _ADAPTERS_DIR):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from _common import (  # noqa: E402
+from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
     mint_adapter_preview_token as _shared_mint_preview_token,
@@ -56,7 +54,7 @@ from _common import (  # noqa: E402
     verify_adapter_preview_header as _shared_verify_preview_header,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
-from _qms_common import (  # noqa: E402
+from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
@@ -594,7 +592,7 @@ def _extract_form_field(form_values: dict[str, Any], *aliases: str) -> Any:
 def parse_oa_records(
     *,
     oa_instance_id: str,
-    operation_records: list[dict[str, Any]],
+    operation_records: Any,
     form_values: dict[str, Any] | None = None,
     tracking_no: str = "",
 ) -> dict[str, Any]:
@@ -1339,7 +1337,8 @@ def check_overwrite_protection(
 ) -> None:
     if allow_overwrite:
         return
-    bottom = target_row.get("bottom_half") if isinstance(target_row.get("bottom_half"), dict) else target_row
+    raw_bottom = target_row.get("bottom_half")
+    bottom: dict[str, Any] = raw_bottom if isinstance(raw_bottom, dict) else target_row
     filled_conflicts: list[dict[str, Any]] = []
     for col, proposed in updates.items():
         existing = bottom.get(col)
@@ -1359,7 +1358,8 @@ def check_overwrite_protection(
 
 def _merge_row_with_updates(row: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
     merged = dict(row)
-    bottom = dict(row.get("bottom_half")) if isinstance(row.get("bottom_half"), dict) else {}
+    raw_bottom = row.get("bottom_half")
+    bottom: dict[str, Any] = dict(raw_bottom) if isinstance(raw_bottom, dict) else {}
     for col, val in updates.items():
         bottom[col] = val
     merged["bottom_half"] = bottom
@@ -1372,7 +1372,8 @@ def compute_relay_status(
 ) -> dict[str, Any]:
     """Compute per-section sign-off completion and next relay signer from a tracking row."""
     smap = get_section_signers() if signers_map is None else signers_map
-    bottom = row.get("bottom_half") if isinstance(row.get("bottom_half"), dict) else row
+    raw_bottom = row.get("bottom_half")
+    bottom: dict[str, Any] = raw_bottom if isinstance(raw_bottom, dict) else row
 
     completed_sections: list[str] = []
     completed_details: list[dict[str, Any]] = []
@@ -1454,7 +1455,8 @@ def render_tracking_archive_html(
     smap = get_section_signers() if signers_map is None else signers_map
     rstatus = compute_relay_status(row, smap) if relay_status is None else relay_status
     is_final_archive = bool(rstatus.get("all_required_signed"))
-    bottom = row.get("bottom_half") if isinstance(row.get("bottom_half"), dict) else {}
+    raw_bottom = row.get("bottom_half")
+    bottom: dict[str, Any] = raw_bottom if isinstance(raw_bottom, dict) else {}
 
     def _val(key: str) -> str:
         raw = bottom.get(key) if key in bottom else row.get(key)
@@ -1464,7 +1466,7 @@ def render_tracking_archive_html(
         return html.escape(text).replace("\r\n", "<br>").replace("\n", "<br>")
 
     meta = audit_meta or {}
-    generated_at = html.escape(str(meta.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    generated_at = html.escape(str(meta.get("generated_at") or datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")))
     operator = html.escape(str(meta.get("operator") or ""))
     write_mode = html.escape(str(meta.get("write_mode") or ("电子会签存档" if is_final_archive else "草稿预览")))
     oa_id = html.escape(str(meta.get("oa_instance_id") or ""))
@@ -1683,14 +1685,16 @@ def render_html_to_pdf(html_content: str, pdf_path: Path) -> Path:
 
 def build_archive_pdf_path(tracking_no: str, record_id: int) -> Path:
     safe_no = re.sub(r"[^A-Za-z0-9_.-]+", "_", tracking_no).strip("_") or "tracking"
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(UTC).astimezone().strftime("%Y%m%d_%H%M%S")
     return _archive_output_dir() / f"{safe_no}-ID{record_id}-{stamp}.pdf"
 
 
 def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
-    args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
-    caller = req.get("caller") if isinstance(req.get("caller"), dict) else {}
+    raw_args = req.get("arguments")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    raw_caller = req.get("caller")
+    caller: dict[str, Any] = raw_caller if isinstance(raw_caller, dict) else {}
 
     operator = resolve_qms_account(caller)
 
@@ -1740,10 +1744,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         return res
 
     if action == "parse_oa":
+        raw_form_values = args.get("form_values")
         res = parse_oa_records(
             oa_instance_id=str(args.get("oa_instance_id") or ""),
-            operation_records=args.get("operation_records"),  # type: ignore[arg-type]
-            form_values=args.get("form_values") if isinstance(args.get("form_values"), dict) else None,
+            operation_records=args.get("operation_records"),
+            form_values=raw_form_values if isinstance(raw_form_values, dict) else None,
             tracking_no=str(args.get("tracking_no") or ""),
         )
         res["operator"] = operator
@@ -1801,7 +1806,8 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             not before_relay_pre["all_required_signed"]
             and projected_relay["all_required_signed"]
         )
-        target_bottom = target_row.get("bottom_half") if isinstance(target_row.get("bottom_half"), dict) else target_row
+        raw_target_bottom = target_row.get("bottom_half")
+        target_bottom: dict[str, Any] = raw_target_bottom if isinstance(raw_target_bottom, dict) else target_row
         overwrite_before = {col: target_bottom.get(col) for col in updates} if allow_overwrite else None
 
         if commit:

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from adapters.erp import erp_stock_draft as mod  # noqa: E402
+from adapters.erp import erp_stock_draft as mod
 
 CALLER = {"principal": "wh_op", "contact_id": "dws:uid_wh", "account": {"newnuvo": "zly"}}
 
@@ -450,7 +450,7 @@ def test_run_stock_new_args_doc_prefix_and_fail_loud_error_lines(
 
     # Fail-loud even if rc == 0 when output contains [deny / [reject / [err
     for err_line in ("[deny] xt_yhqx missing 011004", "[reject] bad warehouse", "[err] db failed"):
-        monkeypatch.setattr(mod, "run_powershell", lambda _s, _a, **_k: (0, err_line, ""))
+        monkeypatch.setattr(mod, "run_powershell", lambda _s, _a, _err=err_line, **_k: (0, _err, ""))
         with pytest.raises(mod.AdapterError) as exc_err:
             mod.run_stock_new(
                 event_no="1013",

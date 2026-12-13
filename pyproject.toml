@@ -1,0 +1,74 @@
+[project]
+name = "nuvo-agent"
+version = "0.1.0"
+description = "Factory-specific business extensions, prompts, and stateless exec adapters for Pulsar."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
+  "ty>=1.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+  "E",       # pycodestyle errors
+  "F",       # pyflakes (undefined names F821, unused imports F401, etc.)
+  "W605",    # invalid escape sequences (Windows backslash path trap)
+  "I",       # isort
+  "UP",      # pyupgrade (Python 3.11+ idioms)
+  "B",       # flake8-bugbear (B023 loop closure bugs, mutable defaults, etc.)
+  "SIM",     # flake8-simplify (SIM115 open without with, identical branches, etc.)
+  "PIE",     # flake8-pie (duplicate fields/keys, unnecessary constructs)
+  "PLE",     # pylint errors (real runtime bugs)
+  "PLW1508", # invalid os.getenv default type
+  "PLW2901", # redefined loop variable
+  "ISC001",  # single-line implicit string concat
+  "ASYNC",   # flake8-async (forbids blocking subprocess/sleep & busy-wait in async def)
+  "DTZ005",  # naive datetime.now() without tz (breaks %Z formatting & cross-tz comparisons)
+  "RUF006",  # asyncio dangling task (unreferenced create_task)
+  "RUF012",  # mutable class default without ClassVar (cross-instance state leak)
+  "RUF100",  # unused noqa comments
+  "S102",    # exec()
+  "S108",    # hardcoded /tmp path (breaks Windows portability)
+  "S301",    # pickle deserialization
+  "S307",    # eval()
+  "S324",    # insecure md5/sha1 hash without usedforsecurity=False
+  "S501",    # disabled TLS verification
+  "S602",    # subprocess shell=True
+  "T10",     # leftover breakpoint()/pdb
+]
+ignore = [
+  "E501",    # line length (long Chinese prompts/docstrings/SQL)
+  "SIM102",  # collapsible-if (readability preference)
+  "SIM105",  # contextlib.suppress (style preference)
+  "SIM108",  # ternary preference
+  "SIM117",  # nested with statements (readability)
+]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["ASYNC", "B011", "DTZ005", "S108", "S602"]
+
+[tool.ty.environment]
+python-version = "3.11"
+extra-paths = ["."]
+
+[tool.ty.src]
+include = ["adapters", "tests"]
