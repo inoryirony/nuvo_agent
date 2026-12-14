@@ -65,6 +65,9 @@ def test_describe_protocol_exposes_three_tools() -> None:
     ]
     assert "po_no" in schema["properties"]
     assert "dept_no" in schema["properties"]
+    assert schema["properties"]["allow_shortage"]["type"] == "boolean"
+    assert schema["properties"]["allow_shortage"]["default"] is False
+    assert "allow_shortage" not in names["stock_out_2001"]["inputSchema"]["properties"]
 
 
 @pytest.mark.parametrize("bad_event", ["1008", "2008", "1009", "9999", "0000", "", None, True])
@@ -801,5 +804,355 @@ def test_stock_draft_propagates_account_no_warning(
         }
     )
     assert res["account_no_warning"] == "doc no missing"
+
+
+@pytest.mark.parametrize("event_no", ["2002", "2003", "2013"])
+def test_picking_events_allow_shortage_two_phase_and_token_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event_no: str
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "MAT01": mod.StockSnapshot("MAT01", Decimal("10"), Decimal("2")),  # available=8
+            "MAT02": mod.StockSnapshot("MAT02", Decimal("0"), Decimal("4")),   # available=-4
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {
+            "raw_output": f"created f20261214001 for {kw['event_no']}" if kw["commit"] else "dry-run ok",
+            "account_no": "f20261214001" if kw["commit"] else "",
+        },
+    )
+
+    items = [
+        {"item_no": "MAT01", "qty": 5},   # sufficient
+        {"item_no": "MAT02", "qty": 10},  # short by 14
+    ]
+
+    # Default allow_shortage=False still blocks and advertises allow_shortage_supported=True
+    with pytest.raises(mod.AdapterError) as exc_def:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {"event_no": event_no, "warehouse": "01", "items": items, "commit": False},
+            }
+        )
+    assert exc_def.value.code == "INSUFFICIENT_STOCK"
+    assert exc_def.value.details["allow_shortage_supported"] is True
+    assert exc_def.value.details["shortages"][0]["item_no"] == "MAT02"
+    assert exc_def.value.details["shortages"][0]["shortage"] == "14"
+
+    # Explicit allow_shortage=True succeeds dry-run and surfaces exact shortages
+    dry = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": event_no,
+                "warehouse": "01",
+                "items": items,
+                "allow_shortage": True,
+                "commit": False,
+            },
+        }
+    )
+    assert dry["ok"] is True
+    assert dry["allow_shortage"] is True
+    assert dry["stock_check"] == "warning_only_allow_shortage"
+    assert len(dry["shortages"]) == 1
+    assert dry["shortages"][0]["item_no"] == "MAT02"
+    assert dry["shortages"][0]["shortage"] == "14"
+    assert "含欠料项" in dry["status_hint"]
+    token = dry["preview_token"]
+    assert token.startswith("pstock.")
+
+    # Token is bound to allow_shortage: flipping allow_shortage to False at commit fails
+    with pytest.raises(mod.AdapterError) as exc_swap:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": event_no,
+                    "warehouse": "01",
+                    "items": items,
+                    "allow_shortage": False,
+                    "commit": True,
+                    "preview_token": token,
+                    "note": "尝试篡改allow_shortage标记",
+                },
+            }
+        )
+    assert exc_swap.value.code == "PREVIEW_MISMATCH"
+
+    # Commit with matching allow_shortage=True succeeds once and keeps shortage warning
+    commit = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": event_no,
+                "warehouse": "01",
+                "items": items,
+                "allow_shortage": True,
+                "commit": True,
+                "preview_token": token,
+                "note": "王晓连确认带欠料项先打完整新单草稿",
+            },
+        }
+    )
+    assert commit["ok"] is True
+    assert commit["account_no"] == "f20261214001"
+    assert commit["allow_shortage"] is True
+    assert commit["stock_check"] == "warning_only_allow_shortage"
+    assert len(commit["shortages"]) == 1
+    assert "姚虎" in commit["status_hint"]
+    assert "含欠料项" in commit["status_hint"]
+
+
+@pytest.mark.parametrize("disallowed_event", ["1002", "1003", "1005", "1013", "2001", "2005", "2007", "2009"])
+def test_allow_shortage_rejected_for_non_picking_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, disallowed_event: str
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    with pytest.raises(mod.AdapterError) as exc:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": disallowed_event,
+                    "warehouse": "10",
+                    "items": [{"item_no": "ITEM01", "qty": 1}],
+                    "allow_shortage": True,
+                    "commit": False,
+                },
+            }
+        )
+    assert exc.value.code == "ALLOW_SHORTAGE_NOT_PERMITTED"
+
+
+@pytest.mark.parametrize("bad_flag", ["true", 1, 0, None])
+def test_allow_shortage_rejected_for_legacy_2001_and_non_bool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_flag: Any
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    with pytest.raises(mod.AdapterError) as exc_2001:
+        mod.handle_request(
+            {
+                "action": "stock_out_2001",
+                "caller": CALLER,
+                "arguments": {
+                    "items": [{"item_no": "ITEM01", "qty": 1}],
+                    "allow_shortage": True,
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_2001.value.code == "ALLOW_SHORTAGE_NOT_PERMITTED"
+
+    with pytest.raises(mod.AdapterError) as exc_type:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "ITEM01", "qty": 1}],
+                    "allow_shortage": bad_flag,
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_type.value.code == "INVALID_ARG"
+
+
+def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    captured_notes: list[str] = []
+
+    def _fake_write(**kw: Any) -> dict[str, Any]:
+        if kw["commit"]:
+            captured_notes.append(kw["note"])
+        return {
+            "raw_output": f"created f20261214002 for {kw['event_no']}" if kw["commit"] else "dry-run ok",
+            "account_no": "f20261214002" if kw["commit"] else "",
+        }
+
+    monkeypatch.setattr(mod, "run_stock_new", _fake_write)
+
+    # 1. Blank-check prevention: dry-run with allow_shortage=True when stock is sufficient MUST fail
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {"MAT01": mod.StockSnapshot("MAT01", Decimal("20"), Decimal("0"))},
+    )
+    with pytest.raises(mod.AdapterError) as exc_blank:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "MAT01", "qty": 5}],
+                    "allow_shortage": True,
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_blank.value.code == "ALLOW_SHORTAGE_NOT_NEEDED"
+
+    # 2. Privilege escalation (False -> True): normal dry-run token cannot be escalated to allow_shortage=True
+    normal_dry = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": "2002",
+                "warehouse": "01",
+                "items": [{"item_no": "MAT01", "qty": 5}],
+                "allow_shortage": False,
+                "commit": False,
+            },
+        }
+    )
+    # Even if stock becomes short before commit, escalating token to allow_shortage=True fails PREVIEW_MISMATCH
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {"MAT01": mod.StockSnapshot("MAT01", Decimal("1"), Decimal("0"))},
+    )
+    with pytest.raises(mod.AdapterError) as exc_esc:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "MAT01", "qty": 5}],
+                    "allow_shortage": True,
+                    "commit": True,
+                    "preview_token": normal_dry["preview_token"],
+                    "note": "尝试提权跳过库存检查",
+                },
+            }
+        )
+    assert exc_esc.value.code == "PREVIEW_MISMATCH"
+
+    # 3. TOCTOU on normal flow: normal dry-run token committed with allow_shortage=False when stock dropped -> INSUFFICIENT_STOCK
+    with pytest.raises(mod.AdapterError) as exc_toctou_norm:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "MAT01", "qty": 5}],
+                    "allow_shortage": False,
+                    "commit": True,
+                    "preview_token": normal_dry["preview_token"],
+                    "note": "正常确认提交",
+                },
+            }
+        )
+    assert exc_toctou_norm.value.code == "INSUFFICIENT_STOCK"
+
+    # 4. TOCTOU shortage drift: dry-run saw shortage=4, commit sees shortage=5 -> PREVIEW_MISMATCH
+    short_dry = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": "2002",
+                "warehouse": "01",
+                "items": [{"item_no": "MAT01", "qty": 5}],
+                "allow_shortage": True,
+                "commit": False,
+            },
+        }
+    )
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {"MAT01": mod.StockSnapshot("MAT01", Decimal("0"), Decimal("0"))},
+    )
+    with pytest.raises(mod.AdapterError) as exc_drift:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "MAT01", "qty": 5}],
+                    "allow_shortage": True,
+                    "commit": True,
+                    "preview_token": short_dry["preview_token"],
+                    "note": "用户确认提交",
+                },
+            }
+        )
+    assert exc_drift.value.code == "PREVIEW_MISMATCH"
+
+    # When shortage matches snapshot, commit succeeds and auto-tags ERP note with [含欠料]
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {"MAT01": mod.StockSnapshot("MAT01", Decimal("1"), Decimal("0"))},
+    )
+    ok_commit = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": caller_wxl,
+            "arguments": {
+                "event_no": "2002",
+                "warehouse": "01",
+                "items": [{"item_no": "MAT01", "qty": 5}],
+                "allow_shortage": True,
+                "commit": True,
+                "preview_token": short_dry["preview_token"],
+                "note": "王晓连确认落单",
+            },
+        }
+    )
+    assert ok_commit["ok"] is True
+    assert captured_notes[-1].endswith("[含欠料]")
+
+    # 5. Ghost SKU still fails loud with ITEM_NOT_FOUND even when allow_shortage=True
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: mod.parse_stock_query_output("NUVO_STK~MAT01~1~0~END\n", items),
+    )
+    with pytest.raises(mod.AdapterError) as exc_ghost:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": caller_wxl,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "GHOST999", "qty": 5}],
+                    "allow_shortage": True,
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_ghost.value.code == "ITEM_NOT_FOUND"
+
+
 
 

@@ -20,8 +20,11 @@ Security invariants:
      allowed; dual-sided / transfer events (`1008`, `2008`, `1009`) and unknown codes are
      hard-forbidden even if listed in `NUVO_ERP_ALLOWED_EVENTS`.
   5. Pre-flight inventory check:
-     - Outbound (`2xxx`): hard block when requested qty > available stock
-       (`kc_kczz.amount_now - unapproved outbound draft qty`).
+     - Outbound (`2xxx`): checks available stock (`kc_kczz.amount_now - unapproved outbound
+       draft qty`) and hard-blocks shortages by default. For picking drafts (`2002`/`2003`/`2013`),
+       callers may explicitly set `allow_shortage=true` (bound into `preview_token`) to create
+       a full unapproved `新单` draft with shortages surfaced as warnings, matching SKSoft ERP
+       desktop behavior (`011014` audit still gates posting).
      - Inbound (`1xxx`): verifies every `item_no` exists in `jc_itemdata` (fail loud on
        ghost SKU) and returns the current stock snapshot without blocking on low stock.
      Uses pure-ASCII `NCHAR(...)` and sentinel-framed output (`NUVO_STK~...~END`).
@@ -53,6 +56,7 @@ from adapters._common import (  # noqa: E402
     get_preview_secret as _shared_get_preview_secret,
     mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
+    verify_adapter_preview_header as _shared_verify_preview_header,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
 
@@ -75,6 +79,7 @@ _SENTINEL_PREFIX = "NUVO_STK~"
 _SENTINEL_SUFFIX = "END"
 
 FORBIDDEN_EVENTS = frozenset({"1008", "2008", "1009"})
+ALLOW_SHORTAGE_EVENTS = frozenset({"2002", "2003", "2013"})
 
 
 class AdapterError(Exception):
@@ -286,7 +291,8 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
     event_desc = (
         "Single-sided ERP warehouse event code. "
         "Inbound receipts (1xxx): 1002=产成品入库, 1003=半成品/车间入库, 1005=其他/杂项入库, 1013=委外/外协退料入库. "
-        "Outbound issues (2xxx, enforce real-time stock sufficiency): "
+        "Outbound issues (2xxx; enforce real-time stock sufficiency by default, with optional "
+        "allow_shortage=true on picking events 2002/2003/2013): "
         "2001=成品/销售出库, 2002=车间生产领料出库, 2003=车间生产补领料出库, "
         "2005=其他/杂项出库, 2007=报废出库, 2009=采购/来料退货出库, 2013=外协加工领料出库."
     )
@@ -298,9 +304,11 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
         "description": (
             "Create a single-sided ERP warehouse receipt (1xxx) or issue (2xxx) draft "
             "(status='新单', unapproved; never posts stock automatically). Verifies jc_itemdata "
-            "items for all events, enforces real-time available stock sufficiency for 2xxx "
-            "issues, enforces ERP xt_yhqx menu permissions, and requires two-phase preview_token "
-            "confirmation bound to event_no, po_no, and order payload."
+            "items for all events, checks real-time available stock for 2xxx issues (hard-blocking "
+            "shortages by default; picking events 2002/2003/2013 support allow_shortage=true to "
+            "keep short items in a complete unapproved '新单' draft with explicit shortage warnings), "
+            "enforces ERP xt_yhqx menu permissions, and requires two-phase preview_token "
+            "confirmation bound to event_no, po_no, allow_shortage, and order payload."
         ),
         "inputSchema": {
             "type": "object",
@@ -336,6 +344,16 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
                     "description": "Related order / purchase order / work order number (optional).",
                 },
                 "items": _items_schema(),
+                "allow_shortage": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Optional (only permitted for picking events 2002/2003/2013). When true, "
+                        "allows drafting a complete unapproved '新单' even if some items currently "
+                        "have insufficient available stock, returning shortages as warnings instead "
+                        "of blocking. Bound into preview_token."
+                    ),
+                },
                 "commit": {
                     "type": "boolean",
                     "default": False,
@@ -555,6 +573,10 @@ def _preview_secret() -> str:
     return _shared_get_preview_secret(AdapterError)
 
 
+def _shortage_signature(shortages: list[dict[str, Any]]) -> list[list[str]]:
+    return sorted([str(s["item_no"]), str(s["shortage"])] for s in shortages)
+
+
 def _preview_payload_digest(
     *,
     caller: dict[str, Any],
@@ -566,23 +588,26 @@ def _preview_payload_digest(
     dj_no: str,
     by_man: str,
     po_no: str = "",
+    allow_shortage: bool = False,
+    shortage_sig: list[list[str]] | None = None,
     items_arg: str,
 ) -> str:
-    return _shared_payload_digest(
-        {
-            "principal": str(caller.get("principal") or ""),
-            "contact_id": str(caller.get("contact_id") or ""),
-            "database": database,
-            "bh": bh,
-            "event_no": event_no,
-            "warehouse": warehouse,
-            "dept_no": dept_no,
-            "dj_no": dj_no,
-            "by_man": by_man,
-            "po_no": po_no,
-            "items_arg": items_arg,
-        }
-    )
+    payload: dict[str, Any] = {
+        "principal": str(caller.get("principal") or ""),
+        "contact_id": str(caller.get("contact_id") or ""),
+        "database": database,
+        "bh": bh,
+        "event_no": event_no,
+        "warehouse": warehouse,
+        "dept_no": dept_no,
+        "dj_no": dj_no,
+        "by_man": by_man,
+        "po_no": po_no,
+        "allow_shortage": bool(allow_shortage),
+        "shortage_sig": shortage_sig if allow_shortage and shortage_sig else [],
+        "items_arg": items_arg,
+    }
+    return _shared_payload_digest(payload)
 
 
 def mint_preview_token(
@@ -596,6 +621,8 @@ def mint_preview_token(
     dj_no: str,
     by_man: str,
     po_no: str = "",
+    allow_shortage: bool = False,
+    shortage_sig: list[list[str]] | None = None,
     items_arg: str,
     token_prefix: str = "pstock",
     now_ts: int | None = None,
@@ -610,6 +637,8 @@ def mint_preview_token(
         dj_no=dj_no,
         by_man=by_man,
         po_no=po_no,
+        allow_shortage=allow_shortage,
+        shortage_sig=shortage_sig,
         items_arg=items_arg,
     )
     return _shared_mint_preview_token(
@@ -640,6 +669,8 @@ def verify_and_consume_preview_token(
     dj_no: str,
     by_man: str,
     po_no: str = "",
+    allow_shortage: bool = False,
+    shortage_sig: list[list[str]] | None = None,
     items_arg: str,
     expected_prefix: str = "pstock",
     now_ts: int | None = None,
@@ -654,6 +685,8 @@ def verify_and_consume_preview_token(
         dj_no=dj_no,
         by_man=by_man,
         po_no=po_no,
+        allow_shortage=allow_shortage,
+        shortage_sig=shortage_sig,
         items_arg=items_arg,
     )
     _shared_verify_and_consume_token(
@@ -904,13 +937,101 @@ def _handle_stock_draft(
     if not isinstance(raw_commit, bool):
         raise AdapterError("INVALID_ARG", "commit must be a boolean")
     commit = raw_commit
+    raw_allow_shortage = args.get("allow_shortage", False)
+    if not isinstance(raw_allow_shortage, bool):
+        raise AdapterError("INVALID_ARG", "allow_shortage must be a boolean")
+    allow_shortage = raw_allow_shortage
+    if allow_shortage and spec.event_no not in ALLOW_SHORTAGE_EVENTS:
+        raise AdapterError(
+            "ALLOW_SHORTAGE_NOT_PERMITTED",
+            (
+                f"allow_shortage=true is only permitted for picking events "
+                f"({', '.join(sorted(ALLOW_SHORTAGE_EVENTS))}), not event {spec.event_no}."
+            ),
+            details={
+                "event_no": spec.event_no,
+                "allow_shortage_events": sorted(ALLOW_SHORTAGE_EVENTS),
+            },
+        )
     items_arg = format_items_arg(lines)
 
     note = ""
+    raw_preview_token = str(args.get("preview_token") or "")
     if commit:
         note = _validate_note(args.get("note"))
+        if not allow_shortage:
+            verify_and_consume_preview_token(
+                raw_preview_token,
+                caller=caller,
+                database=database,
+                bh=bh,
+                event_no=spec.event_no,
+                warehouse=warehouse,
+                dept_no=dept_no,
+                dj_no=dj_no,
+                by_man=by_man,
+                po_no=po_no,
+                allow_shortage=False,
+                shortage_sig=[],
+                items_arg=items_arg,
+                expected_prefix=token_prefix,
+            )
+        else:
+            # Fast-fail format/prefix/expiry/HMAC check before touching ERP; full digest
+            # (including live shortage_sig) is verified and consumed after querying stock.
+            _shared_verify_preview_header(
+                raw_preview_token,
+                expected_prefix=token_prefix,
+                error_cls=AdapterError,
+            )
+
+    requested = aggregate_requested_qty(lines)
+    session_file = ensure_session_fn(bh, database)
+    # Always query jc_itemdata + current warehouse stock snapshot for BOTH 1xxx and 2xxx:
+    # - Fails loud with ITEM_NOT_FOUND on ghost SKUs even for inbound receipts.
+    # - Provides live warehouse stock visibility in the response.
+    snaps = query_stock_fn(session_file, database, warehouse, list(requested.keys()))
+
+    shortages: list[dict[str, Any]] = []
+    if spec.direction == "out":
+        shortages = check_stock_sufficiency(requested, snaps)
+        if shortages and not allow_shortage:
+            hint = (
+                " For 2002/2003/2013 picking drafts, re-run dry-run with allow_shortage=true "
+                "to draft the complete unapproved '新单' (including short items) and present "
+                "all shortages for explicit user confirmation."
+                if spec.event_no in ALLOW_SHORTAGE_EVENTS
+                else ""
+            )
+            raise AdapterError(
+                "INSUFFICIENT_STOCK",
+                f"Stock insufficient for one or more items; refusing to create {spec.event_no} outbound draft.{hint}",
+                details={
+                    "database": database,
+                    "warehouse": warehouse,
+                    "event_no": spec.event_no,
+                    "allow_shortage_supported": spec.event_no in ALLOW_SHORTAGE_EVENTS,
+                    "shortages": shortages,
+                },
+            )
+        if not commit and allow_shortage and not shortages:
+            raise AdapterError(
+                "ALLOW_SHORTAGE_NOT_NEEDED",
+                (
+                    "All items currently have sufficient available stock; re-run dry-run with "
+                    "default allow_shortage=false instead of minting a shortage-override token."
+                ),
+                details={
+                    "database": database,
+                    "warehouse": warehouse,
+                    "event_no": spec.event_no,
+                },
+            )
+
+    shortage_sig = _shortage_signature(shortages) if allow_shortage else []
+    if commit and allow_shortage:
         verify_and_consume_preview_token(
-            str(args.get("preview_token") or ""),
+            raw_preview_token,
             caller=caller,
             database=database,
             bh=bh,
@@ -920,30 +1041,15 @@ def _handle_stock_draft(
             dj_no=dj_no,
             by_man=by_man,
             po_no=po_no,
+            allow_shortage=True,
+            shortage_sig=shortage_sig,
             items_arg=items_arg,
             expected_prefix=token_prefix,
         )
 
-    requested = aggregate_requested_qty(lines)
-    session_file = ensure_session_fn(bh, database)
-    # Always query jc_itemdata + current warehouse stock snapshot for BOTH 1xxx and 2xxx:
-    # - Fails loud with ITEM_NOT_FOUND on ghost SKUs even for inbound receipts.
-    # - Provides live warehouse stock visibility in the response.
-    snaps = query_stock_fn(session_file, database, warehouse, list(requested.keys()))
-
-    if spec.direction == "out":
-        shortages = check_stock_sufficiency(requested, snaps)
-        if shortages:
-            raise AdapterError(
-                "INSUFFICIENT_STOCK",
-                f"Stock insufficient for one or more items; refusing to create {spec.event_no} outbound draft.",
-                details={
-                    "database": database,
-                    "warehouse": warehouse,
-                    "event_no": spec.event_no,
-                    "shortages": shortages,
-                },
-            )
+    effective_note = note
+    if commit and shortages and "欠料" not in effective_note and len(effective_note) + 6 <= 200:
+        effective_note = f"{effective_note} [含欠料]"
 
     erp_res = run_stock_new_fn(
         event_no=spec.event_no,
@@ -956,17 +1062,32 @@ def _handle_stock_draft(
         by_man=by_man,
         po_no=po_no,
         commit=commit,
-        note=note,
+        note=effective_note,
     )
 
     if not commit:
-        status_hint = "预演通过（未落库）"
-    elif spec.event_no in ("2002", "2003", "2013"):
-        status_hint = "新单（未审核，不扣库存；请交由姚虎复核审批后在桌面 011014 人工审单过账）"
+        if shortages:
+            status_hint = "预演通过（含欠料项，未落库；请向用户逐项明示欠料差额并获确认后再正式落『新单』草稿）"
+        else:
+            status_hint = "预演通过（未落库）"
+    elif spec.event_no in ALLOW_SHORTAGE_EVENTS:
+        if shortages:
+            status_hint = "新单（含欠料项，未审核、不扣库存；请交由姚虎复核审批，待齐料后在桌面 011014 人工审单过账）"
+        else:
+            status_hint = "新单（未审核，不扣库存；请交由姚虎复核审批后在桌面 011014 人工审单过账）"
     elif spec.direction == "out":
         status_hint = "新单（未审核，不扣库存；请在桌面 011014 人工复核审单）"
     else:
         status_hint = "新单（未审核，未入账库存；请在 ERP 桌面入库单审核界面人工复核审单）"
+
+    if spec.direction != "out":
+        stock_check_mode = "snapshot_only"
+    elif allow_shortage and shortages:
+        stock_check_mode = "warning_only_allow_shortage"
+    elif allow_shortage:
+        stock_check_mode = "allow_shortage"
+    else:
+        stock_check_mode = "enforced"
 
     result: dict[str, Any] = {
         "ok": True,
@@ -982,7 +1103,8 @@ def _handle_stock_draft(
         "dj_no": dj_no,
         "po_no": po_no,
         "operator": bh,
-        "stock_check": "enforced" if spec.direction == "out" else "snapshot_only",
+        "allow_shortage": allow_shortage,
+        "stock_check": stock_check_mode,
         "status_hint": status_hint,
         "account_no": erp_res["account_no"],
         "inventory_check": [
@@ -997,6 +1119,8 @@ def _handle_stock_draft(
         ],
         "erp_output": erp_res["raw_output"],
     }
+    if shortages:
+        result["shortages"] = shortages
     if erp_res.get("account_no_warning"):
         result["account_no_warning"] = str(erp_res["account_no_warning"])
     if not commit:
@@ -1010,6 +1134,8 @@ def _handle_stock_draft(
             dj_no=dj_no,
             by_man=by_man,
             po_no=po_no,
+            allow_shortage=allow_shortage,
+            shortage_sig=shortage_sig,
             items_arg=items_arg,
             token_prefix=token_prefix,
         )
