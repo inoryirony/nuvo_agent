@@ -76,6 +76,17 @@
         "PULSAR_DWS_WORKSPACE_CONFIG": "D:/work/erp-pilot/workspaces.json"
       },
       "timeout_sec": 360.0
+    },
+    "dws_chat": {
+      "comment": "Whitelist-gated DingTalk business group message & media reader (DM-only; per-group ACL enforced by chat_reader).",
+      "kind": "exec",
+      "lock": "chat_group_read",
+      "command": ["python", "-m", "workflows.aide.channels.dws.chat_reader"],
+      "discover": true,
+      "env": {
+        "PULSAR_DWS_CHAT_CONFIG": "D:/work/erp-pilot/chat-groups.json"
+      },
+      "timeout_sec": 150.0
     }
   }
 }

@@ -1,0 +1,26 @@
+{
+  "comment": "NuVo whitelisted DingTalk business group reader config example (copy to D:\\work\\erp-pilot\\chat-groups.json on the production host, admin-writable only). Only groups listed here with enabled=true can be read; all other groups (exec, finance, personal) and DMs are structurally unreachable.",
+  "dws_bin": "D:\\work\\erp-pilot\\bin\\dws.exe",
+  "profile": "",
+  "corp_id": "<REPLACE_CORP_ID>",
+  "departments_file": "D:\\work\\erp-pilot\\workspaces.json",
+  "download_dir": "D:\\work\\erp-pilot\\chat-downloads",
+  "audit_log": "D:\\work\\erp-pilot\\logs\\dws-chat-reader-audit.jsonl",
+  "http_timeout_sec": 30,
+  "download_timeout_sec": 120,
+  "max_download_bytes": 52428800,
+  "max_messages": 100,
+  "groups": {
+    "shuzhi": {
+      "name": "数智群",
+      "cid": "<REPLACE_GROUP_CID>",
+      "enabled": true,
+      "allow_users": [
+        "<REPLACE_ADMIN_PRIMARY_UID>"
+      ],
+      "allow_depts": [],
+      "allow_all": false,
+      "note": "白名单业务群示例：按 allow_users / allow_depts / allow_all 控制可见范围"
+    }
+  }
+}

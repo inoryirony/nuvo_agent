@@ -248,6 +248,19 @@
       ],
       "allow_groups": [],
       "allow_synthetic": false
+    },
+    "chat_group_read": {
+      "description": "Read-only whitelisted DingTalk business group message & media reader (DM-only; strict group whitelist and per-user/dept ACL enforced live by dws_chat)",
+      "tools": [
+        "mcp__dws_chat__dws_chat_list_groups",
+        "mcp__dws_chat__dws_chat_read_messages",
+        "mcp__dws_chat__dws_chat_download_media"
+      ],
+      "allow": [
+        "*"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
     }
   }
 }
