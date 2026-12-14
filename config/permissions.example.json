@@ -8,6 +8,7 @@
   "identities": {
     "admin_primary": {
       "ids": ["dws:<REPLACE_ADMIN_PRIMARY_UID>"],
+      "note": "总经办主管理员，负责全厂 ERP/QMS/知识库治理与最终审批",
       "accounts": {
         "erp": {
           "newnuvo": "mll",
@@ -21,6 +22,7 @@
     },
     "admin_ops": {
       "ids": ["dws:<REPLACE_ADMIN_OPS_UID>"],
+      "note": "厂务与系统运维管理员，协助处理日常单据与跨部门协调",
       "accounts": {
         "erp": {
           "newnuvo": "<REPLACE_DEDICATED_ERP_OP>"
@@ -31,6 +33,7 @@
     },
     "op_reader_example": {
       "ids": ["dws:<REPLACE_READER_UID>"],
+      "note": "业务只读查询员工（示例：销售/计划查库存与订单）",
       "accounts": {
         "erp": {
           "newnuvo": "wly"
@@ -40,6 +43,7 @@
     },
     "op_export_example": {
       "ids": ["dws:<REPLACE_EXPORT_UID>"],
+      "note": "仓库与出货单据经办人，负责 ERP 出入库草稿",
       "accounts": {
         "erp": {
           "newnuvo": "zly"
@@ -49,6 +53,7 @@
     },
     "op_qa_example": {
       "ids": ["dws:<REPLACE_QA_UID>"],
+      "note": "品管部 QA 专员，负责成品最终检验单与原材料跟踪单",
       "accounts": {
         "qms": "wj"
       },
@@ -56,6 +61,7 @@
     },
     "op_process_example": {
       "ids": ["dws:<REPLACE_PROCESS_UID>"],
+      "note": "制造部过程检验与领料经办人，负责过程检验录入与 ERP 领退料草稿",
       "accounts": {
         "erp": {
           "newnuvo": "wxl"
