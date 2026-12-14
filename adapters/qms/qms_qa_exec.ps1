@@ -74,6 +74,27 @@ function Fail-Json {
     exit 1
 }
 
+function Test-SqlDeadlockException {
+    param([object]$ErrorRecordOrException)
+    $ex = $ErrorRecordOrException
+    if ($null -ne $ex -and $ex -is [System.Management.Automation.ErrorRecord]) {
+        $ex = $ex.Exception
+    }
+    $depth = 0
+    while ($null -ne $ex -and $depth -lt 10) {
+        if ($ex -is [System.Data.SqlClient.SqlException]) {
+            if ($ex.Number -eq 1205) { return $true }
+            foreach ($sqlErr in $ex.Errors) {
+                if ($sqlErr.Number -eq 1205) { return $true }
+            }
+            return $false
+        }
+        $ex = $ex.InnerException
+        $depth++
+    }
+    return $false
+}
+
 function Unprotect-QmsPassword {
     param([string]$Encrypted)
     $sec = ConvertTo-SecureString -String $Encrypted
@@ -389,13 +410,24 @@ WHERE 编号 >= @min_seq AND 编号 <= @max_seq
             Fail-Json -Code "CONFIRM_NOTE_REQUIRED" -Message "-Commit requires a non-empty -Note (at least 4 chars)."
         }
 
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
-        $committed = $false
-        $tmpPath = ""
-        $targetTxtPath = ""
-        $movedToTarget = $false
+        if ($null -ne $conn) {
+            try { $conn.Close(); $conn.Dispose() } catch {}
+            $conn = $null
+        }
+        $maxDeadlockAttempts = 4
+        $retryDelaysMs = @(200, 500, 1100)
+        for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+            $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
+            $tx = $null
+            $committed = $false
+            $tmpPath = ""
+            $targetTxtPath = ""
+            $movedToTarget = $false
+            $shouldRetry = $false
 
-        try {
+            try {
+                $conn.Open()
+                $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
             $allowDup = [bool]$payload.allow_dup
             $orderNo = [string]$payload.order_no
             $modelSpecVal = [string]$payload.model_spec
@@ -711,23 +743,55 @@ WHERE 序号 = @id
                 qa_no       = $qaNoFinal
                 record_name = $recordName
                 txt_path    = $targetTxtPath
-                txt_bytes   = $txtBytes.Length
-                txt_lines   = $lines.Count
-                audit_log   = $AuditLog
+                txt_bytes        = $txtBytes.Length
+                txt_lines        = $lines.Count
+                audit_log        = $AuditLog
+                deadlock_retries = ($attempt - 1)
             }
             exit 0
         } catch {
-            $errMsg = $_.Exception.Message
-            if ($null -ne $tx -and -not $committed) {
+            $caughtErr = $_
+            $errMsg = $caughtErr.Exception.Message
+            $failDetails = @{
+                attempts         = $attempt
+                deadlock_retries = ($attempt - 1)
+            }
+            $cleanupFailed = $false
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try { $tx.Rollback() } catch {}
             }
-            if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
-                try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
+            if ($movedToTarget -and -not $committed -and $targetTxtPath) {
+                try {
+                    if (Test-Path -LiteralPath $targetTxtPath) {
+                        Remove-Item -LiteralPath $targetTxtPath -Force
+                    }
+                } catch {
+                    $cleanupFailed = $true
+                    $failDetails["txt_cleanup_failed"] = $true
+                    $failDetails["txt_cleanup_error"] = $_.Exception.Message
+                    $failDetails["orphan_txt_path"] = $targetTxtPath
+                }
             }
-            if ($movedToTarget -and -not $committed -and $targetTxtPath -and (Test-Path -LiteralPath $targetTxtPath)) {
-                try { Remove-Item -LiteralPath $targetTxtPath -Force -ErrorAction SilentlyContinue } catch {}
+            if ($tmpPath) {
+                try {
+                    if (Test-Path -LiteralPath $tmpPath) {
+                        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
             }
-            Fail-Json -Code "QMS_WRITE_FAILED" -Message $errMsg
+            if (-not $committed -and -not $cleanupFailed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_WRITE_FAILED" -Message $errMsg -Details $failDetails
+            }
+        } finally {
+            if ($null -ne $tx) { try { $tx.Dispose() } catch {} }
+            if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch {} }
+            $conn = $null
+        }
+        if ($shouldRetry) {
+            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
+        }
         }
     }
 
@@ -739,17 +803,28 @@ WHERE 序号 = @id
             Fail-Json -Code "CONFIRM_NOTE_REQUIRED" -Message "-Commit requires a non-empty -Note (at least 4 chars)."
         }
 
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
-        $committed = $false
-        $tmpPath = ""
-        $targetTxtPath = ""
-        $txtTouchAttempted = $false
-        $origTxtBytes = $null
+        if ($null -ne $conn) {
+            try { $conn.Close(); $conn.Dispose() } catch {}
+            $conn = $null
+        }
+        $maxDeadlockAttempts = 4
+        $retryDelaysMs = @(200, 500, 1100)
+        for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+            $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
+            $tx = $null
+            $committed = $false
+            $tmpPath = ""
+            $targetTxtPath = ""
+            $txtTouchAttempted = $false
+            $origTxtBytes = $null
+            $shouldRetry = $false
 
-        try {
-            $seqId = [int64]$payload.seq_id
-            $qaNoVal = (Get-PropStr $payload "qa_no").Trim().ToUpperInvariant()
-            $auditorVal = (Get-PropStr $payload "auditor").Trim()
+            try {
+                $conn.Open()
+                $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+                $seqId = [int64]$payload.seq_id
+                $qaNoVal = (Get-PropStr $payload "qa_no").Trim().ToUpperInvariant()
+                $auditorVal = (Get-PropStr $payload "auditor").Trim()
             $expectedInspector = (Get-PropStr $payload "expected_inspector").Trim()
             if (-not $expectedInspector) {
                 $expectedInspector = (Get-PropStr $payload "inspector").Trim()
@@ -940,12 +1015,17 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
                 rows_affected     = $rowsAffected
                 audit_log         = $AuditLog
                 audit_log_written = $auditLogWritten
+                deadlock_retries  = ($attempt - 1)
             }
             exit 0
         } catch {
-            $errMsg = $_.Exception.Message
-            $failDetails = @{}
-            if ($null -ne $tx -and -not $committed) {
+            $caughtErr = $_
+            $errMsg = $caughtErr.Exception.Message
+            $failDetails = @{
+                attempts         = $attempt
+                deadlock_retries = ($attempt - 1)
+            }
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try {
                     $tx.Rollback()
                 } catch {
@@ -953,17 +1033,38 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
                     $failDetails["tx_rollback_error"] = $_.Exception.Message
                 }
             }
-            if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
-                try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
-            }
             if ($txtTouchAttempted -and -not $committed -and $null -ne $origTxtBytes) {
-                $restoreRes = Restore-TxtFileBytes -TargetPath $targetTxtPath -OrigBytes $origTxtBytes
-                if (-not $restoreRes.ok) {
+                try {
+                    $restoreRes = Restore-TxtFileBytes -TargetPath $targetTxtPath -OrigBytes $origTxtBytes
+                    if (-not $restoreRes.ok) {
+                        $failDetails["txt_restore_failed"] = $true
+                        $failDetails["txt_restore_error"] = $restoreRes.error
+                    }
+                } catch {
                     $failDetails["txt_restore_failed"] = $true
-                    $failDetails["txt_restore_error"] = $restoreRes.error
+                    $failDetails["txt_restore_error"] = $_.Exception.Message
                 }
             }
-            Fail-Json -Code "QMS_AUDIT_FAILED" -Message $errMsg -Details $failDetails
+            if ($tmpPath) {
+                try {
+                    if (Test-Path -LiteralPath $tmpPath) {
+                        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
+            }
+            if (-not $committed -and -not $failDetails.ContainsKey("txt_restore_failed") -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_AUDIT_FAILED" -Message $errMsg -Details $failDetails
+            }
+        } finally {
+            if ($null -ne $tx) { try { $tx.Dispose() } catch {} }
+            if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch {} }
+            $conn = $null
+        }
+        if ($shouldRetry) {
+            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
+        }
         }
     }
 
@@ -975,17 +1076,28 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
             Fail-Json -Code "CONFIRM_NOTE_REQUIRED" -Message "-Commit requires a non-empty -Note (at least 4 chars)."
         }
 
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
-        $committed = $false
-        $tmpPath = ""
-        $targetTxtPath = ""
-        $txtTouchAttempted = $false
-        $origTxtBytes = $null
+        if ($null -ne $conn) {
+            try { $conn.Close(); $conn.Dispose() } catch {}
+            $conn = $null
+        }
+        $maxDeadlockAttempts = 4
+        $retryDelaysMs = @(200, 500, 1100)
+        for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+            $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
+            $tx = $null
+            $committed = $false
+            $tmpPath = ""
+            $targetTxtPath = ""
+            $txtTouchAttempted = $false
+            $origTxtBytes = $null
+            $shouldRetry = $false
 
-        try {
-            $seqId = [int64]$payload.seq_id
-            $qaNoVal = (Get-PropStr $payload "qa_no").Trim().ToUpperInvariant()
-            $editorVal = (Get-PropStr $payload "editor").Trim()
+            try {
+                $conn.Open()
+                $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+                $seqId = [int64]$payload.seq_id
+                $qaNoVal = (Get-PropStr $payload "qa_no").Trim().ToUpperInvariant()
+                $editorVal = (Get-PropStr $payload "editor").Trim()
             $expectedInspector = (Get-PropStr $payload "expected_inspector").Trim()
             if (-not $expectedInspector) {
                 $expectedInspector = (Get-PropStr $payload "inspector").Trim()
@@ -1276,12 +1388,17 @@ WHERE 序号 = @seq_id
                 rows_affected     = $rowsAffected
                 audit_log         = $AuditLog
                 audit_log_written = $auditLogWritten
+                deadlock_retries  = ($attempt - 1)
             }
             exit 0
         } catch {
-            $errMsg = $_.Exception.Message
-            $failDetails = @{}
-            if ($null -ne $tx -and -not $committed) {
+            $caughtErr = $_
+            $errMsg = $caughtErr.Exception.Message
+            $failDetails = @{
+                attempts         = $attempt
+                deadlock_retries = ($attempt - 1)
+            }
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try {
                     $tx.Rollback()
                 } catch {
@@ -1289,17 +1406,38 @@ WHERE 序号 = @seq_id
                     $failDetails["tx_rollback_error"] = $_.Exception.Message
                 }
             }
-            if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) {
-                try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue } catch {}
-            }
             if ($txtTouchAttempted -and -not $committed -and $null -ne $origTxtBytes) {
-                $restoreRes = Restore-TxtFileBytes -TargetPath $targetTxtPath -OrigBytes $origTxtBytes
-                if (-not $restoreRes.ok) {
+                try {
+                    $restoreRes = Restore-TxtFileBytes -TargetPath $targetTxtPath -OrigBytes $origTxtBytes
+                    if (-not $restoreRes.ok) {
+                        $failDetails["txt_restore_failed"] = $true
+                        $failDetails["txt_restore_error"] = $restoreRes.error
+                    }
+                } catch {
                     $failDetails["txt_restore_failed"] = $true
-                    $failDetails["txt_restore_error"] = $restoreRes.error
+                    $failDetails["txt_restore_error"] = $_.Exception.Message
                 }
             }
-            Fail-Json -Code "QMS_UPDATE_DRAFT_FAILED" -Message $errMsg -Details $failDetails
+            if ($tmpPath) {
+                try {
+                    if (Test-Path -LiteralPath $tmpPath) {
+                        Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                    }
+                } catch {}
+            }
+            if (-not $committed -and -not $failDetails.ContainsKey("txt_restore_failed") -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_UPDATE_DRAFT_FAILED" -Message $errMsg -Details $failDetails
+            }
+        } finally {
+            if ($null -ne $tx) { try { $tx.Dispose() } catch {} }
+            if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch {} }
+            $conn = $null
+        }
+        if ($shouldRetry) {
+            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
+        }
         }
     }
 } catch {

@@ -48,6 +48,27 @@ try {
 $SentinelPrefix = "NUVO_QMS_JSON~"
 $SentinelSuffix = "~END"
 
+function Test-SqlDeadlockException {
+    param([object]$ErrorRecordOrException)
+    $ex = $ErrorRecordOrException
+    if ($null -ne $ex -and $ex -is [System.Management.Automation.ErrorRecord]) {
+        $ex = $ex.Exception
+    }
+    $depth = 0
+    while ($null -ne $ex -and $depth -lt 10) {
+        if ($ex -is [System.Data.SqlClient.SqlException]) {
+            if ($ex.Number -eq 1205) { return $true }
+            foreach ($sqlErr in $ex.Errors) {
+                if ($sqlErr.Number -eq 1205) { return $true }
+            }
+            return $false
+        }
+        $ex = $ex.InnerException
+        $depth++
+    }
+    return $false
+}
+
 # Strict allowlist of bottom-half columns and their SQL Server parameter types.
 # Header columns (ID, 跟踪单号, 物料编码, 型号规格, etc.) are intentionally excluded from write allowlist.
 $AllowedWriteColumns = [ordered]@{
@@ -445,171 +466,188 @@ function Invoke-Write {
         Fail-Json -Code "INVALID_ARG" -Message "Payload updates must contain at least one allowed bottom-half column."
     }
 
-    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
-    $tx = $null
-    $committed = $false
-    try {
-        $conn.Open()
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+    $maxDeadlockAttempts = 4
+    $retryDelaysMs = @(200, 500, 1100)
+    for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+        $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
+        $tx = $null
+        $committed = $false
+        $shouldRetry = $false
+        try {
+            $conn.Open()
+            $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
 
-        $beforeRow = Read-TargetRow -Conn $conn -Tx $tx -Id $recId -TrackNo $trackNo -WithLock
-        if ($null -eq $beforeRow) {
-            $tx.Rollback()
-            Fail-Json -Code "TRACKING_RECORD_NOT_FOUND" -Message "No row found in dbo.试用跟踪记录 for ID=$recId and 跟踪单号=$trackNo." -Details @{
-                record_id   = $recId
-                tracking_no = $trackNo
+            $beforeRow = Read-TargetRow -Conn $conn -Tx $tx -Id $recId -TrackNo $trackNo -WithLock
+            if ($null -eq $beforeRow) {
+                $tx.Rollback()
+                Fail-Json -Code "TRACKING_RECORD_NOT_FOUND" -Message "No row found in dbo.试用跟踪记录 for ID=$recId and 跟踪单号=$trackNo." -Details @{
+                    record_id   = $recId
+                    tracking_no = $trackNo
+                }
             }
-        }
 
-        # Enforce overwrite protection inside Serializable transaction
-        if (-not $allowOverwrite) {
-            $conflicts = New-Object System.Collections.Generic.List[object]
+            # Enforce overwrite protection inside Serializable transaction
+            if (-not $allowOverwrite) {
+                $conflicts = New-Object System.Collections.Generic.List[object]
+                foreach ($colName in $updatePairs.Keys) {
+                    $existingVal = $beforeRow["bottom_half"][$colName]
+                    if ($null -ne $existingVal -and -not [string]::IsNullOrWhiteSpace([string]$existingVal)) {
+                        $conflicts.Add(@{
+                            column   = $colName
+                            existing = $existingVal
+                            proposed = $updatePairs[$colName]
+                        })
+                    }
+                }
+                if ($conflicts.Count -gt 0) {
+                    $tx.Rollback()
+                    Fail-Json -Code "COLUMN_ALREADY_FILLED" -Message "Refusing to overwrite non-empty QMS tracking column(s) without allow_overwrite=true." -Details @{
+                        record_id      = $recId
+                        tracking_no    = $trackNo
+                        filled_columns = $conflicts
+                    }
+                }
+            }
+
+            # Build strictly parameterized UPDATE from allowlisted column names only
+            $setClauses = New-Object System.Collections.Generic.List[string]
+            $cmd = $conn.CreateCommand()
+            $cmd.Transaction = $tx
+
+            $idx = 0
             foreach ($colName in $updatePairs.Keys) {
-                $existingVal = $beforeRow["bottom_half"][$colName]
-                if ($null -ne $existingVal -and -not [string]::IsNullOrWhiteSpace([string]$existingVal)) {
-                    $conflicts.Add(@{
-                        column   = $colName
-                        existing = $existingVal
-                        proposed = $updatePairs[$colName]
-                    })
+                # Re-resolve canonical column name from allowlist hashtable key
+                $canonicalCol = $null
+                foreach ($k in $AllowedWriteColumns.Keys) {
+                    if ($k -eq $colName) {
+                        $canonicalCol = $k
+                        break
+                    }
                 }
+                if ($null -eq $canonicalCol) {
+                    $tx.Rollback()
+                    Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '$colName' failed allowlist verification."
+                }
+                $paramName = "@p$idx"
+                $setClauses.Add("[$canonicalCol] = $paramName")
+                Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedWriteColumns[$canonicalCol] -Value $updatePairs[$colName]
+                $idx++
             }
-            if ($conflicts.Count -gt 0) {
+
+            $cmd.CommandText = "UPDATE dbo.[试用跟踪记录] SET " + ($setClauses -join ", ") + " WHERE [ID] = @id AND [跟踪单号] = @trackingNo"
+            [void]$cmd.Parameters.Add("@id", [System.Data.SqlDbType]::Int)
+            $cmd.Parameters["@id"].Value = $recId
+            [void]$cmd.Parameters.Add("@trackingNo", [System.Data.SqlDbType]::NVarChar, 50)
+            $cmd.Parameters["@trackingNo"].Value = $trackNo
+
+            $affected = $cmd.ExecuteNonQuery()
+            if ($affected -ne 1) {
                 $tx.Rollback()
-                Fail-Json -Code "COLUMN_ALREADY_FILLED" -Message "Refusing to overwrite non-empty QMS tracking column(s) without allow_overwrite=true." -Details @{
-                    record_id      = $recId
-                    tracking_no    = $trackNo
-                    filled_columns = $conflicts
+                Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected @@ROWCOUNT = 1, got $affected; transaction rolled back." -Details @{
+                    record_id   = $recId
+                    tracking_no = $trackNo
+                    rowcount    = $affected
                 }
             }
-        }
 
-        # Build strictly parameterized UPDATE from allowlisted column names only
-        $setClauses = New-Object System.Collections.Generic.List[string]
-        $cmd = $conn.CreateCommand()
-        $cmd.Transaction = $tx
-
-        $idx = 0
-        foreach ($colName in $updatePairs.Keys) {
-            # Re-resolve canonical column name from allowlist hashtable key
-            $canonicalCol = $null
-            foreach ($k in $AllowedWriteColumns.Keys) {
-                if ($k -eq $colName) {
-                    $canonicalCol = $k
-                    break
-                }
-            }
-            if ($null -eq $canonicalCol) {
+            $afterRow = Read-TargetRow -Conn $conn -Tx $tx -Id $recId -TrackNo $trackNo
+            if ($null -eq $afterRow) {
                 $tx.Rollback()
-                Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '$colName' failed allowlist verification."
+                Fail-Json -Code "POST_UPDATE_READ_FAILED" -Message "Row disappeared after UPDATE; transaction rolled back."
             }
-            $paramName = "@p$idx"
-            $setClauses.Add("[$canonicalCol] = $paramName")
-            Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedWriteColumns[$canonicalCol] -Value $updatePairs[$colName]
-            $idx++
-        }
 
-        $cmd.CommandText = "UPDATE dbo.[试用跟踪记录] SET " + ($setClauses -join ", ") + " WHERE [ID] = @id AND [跟踪单号] = @trackingNo"
-        [void]$cmd.Parameters.Add("@id", [System.Data.SqlDbType]::Int)
-        $cmd.Parameters["@id"].Value = $recId
-        [void]$cmd.Parameters.Add("@trackingNo", [System.Data.SqlDbType]::NVarChar, 50)
-        $cmd.Parameters["@trackingNo"].Value = $trackNo
+            $beforeSubset = [ordered]@{}
+            $afterSubset = [ordered]@{}
+            $diffList = New-Object System.Collections.Generic.List[object]
+            foreach ($colName in $updatePairs.Keys) {
+                $bVal = $beforeRow["bottom_half"][$colName]
+                $aVal = $afterRow["bottom_half"][$colName]
+                $beforeSubset[$colName] = $bVal
+                $afterSubset[$colName] = $aVal
+                $diffList.Add(@{
+                    column = $colName
+                    before = $bVal
+                    after  = $aVal
+                })
+            }
 
-        $affected = $cmd.ExecuteNonQuery()
-        if ($affected -ne 1) {
-            $tx.Rollback()
-            Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected @@ROWCOUNT = 1, got $affected; transaction rolled back." -Details @{
-                record_id   = $recId
+            $auditWarning = ""
+            if ($DoCommit) {
+                $tx.Commit()
+                $committed = $true
+
+                try {
+                    $auditEntry = [ordered]@{
+                        timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
+                        action          = "qms_tracking_write"
+                        mode            = $mode
+                        oa_instance_id  = $oaInstanceId
+                        tracking_no     = $trackNo
+                        record_id       = $recId
+                        operator        = $operator
+                        caller          = $payload.caller
+                        note            = $note
+                        allow_overwrite = $allowOverwrite
+                        sections        = $payload.sections
+                        changed_columns = @($updatePairs.Keys)
+                        before          = $beforeSubset
+                        after           = $afterSubset
+                    }
+                    $auditDir = Split-Path -Parent $AuditPath
+                    if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) {
+                        New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
+                    }
+                    $auditLine = ($auditEntry | ConvertTo-Json -Depth 12 -Compress) + [Environment]::NewLine
+                    [System.IO.File]::AppendAllText($AuditPath, $auditLine, [System.Text.UTF8Encoding]::new($false))
+                } catch {
+                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+                }
+            } else {
+                # Default DRY-RUN: always roll back after reading before/after
+                $tx.Rollback()
+            }
+
+            $outPayload = @{
+                ok          = $true
+                action      = "write"
+                mode        = if ($DoCommit) { "commit" } else { "dry_run" }
+                committed   = $DoCommit
                 tracking_no = $trackNo
+                record_id   = $recId
                 rowcount    = $affected
+                before      = $beforeSubset
+                after       = $afterSubset
+                before_row  = $beforeRow
+                after_row   = $afterRow
+                diff        = $diffList
+                audit_log   = if ($DoCommit) { $AuditPath } else { "" }
             }
-        }
-
-        $afterRow = Read-TargetRow -Conn $conn -Tx $tx -Id $recId -TrackNo $trackNo
-        if ($null -eq $afterRow) {
-            $tx.Rollback()
-            Fail-Json -Code "POST_UPDATE_READ_FAILED" -Message "Row disappeared after UPDATE; transaction rolled back."
-        }
-
-        $beforeSubset = [ordered]@{}
-        $afterSubset = [ordered]@{}
-        $diffList = New-Object System.Collections.Generic.List[object]
-        foreach ($colName in $updatePairs.Keys) {
-            $bVal = $beforeRow["bottom_half"][$colName]
-            $aVal = $afterRow["bottom_half"][$colName]
-            $beforeSubset[$colName] = $bVal
-            $afterSubset[$colName] = $aVal
-            $diffList.Add(@{
-                column = $colName
-                before = $bVal
-                after  = $aVal
-            })
-        }
-
-        $auditWarning = ""
-        if ($DoCommit) {
-            $tx.Commit()
-            $committed = $true
-
-            try {
-                $auditEntry = [ordered]@{
-                    timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
-                    action          = "qms_tracking_write"
-                    mode            = $mode
-                    oa_instance_id  = $oaInstanceId
-                    tracking_no     = $trackNo
-                    record_id       = $recId
-                    operator        = $operator
-                    caller          = $payload.caller
-                    note            = $note
-                    allow_overwrite = $allowOverwrite
-                    sections        = $payload.sections
-                    changed_columns = @($updatePairs.Keys)
-                    before          = $beforeSubset
-                    after           = $afterSubset
-                }
-                $auditDir = Split-Path -Parent $AuditPath
-                if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) {
-                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-                }
-                $auditLine = ($auditEntry | ConvertTo-Json -Depth 12 -Compress) + [Environment]::NewLine
-                [System.IO.File]::AppendAllText($AuditPath, $auditLine, [System.Text.UTF8Encoding]::new($false))
-            } catch {
-                $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+            if ($attempt -gt 1) {
+                $outPayload["deadlock_retries"] = ($attempt - 1)
             }
-        } else {
-            # Default DRY-RUN: always roll back after reading before/after
-            $tx.Rollback()
+            if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
+                $outPayload["audit_warning"] = $auditWarning
+            }
+            Write-FramedJson $outPayload
+            return
+        } catch {
+            $caughtErr = $_
+            $errMsg = $caughtErr.Exception.Message
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
+                try { $tx.Rollback() } catch { }
+            }
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }
+            }
+        } finally {
+            if ($null -ne $tx) { try { $tx.Dispose() } catch { } }
+            if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch { } }
         }
-
-        $outPayload = @{
-            ok          = $true
-            action      = "write"
-            mode        = if ($DoCommit) { "commit" } else { "dry_run" }
-            committed   = $DoCommit
-            tracking_no = $trackNo
-            record_id   = $recId
-            rowcount    = $affected
-            before      = $beforeSubset
-            after       = $afterSubset
-            before_row  = $beforeRow
-            after_row   = $afterRow
-            diff        = $diffList
-            audit_log   = if ($DoCommit) { $AuditPath } else { "" }
+        if ($shouldRetry) {
+            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
         }
-        if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
-            $outPayload["audit_warning"] = $auditWarning
-        }
-        Write-FramedJson $outPayload
-    } catch {
-        if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
-            try { $tx.Rollback() } catch { }
-        }
-        Fail-Json -Code "QMS_SQL_ERROR" -Message $_.Exception.Message
-    } finally {
-        if ($null -ne $tx) { $tx.Dispose() }
-        $conn.Close()
-        $conn.Dispose()
     }
 }
 

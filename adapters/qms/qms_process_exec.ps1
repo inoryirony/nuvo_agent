@@ -33,6 +33,27 @@ $OutputEncoding = $Utf8NoBom
 $SentinelStart = "NUVO_PROC_JSON_START"
 $SentinelEnd   = "NUVO_PROC_JSON_END"
 
+function Test-SqlDeadlockException {
+    param([object]$ErrorRecordOrException)
+    $ex = $ErrorRecordOrException
+    if ($null -ne $ex -and $ex -is [System.Management.Automation.ErrorRecord]) {
+        $ex = $ex.Exception
+    }
+    $depth = 0
+    while ($null -ne $ex -and $depth -lt 10) {
+        if ($ex -is [System.Data.SqlClient.SqlException]) {
+            if ($ex.Number -eq 1205) { return $true }
+            foreach ($sqlErr in $ex.Errors) {
+                if ($sqlErr.Number -eq 1205) { return $true }
+            }
+            return $false
+        }
+        $ex = $ex.InnerException
+        $depth++
+    }
+    return $false
+}
+
 # Strict allowlist of readable columns from dbo.[过程失效]
 $AllowedSelectColumns = @(
     "过程ID", "生产日期", "年度", "月份", "班组", "生产工段", "失效类别", "产品型号",
@@ -614,123 +635,140 @@ function Invoke-Create {
         $validatedRows.Add($colMap)
     }
 
-    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
-    $tx = $null
-    $committed = $false
-    try {
-        $conn.Open()
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+    $maxDeadlockAttempts = 4
+    $retryDelaysMs = @(200, 500, 1100)
+    for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+        $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
+        $tx = $null
+        $committed = $false
+        $shouldRetry = $false
+        try {
+            $conn.Open()
+            $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
 
-        # Allocate non-IDENTITY primary key under exclusive table lock
-        $idCmd = $conn.CreateCommand()
-        $idCmd.Transaction = $tx
-        $idCmd.CommandText = "SELECT ISNULL(MAX([过程ID]), 0) + 1 FROM dbo.[过程失效] WITH (TABLOCKX, HOLDLOCK)"
-        $nextId = [int]$idCmd.ExecuteScalar()
+            # Allocate non-IDENTITY primary key under exclusive table lock
+            $idCmd = $conn.CreateCommand()
+            $idCmd.Transaction = $tx
+            $idCmd.CommandText = "SELECT ISNULL(MAX([过程ID]), 0) + 1 FROM dbo.[过程失效] WITH (TABLOCKX, HOLDLOCK)"
+            $nextId = [int]$idCmd.ExecuteScalar()
 
-        $nowDt = [datetime]::Now
-        $nowDt = New-Object System.DateTime($nowDt.Year, $nowDt.Month, $nowDt.Day, $nowDt.Hour, $nowDt.Minute, $nowDt.Second)
+            $nowDt = [datetime]::Now
+            $nowDt = New-Object System.DateTime($nowDt.Year, $nowDt.Month, $nowDt.Day, $nowDt.Hour, $nowDt.Minute, $nowDt.Second)
 
-        $insertedIds = New-Object System.Collections.Generic.List[int]
-        $insertedRows = New-Object System.Collections.Generic.List[object]
+            $insertedIds = New-Object System.Collections.Generic.List[int]
+            $insertedRows = New-Object System.Collections.Generic.List[object]
 
-        foreach ($colMap in $validatedRows) {
-            $procId = $nextId
-            $nextId++
+            foreach ($colMap in $validatedRows) {
+                $procId = $nextId
+                $nextId++
 
-            $colNamesSql = New-Object System.Collections.Generic.List[string]
-            $paramNamesSql = New-Object System.Collections.Generic.List[string]
-            $cmd = $conn.CreateCommand()
-            $cmd.Transaction = $tx
+                $colNamesSql = New-Object System.Collections.Generic.List[string]
+                $paramNamesSql = New-Object System.Collections.Generic.List[string]
+                $cmd = $conn.CreateCommand()
+                $cmd.Transaction = $tx
 
-            $colNamesSql.Add("[过程ID]")
-            $paramNamesSql.Add("@p_id")
-            Add-TypedSqlParameter -Command $cmd -ParamName "@p_id" -ColumnType "int" -Value $procId
+                $colNamesSql.Add("[过程ID]")
+                $paramNamesSql.Add("@p_id")
+                Add-TypedSqlParameter -Command $cmd -ParamName "@p_id" -ColumnType "int" -Value $procId
 
-            $colNamesSql.Add("[录入日期]")
-            $paramNamesSql.Add("@p_entry_dt")
-            Add-TypedSqlParameter -Command $cmd -ParamName "@p_entry_dt" -ColumnType "datetime" -Value $nowDt.ToString("yyyy-MM-dd HH:mm:ss")
+                $colNamesSql.Add("[录入日期]")
+                $paramNamesSql.Add("@p_entry_dt")
+                Add-TypedSqlParameter -Command $cmd -ParamName "@p_entry_dt" -ColumnType "datetime" -Value $nowDt.ToString("yyyy-MM-dd HH:mm:ss")
 
-            $idx = 0
-            foreach ($colName in $colMap.Keys) {
-                $canonicalCol = $null
-                foreach ($k in $AllowedInsertColumns.Keys) {
-                    if ($k -eq $colName) {
-                        $canonicalCol = $k
-                        break
+                $idx = 0
+                foreach ($colName in $colMap.Keys) {
+                    $canonicalCol = $null
+                    foreach ($k in $AllowedInsertColumns.Keys) {
+                        if ($k -eq $colName) {
+                            $canonicalCol = $k
+                            break
+                        }
                     }
+                    if ($null -eq $canonicalCol) {
+                        $tx.Rollback()
+                        Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '${colName}' failed INSERT allowlist verification."
+                    }
+                    $paramName = "@p${idx}"
+                    $colNamesSql.Add("[${canonicalCol}]")
+                    $paramNamesSql.Add($paramName)
+                    Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedInsertColumns[$canonicalCol] -Value $colMap[$colName]
+                    $idx++
                 }
-                if ($null -eq $canonicalCol) {
+
+                $cmd.CommandText = "INSERT INTO dbo.[过程失效] (" + ($colNamesSql -join ", ") + ") VALUES (" + ($paramNamesSql -join ", ") + ")"
+                $affected = $cmd.ExecuteNonQuery()
+                if ($affected -ne 1) {
                     $tx.Rollback()
-                    Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '${colName}' failed INSERT allowlist verification."
+                    Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected INSERT @@ROWCOUNT = 1 for 过程ID=${procId}, got ${affected}."
                 }
-                $paramName = "@p${idx}"
-                $colNamesSql.Add("[${canonicalCol}]")
-                $paramNamesSql.Add($paramName)
-                Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedInsertColumns[$canonicalCol] -Value $colMap[$colName]
-                $idx++
+
+                $readBack = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $procId
+                if ($null -eq $readBack) {
+                    $tx.Rollback()
+                    Fail-Json -Code "POST_INSERT_READ_FAILED" -Message "Inserted row 过程ID=${procId} could not be read back."
+                }
+                $insertedIds.Add($procId)
+                $insertedRows.Add($readBack)
             }
 
-            $cmd.CommandText = "INSERT INTO dbo.[过程失效] (" + ($colNamesSql -join ", ") + ") VALUES (" + ($paramNamesSql -join ", ") + ")"
-            $affected = $cmd.ExecuteNonQuery()
-            if ($affected -ne 1) {
+            $auditWarning = ""
+            if ($doCommit) {
+                $tx.Commit()
+                $committed = $true
+                try {
+                    Append-AuditLog -AuditPath $AuditPath -Entry ([ordered]@{
+                        timestamp    = [DateTimeOffset]::UtcNow.ToString("o")
+                        action       = "qms_process_create"
+                        operator     = $operator
+                        caller       = $callerObj
+                        note         = $note
+                        process_ids  = @($insertedIds.ToArray())
+                        row_count    = $insertedIds.Count
+                        rows         = @($insertedRows.ToArray())
+                    })
+                } catch {
+                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+                }
+            } else {
                 $tx.Rollback()
-                Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected INSERT @@ROWCOUNT = 1 for 过程ID=${procId}, got ${affected}."
             }
 
-            $readBack = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $procId
-            if ($null -eq $readBack) {
-                $tx.Rollback()
-                Fail-Json -Code "POST_INSERT_READ_FAILED" -Message "Inserted row 过程ID=${procId} could not be read back."
+            $outPayload = @{
+                ok          = $true
+                action      = "create"
+                mode        = if ($doCommit) { "commit" } else { "dry_run" }
+                committed   = $doCommit
+                process_ids = @($insertedIds.ToArray())
+                row_count   = $insertedIds.Count
+                rows        = @($insertedRows.ToArray())
+                audit_log   = if ($doCommit) { $AuditPath } else { "" }
             }
-            $insertedIds.Add($procId)
-            $insertedRows.Add($readBack)
-        }
-
-        $auditWarning = ""
-        if ($doCommit) {
-            $tx.Commit()
-            $committed = $true
-            try {
-                Append-AuditLog -AuditPath $AuditPath -Entry ([ordered]@{
-                    timestamp    = [DateTimeOffset]::UtcNow.ToString("o")
-                    action       = "qms_process_create"
-                    operator     = $operator
-                    caller       = $callerObj
-                    note         = $note
-                    process_ids  = @($insertedIds.ToArray())
-                    row_count    = $insertedIds.Count
-                    rows         = @($insertedRows.ToArray())
-                })
-            } catch {
-                $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+            if ($attempt -gt 1) {
+                $outPayload["deadlock_retries"] = ($attempt - 1)
             }
-        } else {
-            $tx.Rollback()
+            if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
+                $outPayload["audit_warning"] = $auditWarning
+            }
+            Write-FramedJson $outPayload
+            break
+        } catch {
+            $caughtErr = $_
+            $errMsg = $caughtErr.Exception.Message
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
+                try { $tx.Rollback() } catch { }
+            }
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }
+            }
+        } finally {
+            if ($null -ne $tx) { try { $tx.Dispose() } catch { } }
+            if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch { } }
         }
-
-        $outPayload = @{
-            ok          = $true
-            action      = "create"
-            mode        = if ($doCommit) { "commit" } else { "dry_run" }
-            committed   = $doCommit
-            process_ids = @($insertedIds.ToArray())
-            row_count   = $insertedIds.Count
-            rows        = @($insertedRows.ToArray())
-            audit_log   = if ($doCommit) { $AuditPath } else { "" }
+        if ($shouldRetry) {
+            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
         }
-        if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
-            $outPayload["audit_warning"] = $auditWarning
-        }
-        Write-FramedJson $outPayload
-    } catch {
-        if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
-            try { $tx.Rollback() } catch { }
-        }
-        Fail-Json -Code "QMS_SQL_ERROR" -Message $_.Exception.Message
-    } finally {
-        if ($null -ne $tx) { $tx.Dispose() }
-        $conn.Close()
-        $conn.Dispose()
     }
 }
 
@@ -814,148 +852,165 @@ function Invoke-Repair {
         Fail-Json -Code "INVALID_ARG" -Message "Payload updates must contain at least one allowed repair column."
     }
 
-    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
-    $tx = $null
-    $committed = $false
-    try {
-        $conn.Open()
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+    $maxDeadlockAttempts = 4
+    $retryDelaysMs = @(200, 500, 1100)
+    for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+        $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
+        $tx = $null
+        $committed = $false
+        $shouldRetry = $false
+        try {
+            $conn.Open()
+            $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
 
-        $beforeRow = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $procId -WithLock
-        if ($null -eq $beforeRow) {
-            $tx.Rollback()
-            Fail-Json -Code "PROCESS_RECORD_NOT_FOUND" -Message "No row found in dbo.[过程失效] for 过程ID=${procId}." -Details @{
-                process_id = $procId
-            }
-        }
-
-        if ($null -ne $expectedBeforeObj) {
-            foreach ($prop in $expectedBeforeObj.PSObject.Properties) {
-                $snapCol = [string]$prop.Name
-                if (-not ($AllowedSelectColumns -contains $snapCol)) {
-                    $tx.Rollback()
-                    Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Snapshot column '${snapCol}' is not in the PowerShell SELECT allowlist."
+            $beforeRow = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $procId -WithLock
+            if ($null -eq $beforeRow) {
+                $tx.Rollback()
+                Fail-Json -Code "PROCESS_RECORD_NOT_FOUND" -Message "No row found in dbo.[过程失效] for 过程ID=${procId}." -Details @{
+                    process_id = $procId
                 }
-                $actualNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $beforeRow[$snapCol]
-                $expectedNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $prop.Value
-                if ($actualNorm -ne $expectedNorm) {
-                    $tx.Rollback()
-                    Fail-Json -Code "PREVIEW_MISMATCH" -Message "Concurrent modification detected on 过程ID=${procId} column '${snapCol}': please re-run dry-run preview before committing." -Details @{
-                        process_id = $procId
-                        column     = $snapCol
-                        expected   = $expectedNorm
-                        actual     = $actualNorm
+            }
+
+            if ($null -ne $expectedBeforeObj) {
+                foreach ($prop in $expectedBeforeObj.PSObject.Properties) {
+                    $snapCol = [string]$prop.Name
+                    if (-not ($AllowedSelectColumns -contains $snapCol)) {
+                        $tx.Rollback()
+                        Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Snapshot column '${snapCol}' is not in the PowerShell SELECT allowlist."
+                    }
+                    $actualNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $beforeRow[$snapCol]
+                    $expectedNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $prop.Value
+                    if ($actualNorm -ne $expectedNorm) {
+                        $tx.Rollback()
+                        Fail-Json -Code "PREVIEW_MISMATCH" -Message "Concurrent modification detected on 过程ID=${procId} column '${snapCol}': please re-run dry-run preview before committing." -Details @{
+                            process_id = $procId
+                            column     = $snapCol
+                            expected   = $expectedNorm
+                            actual     = $actualNorm
+                        }
                     }
                 }
             }
-        }
 
-        $setClauses = New-Object System.Collections.Generic.List[string]
-        $cmd = $conn.CreateCommand()
-        $cmd.Transaction = $tx
+            $setClauses = New-Object System.Collections.Generic.List[string]
+            $cmd = $conn.CreateCommand()
+            $cmd.Transaction = $tx
 
-        $idx = 0
-        foreach ($colName in $updatePairs.Keys) {
-            $canonicalCol = $null
-            foreach ($k in $AllowedRepairColumns.Keys) {
-                if ($k -eq $colName) {
-                    $canonicalCol = $k
-                    break
+            $idx = 0
+            foreach ($colName in $updatePairs.Keys) {
+                $canonicalCol = $null
+                foreach ($k in $AllowedRepairColumns.Keys) {
+                    if ($k -eq $colName) {
+                        $canonicalCol = $k
+                        break
+                    }
+                }
+                if ($null -eq $canonicalCol) {
+                    $tx.Rollback()
+                    Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '${colName}' failed repair allowlist verification."
+                }
+                $paramName = "@p${idx}"
+                $setClauses.Add("[${canonicalCol}] = ${paramName}")
+                Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedRepairColumns[$canonicalCol] -Value $updatePairs[$colName]
+                $idx++
+            }
+
+            $cmd.CommandText = "UPDATE dbo.[过程失效] SET " + ($setClauses -join ", ") + " WHERE [过程ID] = @processId"
+            Add-TypedSqlParameter -Command $cmd -ParamName "@processId" -ColumnType "int" -Value $procId
+
+            $affected = $cmd.ExecuteNonQuery()
+            if ($affected -ne 1) {
+                $tx.Rollback()
+                Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected UPDATE @@ROWCOUNT = 1 for 过程ID=${procId}, got ${affected}." -Details @{
+                    process_id = $procId
+                    rowcount   = $affected
                 }
             }
-            if ($null -eq $canonicalCol) {
+
+            $afterRow = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $procId
+            if ($null -eq $afterRow) {
                 $tx.Rollback()
-                Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '${colName}' failed repair allowlist verification."
+                Fail-Json -Code "POST_UPDATE_READ_FAILED" -Message "Row 过程ID=${procId} disappeared after UPDATE."
             }
-            $paramName = "@p${idx}"
-            $setClauses.Add("[${canonicalCol}] = ${paramName}")
-            Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedRepairColumns[$canonicalCol] -Value $updatePairs[$colName]
-            $idx++
-        }
 
-        $cmd.CommandText = "UPDATE dbo.[过程失效] SET " + ($setClauses -join ", ") + " WHERE [过程ID] = @processId"
-        Add-TypedSqlParameter -Command $cmd -ParamName "@processId" -ColumnType "int" -Value $procId
+            $beforeSubset = [ordered]@{}
+            $afterSubset = [ordered]@{}
+            $diffList = New-Object System.Collections.Generic.List[object]
+            foreach ($colName in $updatePairs.Keys) {
+                $bVal = $beforeRow[$colName]
+                $aVal = $afterRow[$colName]
+                $beforeSubset[$colName] = $bVal
+                $afterSubset[$colName] = $aVal
+                $diffList.Add(@{
+                    column = $colName
+                    before = $bVal
+                    after  = $aVal
+                })
+            }
 
-        $affected = $cmd.ExecuteNonQuery()
-        if ($affected -ne 1) {
-            $tx.Rollback()
-            Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected UPDATE @@ROWCOUNT = 1 for 过程ID=${procId}, got ${affected}." -Details @{
+            $auditWarning = ""
+            if ($doCommit) {
+                $tx.Commit()
+                $committed = $true
+                try {
+                    Append-AuditLog -AuditPath $AuditPath -Entry ([ordered]@{
+                        timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
+                        action          = "qms_process_repair"
+                        process_id      = $procId
+                        operator        = $operator
+                        caller          = $callerObj
+                        note            = $note
+                        changed_columns = @($updatePairs.Keys)
+                        before          = $beforeSubset
+                        after           = $afterSubset
+                    })
+                } catch {
+                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+                }
+            } else {
+                $tx.Rollback()
+            }
+
+            $outPayload = @{
+                ok         = $true
+                action     = "repair"
+                mode       = if ($doCommit) { "commit" } else { "dry_run" }
+                committed  = $doCommit
                 process_id = $procId
                 rowcount   = $affected
+                before     = $beforeSubset
+                after      = $afterSubset
+                before_row = $beforeRow
+                after_row  = $afterRow
+                diff       = @($diffList.ToArray())
+                audit_log  = if ($doCommit) { $AuditPath } else { "" }
             }
-        }
-
-        $afterRow = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $procId
-        if ($null -eq $afterRow) {
-            $tx.Rollback()
-            Fail-Json -Code "POST_UPDATE_READ_FAILED" -Message "Row 过程ID=${procId} disappeared after UPDATE."
-        }
-
-        $beforeSubset = [ordered]@{}
-        $afterSubset = [ordered]@{}
-        $diffList = New-Object System.Collections.Generic.List[object]
-        foreach ($colName in $updatePairs.Keys) {
-            $bVal = $beforeRow[$colName]
-            $aVal = $afterRow[$colName]
-            $beforeSubset[$colName] = $bVal
-            $afterSubset[$colName] = $aVal
-            $diffList.Add(@{
-                column = $colName
-                before = $bVal
-                after  = $aVal
-            })
-        }
-
-        $auditWarning = ""
-        if ($doCommit) {
-            $tx.Commit()
-            $committed = $true
-            try {
-                Append-AuditLog -AuditPath $AuditPath -Entry ([ordered]@{
-                    timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
-                    action          = "qms_process_repair"
-                    process_id      = $procId
-                    operator        = $operator
-                    caller          = $callerObj
-                    note            = $note
-                    changed_columns = @($updatePairs.Keys)
-                    before          = $beforeSubset
-                    after           = $afterSubset
-                })
-            } catch {
-                $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+            if ($attempt -gt 1) {
+                $outPayload["deadlock_retries"] = ($attempt - 1)
             }
-        } else {
-            $tx.Rollback()
+            if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
+                $outPayload["audit_warning"] = $auditWarning
+            }
+            Write-FramedJson $outPayload
+            break
+        } catch {
+            $caughtErr = $_
+            $errMsg = $caughtErr.Exception.Message
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
+                try { $tx.Rollback() } catch { }
+            }
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }
+            }
+        } finally {
+            if ($null -ne $tx) { try { $tx.Dispose() } catch { } }
+            if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch { } }
         }
-
-        $outPayload = @{
-            ok         = $true
-            action     = "repair"
-            mode       = if ($doCommit) { "commit" } else { "dry_run" }
-            committed  = $doCommit
-            process_id = $procId
-            rowcount   = $affected
-            before     = $beforeSubset
-            after      = $afterSubset
-            before_row = $beforeRow
-            after_row  = $afterRow
-            diff       = @($diffList.ToArray())
-            audit_log  = if ($doCommit) { $AuditPath } else { "" }
+        if ($shouldRetry) {
+            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
         }
-        if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
-            $outPayload["audit_warning"] = $auditWarning
-        }
-        Write-FramedJson $outPayload
-    } catch {
-        if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
-            try { $tx.Rollback() } catch { }
-        }
-        Fail-Json -Code "QMS_SQL_ERROR" -Message $_.Exception.Message
-    } finally {
-        if ($null -ne $tx) { $tx.Dispose() }
-        $conn.Close()
-        $conn.Dispose()
     }
 }
 

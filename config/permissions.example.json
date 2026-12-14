@@ -3,11 +3,13 @@
   "gateway": {
     "url": "http://127.0.0.1:8891",
     "signing_key_env": "PULSAR_GATEWAY_SIGNING_KEY",
-    "token_ttl_sec": 300
+    "token_ttl_sec": 1800
   },
   "identities": {
     "admin_primary": {
-      "ids": ["dws:<REPLACE_ADMIN_PRIMARY_UID>"],
+      "ids": [
+        "dws:<REPLACE_ADMIN_PRIMARY_UID>"
+      ],
       "note": "总经办主管理员，负责全厂 ERP/QMS/知识库治理与最终审批",
       "accounts": {
         "erp": {
@@ -18,10 +20,19 @@
         },
         "qms": "<REPLACE_ADMIN_QMS_NAME>"
       },
-      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader", "workspace_reader", "workspace_editor"]
+      "roles": [
+        "erp_reader",
+        "erp_stock_out",
+        "erp_admin",
+        "qms_reader",
+        "workspace_reader",
+        "workspace_editor"
+      ]
     },
     "admin_ops": {
-      "ids": ["dws:<REPLACE_ADMIN_OPS_UID>"],
+      "ids": [
+        "dws:<REPLACE_ADMIN_OPS_UID>"
+      ],
       "note": "厂务与系统运维管理员，协助处理日常单据与跨部门协调",
       "accounts": {
         "erp": {
@@ -29,38 +40,63 @@
         },
         "qms": "<REPLACE_ADMIN_OPS_QMS_NAME>"
       },
-      "roles": ["erp_reader", "erp_stock_out", "erp_admin", "qms_reader", "workspace_reader", "workspace_editor"]
+      "roles": [
+        "erp_reader",
+        "erp_stock_out",
+        "erp_admin",
+        "qms_reader",
+        "workspace_reader",
+        "workspace_editor"
+      ]
     },
     "op_reader_example": {
-      "ids": ["dws:<REPLACE_READER_UID>"],
+      "ids": [
+        "dws:<REPLACE_READER_UID>"
+      ],
       "note": "业务只读查询员工（示例：销售/计划查库存与订单）",
       "accounts": {
         "erp": {
           "newnuvo": "wly"
         }
       },
-      "roles": ["erp_reader"]
+      "roles": [
+        "erp_reader"
+      ]
     },
     "op_export_example": {
-      "ids": ["dws:<REPLACE_EXPORT_UID>"],
+      "ids": [
+        "dws:<REPLACE_EXPORT_UID>"
+      ],
       "note": "仓库与出货单据经办人，负责 ERP 出入库草稿",
       "accounts": {
         "erp": {
           "newnuvo": "zly"
         }
       },
-      "roles": ["erp_reader", "erp_stock_out", "erp_stock_draft"]
+      "roles": [
+        "erp_reader",
+        "erp_stock_out",
+        "erp_stock_draft"
+      ]
     },
     "op_qa_example": {
-      "ids": ["dws:<REPLACE_QA_UID>"],
+      "ids": [
+        "dws:<REPLACE_QA_UID>"
+      ],
       "note": "品管部 QA 专员，负责成品最终检验单与原材料跟踪单",
       "accounts": {
         "qms": "wj"
       },
-      "roles": ["qms_reader", "qms_qa_write", "qms_tracking_write"]
+      "roles": [
+        "qms_reader",
+        "qms_qa_write",
+        "qms_tracking_write"
+      ]
     },
     "op_process_example": {
-      "ids": ["dws:<REPLACE_PROCESS_UID>"],
+      "ids": [
+        "dws:<REPLACE_PROCESS_UID>"
+      ],
       "note": "制造部过程检验与领料经办人，负责过程检验录入与 ERP 领退料草稿",
       "accounts": {
         "erp": {
@@ -68,30 +104,53 @@
         },
         "qms": "wxl"
       },
-      "roles": ["erp_reader", "erp_stock_draft", "qms_reader", "qms_process_write"]
+      "roles": [
+        "erp_reader",
+        "erp_stock_draft",
+        "qms_reader",
+        "qms_process_write"
+      ]
     }
   },
   "locks": {
     "erp_read": {
       "description": "Read-only ERP queries (inventory, BOM, orders) via caller's own ERP account",
-      "tools": ["mcp__erp__check_stock", "mcp__erp__query_*"],
-      "allow": ["owner", "role:erp_reader"],
-      "allow_groups": ["*"],
+      "tools": [
+        "mcp__erp__check_stock",
+        "mcp__erp__query_*"
+      ],
+      "allow": [
+        "owner",
+        "role:erp_reader"
+      ],
+      "allow_groups": [
+        "*"
+      ],
       "allow_synthetic": true
     },
     "erp_stock_out": {
       "description": "ERP 2001 finished-goods stock-out draft (DM-only, manual confirmation via adapter two-phase preview_token; always creates unapproved status='新单')",
-      "tools": ["mcp__erp__stock_out_2001"],
+      "tools": [
+        "mcp__erp__stock_out_2001"
+      ],
       "confirm_tools": [],
-      "allow": ["owner", "role:erp_stock_out"],
+      "allow": [
+        "owner",
+        "role:erp_stock_out"
+      ],
       "allow_groups": [],
       "allow_synthetic": false
     },
     "erp_stock_draft": {
       "description": "ERP single-sided stock draft (1002/1003/1005/1013/2001/2002/2003/2005/2007/2009/2013; DM-only; upstream xt_yhqx enforced live per operator)",
-      "tools": ["mcp__erp__stock_draft"],
+      "tools": [
+        "mcp__erp__stock_draft"
+      ],
       "confirm_tools": [],
-      "allow": ["owner", "role:erp_stock_draft"],
+      "allow": [
+        "owner",
+        "role:erp_stock_draft"
+      ],
       "allow_groups": [],
       "allow_synthetic": false
     },
@@ -103,8 +162,16 @@
         "mcp__qms_tracking__qms_tracking_parse_oa",
         "mcp__qms_process__qms_process_lookup"
       ],
-      "allow": ["owner", "role:qms_reader", "role:qms_qa_write", "role:qms_tracking_write", "role:qms_process_write"],
-      "allow_groups": ["*"],
+      "allow": [
+        "owner",
+        "role:qms_reader",
+        "role:qms_qa_write",
+        "role:qms_tracking_write",
+        "role:qms_process_write"
+      ],
+      "allow_groups": [
+        "*"
+      ],
       "allow_synthetic": true
     },
     "qms_qa_write": {
@@ -116,23 +183,37 @@
         "mcp__qms_qa__qms_qa_audit"
       ],
       "confirm_tools": [],
-      "allow": ["owner", "role:qms_qa_write"],
+      "allow": [
+        "owner",
+        "role:qms_qa_write"
+      ],
       "allow_groups": [],
       "allow_synthetic": false
     },
     "qms_tracking_write": {
       "description": "QMS material tracking form bottom-half section write (DM-only, oa_sync or self_sign, two-phase preview_token)",
-      "tools": ["mcp__qms_tracking__qms_tracking_write"],
+      "tools": [
+        "mcp__qms_tracking__qms_tracking_write"
+      ],
       "confirm_tools": [],
-      "allow": ["owner", "role:qms_tracking_write"],
+      "allow": [
+        "owner",
+        "role:qms_tracking_write"
+      ],
       "allow_groups": [],
       "allow_synthetic": false
     },
     "qms_process_write": {
       "description": "QMS process inspection create + repair result write into NUVOSQL.dbo.过程失效 (DM-only, line-scoped, two-phase preview_token)",
-      "tools": ["mcp__qms_process__qms_process_create", "mcp__qms_process__qms_process_repair"],
+      "tools": [
+        "mcp__qms_process__qms_process_create",
+        "mcp__qms_process__qms_process_repair"
+      ],
       "confirm_tools": [],
-      "allow": ["owner", "role:qms_process_write"],
+      "allow": [
+        "owner",
+        "role:qms_process_write"
+      ],
       "allow_groups": [],
       "allow_synthetic": false
     },
@@ -144,8 +225,14 @@
         "mcp__dws_workspace__workspace_read_doc",
         "mcp__dws_workspace__workspace_download_file"
       ],
-      "allow": ["owner", "role:workspace_reader", "role:workspace_editor"],
-      "allow_groups": ["*"],
+      "allow": [
+        "owner",
+        "role:workspace_reader",
+        "role:workspace_editor"
+      ],
+      "allow_groups": [
+        "*"
+      ],
       "allow_synthetic": false
     },
     "workspace_write": {
@@ -155,7 +242,10 @@
         "mcp__dws_workspace__workspace_upload_file"
       ],
       "confirm_tools": [],
-      "allow": ["owner", "role:workspace_editor"],
+      "allow": [
+        "owner",
+        "role:workspace_editor"
+      ],
       "allow_groups": [],
       "allow_synthetic": false
     }

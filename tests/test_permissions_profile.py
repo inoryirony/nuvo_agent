@@ -34,3 +34,10 @@ def test_permissions_example_contact_profiles_are_non_sensitive_and_populated() 
                 for op in acc_val.values():
                     if isinstance(op, str) and op and not op.startswith("<"):
                         assert op not in desc
+
+
+def test_permissions_example_gateway_token_ttl_within_safe_bounds() -> None:
+    raw = json.loads((REPO_ROOT / "config" / "permissions.example.json").read_text(encoding="utf-8"))
+    ttl = int((raw.get("gateway") or {}).get("token_ttl_sec", 0))
+    # Covers long multi-step turns (>5m) while bounding stateless HMAC replay/revocation exposure
+    assert 900 <= ttl <= 1800, f"unexpected gateway.token_ttl_sec: {ttl}"

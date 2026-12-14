@@ -1007,3 +1007,24 @@ def test_strict_type_validation_and_duplicate_warnings_and_action_prefix() -> No
     dry_dup = qpw.handle_request({"action": "create", "caller": CALLER_ZW, "arguments": {"rows": [row_arg, dict(row_arg)]}})
     assert dry_dup["ok"] is True
     assert len(dry_dup["duplicate_warnings"]) == 1
+
+
+def test_qms_executors_deadlock_retry_invariants() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    expected_calls = {
+        "adapters/qms/qms_process_exec.ps1": 2,   # create, repair
+        "adapters/qms/qms_qa_exec.ps1": 3,        # write, audit, update_draft
+        "adapters/qms/qms_tracking_exec.ps1": 1,  # write
+    }
+    unbraced_colon_var = re.compile(r'"[^"\n]*\$[A-Za-z_][A-Za-z0-9_]*:[^"\n]*"')
+    for rel, expected_count in expected_calls.items():
+        raw = (repo_root / rel).read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf<#"), f"{rel} must have single UTF-8 BOM before <#"
+        txt = raw.decode("utf-8-sig")
+        assert "function Test-SqlDeadlockException" in txt, f"{rel} missing Test-SqlDeadlockException"
+        assert "$ex.Number -eq 1205" in txt, f"{rel} missing SQL 1205 number check"
+        assert r"\b1205\b" not in txt, f"{rel} must not use loose 1205 regex matching"
+        assert txt.count("Test-SqlDeadlockException $caughtErr") == expected_count, rel
+        assert "-not $committed -and $null -ne $tx -and $null -ne $tx.Connection" in txt, rel
+        assert "$retryDelaysMs = @(200, 500, 1100)" in txt, f"{rel} missing bounded retry backoff"
+        assert not unbraced_colon_var.search(txt), f"{rel} contains unbraced $var: inside double quotes"
