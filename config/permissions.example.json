@@ -265,14 +265,11 @@
       "allow_synthetic": false
     },
     "mail": {
-      "description": "Per-caller isolated LAN IMAP/SMTP mailbox access (DM-only; each caller can only read/send via their own bound @samko.net account; actual send/reply gated by confirm_tools while dry_run=true previews stay allowed)",
+      "description": "Per-caller isolated LAN IMAP/SMTP mailbox access (DM-only; each caller can only read/send via their own bound @samko.net account; no admin approval required — confirm with sender in DM before sending)",
       "tools": [
         "mcp__mail__*"
       ],
-      "confirm_tools": [
-        "mcp__mail__send_email",
-        "mcp__mail__reply_email"
-      ],
+      "confirm_tools": [],
       "allow": [
         "owner",
         "role:mail_user"
