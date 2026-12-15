@@ -1,0 +1,26 @@
+{
+  "comment": "NuVo multi-user LAN mailbox registry (copy to D:/work/erp-pilot/mailboxes.json on the Windows host; passwords use Windows DPAPI CurrentUser blobs enrolled via scripts/enroll-mail-cred.ps1).",
+  "defaults": {
+    "imap_host": "192.168.1.2",
+    "imap_port": 143,
+    "imap_security": "plain",
+    "smtp_host": "192.168.1.2",
+    "smtp_port": 25,
+    "smtp_security": "plain",
+    "default_folder": "INBOX",
+    "timeout_sec": 30,
+    "send_imap_id": false,
+    "allow_send": false,
+    "allowed_recipient_domains": [
+      "samko.net"
+    ]
+  },
+  "accounts": {
+    "admin_primary": {
+      "username": "<REPLACE_ACCOUNT>@samko.net",
+      "from_name": "<REPLACE_DISPLAY_NAME>",
+      "password": "dpapi:secrets/mail-admin_primary.dpapi",
+      "allow_send": true
+    }
+  }
+}

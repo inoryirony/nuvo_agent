@@ -18,7 +18,8 @@
           "maixu": "mll",
           "hangka": "mll"
         },
-        "qms": "<REPLACE_ADMIN_QMS_NAME>"
+        "qms": "<REPLACE_ADMIN_QMS_NAME>",
+        "mail": "admin_primary"
       },
       "roles": [
         "erp_reader",
@@ -26,7 +27,8 @@
         "erp_admin",
         "qms_reader",
         "workspace_reader",
-        "workspace_editor"
+        "workspace_editor",
+        "mail_user"
       ]
     },
     "admin_ops": {
@@ -258,6 +260,22 @@
       ],
       "allow": [
         "*"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "mail": {
+      "description": "Per-caller isolated LAN IMAP/SMTP mailbox access (DM-only; each caller can only read/send via their own bound @samko.net account; actual send/reply gated by confirm_tools while dry_run=true previews stay allowed)",
+      "tools": [
+        "mcp__mail__*"
+      ],
+      "confirm_tools": [
+        "mcp__mail__send_email",
+        "mcp__mail__reply_email"
+      ],
+      "allow": [
+        "owner",
+        "role:mail_user"
       ],
       "allow_groups": [],
       "allow_synthetic": false

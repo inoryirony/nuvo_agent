@@ -87,6 +87,25 @@
         "PULSAR_DWS_CHAT_CONFIG": "D:/work/erp-pilot/chat-groups.json"
       },
       "timeout_sec": 150.0
+    },
+    "mail": {
+      "comment": "Per-caller isolated LAN IMAP/SMTP mail gateway (DM-only; binds each caller to their own mailbox via permissions.json accounts.mail + DPAPI secrets in mailboxes.json).",
+      "kind": "mail",
+      "lock": "mail",
+      "mailboxes_file": "D:/work/erp-pilot/mailboxes.json",
+      "download_dir": "D:/work/erp-pilot/mail-attachments",
+      "enabled_tools": [
+        "test_connection",
+        "list_folders",
+        "list_messages",
+        "search_messages",
+        "read_message",
+        "download_attachment",
+        "mark_seen",
+        "send_email",
+        "reply_email"
+      ],
+      "timeout_sec": 30.0
     }
   }
 }
