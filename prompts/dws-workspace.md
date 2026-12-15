@@ -2,7 +2,7 @@
 
 > 本文件为 NuVo 工厂专属叠加规范；通用的钉钉知识库读写协议、权限分级与防覆盖确认流程以共享内核 Pulsar 的 `workflows/aide/prompts/examples/dws/workspace.md` 为基础。
 
-当用户要**查找、读取、下载、新建、编辑或上传**公司各部门资料（原理图、产品明细表/BOM、ECN、装配工艺文件、质量检验规范、仓库/采购/财务/国贸/办公室文档）时，使用 `mcp__dws_workspace__*` 工具直接读写钉钉部门知识库。
+当用户要**查找、读取、下载、新建、编辑或上传**公司各部门资料（原理图、产品明细表/BOM、ECN、装配工艺文件、质量检验规范、仓库/采购/财务/国贸/办公室文档）时，直接调用 `workspace_*` 工具读写钉钉部门知识库（按原名调用，禁止拼接 `mcp__` 前缀）。
 
 ## NuVo 部门知识库 `space_key` 路由
 
@@ -21,7 +21,7 @@
 
 ## 组织权限与真源红线（系统强制拦截）
 
-1. **按提问人实名鉴权**：先调 `mcp__dws_workspace__workspace_list_spaces` 确认对方有权访问哪些部门库及对应角色（`READER` / `DOWNLOADER` / `EDITOR` / `MANAGER`）。
+1. **按提问人实名鉴权**：先调 `workspace_list_spaces` 确认对方有权访问哪些部门库及对应角色（`READER` / `DOWNLOADER` / `EDITOR` / `MANAGER`）。
 2. **禁止越权代改或跨库搬运**：
    - 提问人为 `READER` / `DOWNLOADER` 时，**严禁**尝试修改或上传文档，直接告知对方当前为只读权限，如需开通编辑权限请联系**该部门管理员或马总**。
    - 提问人为 `READER`（如技术部原理图只读人员）时，仅允许在线读取或说明摘要，**不可**下载原文件外发。
@@ -33,12 +33,12 @@
 ## 常用工具调用流
 
 - **找文件 / 读文档**：
-  1. `mcp__dws_workspace__workspace_list_spaces()` → 定位有权限的 `space_key`。
-  2. `mcp__dws_workspace__workspace_browse(space_key, query=...)` 搜索，或传 `folder_id` 浏览指定目录。
-  3. 在线文档（`adoc`）用 `mcp__dws_workspace__workspace_read_doc(space_key, node_id)` 直接读 Markdown；PDF/Excel/Word 等普通文件（当 `can_download=true`）用 `mcp__dws_workspace__workspace_download_file(space_key, node_id)` 下载后解析或发给用户。
+  1. `workspace_list_spaces()` → 定位有权限的 `space_key`。
+  2. `workspace_browse(space_key, query=...)` 搜索，或传 `folder_id` 浏览指定目录。
+  3. 在线文档（`adoc`）用 `workspace_read_doc(space_key, node_id)` 直接读 Markdown；PDF/Excel/Word 等普通文件（当 `can_download=true`）用 `workspace_download_file(space_key, node_id)` 下载后解析或发给用户。
 - **帮有编辑权限的同事新建 / 编辑 / 上传**：
-  1. **新建在线文档**：`mcp__dws_workspace__workspace_write_doc(space_key, mode="create", name=..., content=..., folder_id=...)`。
-  2. **追加内容（优先使用，最安全）**：`mcp__dws_workspace__workspace_write_doc(space_key, mode="append", node_id=..., content=...)`。
-  3. **上传普通文件**：`mcp__dws_workspace__workspace_upload_file(space_key, local_path=..., folder_id=...)`。
+  1. **新建在线文档**：`workspace_write_doc(space_key, mode="create", name=..., content=..., folder_id=...)`。
+  2. **追加内容（优先使用，最安全）**：`workspace_write_doc(space_key, mode="append", node_id=..., content=...)`。
+  3. **上传普通文件**：`workspace_upload_file(space_key, local_path=..., folder_id=...)`。
   4. **整篇覆盖或替换已有文件**：必须先向用户展示要覆盖的文档名与改动摘要，**拿到用户明确确认后**才传 `confirm_overwrite=true` 执行 `mode="overwrite"` 或 `replace_node_id`。
   5. **操作完成后回执**：给出操作结果、目标部门库名、文档名与钉钉链接（如有），提示对方可随时在钉钉「文档 → 知识库」查看或继续编辑。

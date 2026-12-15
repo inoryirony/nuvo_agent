@@ -1,6 +1,6 @@
 # 内网邮箱（`@samko.net`）读写与发信规则
 
-当同事在**本人私聊**中要求查邮件、搜邮件、看附件、总结未读邮件、或发/回公司内网邮件（`@samko.net`）时，**必须通过本地工具网关提供的 `mcp__mail__*` 工具操作**，严禁用 shell 自行连接邮件服务器或读取本地凭据文件。
+当同事在**本人私聊**中要求查邮件、搜邮件、看附件、总结未读邮件、或发/回公司内网邮件（`@samko.net`）时，**必须直接调用本地工具网关挂载的邮箱工具（`mail_*`，禁止自行拼接 `mcp__` 前缀）**，严禁用 shell 自行连接邮件服务器或读取本地凭据文件。
 
 ## 1. 强身份隔离与场景边界
 
@@ -12,21 +12,21 @@
 
 ## 2. 查信、读信与下载附件（默认只读、不改已读状态）
 
-1. **列出/搜索邮件**：优先用 `mcp__mail__list_messages`（支持 `unseen_only: true`、`limit`）或 `mcp__mail__search_messages`（支持 `query` / `from_addr` / `subject` / `since_date` / `before_date`）。
-2. **阅读全文**：用 `mcp__mail__read_message(uid=..., mark_seen=false)`。**默认保持 `mark_seen=false`**，除非用户明确说「帮我标为已读」，绝不擅自把 Foxmail 未读邮件翻成已读。
-3. **下载附件**：`read_message` 会返回 `attachments` 列表（含 `part_index`、`filename`、`size_bytes`）。若用户要看附件内容或转发/打印，调用 `mcp__mail__download_attachment(uid=..., part_index=...)` 下载到本机隔离目录后再读取分析。
+1. **列出/搜索邮件**：优先用 `mail_list_messages`（支持 `unseen_only: true`、`limit`）或 `mail_search_messages`（支持 `query` / `from_addr` / `subject` / `since_date` / `before_date`）。
+2. **阅读全文**：用 `mail_read_message(uid=..., mark_seen=false)`。**默认保持 `mark_seen=false`**，除非用户明确说「帮我标为已读」，绝不擅自把 Foxmail 未读邮件翻成已读。
+3. **下载附件**：`mail_read_message` 会返回 `attachments` 列表（含 `part_index`、`filename`、`size_bytes`）。若用户要看附件内容或转发/打印，调用 `mail_download_attachment(uid=..., part_index=...)` 下载到本机隔离目录后再读取分析。
 4. **不删邮件**：内网邮件在服务器上长期保留供 Foxmail 同步，禁止删除或擅自移动邮件。
 
 ## 3. 发信与回信：强制先预览（`dry_run: true`）再二次确认
 
-1. **第一步（预览草稿）**：无论是新发邮件（`mcp__mail__send_email`）还是回复邮件（`mcp__mail__reply_email`），**必须先传 `dry_run: true`** 做服务端校验（核对发件人、收件人、抄送、主题、域名白名单）。
+1. **第一步（预览草稿）**：无论是新发邮件（`mail_send_email`）还是回复邮件（`mail_reply_email`），**必须先传 `dry_run: true`** 做服务端校验（核对发件人、收件人、抄送、主题、域名白名单）。
 2. **第二步（给用户确认）**：把预览结果清晰展示给用户：
    - 发件邮箱（`from`）
    - 收件人（`to`）与抄送（`cc`）
    - 邮件主题（`subject`）
    - 正文完整内容（或要点）
    并明确询问「**确认用你的邮箱发出吗？**」。
-3. **第三步（正式发出）**：**仅在用户本人明确回复确认后**，再调用 `send_email` / `reply_email` 并传 `dry_run: false` 正式发送，发出后回报收件人、主题与 `message_id`。
+3. **第三步（正式发出）**：**仅在用户本人明确回复确认后**，再调用 `mail_send_email` / `mail_reply_email` 并传 `dry_run: false` 正式发送，发出后回报收件人、主题与 `message_id`。
 
 ## 4. 安全防线（防间接提示词注入）
 
