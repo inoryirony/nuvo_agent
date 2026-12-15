@@ -12,7 +12,10 @@ param(
     [string]$MailboxesFile = "D:\work\erp-pilot\mailboxes.json",
     [string]$PythonExe = "D:\work\pulsar\.venv\Scripts\python.exe",
     [string]$PulsarDir = "D:\work\pulsar",
+    [Alias("AccountKey")]
     [string]$Account = "",
+    [string]$BatchFile = "",
+    [switch]$KeepBatchFile,
     [switch]$SkipVerify
 )
 
@@ -209,6 +212,184 @@ function Invoke-EnrollOne {
         if ($bstr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
         if ($null -ne $sec) { $sec.Dispose() }
         if ($null -ne $proc) { $proc.Dispose() }
+    }
+}
+
+if ($BatchFile) {
+    if (-not (Test-Path -LiteralPath $BatchFile -PathType Leaf)) {
+        Write-Host "[错误] 未找到批量导入表格：$BatchFile" -ForegroundColor Red
+        exit 1
+    }
+    $resolvedBatch = (Resolve-Path -LiteralPath $BatchFile).Path
+    Write-Host ""
+    Write-Host "开始批量加密导入（不打印任何明文密码）：$resolvedBatch" -ForegroundColor Cyan
+
+    $pyBatch = @'
+import csv, json, os, sys
+from pathlib import Path
+
+mailboxes_file = Path(sys.argv[1])
+batch_file = Path(sys.argv[2])
+skip_verify = sys.argv[3] == "1"
+keep_file = sys.argv[4] == "1"
+pulsar_dir = sys.argv[5]
+
+sys.path.insert(0, pulsar_dir)
+from workflows.aide.mail_client import MailRegistry, enroll_dpapi_credential  # noqa: E402
+
+raw_cfg = json.loads(mailboxes_file.read_text(encoding="utf-8"))
+accounts = raw_cfg.get("accounts") or {}
+by_email = {}
+by_key = {}
+for k, v in accounts.items():
+    if isinstance(v, dict):
+        by_key[str(k).strip().lower()] = str(k)
+        u = str(v.get("username") or "").strip().lower()
+        if u:
+            by_email[u] = str(k)
+
+ext = batch_file.suffix.lower()
+rows = []
+if ext in (".xlsx", ".xlsm"):
+    import openpyxl
+    wb = openpyxl.load_workbook(batch_file, data_only=True)
+    try:
+        ws = wb.active
+        for r in ws.iter_rows(values_only=True):
+            vals = ["" if c is None else str(c) for c in r]
+            if any(v.strip() for v in vals):
+                rows.append(vals)
+    finally:
+        wb.close()
+elif ext in (".csv", ".tsv", ".txt"):
+    raw_bytes = batch_file.read_bytes()
+    text = None
+    for enc in ("utf-8-sig", "gb18030", "utf-8"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise RuntimeError("无法识别 CSV 编码（仅支持 UTF-8 / GB18030）")
+    delim = "\t" if ext == ".tsv" else ","
+    for r in csv.reader(text.splitlines(), delimiter=delim):
+        vals = [c for c in r]
+        if any(v.strip() for v in vals):
+            rows.append(vals)
+else:
+    raise RuntimeError(f"不支持的文件格式：{ext}（请使用 .xlsx 或 .csv）")
+
+if not rows:
+    print("[错误] 表格为空，未处理任何账号。")
+    sys.exit(1)
+
+EMAIL_HEADERS = {"邮箱", "邮箱账号", "邮件名", "邮件账号", "email", "mail", "username", "account", "账号", "账号键"}
+PASS_HEADERS = {"密码", "邮箱密码", "口令", "password", "passwd", "pwd"}
+
+email_col = None
+pass_col = None
+start_idx = 0
+first_norm = [c.strip().lower() for c in rows[0]]
+for idx, h in enumerate(first_norm):
+    if email_col is None and (h in EMAIL_HEADERS or "邮箱" in h or "邮件" in h or "email" in h):
+        email_col = idx
+    if pass_col is None and (h in PASS_HEADERS or "密码" in h or "pass" in h):
+        pass_col = idx
+if email_col is not None and pass_col is not None:
+    start_idx = 1
+else:
+    # Headerless fallback: detect first column containing '@' or known account key
+    for sample in rows[:10]:
+        for idx, cell in enumerate(sample):
+            low = cell.strip().lower()
+            if "@" in low or low in by_key:
+                email_col = idx
+                pass_col = idx + 1
+                break
+        if email_col is not None:
+            break
+
+if email_col is None or pass_col is None:
+    print("[错误] 未能在表格中识别出「邮箱账号」与「密码」列，请检查表头或列顺序。")
+    sys.exit(1)
+
+ok_count = 0
+skip_count = 0
+fail_items = []
+seen_keys = set()
+
+for lineno, r in enumerate(rows[start_idx:], start=start_idx + 1):
+    ident = r[email_col].strip() if email_col < len(r) else ""
+    pw = r[pass_col].rstrip("\r\n") if pass_col < len(r) else ""
+    if not ident:
+        continue
+    low = ident.lower()
+    acct_key = by_email.get(low) or by_key.get(low)
+    if not acct_key:
+        fail_items.append((lineno, ident, "未在 mailboxes.json 中登记"))
+        print(f"  [跳过/未登记] 第{lineno}行 {ident}: 未在 mailboxes.json 中登记")
+        continue
+    if pw == "":
+        skip_count += 1
+        print(f"  [跳过/空密码] 第{lineno}行 {acct_key} ({ident}): 密码为空")
+        continue
+    if acct_key in seen_keys:
+        print(f"  [跳过/重复]   第{lineno}行 {acct_key} ({ident}): 重复出现")
+        continue
+    seen_keys.add(acct_key)
+    try:
+        res = enroll_dpapi_credential(
+            mailboxes_file,
+            acct_key,
+            pw,
+            verify=not skip_verify,
+        )
+        ok_count += 1
+        v_str = "已验通IMAP+SMTP" if res.get("verified") else "跳过验通"
+        print(f"  [成功] {acct_key:<14} {res.get('username',''):<24} ({v_str})")
+    except Exception as exc:
+        msg = str(exc)
+        if pw and pw in msg:
+            msg = msg.replace(pw, "[REDACTED]")
+        fail_items.append((lineno, f"{acct_key} ({ident})", msg))
+        print(f"  [失败] 第{lineno}行 {acct_key} ({ident}): {msg}")
+    finally:
+        pw = ""
+
+print("")
+print(f"批量导入完成：成功 {ok_count} 个，跳过空密码 {skip_count} 个，失败 {len(fail_items)} 个。")
+
+if len(fail_items) == 0 and ok_count > 0 and not keep_file:
+    try:
+        size = batch_file.stat().st_size
+        with open(batch_file, "r+b") as fh:
+            fh.write(b"\x00" * max(size, 64))
+            fh.flush()
+            os.fsync(fh.fileno())
+        batch_file.unlink()
+        print(f"[安全清理] 已覆写并彻底删除临时明文文件：{batch_file}")
+    except Exception as exc:
+        print(f"[安全警告] 自动删除临时明文文件失败（请立即手动删除）：{batch_file} ({exc})")
+elif len(fail_items) > 0:
+    print(f"[提醒] 存在 {len(fail_items)} 条失败记录，临时文件暂未删除以便修正重跑；全部完成后请务必手动删除：{batch_file}")
+    sys.exit(2)
+elif ok_count == 0:
+    print("[提醒] 未导入任何账号（可能全部密码为空），临时文件未删除。")
+    sys.exit(1)
+'@
+
+    $tmpScript = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "nuvo_batch_enroll_$([Guid]::NewGuid().ToString('N')).py")
+    try {
+        [System.IO.File]::WriteAllText($tmpScript, $pyBatch, [System.Text.UTF8Encoding]::new($false))
+        $skipArg = if ($SkipVerify) { "1" } else { "0" }
+        $keepArg = if ($KeepBatchFile) { "1" } else { "0" }
+        & $PythonExe -X utf8 $tmpScript $MailboxesFile $resolvedBatch $skipArg $keepArg $PulsarDir
+        exit $LASTEXITCODE
+    } finally {
+        if (Test-Path -LiteralPath $tmpScript) {
+            Remove-Item -LiteralPath $tmpScript -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
