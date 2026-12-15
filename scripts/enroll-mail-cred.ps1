@@ -340,9 +340,9 @@ for lineno, r in enumerate(rows[start_idx:], start=start_idx + 1):
     seen_keys.add(acct_key)
     try:
         res = enroll_dpapi_credential(
-            mailboxes_file,
-            acct_key,
-            pw,
+            mailboxes_file=mailboxes_file,
+            account_key=acct_key,
+            password=pw,
             verify=not skip_verify,
         )
         ok_count += 1
