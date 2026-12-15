@@ -235,7 +235,7 @@ keep_file = sys.argv[4] == "1"
 pulsar_dir = sys.argv[5]
 
 sys.path.insert(0, pulsar_dir)
-from workflows.aide.mail_client import MailRegistry, enroll_dpapi_credential  # noqa: E402
+from workflows.aide.mail_client import enroll_dpapi_credential  # noqa: E402
 
 raw_cfg = json.loads(mailboxes_file.read_text(encoding="utf-8"))
 accounts = raw_cfg.get("accounts") or {}
