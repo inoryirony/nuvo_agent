@@ -124,6 +124,23 @@
         "reply_email"
       ],
       "timeout_sec": 30.0
+    },
+    "erp_plan": {
+      "comment": "ERP 010601 计划录入 (kc_ddjh) Draft-Only write adapter (DM-only; two-phase preview_token; always status='新单').",
+      "kind": "exec",
+      "lock": "erp_plan_draft",
+      "command": [
+        "python",
+        "D:/work/nuvo_agent/adapters/erp/erp_plan_draft.py"
+      ],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "NUVO_ERP_ROOT": "D:/work/sksoft-erp",
+        "NUVO_POWERSHELL_BIN": "powershell.exe",
+        "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET"
+      },
+      "timeout_sec": 120.0
     }
   }
 }

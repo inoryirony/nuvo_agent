@@ -24,6 +24,7 @@
       "roles": [
         "erp_reader",
         "erp_stock_out",
+        "erp_plan_draft",
         "erp_admin",
         "qms_reader",
         "workspace_reader",
@@ -152,6 +153,19 @@
       "allow": [
         "owner",
         "role:erp_stock_draft"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "erp_plan_draft": {
+      "description": "ERP 010601 计划录入 (kc_ddjh) Draft-Only write (DM-only; two-phase preview_token; always unapproved status='新单'; upstream xt_yhqx 010601 enforced live per operator)",
+      "tools": [
+        "mcp__erp_plan__erp_plan_draft"
+      ],
+      "confirm_tools": [],
+      "allow": [
+        "owner",
+        "role:erp_plan_draft"
       ],
       "allow_groups": [],
       "allow_synthetic": false
