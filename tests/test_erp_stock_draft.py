@@ -22,6 +22,8 @@ def _setup_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
     monkeypatch.delenv("NUVO_ERP_ALLOWED_EVENTS", raising=False)
     monkeypatch.setattr(mod, "ensure_session", lambda bh, db: fake_session)
+    # duplicate-draft guard queries the ledger; default to "no earlier draft" unless a test overrides
+    monkeypatch.setattr(mod, "query_recent_docs", lambda *args, **kwargs: {})
     return fake_session
 
 
@@ -1156,3 +1158,189 @@ def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
 
 
 
+
+
+def _dup_doc(doc_id: str, *, days_ago: int = 0, kd_man: str = "王晓连", status: str = "新单",
+             dj_no: str = "", lines: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+    import datetime
+
+    return {
+        "doc_id": doc_id,
+        "date": (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat(),
+        "kd_man": kd_man,
+        "status": status,
+        "dj_no": dj_no,
+        "lines": [(item, Decimal(qty)) for item, qty in (lines or [])],
+    }
+
+
+def test_duplicate_outbound_draft_is_blocked_across_accounts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {i: mod.StockSnapshot(i, Decimal("9999"), Decimal("0")) for i in items},
+    )
+    called_write = False
+
+    def _boom(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal called_write
+        called_write = True
+        return {"account_no": "f999999999", "raw_output": ""}
+
+    monkeypatch.setattr(mod, "run_stock_new", _boom)
+    monkeypatch.setattr(
+        mod,
+        "query_recent_docs",
+        lambda *a, **k: {"f202605791": _dup_doc("f202605791", lines=[("ITEM01", "1368"), ("ITEM02", "1368")])},
+    )
+
+    with pytest.raises(mod.AdapterError) as exc:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "ITEM01", "qty": 1368}, {"item_no": "ITEM02", "qty": 1368}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc.value.code == "DUPLICATE_STOCK_DOC"
+    assert exc.value.details["existing_docs"][0]["doc_id"] == "f202605791"
+    assert "姚虎" in exc.value.details["next_action"]
+    assert called_write is False
+
+
+def test_duplicate_guard_ignores_older_or_resized_drafts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {i: mod.StockSnapshot(i, Decimal("9999"), Decimal("0")) for i in items},
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {"account_no": "f999999999", "raw_output": "f999999999"},
+    )
+    lines = [("ITEM01", "1368"), ("ITEM02", "1368")]
+    for docs in (
+        {"old": _dup_doc("old", days_ago=18, lines=lines)},
+        {"old": _dup_doc("old", days_ago=3, lines=lines)},
+    ):
+        monkeypatch.setattr(mod, "query_recent_docs", lambda *a, **k: docs)
+        res = mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "2002",
+                    "warehouse": "01",
+                    "items": [{"item_no": "ITEM01", "qty": 1368}, {"item_no": "ITEM02", "qty": 1368}],
+                    "commit": False,
+                },
+            }
+        )
+        assert res["duplicate_check"] == "clear"
+    # same day but different quantity is a different draft
+    monkeypatch.setattr(mod, "query_recent_docs", lambda *a, **k: {"d": _dup_doc("d", lines=lines)})
+    res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {
+                "event_no": "2002",
+                "warehouse": "01",
+                "items": [{"item_no": "ITEM01", "qty": 1000}, {"item_no": "ITEM02", "qty": 1368}],
+                "commit": False,
+            },
+        }
+    )
+    assert res["duplicate_check"] == "clear"
+
+
+def test_duplicate_guard_fails_open_with_warning_and_skips_inbound(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {i: mod.StockSnapshot(i, Decimal("9999"), Decimal("0")) for i in items},
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {"account_no": "s999999999", "raw_output": "s999999999"},
+    )
+
+    def _err(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise mod.AdapterError("ERP_QUERY_ERROR", "ledger busy")
+
+    monkeypatch.setattr(mod, "query_recent_docs", _err)
+    res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {
+                "event_no": "2005",
+                "warehouse": "01",
+                "items": [{"item_no": "ITEM01", "qty": 2}],
+                "commit": False,
+            },
+        }
+    )
+    assert res["duplicate_check"] == "unavailable"
+    assert "ledger busy" in res["duplicate_check_warning"]
+
+    def _never(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise AssertionError("inbound receipts must not run the repeat-draft check")
+
+    monkeypatch.setattr(mod, "query_recent_docs", _never)
+    res = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {
+                "event_no": "1005",
+                "warehouse": "10",
+                "items": [{"item_no": "ITEM01", "qty": 2}],
+                "commit": False,
+            },
+        }
+    )
+    assert res["duplicate_check"] == "not_checked"
+
+
+def test_insufficient_stock_points_employee_to_yaohu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {i: mod.StockSnapshot(i, Decimal("1"), Decimal("0")) for i in items},
+    )
+    for event_no in ("2005", "2002"):
+        with pytest.raises(mod.AdapterError) as exc:
+            mod.handle_request(
+                {
+                    "action": "stock_draft",
+                    "caller": CALLER,
+                    "arguments": {
+                        "event_no": event_no,
+                        "warehouse": "01",
+                        "items": [{"item_no": "ITEM01", "qty": 9}],
+                        "commit": False,
+                    },
+                }
+            )
+        assert exc.value.code == "INSUFFICIENT_STOCK"
+        assert "姚虎" in exc.value.details["next_action"]

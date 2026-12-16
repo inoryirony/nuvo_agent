@@ -43,6 +43,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,15 @@ _SENTINEL_SUFFIX = "END"
 
 FORBIDDEN_EVENTS = frozenset({"1008", "2008", "1009"})
 ALLOW_SHORTAGE_EVENTS = frozenset({"2002", "2003", "2013"})
+# Outbound events whose already-drafted twin must block a second identical draft
+# (cross-account: the check is content-based, not operator-based).
+DUPLICATE_GUARD_EVENTS = frozenset({"2001", "2002", "2003", "2005", "2007", "2009", "2013"})
+# Same-content repeats in the real ledger are same-day (60 days of 2002/01 history: 9 pairs at gap
+# 0 days, zero at gap 1 day, and the only cross-day repeats were 18-26 days apart = genuinely new
+# batches). Guard today + yesterday, never wider by default.
+DEFAULT_DUP_WINDOW_DAYS = 2
+DUP_DJ_WINDOW_DAYS = 30
+_DUP_SENTINEL = "NUVO_DUP~"
 
 
 class AdapterError(Exception):
@@ -307,8 +317,14 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
             "items for all events, checks real-time available stock for 2xxx issues (hard-blocking "
             "shortages by default; picking events 2002/2003/2013 support allow_shortage=true to "
             "keep short items in a complete unapproved '新单' draft with explicit shortage warnings), "
+            "for 2xxx issues it also refuses to draft a second identical document (same event, "
+            "warehouse and line set, or same dj_no) while an identical 新单/审核 document from ANY "
+            "account exists for today or yesterday (dj_no: last 30 days) - void the old doc first, "
+            "never duplicate drafts, "
             "enforces ERP xt_yhqx menu permissions, and requires two-phase preview_token "
-            "confirmation bound to event_no, po_no, allow_shortage, and order payload."
+            "confirmation bound to event_no, po_no, allow_shortage, and order payload. "
+            "When stock is insufficient, the employee must ask 姚虎 for release (business approval, "
+            "not an ERP menu permission)."
         ),
         "inputSchema": {
             "type": "object",
@@ -825,6 +841,157 @@ def query_stock(session_file: Path, database: str, warehouse: str, item_nos: lis
     return parse_stock_query_output(out, item_nos)
 
 
+def _dup_guard_enabled() -> bool:
+    return str(os.environ.get("NUVO_STOCK_DUP_GUARD") or "1").strip() not in {"0", "off", "false", "no"}
+
+
+def _dup_window_days() -> int:
+    raw = str(os.environ.get("NUVO_STOCK_DUP_WINDOW_DAYS") or "").strip()
+    try:
+        days = int(raw)
+    except (TypeError, ValueError):
+        days = 0
+    return days if 1 <= days <= 365 else DEFAULT_DUP_WINDOW_DAYS
+
+
+def _build_recent_doc_query_sql(
+    *,
+    event_no: str,
+    warehouse: str,
+    window_days: int,
+    dj_no: str = "",
+    dj_window_days: int = DUP_DJ_WINDOW_DAYS,
+) -> str:
+    """Read-only: every 新单/审核 doc of the same event+warehouse that is either recent enough
+    to collide by content, or carries the same external document number, with each detail line
+    framed by a sentinel so truncation fails loud.
+
+    新单 = U+65B0 U+5355 and 审核 = U+5BA1 U+6838 are emitted as NCHAR(...) so the query stays
+    immune to Windows CP936 / collation differences (same trick as the stock snapshot query).
+    """
+    status_filter = "NCHAR(26032)+NCHAR(21333), NCHAR(23457)+NCHAR(26680)"
+    time_filter = f"m.i_date >= DATEADD(day, -{int(window_days)}, GETDATE())"
+    if dj_no:
+        time_filter = (
+            f"({time_filter} OR (RTRIM(ISNULL(m.dj_no, '')) = '{dj_no}' "
+            f"AND m.i_date >= DATEADD(day, -{int(dj_window_days)}, GETDATE())))"
+        )
+    return (
+        f"SELECT '{_DUP_SENTINEL}' + RTRIM(m.id) + '~' + "
+        "CONVERT(varchar(10), m.i_date, 120) + '~' + "
+        "RTRIM(ISNULL(m.kd_man, '')) + '~' + "
+        "RTRIM(ISNULL(m.status, '')) + '~' + "
+        "RTRIM(ISNULL(m.dj_no, '')) + '~' + "
+        "UPPER(RTRIM(d.item_no)) + '~' + "
+        "CAST(ISNULL(d.amount, 0) AS varchar(30)) + '~END' "
+        "FROM kc_account_master m JOIN kc_account_detail d ON m.id = d.id "
+        f"WHERE RTRIM(m.event_no) = '{event_no}' "
+        f"AND RTRIM(m.warehouse) = '{warehouse}' "
+        f"AND RTRIM(ISNULL(m.status, '')) IN ({status_filter}) "
+        f"AND {time_filter} "
+        "ORDER BY m.id, d.xh"
+    )
+
+
+def parse_recent_doc_rows(stdout: str) -> dict[str, dict[str, Any]]:
+    """Parse sentinel-framed doc/line rows into {doc_id: {date, kd_man, status, dj_no, lines}}."""
+    docs: dict[str, dict[str, Any]] = {}
+    for line in stdout.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        low = text.lower()
+        if low.startswith(("[err", "[reject", "[deny")):
+            raise AdapterError("ERP_QUERY_ERROR", f"Duplicate-check query rejected: {text[:300]}")
+        if not text.startswith(_DUP_SENTINEL):
+            continue
+        body = text[len(_DUP_SENTINEL):]
+        if not body.endswith("~END"):
+            raise AdapterError("ERP_QUERY_ERROR", f"Truncated duplicate-check row: {text[:200]}")
+        parts = body[: -len("~END")].split("~")
+        if len(parts) != 7:
+            raise AdapterError("ERP_QUERY_ERROR", f"Corrupt duplicate-check row: {text[:200]}")
+        doc_id, h_date, kd_man, status, dj_no, item_no, qty_raw = (p.strip() for p in parts)
+        if not doc_id:
+            continue
+        try:
+            qty = Decimal(qty_raw).quantize(Decimal("0.0001"))
+        except (InvalidOperation, ValueError):
+            raise AdapterError("ERP_QUERY_ERROR", f"Corrupt amount in duplicate-check row: {text[:200]}")
+        doc = docs.setdefault(
+            doc_id,
+            {"doc_id": doc_id, "date": h_date, "kd_man": kd_man, "status": status, "dj_no": dj_no, "lines": []},
+        )
+        doc["lines"].append((item_no, qty))
+    return docs
+
+
+def query_recent_docs(
+    session_file: Path,
+    database: str,
+    *,
+    event_no: str,
+    warehouse: str,
+    window_days: int | None = None,
+    dj_no: str = "",
+) -> dict[str, dict[str, Any]]:
+    erp_ps1 = _erp_root() / "erp.ps1"
+    if not erp_ps1.exists():
+        raise AdapterError("ERP_SCRIPT_MISSING", f"erp.ps1 not found at {erp_ps1}")
+    days = window_days if window_days else _dup_window_days()
+    sql = _build_recent_doc_query_sql(event_no=event_no, warehouse=warehouse, window_days=days, dj_no=dj_no)
+    rc, out, err = run_powershell(
+        erp_ps1,
+        ["query", "-Sql", sql, "-Database", database, "-SessionFile", str(session_file)],
+        timeout_sec=25.0,
+    )
+    if rc != 0:
+        raise AdapterError("ERP_QUERY_ERROR", f"Duplicate-check query failed: {(err or out).strip()[:300]}")
+    return parse_recent_doc_rows(out)
+
+
+def _line_signature(lines: list[tuple[str, Decimal]]) -> dict[str, int]:
+    sig: dict[str, int] = {}
+    for item_no, qty in lines:
+        key = f"{str(item_no).upper()}|{_format_dec(qty)}"
+        sig[key] = sig.get(key, 0) + 1
+    return sig
+
+
+def find_duplicate_docs(
+    lines: list[StockLine],
+    existing_docs: dict[str, dict[str, Any]],
+    *,
+    dj_no: str = "",
+    content_window_days: int | None = None,
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """Return existing docs that are the same draft.
+
+    - identical line multiset dated within `content_window_days` (default 2 = today+yesterday) blocks;
+    - a matching non-empty dj_no blocks within `DUP_DJ_WINDOW_DAYS`;
+    - older identical-content docs are legitimate new batches and never block.
+    """
+    content_days = content_window_days if content_window_days else _dup_window_days()
+    today_d = today or date.today()
+    target = _line_signature([(ln.item_no, ln.qty) for ln in lines])
+    hits: list[dict[str, Any]] = []
+    for doc in existing_docs.values():
+        doc_dj = str(doc.get("dj_no") or "").strip()
+        if dj_no and doc_dj and doc_dj == dj_no:
+            hits.append(doc)
+            continue
+        if _line_signature(list(doc.get("lines") or [])) != target:
+            continue
+        try:
+            doc_date = date.fromisoformat(str(doc.get("date") or "")[:10])
+        except ValueError:
+            continue
+        if 0 <= (today_d - doc_date).days < content_days:
+            hits.append(doc)
+    return hits
+
+
 def check_stock_sufficiency(
     requested: dict[str, Decimal],
     snapshots: dict[str, StockSnapshot],
@@ -927,6 +1094,7 @@ def _handle_stock_draft(
     ensure_session_fn: Callable[[str, str], Path],
     query_stock_fn: Callable[[Path, str, str, list[str]], dict[str, StockSnapshot]],
     run_stock_new_fn: Callable[..., dict[str, Any]],
+    query_dup_fn: Callable[..., dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     spec = resolve_event(event_no_raw)
     dj_no = _validate_optional_text("dj_no", args.get("dj_no"))
@@ -987,6 +1155,62 @@ def _handle_stock_draft(
 
     requested = aggregate_requested_qty(lines)
     session_file = ensure_session_fn(bh, database)
+
+    # Cross-account duplicate guard: an identical outbound draft already sitting in 新单/审核
+    # (by anyone) must never be created twice - the ERP desktop only blocks this after printing.
+    duplicate_check_state = "not_checked"
+    duplicate_check_warning = ""
+    if spec.direction == "out" and spec.event_no in DUPLICATE_GUARD_EVENTS and _dup_guard_enabled():
+        dup_fn = query_dup_fn or query_recent_docs
+        window_days = _dup_window_days()
+        try:
+            existing_docs = dup_fn(
+                session_file,
+                database,
+                event_no=spec.event_no,
+                warehouse=warehouse,
+                window_days=window_days,
+                dj_no=dj_no,
+            )
+        except AdapterError as exc:
+            existing_docs = {}
+            duplicate_check_state = "unavailable"
+            duplicate_check_warning = f"repeat-draft check could not run: {exc.message}"
+        else:
+            duplicate_check_state = "clear"
+        dup_hits = find_duplicate_docs(lines, existing_docs, dj_no=dj_no, content_window_days=window_days)
+        if dup_hits:
+            summaries = [
+                {
+                    "doc_id": d["doc_id"],
+                    "date": d["date"],
+                    "kd_man": d["kd_man"],
+                    "status": d["status"],
+                    "lines": len(d["lines"]),
+                }
+                for d in dup_hits
+            ]
+            first = summaries[0]
+            raise AdapterError(
+                "DUPLICATE_STOCK_DOC",
+                (
+                    f"An identical {spec.event_no} {spec.name} draft already exists: "
+                    f"{first['doc_id']} ({first['date']}, opened by {first['kd_man'] or '未知'}, "
+                    f"status {first['status']}). The same draft must not be created twice, "
+                    f"whichever account asks. If it really has to be re-issued, void the existing "
+                    f"doc in the ERP desktop first - voided docs no longer block."
+                ),
+                details={
+                    "database": database,
+                    "warehouse": warehouse,
+                    "event_no": spec.event_no,
+                    "window_days": window_days,
+                    "dj_window_days": DUP_DJ_WINDOW_DAYS,
+                    "existing_docs": summaries,
+                    "next_action": "先在 ERP 客户端作废原单再重开；不明情况请问姚虎或原开单人，不要重复建单",
+                },
+            )
+
     # Always query jc_itemdata + current warehouse stock snapshot for BOTH 1xxx and 2xxx:
     # - Fails loud with ITEM_NOT_FOUND on ghost SKUs even for inbound receipts.
     # - Provides live warehouse stock visibility in the response.
@@ -1012,6 +1236,12 @@ def _handle_stock_draft(
                     "event_no": spec.event_no,
                     "allow_shortage_supported": spec.event_no in ALLOW_SHORTAGE_EVENTS,
                     "shortages": shortages,
+                    "next_action": (
+                        "超库存建单被拒后向姚虎申请放行（属业务审批，不是申请 ERP 菜单权限）；"
+                        "2002/2003/2013 生产线领料也可改用 allow_shortage=true 开含欠料新单"
+                        if spec.event_no in ALLOW_SHORTAGE_EVENTS
+                        else "超库存建单被拒后向姚虎申请放行（属业务审批，不是申请 ERP 菜单权限）"
+                    ),
                 },
             )
         if not commit and allow_shortage and not shortages:
@@ -1105,6 +1335,7 @@ def _handle_stock_draft(
         "operator": bh,
         "allow_shortage": allow_shortage,
         "stock_check": stock_check_mode,
+        "duplicate_check": duplicate_check_state,
         "status_hint": status_hint,
         "account_no": erp_res["account_no"],
         "inventory_check": [
@@ -1121,6 +1352,8 @@ def _handle_stock_draft(
     }
     if shortages:
         result["shortages"] = shortages
+    if duplicate_check_warning:
+        result["duplicate_check_warning"] = duplicate_check_warning
     if erp_res.get("account_no_warning"):
         result["account_no_warning"] = str(erp_res["account_no_warning"])
     if not commit:
