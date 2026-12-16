@@ -1068,6 +1068,7 @@ def test_tc14_erp_service_describe_routing_and_cli() -> None:
         [sys.executable, str(REPO_ROOT / "adapters" / "erp" / "erp_service.py"), "--describe"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=env,
         check=False,
         timeout=15,
