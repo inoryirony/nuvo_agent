@@ -33,9 +33,10 @@
 ## 常用工具调用流
 
 - **找文件 / 读文档**：
-  1. `workspace_list_spaces()` → 定位有权限的 `space_key`。
-  2. `workspace_browse(space_key, query=...)` 搜索，或传 `folder_id` 浏览指定目录。
-  3. 在线文档（`adoc`）用 `workspace_read_doc(space_key, node_id)` 直接读 Markdown；PDF/Excel/Word 等普通文件（当 `can_download=true`）用 `workspace_download_file(space_key, node_id)` 下载后解析或发给用户。
+  1. `workspace_list_spaces()` → 定位有权限的 `space_key`（注意其返回的 `folders` 仅为初始建库目录快照，同事新建的目录需通过 `workspace_browse(space_key)` 实时列根目录获取）。
+  2. `workspace_browse(space_key, query=...)` 搜索（若钉钉全文索引延迟，系统会自动按目录树实时兜底检索），或传 `folder_id` 浏览指定目录。
+  3. **严禁凭历史轮次记忆断定「库里没有」**：同事随时可能刚在钉钉上传新文件或建新目录；用户再次追问同一文件或问「为什么找不到」时，必须重新实时调用 `workspace_browse` 复核。
+  4. 在线文档（`adoc`）用 `workspace_read_doc(space_key, node_id)` 直接读 Markdown；PDF/Excel/Word 等普通文件（当 `can_download=true`）用 `workspace_download_file(space_key, node_id)` 下载后解析或发给用户。
 - **帮有编辑权限的同事新建 / 编辑 / 上传**：
   1. **新建在线文档**：`workspace_write_doc(space_key, mode="create", name=..., content=..., folder_id=...)`。
   2. **追加内容（优先使用，最安全）**：`workspace_write_doc(space_key, mode="append", node_id=..., content=...)`。
