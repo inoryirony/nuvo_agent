@@ -250,36 +250,33 @@ function Write-PatrolXlsViaCom {
         $ws.Range("B2").Value2 = (Format-ExcelText $PatrolNo)
         $ws.Range("F2").Value2 = (Format-ExcelText $Inspector)
         $cellDate = $ws.Range("I2")
-        $cellDate.Value2 = $PatrolDate.ToOADate()
+        try {
+            $cellDate.Value2 = $PatrolDate.ToOADate()
+        } catch {
+            # Some legacy .xls templates reject numeric Value2 writes; fall back to text date
+            $cellDate.Value2 = $PatrolDate.ToString("M/d/yyyy")
+        }
         $cellDate.NumberFormat = "m/d/yy"
         Release-ComObj $cellDate; $cellDate = $null
 
-        # Row 6 (D6:G6): 4 time-slot models in one batch array
-        $modelArr = New-Object 'object[,]' 1, 4
+        # Row 6 (D6:G6): 4 time-slot models (cell-by-cell; legacy .xls template rejects 2D array Value2)
         for ($s = 0; $s -lt 4; $s++) {
             $mval = if ($s -lt $Models.Count) { [string]$Models[$s] } else { "" }
-            $modelArr[0, $s] = (Format-ExcelText $mval)
+            $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $mval)
         }
-        $rangeModels = $ws.Range("D6:G6")
-        $rangeModels.Value2 = $modelArr
-        Release-ComObj $rangeModels; $rangeModels = $null
 
-        # Rows 7..26 (D7:H26): 20 items x (4 slots + note in col H) in ONE COM call
-        $gridArr = New-Object 'object[,]' 20, 5
+        # Rows 7..26 (D7:H26): 20 items x (4 slots + note in col H)
         for ($i = 0; $i -lt 20; $i++) {
             $it = $Items[$i]
             $results = @($it.results)
             for ($s = 0; $s -lt 4; $s++) {
                 $v = if ($s -lt $results.Count) { [string]$results[$s] } else { "○" }
-                $gridArr[$i, $s] = $v
+                $ws.Cells.Item(7 + $i, 4 + $s).Value2 = $v
             }
             $noteVal = [string]$it.note
             if ([string]::IsNullOrWhiteSpace($noteVal)) { $noteVal = "/" }
-            $gridArr[$i, 4] = (Format-ExcelText $noteVal)
+            $ws.Cells.Item(7 + $i, 8).Value2 = (Format-ExcelText $noteVal)
         }
-        $rangeGrid = $ws.Range("D7:H26")
-        $rangeGrid.Value2 = $gridArr
-        Release-ComObj $rangeGrid; $rangeGrid = $null
 
         # Footer block (row 28 opinions, row 32 signatures & dates)
         $ws.Range("A28").Value2 = (Format-ExcelText $DeptOpinion)
@@ -494,6 +491,176 @@ ORDER BY [ID] DESC
     } catch {
         Fail-Json -Code "QMS_LOOKUP_FAILED" -Message $_.Exception.Message
     } finally {
+        if ($null -ne $conn) {
+            try { $conn.Close() } catch {}
+            try { $conn.Dispose() } catch {}
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# ACTION: update_models (correct 4-slot models on an existing patrol record + its shared .xls)
+# ---------------------------------------------------------------------------
+if ($action -eq "update_models") {
+    $patrolNo = ([string](Get-PropValue $req "patrol_no" "")).Trim().ToUpperInvariant()
+    $newModel = [string](Get-PropValue $req "model" "")
+    $rawNewModels = Get-PropValue $req "models" $null
+    $newModels = @()
+    if ($null -ne $rawNewModels) {
+        $newModels = @($rawNewModels | ForEach-Object { [string]$_ })
+    }
+    if ($newModels.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($newModel)) {
+        $newModels = @($newModel, $newModel, $newModel, $newModel)
+    }
+    if ($newModels.Count -eq 1) { $newModels = @($newModels[0], $newModels[0], $newModels[0], $newModels[0]) }
+    while ($newModels.Count -lt 4) { $newModels += "" }
+    if ($newModels.Count -ne 4 -or ($patrolNo -notmatch '^XJ\d{8}$')) {
+        Fail-Json -Code "INVALID_ARG" -Message "Valid patrol_no (XJYYYYMMDD-style 8 digits) and 4-slot models are required."
+    }
+    $patrolDir = [string](Get-PropValue $req "patrol_dir" "\\ZLGL\N-质量管理\巡检记录")
+    $auditLogPath = [string](Get-PropValue $req "audit_log_path" "")
+    $inspector = [string](Get-PropValue $req "inspector" "")
+    $note = [string](Get-PropValue $req "note" "")
+    $commit = [bool](Get-PropValue $req "commit" $false)
+    $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
+    $tx = $null
+    $committed = $false
+    try {
+        $conn.Open()
+        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+        $cmdQ = $conn.CreateCommand()
+        $cmdQ.Transaction = $tx
+        $cmdQ.CommandText = "SELECT [ID],[单号名],[受检部门],[链接名],[机型1],[机型2],[机型3],[机型4] FROM dbo.[质量巡检记录] WITH (UPDLOCK, HOLDLOCK) WHERE [单号名]=@no"
+        [void](Add-SqlParam $cmdQ "@no" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
+        $rdr = $cmdQ.ExecuteReader()
+        try {
+            if (-not $rdr.Read()) { Fail-Json -Code "PATROL_NOT_FOUND" -Message "巡检记录不存在: $patrolNo" }
+            $recId = [int]$rdr["ID"]
+            $linkName = ([string]$rdr["链接名"]).Trim()
+            $oldModels = @([string]$rdr["机型1"], [string]$rdr["机型2"], [string]$rdr["机型3"], [string]$rdr["机型4"])
+        } finally {
+            $rdr.Close()
+            $cmdQ.Dispose()
+        }
+        if ([string]::IsNullOrWhiteSpace($linkName) -or $linkName -ne [System.IO.Path]::GetFileName($linkName) -or $linkName.Contains("..")) {
+            Fail-Json -Code "UNSAFE_LINK_NAME" -Message "Unsafe link_name in DB: $linkName"
+        }
+        $xlsPath = Join-Path $patrolDir $linkName
+        if (-not $commit) {
+            try { $tx.Rollback() } catch {}
+            Write-FramedJson ([ordered]@{
+                ok         = $true
+                action     = "update_models"
+                mode       = "dry_run"
+                id         = $recId
+                patrol_no  = $patrolNo
+                old_models = $oldModels
+                new_models = $newModels
+                link_name  = $linkName
+                xls_exists = (Test-Path -LiteralPath $xlsPath)
+            })
+            exit 0
+        }
+        if (-not (Test-Path -LiteralPath $xlsPath)) {
+            Fail-Json -Code "XLS_NOT_FOUND" -Message "共享盘巡检文件不存在: $xlsPath"
+        }
+        $cmdU = $conn.CreateCommand()
+        $cmdU.Transaction = $tx
+        $cmdU.CommandText = "UPDATE dbo.[质量巡检记录] SET [机型1]=@m1, [机型2]=@m2, [机型3]=@m3, [机型4]=@m4 WHERE [ID]=@id"
+        [void](Add-SqlParam $cmdU "@m1" ([System.Data.SqlDbType]::NVarChar) $newModels[0] 50)
+        [void](Add-SqlParam $cmdU "@m2" ([System.Data.SqlDbType]::NVarChar) $newModels[1] 50)
+        [void](Add-SqlParam $cmdU "@m3" ([System.Data.SqlDbType]::NVarChar) $newModels[2] 50)
+        [void](Add-SqlParam $cmdU "@m4" ([System.Data.SqlDbType]::NVarChar) $newModels[3] 50)
+        [void](Add-SqlParam $cmdU "@id" ([System.Data.SqlDbType]::Int) $recId)
+        try {
+            $rc = $cmdU.ExecuteNonQuery()
+        } finally {
+            $cmdU.Dispose()
+        }
+        if ($rc -ne 1) { throw "ROWCOUNT_MISMATCH:UPDATE affected $rc rows" }
+
+        $excel = $null
+        $workbooks = $null
+        $wb = $null
+        $worksheets = $null
+        $ws = $null
+        try {
+            $excel = New-Object -ComObject Excel.Application
+            $excel.Visible = $false
+            $excel.DisplayAlerts = $false
+            $excel.AskToUpdateLinks = $false
+            $excel.EnableEvents = $false
+            try { $excel.Interactive = $false } catch {}
+            try { $excel.AutomationSecurity = 3 } catch {}
+            $workbooks = $excel.Workbooks
+            $wb = $workbooks.Open($xlsPath)
+            $worksheets = $wb.Worksheets
+            $ws = $worksheets.Item(1)
+            for ($s = 0; $s -lt 4; $s++) {
+                $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $newModels[$s])
+            }
+            $wb.Save()
+            $wb.Close($false)
+        } finally {
+            Release-ComObj $ws
+            Release-ComObj $worksheets
+            if ($null -ne $wb) { try { $wb.Close($false) } catch {} }
+            Release-ComObj $wb
+            Release-ComObj $workbooks
+            if ($null -ne $excel) { try { $excel.Quit() } catch {} }
+            Release-ComObj $excel
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+        }
+
+        $tx.Commit()
+        $committed = $true
+
+        $auditWarning = ""
+        if (-not [string]::IsNullOrWhiteSpace($auditLogPath)) {
+            try {
+                $auditDir = Split-Path -Parent $auditLogPath
+                if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) {
+                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
+                }
+                $auditObj = [ordered]@{
+                    ts         = (Get-Date).ToString("o")
+                    action     = "update_models"
+                    id         = $recId
+                    patrol_no  = $patrolNo
+                    inspector  = $inspector
+                    old_models = $oldModels
+                    new_models = $newModels
+                    link_name  = $linkName
+                    note       = $note
+                }
+                $auditLine = ($auditObj | ConvertTo-Json -Compress -Depth 6) + [Environment]::NewLine
+                [System.IO.File]::AppendAllText($auditLogPath, $auditLine, (New-Object System.Text.UTF8Encoding($false)))
+            } catch {
+                $auditWarning = $_.Exception.Message
+            }
+        }
+        $outObj = [ordered]@{
+            ok          = $true
+            action      = "update_models"
+            mode        = "commit"
+            id          = $recId
+            patrol_no   = $patrolNo
+            old_models  = $oldModels
+            new_models  = $newModels
+            link_name   = $linkName
+            xls_updated = $true
+        }
+        if ($auditWarning) { $outObj["audit_warning"] = $auditWarning }
+        Write-FramedJson $outObj
+        exit 0
+    } catch {
+        if (-not $committed -and $null -ne $tx) {
+            try { $tx.Rollback() } catch {}
+        }
+        Fail-Json -Code "QMS_PATROL_UPDATE_FAILED" -Message $_.Exception.Message
+    } finally {
+        if ($null -ne $tx) { try { $tx.Dispose() } catch {} }
         if ($null -ne $conn) {
             try { $conn.Close() } catch {}
             try { $conn.Dispose() } catch {}

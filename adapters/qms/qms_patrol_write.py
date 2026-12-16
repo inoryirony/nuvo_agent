@@ -1072,12 +1072,73 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         inspector = resolve_qms_inspector_name(caller)
         _check_inspector_allowed(inspector)
 
+        update_no = _validate_clean_text("update_patrol_no", args.get("update_patrol_no"), max_len=50)
+        raw_src_hint = str(args.get("source_file") or "").strip()
+        if not update_no and raw_src_hint:
+            m_upd = re.fullmatch(r"(?:update:)?(XJ\d{8})", raw_src_hint, flags=re.IGNORECASE)
+            if m_upd:
+                update_no = m_upd.group(1).upper()
+        if update_no:
+            if not re.fullmatch(r"XJ\d{8}", update_no, flags=re.IGNORECASE):
+                raise AdapterError("INVALID_ARG", f"Invalid update_patrol_no {update_no!r}; expected XJ followed by 8 digits.")
+            update_no = update_no.upper()
+            models = _normalize_models(args.get("models"))
+            if not models[0]:
+                raise AdapterError("INVALID_ARG", "models is required when correcting an existing patrol record.")
+            commit = _validate_bool("commit", args.get("commit"), default=False)
+            if commit:
+                chat_type = str(caller.get("chat_type") or "").strip().lower()
+                if chat_type and chat_type not in ("direct", "dm", "single", "private"):
+                    raise AdapterError("DM_ONLY", "正式修改生产现场巡检记录仅允许在私聊中进行，群聊不可提交。")
+                note = _validate_note(args.get("note"))
+                token = str(args.get("preview_token") or "").strip()
+                _verify_preview_header(token)
+            else:
+                note = _validate_clean_text("note", args.get("note"), max_len=200)
+                token = ""
+
+            upd_token_payload = {
+                "op": "update_models",
+                "patrol_no": update_no,
+                "inspector": inspector,
+                "models": models,
+            }
+            ps_upd_payload = {
+                "action": "update_models",
+                "patrol_no": update_no,
+                "inspector": inspector,
+                "models": models,
+                "commit": commit,
+                "note": note,
+            }
+            if not commit:
+                dry_res = _invoke_ps(ps_upd_payload, timeout_sec=60.0)
+                preview_token, exp_ts = _mint_preview_token(
+                    caller=caller,
+                    inspector=inspector,
+                    payload=upd_token_payload,
+                )
+                dry_res["inspector"] = inspector
+                dry_res["preview_token"] = preview_token
+                dry_res["preview_expires_at"] = exp_ts
+                return dry_res
+
+            _verify_and_consume_preview_token(
+                token,
+                caller=caller,
+                inspector=inspector,
+                payload=upd_token_payload,
+            )
+            res = _invoke_ps(ps_upd_payload, timeout_sec=120.0)
+            res["inspector"] = inspector
+            return res
+
         commit = _validate_bool("commit", args.get("commit"), default=False)
         allow_duplicate = _validate_bool("allow_duplicate", args.get("allow_duplicate"), default=False)
 
         if commit:
             chat_type = str(caller.get("chat_type") or "").strip().lower()
-            if chat_type and chat_type != "direct":
+            if chat_type and chat_type not in ("direct", "dm", "single", "private"):
                 raise AdapterError("DM_ONLY", "正式录入生产现场巡检记录仅允许在私聊中进行，群聊不可提交。")
             note = _validate_note(args.get("note"))
             token = str(args.get("preview_token") or "").strip()

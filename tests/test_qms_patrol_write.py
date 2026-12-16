@@ -60,10 +60,12 @@ def test_ps1_static_invariants() -> None:
     assert "if (-not $committed)" in text
     # 5. Half-open date range on duplicate check
     assert "[巡检日期] >= @patrolDate AND [巡检日期] < @patrolDateNext" in text
-    # 6. Excel COM hardening + batch grid write
+    # 6. Excel COM hardening + legacy-safe cell-by-cell write + hardened update_models
     assert "AutomationSecurity = 3" in text
     assert "ToOADate()" in text
-    assert 'Range("D7:H26")' in text
+    assert "$ws.Cells.Item(7 + $i, 4 + $s).Value2" in text
+    assert 'if ($action -eq "update_models")' in text
+    assert "UNSAFE_LINK_NAME" in text
 
 
 def test_default_department_templates() -> None:
@@ -378,3 +380,119 @@ def test_lookup_wraps_rows_and_blocks_unsafe_link_name(monkeypatch: pytest.Monke
     assert res["count"] == 1
     assert res["next_patrol_no"] == "XJ26120028"
     assert "UNSAFE_LINK_NAME" in res["first_row_xls_warning"]
+
+
+def test_update_models_two_phase_preview_commit_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_invoke_ps(payload: dict[str, Any], *, timeout_sec: float = 90.0) -> dict[str, Any]:
+        calls.append(payload)
+        assert payload["action"] == "update_models"
+        assert payload["patrol_no"] == "XJ26120028"
+        if not payload["commit"]:
+            return {
+                "ok": True,
+                "action": "update_models",
+                "mode": "dry_run",
+                "id": 5817,
+                "patrol_no": "XJ26120028",
+                "old_models": ["", "", "", ""],
+                "new_models": payload["models"],
+                "link_name": "XJ26120028-二工段装配二.xls",
+                "xls_exists": True,
+            }
+        return {
+            "ok": True,
+            "action": "update_models",
+            "mode": "commit",
+            "id": 5817,
+            "patrol_no": "XJ26120028",
+            "old_models": ["", "", "", ""],
+            "new_models": payload["models"],
+            "link_name": "XJ26120028-二工段装配二.xls",
+            "xls_updated": True,
+        }
+
+    monkeypatch.setattr(mod, "_invoke_ps", fake_invoke_ps)
+
+    dry = mod.handle_request({
+        "tool": "qms_patrol_create",
+        "arguments": {"source_file": "update:XJ26120028", "models": "PA50", "commit": False},
+        "caller": _zhy_caller("dm"),
+    })
+    assert dry["ok"] is True
+    assert dry["mode"] == "dry_run"
+    assert dry["inspector"] == "庄海燕"
+    token = dry["preview_token"]
+    assert token.startswith("ppat.")
+
+    # Missing preview token blocked
+    with pytest.raises(mod.AdapterError) as ei:
+        mod.handle_request({
+            "tool": "qms_patrol_create",
+            "arguments": {"update_patrol_no": "XJ26120028", "models": "PA50", "commit": True, "note": "修正机型"},
+            "caller": _zhy_caller("dm"),
+        })
+    assert ei.value.code == "PREVIEW_REQUIRED"
+
+    # Group chat blocked
+    with pytest.raises(mod.AdapterError) as ei:
+        mod.handle_request({
+            "tool": "qms_patrol_create",
+            "arguments": {
+                "update_patrol_no": "XJ26120028",
+                "models": "PA50",
+                "commit": True,
+                "preview_token": token,
+                "note": "群聊修正尝试",
+            },
+            "caller": _zhy_caller("group"),
+        })
+    assert ei.value.code == "DM_ONLY"
+
+    # Tampered models rejected
+    with pytest.raises(mod.AdapterError) as ei:
+        mod.handle_request({
+            "tool": "qms_patrol_create",
+            "arguments": {
+                "update_patrol_no": "XJ26120028",
+                "models": "PA99",
+                "commit": True,
+                "preview_token": token,
+                "note": "篡改机型测试",
+            },
+            "caller": _zhy_caller("dm"),
+        })
+    assert ei.value.code == "PREVIEW_MISMATCH"
+
+    # Valid DM commit succeeds
+    committed = mod.handle_request({
+        "tool": "qms_patrol_create",
+        "arguments": {
+            "update_patrol_no": "XJ26120028",
+            "models": "PA50",
+            "commit": True,
+            "preview_token": token,
+            "note": "庄海燕私聊确认补填机型PA50",
+        },
+        "caller": _zhy_caller("dm"),
+    })
+    assert committed["ok"] is True
+    assert committed["mode"] == "commit"
+    assert committed["xls_updated"] is True
+    assert len(calls) == 2
+
+    # Replay rejected
+    with pytest.raises(mod.AdapterError) as ei:
+        mod.handle_request({
+            "tool": "qms_patrol_create",
+            "arguments": {
+                "update_patrol_no": "XJ26120028",
+                "models": "PA50",
+                "commit": True,
+                "preview_token": token,
+                "note": "重复修正测试",
+            },
+            "caller": _zhy_caller("dm"),
+        })
+    assert ei.value.code == "PREVIEW_ALREADY_USED"
