@@ -521,3 +521,50 @@ def test_handle_request_accepts_unified_erp_action_aliases(
     )
     assert res["ok"] is True
     assert res["mode"] == "dry_run"
+
+
+def test_similar_order_no_triggers_fuzzy_duplicate_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-secret-plan-draft-123456")
+    monkeypatch.setenv("NUVO_PLAN_TOKEN_STORE", str(tmp_path / "used.json"))
+
+    sql = mod._build_preflight_sql("PO.P026A09009", ["02WB12V161AQ"])
+    assert "REPLACE(REPLACE(REPLACE(UPPER(RTRIM(ISNULL(order_no,''))),'O','0'),'I','1'),'L','1')" in sql
+    assert "'P0.P026A09009'" in sql
+
+    similar = [
+        mod.ExistingOrderLine(
+            order_no="PO.PO26A09009",
+            item_no="02WB12V161AQ",
+            scsl="200.00",
+            jhrq="2026-10-09",
+            status="已编制",
+        )
+    ]
+    res = mod.handle_request(
+        {"action": "draft", "arguments": _base_args(), "caller": _caller(run_id="run-sim")},
+        ensure_session_fn=lambda bh, db: tmp_path / f"erp-{bh}-{db}.json",
+        query_preflight_fn=_fake_preflight(existing=similar),
+        run_plan_new_fn=_fake_write(),
+        today_fn=lambda: date(2026, 12, 16),
+        now_ts=1_700_000_000,
+    )
+    assert res["ok"] is True
+    assert any("疑似重单告警" in w and "PO.PO26A09009" in w for w in res.get("warnings", []))
+    assert len(res["similar_order_lines"]) == 1
+
+    # Round-trip commit on a new turn succeeds with post-commit wording
+    commit_args = {**_base_args(), "commit": True, "preview_token": res["preview_token"], "note": "蔡丽娟已核对确认非重单"}
+    res2 = mod.handle_request(
+        {"action": "draft", "arguments": commit_args, "caller": _caller(run_id="run-sim-2")},
+        ensure_session_fn=lambda bh, db: tmp_path / f"erp-{bh}-{db}.json",
+        query_preflight_fn=_fake_preflight(existing=similar),
+        run_plan_new_fn=_fake_write(),
+        today_fn=lambda: date(2026, 12, 16),
+        now_ts=1_700_000_030,
+    )
+    assert res2["ok"] is True
+    assert res2["mode"] == "committed"
+    assert any("疑似重单留痕" in w for w in res2.get("warnings", []))

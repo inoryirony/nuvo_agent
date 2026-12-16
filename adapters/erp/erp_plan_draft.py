@@ -666,10 +666,30 @@ def _sql_clean_text(col: str, *, max_len: int | None = None) -> str:
     return expr
 
 
+def _normalize_confusable_order_no(order_no: str) -> str:
+    """Fold visually confusable Latin/digit chars (O<->0, I/L<->1) for duplicate-order detection."""
+    s = order_no.strip().upper()
+    return s.replace("O", "0").replace("I", "1").replace("L", "1")
+
+
 def _build_preflight_sql(order_no: str, item_nos: list[str]) -> str:
-    """Single read-only UNION ALL SQL returning item masters, existing order lines, and a mandatory DONE sentinel."""
+    """Single read-only UNION ALL SQL returning item masters, existing/similar order lines, and DONE sentinel."""
     quoted = ",".join(f"'{code}'" for code in item_nos)
     ord_expr = _sql_ascii_expr(order_no)
+    norm_order = _normalize_confusable_order_no(order_no)
+    has_confusable = any(ch in order_no.upper() for ch in ("0", "O", "1", "I", "L"))
+    if has_confusable:
+        norm_ord_expr = _sql_ascii_expr(norm_order)
+        norm_col = (
+            "REPLACE(REPLACE(REPLACE(UPPER(RTRIM(ISNULL(order_no,''))),'O','0'),'I','1'),'L','1')"
+        )
+        exist_where = (
+            f"RTRIM(order_no) = {ord_expr} "
+            f"OR (LEN(RTRIM(ISNULL(order_no,''))) = {len(order_no)} "
+            f"AND {norm_col} = {norm_ord_expr} AND UPPER(RTRIM(item_no)) IN ({quoted}))"
+        )
+    else:
+        exist_where = f"RTRIM(order_no) = {ord_expr}"
     return (
         "SELECT 'NUVO_PLAN_ITEM~' + UPPER(RTRIM(item_no)) + '~' + "
         f"{_sql_clean_text('item_name', max_len=40)} + '~' + "
@@ -685,7 +705,7 @@ def _build_preflight_sql(order_no: str, item_nos: list[str]) -> str:
         "CAST(ISNULL(scsl,0) AS varchar(30)) + '~' + "
         "ISNULL(CONVERT(varchar(10), jhrq, 120), '') + '~' + "
         f"{_sql_clean_text('status', max_len=16)} + '~END' AS row_text "
-        f"FROM kc_ddjh WHERE RTRIM(order_no) = {ord_expr} "
+        f"FROM kc_ddjh WHERE {exist_where} "
         "UNION ALL "
         f"SELECT '{_PREFLIGHT_DONE_SENTINEL}' AS row_text"
     )
@@ -993,7 +1013,7 @@ def _canonical_token_payload(
             for ln in lines
         ],
         "existing_order_sig": sorted(
-            f"{r.item_no}:{r.scsl}:{r.jhrq}:{r.status}" for r in existing_order_lines
+            f"{r.order_no}:{r.item_no}:{r.scsl}:{r.jhrq}:{r.status}" for r in existing_order_lines
         ),
     }
 
@@ -1093,9 +1113,11 @@ def handle_request(
 
     session_file = ensure_fn(bh, database)
     item_nos = [ln.item_no for ln in lines]
-    item_map, existing_order_lines = preflight_fn(session_file, database, order_no, item_nos)
+    item_map, all_existing_lines = preflight_fn(session_file, database, order_no, item_nos)
+    exact_existing_lines = [r for r in all_existing_lines if r.order_no.strip().upper() == order_no.upper()]
+    similar_existing_lines = [r for r in all_existing_lines if r.order_no.strip().upper() != order_no.upper()]
 
-    existing_by_item = {row.item_no.upper(): row for row in existing_order_lines}
+    existing_by_item = {row.item_no.upper(): row for row in exact_existing_lines}
     collisions = [
         {
             "order_no": existing_by_item[ln.item_no].order_no,
@@ -1127,7 +1149,7 @@ def handle_request(
         scdw=scdw,
         lines=lines,
         item_map=item_map,
-        existing_order_lines=existing_order_lines,
+        existing_order_lines=exact_existing_lines,
     )
     digest = _shared_payload_digest(canonical)
 
@@ -1138,10 +1160,22 @@ def handle_request(
         warnings.append(f"交货日期 {jhrq} 距今超过 2 年，请再次核对年份。")
     if not xsgj:
         warnings.append("销售国家 (xsgj) 当前留空，如需填写（如 英国/美国）请在正式提交前补齐。")
-    if existing_order_lines:
+    if exact_existing_lines:
         warnings.append(
-            f"ERP 中已存在同订单号 {order_no} 的 {len(existing_order_lines)} 条其他物料计划，本次为该订单号追加新行。"
+            f"ERP 中已存在同订单号 {order_no} 的 {len(exact_existing_lines)} 条其他物料计划，本次为该订单号追加新行。"
         )
+    if similar_existing_lines:
+        sim_orders = sorted({r.order_no for r in similar_existing_lines})
+        if commit:
+            warnings.append(
+                f"【疑似重单留痕】ERP 中同时存在形似订单号 {', '.join(sim_orders)}（0/O 或 1/I/L 差异）的 "
+                f"{len(similar_existing_lines)} 条同物料计划；本次已按用户确认正式写入 {order_no}。"
+            )
+        else:
+            warnings.append(
+                f"【疑似重单告警】ERP 中已存在形似订单号 {', '.join(sim_orders)}（0/O 或 1/I/L 差异）的 "
+                f"{len(similar_existing_lines)} 条同物料计划！请务必先发给用户核对是否为同一张订单，确认无重复后再提交。"
+            )
     for ln in lines:
         info = item_map[ln.item_no]
         if info.item_status and info.item_status != "在生产":
@@ -1207,7 +1241,7 @@ def handle_request(
                 "等待用户在新一轮对话明确确认后再凭 preview_token + note 调用 commit=true 正式写入。"
             ),
         }
-        if existing_order_lines:
+        if exact_existing_lines:
             out["existing_order_lines"] = [
                 {
                     "order_no": r.order_no,
@@ -1216,7 +1250,18 @@ def handle_request(
                     "jhrq": r.jhrq,
                     "status": r.status,
                 }
-                for r in existing_order_lines
+                for r in exact_existing_lines
+            ]
+        if similar_existing_lines:
+            out["similar_order_lines"] = [
+                {
+                    "order_no": r.order_no,
+                    "item_no": r.item_no,
+                    "scsl": r.scsl,
+                    "jhrq": r.jhrq,
+                    "status": r.status,
+                }
+                for r in similar_existing_lines
             ]
         if warnings:
             out["warnings"] = warnings
