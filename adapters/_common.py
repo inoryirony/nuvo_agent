@@ -44,7 +44,14 @@ PREVIEW_ERROR_CODE_MAP: dict[str, str] = {
 
 
 def decode_ps_bytes(raw: bytes | str | None) -> str:
-    """Decode PowerShell subprocess output safely, stripping any UTF-8 BOM."""
+    """Decode PowerShell subprocess output safely, stripping any UTF-8 BOM.
+
+    Windows PowerShell emits OEM CP936/GB18030 unless UTF-8 is explicitly forced,
+    and legacy SQL Server 2000 varchar columns can contain a truncated GBK lead byte.
+    When both strict UTF-8 and strict GB18030 fail, choose whichever lossy decode
+    produces fewer U+FFFD replacement characters instead of blindly decoding GBK
+    as UTF-8 (which turns every Chinese character in the stream into mojibake).
+    """
     if raw is None:
         return ""
     if isinstance(raw, str):
@@ -52,10 +59,14 @@ def decode_ps_bytes(raw: bytes | str | None) -> str:
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        try:
-            return raw.decode("gb18030")
-        except UnicodeDecodeError:
-            return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+        pass
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        pass
+    gb = raw.decode("gb18030", errors="replace").lstrip("\ufeff")
+    u8 = raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+    return gb if gb.count("\ufffd") <= u8.count("\ufffd") else u8
 
 
 def get_preview_secret(error_cls: Callable[[str, str], Exception]) -> str:

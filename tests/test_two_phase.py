@@ -805,3 +805,24 @@ def test_erp_service_cli_subprocess_describe_and_child_error() -> None:
     err_json = json.loads(proc_err.stdout)
     assert err_json["ok"] is False
     assert err_json["error_code"] == "UNBOUND_ERP_ACCOUNT"
+
+
+def test_decode_ps_bytes_preserves_gbk_with_truncated_sql2000_byte():
+    """Live SQL Server 2000 varchar rows can contain an orphan GBK lead byte; must not corrupt all other rows."""
+    from adapters._common import decode_ps_bytes
+
+    # Valid GBK rows + an orphan 0x81 byte before newline (invalid in both UTF-8 and GB18030)
+    raw_gbk = "艾睿（中国）电子贸易有限公司|叶贵桃|新单|".encode("gb18030") + b"\x81\n" + "|采购员确认".encode("gb18030")
+    decoded = decode_ps_bytes(raw_gbk)
+    assert "艾睿（中国）电子贸易有限公司" in decoded
+    assert "叶贵桃" in decoded
+    assert "新单" in decoded
+    assert "采购员确认" in decoded
+    assert decoded.count("\ufffd") == 1
+
+    # Valid UTF-8 with one invalid byte still prefers UTF-8
+    raw_u8 = "艾睿（中国）电子贸易有限公司|叶贵桃|新单|".encode() + b"\xff" + "|采购员确认".encode()
+    decoded_u8 = decode_ps_bytes(raw_u8)
+    assert "艾睿（中国）电子贸易有限公司" in decoded_u8
+    assert "采购员确认" in decoded_u8
+    assert decoded_u8.count("\ufffd") == 1
