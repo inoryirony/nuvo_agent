@@ -121,7 +121,7 @@ def _qms_db_config_path() -> str:
     explicit = str(os.environ.get("NUVO_QMS_DB_CONFIG") or "").strip()
     if explicit:
         return explicit
-    return str(Path(_qms_root()) / "qmsquery" / "db_config.json")
+    return str(Path(_qms_root()) / "qms-db.json")
 
 
 def _qms_database() -> str:

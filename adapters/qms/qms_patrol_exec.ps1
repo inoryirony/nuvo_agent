@@ -63,6 +63,17 @@ function Assert-SafeFilenamePart {
     }
 }
 
+function Unprotect-QmsPassword {
+    param([string]$Encrypted)
+    $sec = ConvertTo-SecureString -String $Encrypted
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try {
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    } finally {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
+
 function Resolve-DbConfigPath {
     param([string]$ExplicitPath)
     if ($ExplicitPath -and (Test-Path -LiteralPath $ExplicitPath)) {
@@ -71,12 +82,12 @@ function Resolve-DbConfigPath {
     $envRoot = $env:NUVO_QMS_ROOT
     $candidates = @()
     if ($envRoot) {
+        $candidates += (Join-Path $envRoot "qms-db.json")
         $candidates += (Join-Path $envRoot "qmsquery\db_config.json")
-        $candidates += (Join-Path $envRoot "db_config.json")
     }
     $candidates += @(
-        "D:\work\kustom-qms\qmsquery\db_config.json",
-        "D:\work\kustom-qms\db_config.json"
+        "D:\work\kustom-qms\qms-db.json",
+        "D:\work\kustom-qms\qmsquery\db_config.json"
     )
     foreach ($c in $candidates) {
         if ($c -and (Test-Path -LiteralPath $c)) { return $c }
@@ -87,17 +98,32 @@ function Resolve-DbConfigPath {
 function Get-DbConnectionString {
     param([string]$ConfigPath, [string]$Database)
     $resolved = Resolve-DbConfigPath -ExplicitPath $ConfigPath
-    $cfg = Get-Content -LiteralPath $resolved -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cfg = [System.IO.File]::ReadAllText($resolved, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 
-    $server = [string](Get-PropValue $cfg "server" "")
-    if (-not $server) { $server = [string](Get-PropValue $cfg "host" "") }
+    $server = ""
+    foreach ($k in @("server", "host", "data_source")) {
+        $v = Get-PropValue $cfg $k ""
+        if (-not [string]::IsNullOrWhiteSpace([string]$v)) { $server = [string]$v; break }
+    }
     $port = Get-PropValue $cfg "port" $null
     if ($port -and ($server -notmatch ',')) { $server = "$server,$port" }
 
-    $user = [string](Get-PropValue $cfg "user" "")
-    if (-not $user) { $user = [string](Get-PropValue $cfg "username" "") }
-    $password = [string](Get-PropValue $cfg "password" "")
-    $db = if ($Database) { $Database } else { [string](Get-PropValue $cfg "database" "NUVOSQL") }
+    $user = ""
+    foreach ($k in @("user", "uid", "username")) {
+        $v = Get-PropValue $cfg $k ""
+        if (-not [string]::IsNullOrWhiteSpace([string]$v)) { $user = [string]$v; break }
+    }
+    $pwdSec = [string](Get-PropValue $cfg "pwd_secure" "")
+    $pwdPlain = [string](Get-PropValue $cfg "password" "")
+    $password = if ($pwdSec) {
+        Unprotect-QmsPassword -Encrypted $pwdSec
+    } elseif ($pwdPlain) {
+        $pwdPlain
+    } else {
+        throw "DB_CONFIG_INVALID:Missing pwd_secure or password in $resolved"
+    }
+
+    $db = if ($Database) { $Database } else { "NUVOSQL" }
     if (-not $db) { $db = "NUVOSQL" }
     if ($db -ine "NUVOSQL") {
         throw "DATABASE_NOT_ALLOWED:Only NUVOSQL is permitted (got '$db')"
@@ -113,8 +139,6 @@ function Get-DbConnectionString {
     $builder["User ID"] = $user
     $builder["Password"] = $password
     $builder["Connect Timeout"] = 15
-    $builder["Encrypt"] = $false
-    $builder["TrustServerCertificate"] = $true
     return $builder.ConnectionString
 }
 
