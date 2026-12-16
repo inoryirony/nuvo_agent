@@ -1,0 +1,805 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adapters import _two_phase as tp
+from adapters.erp import (
+    _erp_cli as erp_cli,
+    erp_plan_draft,
+    erp_po_confirm,
+    erp_service,
+    erp_stock_draft,
+)
+
+
+def _caller(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "principal": "dws:10001",
+        "contact_id": "10001",
+        "chat_type": "direct",
+        "synthetic": False,
+        "run_id": "run-turn-1",
+        "account": {"newnuvo": "yaohu", "hangka": "yaohu"},
+    }
+    base.update(overrides)
+    return base
+
+
+# ---------------------------------------------------------------------------
+# adapters/_two_phase.py
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_write_and_load_json_dict(tmp_path: Path) -> None:
+    target = tmp_path / "sub" / "state.json"
+    assert tp.load_json_dict(target) == {}
+
+    tp.atomic_write_json(target, {"b": 2, "a": "中文"})
+    assert tp.load_json_dict(target) == {"a": "中文", "b": 2}
+
+    # Corrupt JSON or non-dict JSON returns empty dict safely
+    target.write_text("{not valid json", encoding="utf-8")
+    assert tp.load_json_dict(target) == {}
+    target.write_text("[1, 2, 3]", encoding="utf-8")
+    assert tp.load_json_dict(target) == {}
+
+
+def test_two_phase_guard_happy_path_same_turn_replay_mismatch_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-two-phase-secret-12345")
+    used_path = tmp_path / ".used-po.json"
+    guard = tp.TwoPhaseGuard(
+        prefix="ppo",
+        used_store_path=used_path,
+        ttl_sec=300,
+        retention_sec=3600,
+        known_prefixes=("ppo", "pplan", "pstock"),
+    )
+    payload = {"doc_no": "PO20260001", "status": "新单", "operator": "yaohu"}
+
+    # Mint in turn 1
+    token = guard.mint(payload, _caller(run_id="run-1"), now_ts=1_700_000_000)
+    assert token.startswith("ppo.")
+    assert guard.minted_store_path.is_file()
+    minted = tp.load_json_dict(guard.minted_store_path)
+    fp = guard.token_fingerprint(token)
+    assert minted[fp]["run_id"] == "run-1"
+    assert minted[fp]["ts"] == 1_700_000_000
+
+    # Same-turn commit rejected in preflight_commit_guard (BEFORE ERP login)
+    with pytest.raises(tp.AdapterError) as exc_same_pre:
+        guard.preflight_commit_guard(token, _caller(run_id="run-1"), now_ts=1_700_000_010)
+    assert exc_same_pre.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    # Same-turn commit also rejected in consume
+    with pytest.raises(tp.AdapterError) as exc_same_con:
+        guard.consume(token, payload, _caller(run_id="run-1"), now_ts=1_700_000_010)
+    assert exc_same_con.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    # Omitted or empty run_id on commit cannot bypass same-turn guard when token was minted with run_id
+    for missing_run_caller in (_caller(run_id=""), _caller(run_id="   "), _caller(run_id=None)):
+        with pytest.raises(tp.AdapterError) as exc_empty_pre:
+            guard.preflight_commit_guard(token, missing_run_caller, now_ts=1_700_000_010)
+        assert exc_empty_pre.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+        with pytest.raises(tp.AdapterError) as exc_empty_con:
+            guard.consume(token, payload, missing_run_caller, now_ts=1_700_000_010)
+        assert exc_empty_con.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    # Cross-prefix token fails with PREVIEW_MISMATCH
+    other_guard = tp.TwoPhaseGuard(prefix="pplan", used_store_path=tmp_path / ".used-plan.json")
+    other_token = other_guard.mint(payload, _caller(run_id="run-1"), now_ts=1_700_000_000)
+    with pytest.raises(tp.AdapterError) as exc_cross:
+        guard.preflight_commit_guard(other_token, _caller(run_id="run-2"), now_ts=1_700_000_010)
+    assert exc_cross.value.code == "PREVIEW_MISMATCH"
+
+    # Expired token fails in preflight_commit_guard
+    with pytest.raises(tp.AdapterError) as exc_exp:
+        guard.preflight_commit_guard(token, _caller(run_id="run-2"), now_ts=1_700_000_301)
+    assert exc_exp.value.code == "PREVIEW_EXPIRED"
+
+    # Payload / state drift fails digest match in consume (and does NOT mark token used)
+    drifted_payload = {**payload, "status": "采购员确认"}
+    with pytest.raises(tp.AdapterError) as exc_drift:
+        guard.consume(token, drifted_payload, _caller(run_id="run-2"), now_ts=1_700_000_050)
+    assert exc_drift.value.code == "PREVIEW_MISMATCH"
+
+    # Valid new-turn preflight + consume succeeds
+    raw_tok, exp_ts, digest, sig = guard.preflight_commit_guard(
+        token, _caller(run_id="run-2"), now_ts=1_700_000_060
+    )
+    assert raw_tok == token
+    assert exp_ts == 1_700_000_300
+    assert len(digest) == 24 and len(sig) == 24
+    guard.consume(token, payload, _caller(run_id="run-2"), now_ts=1_700_000_060)
+
+    # Replay rejected immediately in preflight_commit_guard AND consume
+    with pytest.raises(tp.AdapterError) as exc_rep_pre:
+        guard.preflight_commit_guard(token, _caller(run_id="run-3"), now_ts=1_700_000_070)
+    assert exc_rep_pre.value.code == "PREVIEW_ALREADY_USED"
+
+    with pytest.raises(tp.AdapterError) as exc_rep_con:
+        guard.consume(token, payload, _caller(run_id="run-3"), now_ts=1_700_000_070)
+    assert exc_rep_con.value.code == "PREVIEW_ALREADY_USED"
+
+
+def test_two_phase_guard_prunes_stale_minted_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-two-phase-secret-12345")
+    guard = tp.TwoPhaseGuard(
+        prefix="ppo",
+        used_store_path=tmp_path / ".used.json",
+        ttl_sec=60,
+        retention_sec=120,
+    )
+    t1 = guard.mint({"k": 1}, _caller(run_id="r1"), now_ts=1_000)
+    fp1 = guard.token_fingerprint(t1)
+    assert fp1 in tp.load_json_dict(guard.minted_store_path)
+
+    # Much later mint prunes stale entry t1
+    t2 = guard.mint({"k": 2}, _caller(run_id="r2"), now_ts=5_000)
+    minted = tp.load_json_dict(guard.minted_store_path)
+    assert fp1 not in minted
+    assert guard.token_fingerprint(t2) in minted
+
+
+def test_two_phase_guard_corrupt_stores_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-two-phase-secret-12345")
+    used_path = tmp_path / ".used-po.json"
+    guard = tp.TwoPhaseGuard(prefix="ppo", used_store_path=used_path)
+    payload = {"doc_no": "PO20260001"}
+    token = guard.mint(payload, _caller(run_id="turn-1"), now_ts=1_700_000_000)
+
+    # Corrupt .minted.json fails closed across mint, preflight, and consume (and does not overwrite store)
+    for corrupt_content in ("{not valid json", "[1, 2, 3]"):
+        guard.minted_store_path.write_text(corrupt_content, encoding="utf-8")
+        with pytest.raises(tp.AdapterError) as exc_m:
+            guard.mint({"doc_no": "PO20260002"}, _caller(run_id="turn-2"), now_ts=1_700_000_010)
+        assert exc_m.value.code == "PREVIEW_STORE_ERROR"
+        assert guard.minted_store_path.read_text(encoding="utf-8") == corrupt_content
+
+        with pytest.raises(tp.AdapterError) as exc_p:
+            guard.preflight_commit_guard(token, _caller(run_id="turn-2"), now_ts=1_700_000_010)
+        assert exc_p.value.code == "PREVIEW_STORE_ERROR"
+
+        with pytest.raises(tp.AdapterError) as exc_c:
+            guard.consume(token, payload, _caller(run_id="turn-2"), now_ts=1_700_000_010)
+        assert exc_c.value.code == "PREVIEW_STORE_ERROR"
+
+    # Restore valid minted store, then corrupt .used.json -> preflight fails closed
+    guard.minted_store_path.unlink()
+    token2 = guard.mint(payload, _caller(run_id="turn-1"), now_ts=1_700_000_000)
+    used_path.write_text("{broken-used-store", encoding="utf-8")
+    with pytest.raises(tp.AdapterError) as exc_u:
+        guard.preflight_commit_guard(token2, _caller(run_id="turn-2"), now_ts=1_700_000_010)
+    assert exc_u.value.code == "PREVIEW_STORE_ERROR"
+
+
+def test_require_dm_only() -> None:
+    for ok_type in ("dm", "direct", "private", "p2p", "single", "console", "cli", "DIRECT"):
+        tp.require_dm_only({"chat_type": ok_type, "synthetic": False}, message="dm only")
+        tp.require_dm_only({"chat_type": ok_type, "synthetic": None}, message="dm only")
+        tp.require_dm_only({"chat_type": ok_type}, message="dm only")
+
+    for bad_type in ("", "   ", None, "group", "room", "channel", 123):
+        with pytest.raises(tp.AdapterError) as exc:
+            tp.require_dm_only({"chat_type": bad_type, "synthetic": False}, message="dm only")
+        assert exc.value.code == "DM_ONLY"
+
+    with pytest.raises(tp.AdapterError) as exc_missing:
+        tp.require_dm_only({"synthetic": False}, message="dm only")
+    assert exc_missing.value.code == "DM_ONLY"
+
+    for bad_syn in (True, "true", "false", 1, 0):
+        with pytest.raises(tp.AdapterError) as exc_syn:
+            tp.require_dm_only({"chat_type": "direct", "synthetic": bad_syn}, message="no synthetic")
+        assert exc_syn.value.code == "DM_ONLY"
+
+
+def test_append_audit_jsonl_normal_and_oserror_nonfatal(tmp_path: Path) -> None:
+    log_file = tmp_path / "logs" / "audit.jsonl"
+    rec = {"action": "po_confirm", "doc_no": "PO001"}
+    warn = tp.append_audit_jsonl(log_file, rec)
+    assert warn is None
+    assert "ts" not in rec  # caller dict not mutated
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    parsed = json.loads(lines[0])
+    assert parsed["doc_no"] == "PO001"
+    assert parsed["ts"].endswith("Z")
+
+    # Pointing at an existing directory triggers OSError -> returns warning string, never raises
+    dir_path = tmp_path / "is_a_dir"
+    dir_path.mkdir()
+    warn2 = tp.append_audit_jsonl(dir_path, {"doc_no": "PO002"})
+    assert isinstance(warn2, str) and "Audit log append failed" in warn2
+
+
+def test_run_exec_cli_modes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def _desc() -> dict[str, Any]:
+        return {"tools": [{"name": "demo_tool"}]}
+
+    def _handle(req: dict[str, Any]) -> dict[str, Any]:
+        mode = req.get("mode")
+        if mode == "adapter_err":
+            raise tp.AdapterError("BAD_INPUT", "bad input", details={"field": "x"})
+        if mode == "boom":
+            raise RuntimeError("unexpected boom")
+        return {"ok": True, "echo": req.get("arguments")}
+
+    # --describe
+    assert tp.run_exec_cli(_desc, _handle, argv=["--describe"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"tools": [{"name": "demo_tool"}]}
+
+    # Happy stdin JSON
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"arguments": {"a": 1}})))
+    assert tp.run_exec_cli(_desc, _handle, argv=[]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "echo": {"a": 1}}
+
+    # AdapterError
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"mode": "adapter_err"})))
+    assert tp.run_exec_cli(_desc, _handle, argv=[]) == 1
+    out_err = json.loads(capsys.readouterr().out)
+    assert out_err == {
+        "ok": False,
+        "error_code": "BAD_INPUT",
+        "error": "bad input",
+        "details": {"field": "x"},
+    }
+
+    # Malformed JSON -> INVALID_REQUEST
+    monkeypatch.setattr("sys.stdin", io.StringIO("{broken"))
+    assert tp.run_exec_cli(_desc, _handle, argv=[]) == 1
+    out_bad = json.loads(capsys.readouterr().out)
+    assert out_bad["ok"] is False and out_bad["error_code"] == "INVALID_REQUEST"
+
+    # Unexpected error -> INTERNAL_ERROR
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"mode": "boom"})))
+    assert tp.run_exec_cli(_desc, _handle, argv=[]) == 1
+    out_int = json.loads(capsys.readouterr().out)
+    assert out_int["ok"] is False and out_int["error_code"] == "INTERNAL_ERROR"
+
+
+# ---------------------------------------------------------------------------
+# adapters/erp/_erp_cli.py
+# ---------------------------------------------------------------------------
+
+
+def test_erp_cli_resolve_database() -> None:
+    assert erp_cli.resolve_database(None) == "newnuvo"
+    assert erp_cli.resolve_database("") == "newnuvo"
+    assert erp_cli.resolve_database("  HangKa ") == "hangka"
+
+    for bad in (0, False, ["newnuvo"], "unknown_db"):
+        with pytest.raises(tp.AdapterError) as exc:
+            erp_cli.resolve_database(bad)
+        assert exc.value.code == "INVALID_DATABASE"
+
+
+def test_erp_cli_resolve_erp_bh_strict_and_wecom_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # From caller["account"]
+    assert erp_cli.resolve_erp_bh({"principal": "dws:1", "account": {"newnuvo": "yaohu"}}, "newnuvo") == "yaohu"
+    assert erp_cli.resolve_erp_bh({"principal": "dws:1", "account": {"*": "mll"}}, "hangka") == "mll"
+
+    # From caller["accounts"]["erp"]
+    assert (
+        erp_cli.resolve_erp_bh({"principal": "dws:1", "accounts": {"erp": {"newnuvo": "clj"}}}, "newnuvo")
+        == "clj"
+    )
+
+    # Zero None -> "None" bugs
+    with pytest.raises(tp.AdapterError) as exc_none:
+        erp_cli.resolve_erp_bh({"principal": "dws:1", "account": {"newnuvo": None}}, "newnuvo")
+    assert exc_none.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Non-string values rejected
+    for bad_val in (True, 123, ["yaohu"]):
+        with pytest.raises(tp.AdapterError) as exc_type:
+            erp_cli.resolve_erp_bh({"principal": "dws:1", "account": {"newnuvo": bad_val}}, "newnuvo")
+        assert exc_type.value.code == "INVALID_ERP_ACCOUNT"
+
+    # Bare string account rejected as ambiguous
+    with pytest.raises(tp.AdapterError) as exc_str:
+        erp_cli.resolve_erp_bh({"principal": "dws:1", "account": "yaohu"}, "newnuvo")
+    assert exc_str.value.code == "AMBIGUOUS_ACCOUNT_BINDING"
+
+    # Standalone CLI fallback to erp-wecom-map.json (only when caller has NO gateway account/accounts claims)
+    map_file = tmp_path / "erp-wecom-map.json"
+    map_file.write_text(
+        json.dumps(
+            {
+                "dws:200": {"newnuvo": "ygt", "hangka": None},
+                "dws:250": {"newnuvo": "ygt", "hangka": "hk_op"},
+                "300": "zly",
+                "dws:400": None,
+                "dws:500": {"newnuvo": 999},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NUVO_ERP_WECOM_MAP", str(map_file))
+
+    assert erp_cli.resolve_erp_bh({"principal": "dws:200"}, "newnuvo") == "ygt"
+    with pytest.raises(tp.AdapterError) as exc_hk:
+        erp_cli.resolve_erp_bh({"principal": "dws:200"}, "hangka")
+    assert exc_hk.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Gateway callers with "account" or "accounts" NEVER fall back to erp-wecom-map.json
+    with pytest.raises(tp.AdapterError) as exc_no_fb_db:
+        erp_cli.resolve_erp_bh(
+            {"principal": "dws:250", "account": {"newnuvo": "ygt"}},
+            "hangka",
+        )
+    assert exc_no_fb_db.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    with pytest.raises(tp.AdapterError) as exc_no_fb_empty:
+        erp_cli.resolve_erp_bh(
+            {"principal": "dws:250", "account": None, "accounts": {}},
+            "newnuvo",
+        )
+    assert exc_no_fb_empty.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Bare string entry in erp-wecom-map.json rejected as AMBIGUOUS_ACCOUNT_BINDING
+    with pytest.raises(tp.AdapterError) as exc_bare_map:
+        erp_cli.resolve_erp_bh({"principal": "dws:300", "contact_id": "300"}, "newnuvo")
+    assert exc_bare_map.value.code == "AMBIGUOUS_ACCOUNT_BINDING"
+
+    with pytest.raises(tp.AdapterError) as exc_null_map:
+        erp_cli.resolve_erp_bh({"principal": "dws:400"}, "newnuvo")
+    assert exc_null_map.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    with pytest.raises(tp.AdapterError) as exc_bad_map:
+        erp_cli.resolve_erp_bh({"principal": "dws:500"}, "newnuvo")
+    assert exc_bad_map.value.code == "INVALID_ERP_ACCOUNT"
+
+
+def test_erp_cli_validators_and_encoding() -> None:
+    assert erp_cli.validate_bool("commit", None, default=False) is False
+    assert erp_cli.validate_bool("commit", True) is True
+    for bad_bool in ("true", 1, 0, []):
+        with pytest.raises(tp.AdapterError) as exc:
+            erp_cli.validate_bool("commit", bad_bool)
+        assert exc.value.code == "INVALID_ARG"
+
+    assert erp_cli.validate_note("姚虎私聊确认采购订单") == "姚虎私聊确认采购订单"
+    for bad_note in (
+        None,
+        123,
+        "",
+        "abc",
+        "-Database",
+        "ok..path",
+        "ok\x00null",
+        "ok;drop",
+        "ok~sep",
+        "ok--sql",
+        "ok/*sql*/",
+    ):
+        with pytest.raises(tp.AdapterError) as exc_n:
+            erp_cli.validate_note(bad_note)
+        assert exc_n.value.code == "INVALID_ARG", f"expected INVALID_ARG for {bad_note!r}"
+
+    with pytest.raises(tp.AdapterError) as exc_enc:
+        erp_cli.validate_note("姚虎确认 ✅")
+    assert exc_enc.value.code == "INVALID_ENCODING"
+
+    with pytest.raises(tp.AdapterError) as exc_len:
+        erp_cli.validate_note("测" * 101)
+    assert exc_len.value.code == "FIELD_TOO_LONG"
+
+    assert erp_cli.sql_ascii_expr("") == "''"
+    assert erp_cli.sql_ascii_expr("A'B新") == "'A''B'+NCHAR(26032)"
+
+    b64 = erp_cli.encode_json_b64({"k": "v"})
+    assert json.loads(base64.b64decode(b64).decode("utf-8")) == {"k": "v"}
+
+    with pytest.raises(tp.AdapterError) as exc_big:
+        erp_cli.encode_json_b64({"blob": "x" * erp_cli.MAX_B64_CHARS})
+    assert exc_big.value.code == "PAYLOAD_TOO_LARGE"
+
+
+def test_erp_cli_parse_sentinel_rows_and_subprocess_wrappers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = (
+        "row_text\n"
+        "NUVO_PO~CG26001~供应商A~新单~END\n"
+        "NUVO_PO~CG26002~供应商B~新单~END\n"
+        "NUVO_PO_DONE~END\n"
+    )
+    rows = erp_cli.parse_sentinel_rows(
+        stdout,
+        row_prefix="NUVO_PO~",
+        row_suffix="~END",
+        done_marker="NUVO_PO_DONE~END",
+        expected_cols=3,
+    )
+    assert rows == [["CG26001", "供应商A", "新单"], ["CG26002", "供应商B", "新单"]]
+
+    # Also works when row_prefix omits trailing '~'
+    rows2 = erp_cli.parse_sentinel_rows(stdout, row_prefix="NUVO_PO", expected_cols=3)
+    assert rows2 == rows
+
+    # Missing DONE marker fails closed
+    with pytest.raises(tp.AdapterError) as exc_done:
+        erp_cli.parse_sentinel_rows(
+            "NUVO_PO~CG26001~供应商A~新单~END\n",
+            row_prefix="NUVO_PO~",
+            done_marker="NUVO_PO_DONE~END",
+        )
+    assert exc_done.value.code == "ERP_QUERY_INCOMPLETE"
+
+    # Wrong column count fails closed
+    with pytest.raises(tp.AdapterError) as exc_cols:
+        erp_cli.parse_sentinel_rows(stdout, row_prefix="NUVO_PO~", expected_cols=4)
+    assert exc_cols.value.code == "ERP_PARSE_ERROR"
+
+    # Missing suffix fails closed
+    with pytest.raises(tp.AdapterError) as exc_suf:
+        erp_cli.parse_sentinel_rows("NUVO_PO~CG26001~BAD\n", row_prefix="NUVO_PO~")
+    assert exc_suf.value.code == "ERP_PARSE_ERROR"
+
+    # Permission denied in stdout fails with ERP_PERMISSION_DENIED
+    with pytest.raises(tp.AdapterError) as exc_perm:
+        erp_cli.parse_sentinel_rows("[denied] no menu 010708", row_prefix="NUVO_PO~")
+    assert exc_perm.value.code == "ERP_PERMISSION_DENIED"
+
+    # erp_query & erp_exec wrap run_powershell cleanly
+    (tmp_path / "erp.ps1").write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("NUVO_ERP_ROOT", str(tmp_path))
+    captured: list[list[str]] = []
+
+    def _fake_ps(script: Path, args: list[str], *, timeout_sec: float = 30.0) -> tuple[int, str, str]:
+        captured.append(args)
+        return 0, "NUVO_PO~CG26001~OK~END\n", ""
+
+    monkeypatch.setattr(erp_cli, "run_powershell", _fake_ps)
+    q_out = erp_cli.erp_query(tmp_path / "sess.json", "newnuvo", "SELECT 1")
+    assert "CG26001" in q_out
+    assert captured[0][0] == "query"
+
+    e_out = erp_cli.erp_exec("po-status", ["-StockNo", "CG26001"])
+    assert "CG26001" in e_out
+    assert captured[1] == ["po-status", "-StockNo", "CG26001"]
+
+
+def test_run_powershell_timeout_and_oserror_sanitized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_sql = "SELECT secret_col FROM dbo.secret_table WHERE pw='TOP_SECRET_SQL'"
+    script = tmp_path / "erp.ps1"
+
+    def _raise_timeout(cmd: list[str], **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=12.5)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(tp.AdapterError) as exc_to:
+        erp_cli.run_powershell(script, ["query", "-Sql", secret_sql], timeout_sec=12.5)
+    assert exc_to.value.code == "EXEC_TIMEOUT"
+    assert secret_sql not in exc_to.value.message
+    assert str(script) not in exc_to.value.message
+
+    def _raise_oserror(cmd: list[str], **_kwargs: Any) -> Any:
+        raise FileNotFoundError(2, "No such file or directory", cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(tp.AdapterError) as exc_os:
+        erp_cli.run_powershell(script, ["query", "-Sql", secret_sql], timeout_sec=12.5)
+    assert exc_os.value.code == "ERP_EXEC_ERROR"
+    assert secret_sql not in exc_os.value.message
+    assert str(script) not in exc_os.value.message
+
+
+def test_run_two_phase_transition_lifecycle_and_fast_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-transition-secret-999")
+    audit_log = tmp_path / "po-audit.jsonl"
+    guard = tp.TwoPhaseGuard(prefix="ppo", used_store_path=tmp_path / ".used-po.json")
+    spec = erp_cli.TransitionSpec(
+        prefix="ppo",
+        menu_cdbh="010708",
+        guard=guard,
+        audit_log_path=audit_log,
+        dm_only_commit=True,
+    )
+
+    state_holder = {"status": "新单"}
+    session_calls = 0
+
+    def _ensure(bh: str, db: str) -> Path:
+        nonlocal session_calls
+        session_calls += 1
+        return tmp_path / f"erp-{bh}-{db}.json"
+
+    def _validate(args: dict[str, Any], database: str, bh: str) -> dict[str, Any]:
+        return {"stock_no": str(args["stock_no"])}
+
+    def _fetch_state(sess: Path, database: str, bh: str, validated: dict[str, Any]) -> dict[str, Any]:
+        return {"stock_no": validated["stock_no"], "status": state_holder["status"]}
+
+    def _digest_payload(
+        caller: dict[str, Any],
+        database: str,
+        bh: str,
+        validated: dict[str, Any],
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "principal": caller.get("principal"),
+            "database": database,
+            "bh": bh,
+            "stock_no": validated["stock_no"],
+            "pre_status": state["status"],
+        }
+
+    def _exec(
+        sess: Path,
+        database: str,
+        bh: str,
+        validated: dict[str, Any],
+        state: dict[str, Any],
+        *,
+        commit: bool,
+        note: str,
+    ) -> dict[str, Any]:
+        return {"committed": commit, "note": note}
+
+    def _format(**kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mode": "committed" if kw["commit"] else "dry_run",
+            "preview_token": kw["preview_token"],
+            "audit_warning": kw["audit_warning"],
+            "exec": kw["exec_result"],
+        }
+
+    # 1. Dry-run mints token
+    r1 = erp_cli.run_two_phase_transition(
+        spec,
+        args={"stock_no": "CG26001", "commit": False},
+        caller=_caller(run_id="turn-1"),
+        validate_fn=_validate,
+        fetch_state_fn=_fetch_state,
+        build_digest_payload_fn=_digest_payload,
+        exec_fn=_exec,
+        format_result_fn=_format,
+        ensure_session_fn=_ensure,
+        now_ts=1_700_000_000,
+    )
+    assert r1["ok"] is True and r1["mode"] == "dry_run"
+    tok = r1["preview_token"]
+    assert tok.startswith("ppo.")
+    assert session_calls == 1
+
+    # 1b. Non-string preview_token rejected cleanly as INVALID_ARG before session/guard
+    for bad_token in (123, True, ["ppo.abc"]):
+        with pytest.raises(tp.AdapterError) as exc_tok_type:
+            erp_cli.run_two_phase_transition(
+                spec,
+                args={"stock_no": "CG26001", "commit": True, "preview_token": bad_token, "note": "姚虎确认提交"},
+                caller=_caller(run_id="turn-2"),
+                validate_fn=_validate,
+                fetch_state_fn=_fetch_state,
+                build_digest_payload_fn=_digest_payload,
+                exec_fn=_exec,
+                format_result_fn=_format,
+                ensure_session_fn=_ensure,
+                now_ts=1_700_000_005,
+            )
+        assert exc_tok_type.value.code == "INVALID_ARG"
+    assert session_calls == 1
+
+    # 2. Same-turn commit fails BEFORE ensure_session is invoked
+    with pytest.raises(tp.AdapterError) as exc_same:
+        erp_cli.run_two_phase_transition(
+            spec,
+            args={"stock_no": "CG26001", "commit": True, "preview_token": tok, "note": "姚虎确认提交"},
+            caller=_caller(run_id="turn-1"),
+            validate_fn=_validate,
+            fetch_state_fn=_fetch_state,
+            build_digest_payload_fn=_digest_payload,
+            exec_fn=_exec,
+            format_result_fn=_format,
+            ensure_session_fn=_ensure,
+            now_ts=1_700_000_010,
+        )
+    assert exc_same.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+    assert session_calls == 1
+
+    # 3. Group chat commit fails with DM_ONLY BEFORE ensure_session
+    with pytest.raises(tp.AdapterError) as exc_grp:
+        erp_cli.run_two_phase_transition(
+            spec,
+            args={"stock_no": "CG26001", "commit": True, "preview_token": tok, "note": "姚虎确认提交"},
+            caller=_caller(run_id="turn-2", chat_type="group"),
+            validate_fn=_validate,
+            fetch_state_fn=_fetch_state,
+            build_digest_payload_fn=_digest_payload,
+            exec_fn=_exec,
+            format_result_fn=_format,
+            ensure_session_fn=_ensure,
+            now_ts=1_700_000_020,
+        )
+    assert exc_grp.value.code == "DM_ONLY"
+    assert session_calls == 1
+
+    # 4. Live state drift fails with PREVIEW_MISMATCH
+    state_holder["status"] = "已审核"
+    with pytest.raises(tp.AdapterError) as exc_drift:
+        erp_cli.run_two_phase_transition(
+            spec,
+            args={"stock_no": "CG26001", "commit": True, "preview_token": tok, "note": "姚虎确认提交"},
+            caller=_caller(run_id="turn-2"),
+            validate_fn=_validate,
+            fetch_state_fn=_fetch_state,
+            build_digest_payload_fn=_digest_payload,
+            exec_fn=_exec,
+            format_result_fn=_format,
+            ensure_session_fn=_ensure,
+            now_ts=1_700_000_025,
+        )
+    assert exc_drift.value.code == "PREVIEW_MISMATCH"
+    state_holder["status"] = "新单"
+
+    # 5. Valid new-turn commit succeeds and appends audit JSONL
+    r2 = erp_cli.run_two_phase_transition(
+        spec,
+        args={"stock_no": "CG26001", "commit": True, "preview_token": tok, "note": "姚虎确认提交"},
+        caller=_caller(run_id="turn-2"),
+        validate_fn=_validate,
+        fetch_state_fn=_fetch_state,
+        build_digest_payload_fn=_digest_payload,
+        exec_fn=_exec,
+        format_result_fn=_format,
+        ensure_session_fn=_ensure,
+        now_ts=1_700_000_030,
+    )
+    assert r2["ok"] is True and r2["mode"] == "committed" and r2["audit_warning"] is None
+    audit_lines = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
+    assert len(audit_lines) == 1
+    assert audit_lines[0]["menu_cdbh"] == "010708"
+    assert audit_lines[0]["operator_bh"] == "yaohu"
+
+    # 6. Replay fails in preflight BEFORE ensure_session
+    calls_before = session_calls
+    with pytest.raises(tp.AdapterError) as exc_rep:
+        erp_cli.run_two_phase_transition(
+            spec,
+            args={"stock_no": "CG26001", "commit": True, "preview_token": tok, "note": "姚虎重复提交"},
+            caller=_caller(run_id="turn-3"),
+            validate_fn=_validate,
+            fetch_state_fn=_fetch_state,
+            build_digest_payload_fn=_digest_payload,
+            exec_fn=_exec,
+            format_result_fn=_format,
+            ensure_session_fn=_ensure,
+            now_ts=1_700_000_040,
+        )
+    assert exc_rep.value.code == "PREVIEW_ALREADY_USED"
+    assert session_calls == calls_before
+
+
+# ---------------------------------------------------------------------------
+# adapters/erp/erp_service.py
+# ---------------------------------------------------------------------------
+
+
+def test_erp_service_describe_tools_uniqueness_and_count() -> None:
+    desc = erp_service.describe_tools()
+    tools = desc["tools"]
+    names = [t["name"] for t in tools]
+    actions = [t["action"] for t in tools]
+    assert names == [
+        "check_stock",
+        "stock_out_2001",
+        "stock_draft",
+        "erp_plan_draft",
+        "erp_po_confirm_list",
+        "erp_po_confirm",
+    ]
+    assert len(names) == len(set(names)) == 6
+    assert len(actions) == len(set(actions)) == 6
+
+
+def test_erp_service_routing_for_all_tools_and_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_stock(req: dict[str, Any]) -> dict[str, Any]:
+        seen.append(("stock", req))
+        return {"ok": True, "owner": "stock", "action": req.get("action")}
+
+    def _fake_plan(req: dict[str, Any]) -> dict[str, Any]:
+        seen.append(("plan", req))
+        return {"ok": True, "owner": "plan", "action": req.get("action")}
+
+    def _fake_po(req: dict[str, Any]) -> dict[str, Any]:
+        seen.append(("po", req))
+        return {"ok": True, "owner": "po", "action": req.get("action")}
+
+    monkeypatch.setattr(erp_stock_draft, "handle_request", _fake_stock)
+    monkeypatch.setattr(erp_plan_draft, "handle_request", _fake_plan)
+    monkeypatch.setattr(erp_po_confirm, "handle_request", _fake_po)
+    monkeypatch.setattr(erp_service, "TOOL_ROUTER", erp_service._build_router())
+
+    cases = [
+        ({"tool": "mcp__erp__check_stock", "arguments": {}, "caller": {}}, "stock", "check_stock"),
+        ({"action": "check_stock", "arguments": {}, "caller": {}}, "stock", "check_stock"),
+        ({"tool": "mcp__erp__stock_out_2001", "arguments": {}, "caller": {}}, "stock", "stock_out_2001"),
+        ({"tool": "mcp__erp__stock_draft", "action": "mcp__erp__stock_draft", "arguments": {}, "caller": {}}, "stock", "stock_draft"),
+        ({"tool": "mcp__erp__erp_plan_draft", "arguments": {}, "caller": {}}, "plan", "erp_plan_draft"),
+        ({"tool": "mcp__erp_plan__erp_plan_draft", "arguments": {}, "caller": {}}, "plan", "erp_plan_draft"),
+        ({"action": "erp_plan_draft", "arguments": {}, "caller": {}}, "plan", "erp_plan_draft"),
+        ({"action": "draft", "arguments": {}, "caller": {}}, "plan", "erp_plan_draft"),
+        ({"tool": "mcp__erp__erp_po_confirm_list", "arguments": {}, "caller": {}}, "po", "erp_po_confirm_list"),
+        ({"action": "erp_po_confirm_list", "arguments": {}, "caller": {}}, "po", "erp_po_confirm_list"),
+        ({"tool": "mcp__erp__erp_po_confirm", "arguments": {}, "caller": {}}, "po", "erp_po_confirm"),
+        ({"action": "erp_po_confirm", "arguments": {}, "caller": {}}, "po", "erp_po_confirm"),
+    ]
+    for req, expected_owner, expected_action in cases:
+        res = erp_service.handle_request(req)
+        assert res == {"ok": True, "owner": expected_owner, "action": expected_action}
+
+    with pytest.raises(tp.AdapterError) as exc:
+        erp_service.handle_request({"tool": "mcp__erp__nonexistent", "arguments": {}, "caller": {}})
+    assert exc.value.code == "UNKNOWN_ACTION"
+
+
+def test_erp_service_cli_subprocess_describe_and_child_error() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    pulsar_path = str(repo.parent / "pulsar")
+    env["PYTHONPATH"] = (
+        f"{pulsar_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pulsar_path
+    )
+    proc = subprocess.run(
+        [sys.executable, str(repo / "adapters" / "erp" / "erp_service.py"), "--describe"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    parsed = json.loads(proc.stdout)
+    assert [t["name"] for t in parsed["tools"]] == [
+        "check_stock",
+        "stock_out_2001",
+        "stock_draft",
+        "erp_plan_draft",
+        "erp_po_confirm_list",
+        "erp_po_confirm",
+    ]
+
+    # Child AdapterError (e.g. UNBOUND_ERP_ACCOUNT from erp_stock_draft) serializes cleanly
+    proc_err = subprocess.run(
+        [sys.executable, str(repo / "adapters" / "erp" / "erp_service.py")],
+        input=json.dumps({"tool": "mcp__erp__check_stock", "arguments": {}, "caller": {}}),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=15,
+    )
+    assert proc_err.returncode == 1
+    err_json = json.loads(proc_err.stdout)
+    assert err_json["ok"] is False
+    assert err_json["error_code"] == "UNBOUND_ERP_ACCOUNT"

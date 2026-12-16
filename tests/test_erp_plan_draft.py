@@ -97,6 +97,7 @@ def test_describe_tools_contract() -> None:
     assert len(tools) == 1
     tool = tools[0]
     assert tool["name"] == "erp_plan_draft"
+    assert tool["action"] == "erp_plan_draft"
     assert tool["lock"] == "erp_plan_draft"
     assert tool["dry_run_when"] == {"commit": False}
     assert tool["inputSchema"]["additionalProperties"] is False
@@ -106,14 +107,16 @@ def test_example_configs_align_with_adapter() -> None:
     repo = Path(__file__).resolve().parents[1]
     gw = json.loads((repo / "config" / "tool-gateway.example.json").read_text(encoding="utf-8"))
     perms = json.loads((repo / "config" / "permissions.example.json").read_text(encoding="utf-8"))
-    svc = gw["services"]["erp_plan"]
+    assert "erp_plan" not in gw["services"]
+    svc = gw["services"]["erp"]
     assert svc["command"][0] == "python"
-    assert svc["lock"] == "erp_plan_draft"
+    assert svc["command"][1].endswith("adapters/erp/erp_service.py")
+    assert svc["lock"] == "erp_read"
     assert svc["timeout_sec"] >= 120.0
     lock = perms["locks"]["erp_plan_draft"]
     assert lock["allow_groups"] == []
     assert lock["allow_synthetic"] is False
-    assert "mcp__erp_plan__erp_plan_draft" in lock["tools"]
+    assert "mcp__erp__erp_plan_draft" in lock["tools"]
 
 
 def test_dry_run_then_commit_new_turn_and_replay_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -489,3 +492,32 @@ def test_main_cli_describe_and_error(monkeypatch: pytest.MonkeyPatch, capsys: py
     assert mod.main() == 1
     err_out = json.loads(capsys.readouterr().out)
     assert err_out["ok"] is False and err_out["error_code"] == "UNKNOWN_ACTION"
+
+
+@pytest.mark.parametrize(
+    "action_name",
+    [
+        "draft",
+        "erp_plan_draft",
+        "mcp__erp__erp_plan_draft",
+        "mcp__erp_plan__erp_plan_draft",
+    ],
+)
+def test_handle_request_accepts_unified_erp_action_aliases(
+    action_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-secret-plan-draft-123456")
+    monkeypatch.setenv("NUVO_PLAN_TOKEN_STORE", str(tmp_path / "used.json"))
+
+    res = mod.handle_request(
+        {"action": action_name, "arguments": _base_args(), "caller": _caller(run_id="run-alias")},
+        ensure_session_fn=lambda bh, db: tmp_path / f"erp-{bh}-{db}.json",
+        query_preflight_fn=_fake_preflight(),
+        run_plan_new_fn=_fake_write(),
+        today_fn=lambda: date(2026, 12, 16),
+        now_ts=1_700_000_000,
+    )
+    assert res["ok"] is True
+    assert res["mode"] == "dry_run"

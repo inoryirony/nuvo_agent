@@ -169,7 +169,7 @@ def describe_tools() -> dict[str, Any]:
         "tools": [
             {
                 "name": "erp_plan_draft",
-                "action": "draft",
+                "action": "erp_plan_draft",
                 "lock": "erp_plan_draft",
                 "dry_run_when": {"commit": False},
                 "description": (
@@ -1009,7 +1009,12 @@ def handle_request(
     now_ts: int | None = None,
 ) -> dict[str, Any]:
     action = str(req.get("action") or req.get("tool") or "").strip()
-    if action in {"erp_plan_draft", "mcp__erp_plan__erp_plan_draft", "mcp__erp_plan__draft"}:
+    if action in {
+        "erp_plan_draft",
+        "mcp__erp__erp_plan_draft",
+        "mcp__erp_plan__erp_plan_draft",
+        "mcp__erp_plan__draft",
+    }:
         action = "draft"
     if action != "draft":
         raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}")
