@@ -162,7 +162,8 @@
         "mcp__qms_qa__qms_qa_lookup",
         "mcp__qms_tracking__qms_tracking_lookup",
         "mcp__qms_tracking__qms_tracking_parse_oa",
-        "mcp__qms_process__qms_process_lookup"
+        "mcp__qms_process__qms_process_lookup",
+        "mcp__qms_patrol__qms_patrol_lookup"
       ],
       "allow": [
         "owner",
@@ -215,6 +216,19 @@
       "allow": [
         "owner",
         "role:qms_process_write"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "qms_patrol_write": {
+      "description": "QMS production patrol record create into NUVOSQL.dbo.质量巡检记录 + dbo.质量巡检清单 + \\\\ZLGL\\N-质量管理\\巡检记录\\*.xls (DM-only, two-phase preview_token)",
+      "tools": [
+        "mcp__qms_patrol__qms_patrol_create"
+      ],
+      "confirm_tools": [],
+      "allow": [
+        "owner",
+        "role:qms_qa_write"
       ],
       "allow_groups": [],
       "allow_synthetic": false
