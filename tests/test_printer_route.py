@@ -253,3 +253,79 @@ def test_cli_env_var_pulsar_preferred_with_nuvo_fallback(tmp_path: Path) -> None
     )
     assert out_both["ok"] is True
     assert out_both["printer"] == "PULSAR_PRN"
+
+
+def test_printer_allowed_contact_ids_whitelist_enforced_and_fail_closed(tmp_path: Path) -> None:
+    cfg = _sample_config()
+    cfg["printers"]["HPC01803AAD1FF"]["allowed_contact_ids"] = [
+        "dws:176625000629264569",
+        "dws:1635134918788739",
+    ]
+
+    # Allowed caller (exact prefixed match & raw suffix match)
+    ok_exact = mod.resolve_printer(
+        cfg,
+        requested_printer="HPC01803AAD1FF",
+        contact_id="dws:176625000629264569",
+    )
+    assert ok_exact["ok"] is True
+    assert ok_exact["access_denied"] is False
+    assert ok_exact["printer"] == "HPC01803AAD1FF"
+
+    ok_raw = mod.resolve_printer(
+        cfg,
+        requested_printer="办公室HP",
+        contact_id="1635134918788739",
+    )
+    assert ok_raw["ok"] is True
+    assert ok_raw["access_denied"] is False
+
+    # Disallowed caller via explicit name, alias, fallback, empty caller, and cross-channel collision
+    for kwargs in (
+        {"requested_printer": "HPC01803AAD1FF", "contact_id": "dws:0451084512747444"},
+        {"requested_printer": "二楼黑白机", "contact_id": "dws:0451084512747444"},
+        {"contact_id": "dws:0451084512747444"},  # hits fallback_printer -> HPC01803AAD1FF
+        {"requested_printer": "HPC01803AAD1FF", "contact_id": ""},  # unknown caller denied
+        {"requested_printer": "HPC01803AAD1FF", "contact_id": "wecom:176625000629264569"},  # cross-channel denied
+    ):
+        denied = mod.resolve_printer(cfg, **kwargs)
+        assert denied["ok"] is False, f"Expected denial for {kwargs}"
+        assert denied["error"] == "PRINTER_ACCESS_DENIED"
+        assert denied["access_denied"] is True
+        alt_names = [a["printer"] for a in denied["allowed_printers"]]
+        assert "HPC01803AAD1FF" not in alt_names
+        assert "EPSON_QA_L3250" in alt_names
+
+    # Unrestricted printer remains usable by non-finance caller
+    ok_other = mod.resolve_printer(
+        cfg,
+        requested_printer="EPSON_QA_L3250",
+        contact_id="dws:0451084512747444",
+    )
+    assert ok_other["ok"] is True
+    assert ok_other["access_denied"] is False
+
+    # Empty list or malformed non-list ACL fails closed
+    cfg_empty = _sample_config()
+    cfg_empty["printers"]["HPC01803AAD1FF"]["allowed_contact_ids"] = []
+    assert mod.resolve_printer(cfg_empty, requested_printer="HPC01803AAD1FF", contact_id="dws:176625000629264569")["ok"] is False
+
+    cfg_bad = _sample_config()
+    cfg_bad["printers"]["HPC01803AAD1FF"]["allowed_contact_ids"] = "dws:176625000629264569"
+    assert mod.resolve_printer(cfg_bad, requested_printer="HPC01803AAD1FF", contact_id="dws:176625000629264569")["ok"] is False
+
+    # CLI --resolve returns ok:false + PRINTER_ACCESS_DENIED with rc=0
+    cfg_file = tmp_path / "routing.json"
+    cfg_file.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(Path(mod.__file__).resolve()), "--resolve", "--config", str(cfg_file)],
+        input=json.dumps({"requested_printer": "HPC01803AAD1FF", "contact_id": "dws:0451084512747444"}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["ok"] is False
+    assert out["error"] == "PRINTER_ACCESS_DENIED"
+

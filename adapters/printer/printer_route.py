@@ -52,7 +52,7 @@ def _strip_contact_prefix(contact_id: str) -> str:
 
 def _printer_meta(printers_map: dict[str, Any], printer_name: str) -> dict[str, Any]:
     if not printer_name:
-        return {"label": "", "location": "", "department": "", "aliases": []}
+        return {"label": "", "location": "", "department": "", "aliases": [], "allowed_contact_ids": None}
     raw = printers_map.get(printer_name)
     if not isinstance(raw, dict):
         # Case-insensitive fallback lookup for Windows printer names
@@ -62,15 +62,72 @@ def _printer_meta(printers_map: dict[str, Any], printer_name: str) -> dict[str, 
                 raw = v
                 break
     if not isinstance(raw, dict):
-        return {"label": "", "location": "", "department": "", "aliases": []}
+        return {"label": "", "location": "", "department": "", "aliases": [], "allowed_contact_ids": None}
     aliases_raw = raw.get("aliases")
     aliases = [str(a).strip() for a in aliases_raw if str(a).strip()] if isinstance(aliases_raw, list) else []
+    allowed_contact_ids: list[str] | None
+    if "allowed_contact_ids" not in raw or raw.get("allowed_contact_ids") is None:
+        allowed_contact_ids = None
+    elif isinstance(raw.get("allowed_contact_ids"), list):
+        allowed_contact_ids = [str(x).strip() for x in raw["allowed_contact_ids"] if str(x).strip()]
+    else:
+        # Malformed ACL fails closed rather than opening unrestricted access.
+        allowed_contact_ids = []
     return {
         "label": str(raw.get("label") or "").strip(),
         "location": str(raw.get("location") or "").strip(),
         "department": str(raw.get("department") or "").strip(),
         "aliases": aliases,
+        "allowed_contact_ids": allowed_contact_ids,
     }
+
+
+def _contact_id_allowed(allowed_contact_ids: list[str] | None, contact_id: str) -> bool:
+    """Return True if caller contact_id satisfies the printer's optional whitelist."""
+    if allowed_contact_ids is None:
+        return True
+    cid = str(contact_id or "").strip()
+    if not cid:
+        return False
+    cid_has_prefix = ":" in cid
+    stripped = _strip_contact_prefix(cid)
+    for raw_entry in allowed_contact_ids:
+        entry = str(raw_entry or "").strip()
+        if not entry:
+            continue
+        if entry == cid:
+            return True
+        entry_has_prefix = ":" in entry
+        # Allow prefixless match only when at least one side has no channel prefix
+        # (prevents cross-channel collision like wecom:123 matching dws:123).
+        if stripped and cid_has_prefix and not entry_has_prefix and entry == stripped:
+            return True
+        if stripped and not cid_has_prefix and _strip_contact_prefix(entry) == stripped:
+            return True
+    return False
+
+
+def _allowed_alternative_printers(
+    printers_map: dict[str, Any],
+    contact_id: str,
+    exclude_printer: str,
+) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    excl_low = exclude_printer.casefold()
+    for win_name in printers_map:
+        name_str = str(win_name).strip()
+        if not name_str or name_str.casefold() == excl_low:
+            continue
+        meta = _printer_meta(printers_map, name_str)
+        if _contact_id_allowed(meta["allowed_contact_ids"], contact_id):
+            out.append(
+                {
+                    "printer": name_str,
+                    "label": meta["label"],
+                    "location": meta["location"],
+                }
+            )
+    return out
 
 
 def _match_requested_printer(printers_map: dict[str, Any], requested: str) -> tuple[str, str, str]:
@@ -240,6 +297,28 @@ def resolve_printer(
         avail_lower = {str(p or "").strip().casefold() for p in available_printers if str(p or "").strip()}
         is_available = bool(printer) and (printer.casefold() in avail_lower)
 
+    if printer and not _contact_id_allowed(meta["allowed_contact_ids"], str(contact_id or "")):
+        alt_printers = _allowed_alternative_printers(printers_map, str(contact_id or ""), printer)
+        display_name = meta["label"] or printer
+        notice = (
+            f"打印被拒绝：【{display_name}】（系统名：{printer}）已设置人员白名单，"
+            "当前用户无权使用该打印机。请改选其他可用打印机或直接交付 PDF 电子版。"
+        )
+        return {
+            "ok": False,
+            "error": "PRINTER_ACCESS_DENIED",
+            "access_denied": True,
+            "printer": printer,
+            "label": meta["label"],
+            "location": meta["location"],
+            "department": meta["department"],
+            "route_source": route_source,
+            "matched_rule": matched_rule,
+            "is_available": is_available,
+            "allowed_printers": alt_printers,
+            "receipt_notice": notice,
+        }
+
     receipt_notice = _build_receipt_notice(
         printer=printer,
         label=meta["label"],
@@ -248,6 +327,8 @@ def resolve_printer(
     )
 
     return {
+        "ok": True,
+        "access_denied": False,
         "printer": printer,
         "label": meta["label"],
         "location": meta["location"],
@@ -397,8 +478,8 @@ def main(argv: list[str] | None = None) -> int:
                 available_printers=avail,
             )
 
-            out: dict[str, Any] = {"ok": True, **route_info}
-            if isinstance(payload.get("raw_receipt"), dict):
+            out: dict[str, Any] = {"ok": bool(route_info.get("ok", True)), **route_info}
+            if out["ok"] and isinstance(payload.get("raw_receipt"), dict):
                 out["receipt"] = format_print_receipt(payload["raw_receipt"], route_info)
             print(json.dumps(out, ensure_ascii=False))
             return 0
