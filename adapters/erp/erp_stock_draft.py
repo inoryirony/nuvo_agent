@@ -14,8 +14,11 @@ Security invariants:
      verified PULSAR_CAP_TOKEN minted by Pulsar; arguments can never override it.
   2. Requires explicit per-database mapping (e.g. `{"newnuvo": "zly"}` or `{"*": "op"}`)
      so no user accidentally gains cross-database access.
-  3. All ERP calls execute under that caller's own ERP operator session (`erp-bridge.ps1
-     ensure` -> `erp.ps1`), so ERP's native `xt_yhqx` enforces per-event menu permissions.
+  3. All ERP write/draft calls (`stock_draft`, `stock_out_2001`, both dry-run and commit)
+     execute under that caller's own ERP operator session (`erp-bridge.ps1 ensure` -> `erp.ps1`),
+     so ERP's native `xt_yhqx` and protected-operator guardrails enforce per-event permissions.
+     Pure read-only `check_stock` relies on gateway `erp_read` + `resolve_erp_bh` and runs
+     `erp.ps1 query` (`Assert-ReadOnly`) directly without requiring a write session.
   4. Event allowlist is fail-closed: only the 11 verified single-sided events are ever
      allowed; dual-sided / transfer events (`1008`, `2008`, `1009`) and unknown codes are
      hard-forbidden even if listed in `NUVO_ERP_ALLOWED_EVENTS`.
@@ -827,15 +830,20 @@ def parse_stock_query_output(stdout: str, item_nos: list[str]) -> dict[str, Stoc
     return snapshots
 
 
-def query_stock(session_file: Path, database: str, warehouse: str, item_nos: list[str]) -> dict[str, StockSnapshot]:
+def query_stock(
+    session_file: Path | None,
+    database: str,
+    warehouse: str,
+    item_nos: list[str],
+) -> dict[str, StockSnapshot]:
     erp_ps1 = _erp_root() / "erp.ps1"
     if not erp_ps1.exists():
         raise AdapterError("ERP_SCRIPT_MISSING", f"erp.ps1 not found at {erp_ps1}")
     sql = _build_stock_query_sql(warehouse, item_nos)
-    rc, out, err = run_powershell(
-        erp_ps1,
-        ["query", "-Sql", sql, "-Database", database, "-SessionFile", str(session_file)],
-    )
+    cmd_args = ["query", "-Sql", sql, "-Database", database]
+    if session_file is not None:
+        cmd_args.extend(["-SessionFile", str(session_file)])
+    rc, out, err = run_powershell(erp_ps1, cmd_args)
     if rc != 0:
         raise AdapterError("ERP_QUERY_ERROR", f"Stock query failed: {(err or out).strip()[:300]}")
     return parse_stock_query_output(out, item_nos)
@@ -1381,7 +1389,7 @@ def handle_request(
     req: dict[str, Any],
     *,
     ensure_session_fn: Callable[[str, str], Path] | None = None,
-    query_stock_fn: Callable[[Path, str, str, list[str]], dict[str, StockSnapshot]] | None = None,
+    query_stock_fn: Callable[[Path | None, str, str, list[str]], dict[str, StockSnapshot]] | None = None,
     run_stock_new_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
@@ -1405,8 +1413,10 @@ def handle_request(
         if len(raw_items) > 50:
             raise AdapterError("INVALID_ARG", "items cannot exceed 50 items per query")
         item_nos = list(dict.fromkeys(_validate_item_code(x) for x in raw_items))
-        session_file = ensure_fn(bh, database)
-        snaps = query_fn(session_file, database, warehouse, item_nos)
+        # Pure read-only query: `erp.ps1 query` enforces Assert-ReadOnly directly without
+        # needing a named operator write session, so protected admin operators (e.g. `mll`)
+        # can check stock while all write actions remain fail-closed via `ensure_session`.
+        snaps = query_fn(None, database, warehouse, item_nos)
         return {
             "ok": True,
             "action": action,

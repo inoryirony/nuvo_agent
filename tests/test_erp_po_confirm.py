@@ -209,6 +209,7 @@ class _FakeErpBackend:
             ],
         }
         self.session_calls: list[tuple[str, str]] = []
+        self.query_session_files: list[Path | None] = []
         self.query_sqls: list[tuple[str, str]] = []
         self.exec_calls: list[dict[str, Any]] = []
         self.exec_override: Any = None
@@ -220,7 +221,8 @@ class _FakeErpBackend:
 
         return _fn
 
-    def query(self, _sf: Path, db: str, sql: str) -> str:
+    def query(self, sf: Path | None, db: str, sql: str) -> str:
+        self.query_session_files.append(sf)
         self.query_sqls.append((db, sql))
         if "NUVO_PO_PERM~" in sql:
             perm_lines = [f"NUVO_PO_PERM~{c}~END" for c in sorted(self.perms.get(db, set()))]
@@ -1240,19 +1242,94 @@ def test_p1_list_filters_sql_safety_and_chunked_lines(env_setup: Path) -> None:
     assert all(len(o["lines"]) == 1 for o in res_chunk["orders"])
 
 
-def test_p1_list_all_db_session_failure_fails_closed(env_setup: Path) -> None:
-    def _always_fail(_bh: str, db: str) -> Path:
-        raise AdapterError("ERP_LOGIN_FAILED", f"D:\\work\\sksoft-erp\\erp-bridge.ps1 failed for {db} session.json")
+def test_p1_list_all_db_query_failure_fails_closed(env_setup: Path) -> None:
+    def _always_fail(_sf: Path | None, db: str, _sql: str) -> str:
+        raise AdapterError("ERP_QUERY_ERROR", f"D:\\work\\sksoft-erp\\erp.ps1 failed for {db} session.json")
 
     with pytest.raises(AdapterError) as exc:
         mod.handle_request(
             {"action": "erp_po_confirm_list", "arguments": {}, "caller": _caller()},
-            ensure_session_fn=_always_fail,
-            query_fn=_FakeErpBackend().query,
+            query_fn=_always_fail,
         )
-    assert exc.value.code == "ERP_LOGIN_FAILED"
-    for forbidden in ("erp-bridge.ps1", "session.json", "D:\\"):
+    assert exc.value.code == "ERP_QUERY_ERROR"
+    for forbidden in ("erp.ps1", "session.json", "D:\\"):
         assert forbidden not in exc.value.message
+
+
+def test_p1_list_skips_ensure_session_for_protected_operator_while_confirm_keeps_guardrail(
+    env_setup: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    erp = _FakeErpBackend()
+    mll_caller = _caller(
+        principal="MALL",
+        accounts={"newnuvo": "mll", "nuvo": "mll", "maixu": "mll", "hangka": "mll"},
+    )
+
+    def _reject_mll(bh: str, db: str) -> Path:
+        raise AdapterError(
+            "ERP_SESSION_ERROR",
+            f"Failed to ensure ERP session for {bh}@{db}: [reject] refusing to log in as protected operator {bh}",
+        )
+
+    res = mod.handle_request(
+        {"action": "erp_po_confirm_list", "arguments": {}, "caller": mll_caller},
+        ensure_session_fn=_reject_mll,
+        query_fn=erp.query,
+    )
+    assert res["ok"] is True
+    assert res["summary"]["total_po_count"] == 8
+    assert erp.query_session_files and all(sf is None for sf in erp.query_session_files)
+
+    # Verify handle_request("erp_po_confirm_list") through default erp_query omits -SessionFile
+    from adapters.erp import _erp_cli
+
+    erp_ps1 = env_setup / "erp.ps1"
+    erp_ps1.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("NUVO_ERP_ROOT", str(env_setup))
+    captured_args: list[list[str]] = []
+
+    def _fake_ps(_script: Path, args: list[str], **_kwargs) -> tuple[int, str, str]:
+        captured_args.append(list(args))
+        sql_arg = args[args.index("-Sql") + 1]
+        if "NUVO_PO_PERM~" in sql_arg:
+            return 0, "NUVO_PO_PERM~010707~END\nNUVO_PO_PERM_DONE~END\n", ""
+        return 0, "NUVO_PO_HDR_DONE~END\n", ""
+
+    monkeypatch.setattr(_erp_cli, "run_powershell", _fake_ps)
+    monkeypatch.setattr(mod, "ensure_session", _reject_mll)
+    res_real_q = mod.handle_request(
+        {"action": "erp_po_confirm_list", "arguments": {"db": "newnuvo"}, "caller": mll_caller},
+    )
+    assert res_real_q["ok"] is True
+    assert len(captured_args) == 2
+    assert all(a[:1] == ["query"] and "-SessionFile" not in a for a in captured_args)
+
+    # Structural truncation error on one DB in multi-DB mode must still fail loud
+    def _truncated_hangka(sf: Path | None, db: str, sql: str) -> str:
+        if db == "hangka" and "NUVO_PO_HDR~" in sql:
+            return "NUVO_PO_HDR~2026000001~C001~S~2026-12-15~2027-01-01~m~m~2026-12-15~~~新单~~1~10.00~1~END\n"
+        return erp.query(sf, db, sql)
+
+    with pytest.raises(AdapterError) as exc_trunc:
+        mod.handle_request(
+            {"action": "erp_po_confirm_list", "arguments": {}, "caller": mll_caller},
+            query_fn=_truncated_hangka,
+        )
+    assert exc_trunc.value.code == "ERP_QUERY_INCOMPLETE"
+
+    # Write/confirm path MUST still call ensure_session and fail closed for protected operator mll
+    with pytest.raises(AdapterError) as exc:
+        mod.handle_request(
+            {
+                "action": "erp_po_confirm",
+                "arguments": {"db": "newnuvo", "po_nos": ["2026003341"], "commit": False},
+                "caller": mll_caller,
+            },
+            ensure_session_fn=_reject_mll,
+            query_fn=erp.query,
+            exec_fn=erp.exec,
+        )
+    assert exc.value.code == "ERP_SESSION_ERROR"
 
 
 def test_p1_missing_preview_secret_sanitized(env_setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:

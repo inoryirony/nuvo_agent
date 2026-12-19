@@ -330,7 +330,7 @@ def _validate_preview_token_arg(raw: Any) -> str:
 
 def _run_query_and_parse(
     query_fn: Callable[..., str],
-    session_file: Path,
+    session_file: Path | None,
     database: str,
     sql: str,
     *,
@@ -351,7 +351,7 @@ def _run_query_and_parse(
 
 
 def _query_caller_permissions(
-    session_file: Path,
+    session_file: Path | None,
     database: str,
     bh: str,
     *,
@@ -377,7 +377,7 @@ def _query_caller_permissions(
 
 
 def _query_po_headers(
-    session_file: Path,
+    session_file: Path | None,
     database: str,
     *,
     statuses: tuple[str, ...] | None = None,
@@ -487,7 +487,7 @@ def _query_po_headers(
 
 
 def _query_po_lines(
-    session_file: Path,
+    session_file: Path | None,
     database: str,
     po_nos: tuple[str, ...],
     *,
@@ -748,7 +748,7 @@ def handle_po_confirm_list(
         else (STAGE_SPECS[stage].from_status,)
     )
     target_dbs = (db_opt,) if db_opt else ALLOWED_DATABASES
-    sess_fn = ensure_session_fn or ensure_session
+    _ = ensure_session_fn  # Unused: read-only list runs `erp.ps1 query` without a write session.
     q_fn = query_fn or erp_query
 
     all_orders: list[dict[str, Any]] = []
@@ -759,7 +759,7 @@ def handle_po_confirm_list(
     total_lines = 0
     succeeded = 0
     first_unmapped_err: AdapterError | None = None
-    first_session_err: AdapterError | None = None
+    first_query_err: AdapterError | None = None
 
     try:
         for db in target_dbs:
@@ -773,39 +773,45 @@ def handle_po_confirm_list(
                 db_errors[db] = "当前账号未绑定该账套 ERP 操作员"
                 continue
 
+            # Pure read-only query: `erp.ps1 query` enforces Assert-ReadOnly directly without
+            # loading a named operator write session, so protected admin operators (e.g. `mll`)
+            # can inspect pending POs while `erp_po_confirm` writes remain fail-closed.
             try:
-                sf = sess_fn(bh, db)
+                perms = _query_caller_permissions(None, db, bh, query_fn=q_fn)
+                headers = _query_po_headers(
+                    None,
+                    db,
+                    statuses=statuses,
+                    po_nos=(po_no,) if po_no else None,
+                    since=since,
+                    until=until,
+                    by_man=by_man,
+                    supplier=supplier,
+                    include_empty=include_empty,
+                    query_fn=q_fn,
+                )
+                lines_by_no = (
+                    _query_po_lines(None, db, tuple(h.po_no for h in headers), query_fn=q_fn)
+                    if include_lines and headers
+                    else {}
+                )
             except AdapterError as exc:
-                sanitized = _sanitize_error(exc, f"无法登录 ERP 账套 {db}。")
-                if db_opt is not None:
+                sanitized = _sanitize_error(exc, f"查询 ERP 账套 {db} 失败，请稍后重试或联系管理员。")
+                if db_opt is not None or exc.code in (
+                    "ERP_PARSE_ERROR",
+                    "ERP_QUERY_INCOMPLETE",
+                    "ERP_SCRIPT_MISSING",
+                ):
                     raise sanitized from exc
-                if first_session_err is None:
-                    first_session_err = sanitized
+                if first_query_err is None:
+                    first_query_err = sanitized
                 db_errors[db] = sanitized.message
                 continue
 
-            perms = _query_caller_permissions(sf, db, bh, query_fn=q_fn)
             perms_by_db[db] = {
                 "buyer_confirm": "010707" in perms,
                 "audit_confirm": "010708" in perms,
             }
-            headers = _query_po_headers(
-                sf,
-                db,
-                statuses=statuses,
-                po_nos=(po_no,) if po_no else None,
-                since=since,
-                until=until,
-                by_man=by_man,
-                supplier=supplier,
-                include_empty=include_empty,
-                query_fn=q_fn,
-            )
-            lines_by_no = (
-                _query_po_lines(sf, db, tuple(h.po_no for h in headers), query_fn=q_fn)
-                if include_lines and headers
-                else {}
-            )
             db_amount = Decimal("0.00")
             db_lines = 0
             for hdr in headers:
@@ -822,8 +828,8 @@ def handle_po_confirm_list(
             succeeded += 1
 
         if succeeded == 0:
-            if first_session_err is not None:
-                raise _sanitize_error(first_session_err, "无法登录任何 ERP 账套，未能查询采购订单清单。")
+            if first_query_err is not None:
+                raise _sanitize_error(first_query_err, "所有目标账套查询失败，未能获取采购订单清单。")
             if first_unmapped_err is not None:
                 raise _sanitize_error(first_unmapped_err, "当前账号尚未绑定 ERP 操作员，无法查询采购订单。")
             raise AdapterError("ERP_QUERY_ERROR", "所有目标账套查询失败，未能获取采购订单清单。")

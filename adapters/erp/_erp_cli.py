@@ -347,18 +347,25 @@ def _check_stream_errors(stdout: str, stderr: str, *, error_code: str) -> None:
 
 
 def erp_query(
-    session_file: Path,
+    session_file: Path | None,
     database: str,
     sql: str,
     timeout_sec: float = 30.0,
 ) -> str:
-    """Run a read-only SQL query via `erp.ps1 query` and return decoded stdout."""
+    """Run a read-only SQL query via `erp.ps1 query` and return decoded stdout.
+
+    `session_file` is optional because `erp.ps1 query` enforces `Assert-ReadOnly`
+    and executes directly against `-Database` without loading an operator session.
+    """
     erp_ps1 = erp_root() / "erp.ps1"
     if not erp_ps1.exists():
         raise AdapterError("ERP_SCRIPT_MISSING", f"erp.ps1 not found at {erp_ps1}")
+    cmd_args = ["query", "-Sql", sql, "-Database", database]
+    if session_file is not None:
+        cmd_args.extend(["-SessionFile", str(session_file)])
     rc, out, err = run_powershell(
         erp_ps1,
-        ["query", "-Sql", sql, "-Database", database, "-SessionFile", str(session_file)],
+        cmd_args,
         timeout_sec=timeout_sec,
     )
     if rc != 0:

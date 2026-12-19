@@ -1344,3 +1344,60 @@ def test_insufficient_stock_points_employee_to_yaohu(
             )
         assert exc.value.code == "INSUFFICIENT_STOCK"
         assert "姚虎" in exc.value.details["next_action"]
+
+
+def test_check_stock_skips_ensure_session_while_writes_keep_guardrail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    erp_dir = tmp_path / "erp-root"
+    erp_dir.mkdir(parents=True, exist_ok=True)
+    (erp_dir / "erp.ps1").write_text("# stub", encoding="utf-8")
+
+    mll_caller = {
+        "principal": "MALL",
+        "contact_id": "dws:021928301638672783",
+        "chat_type": "dm",
+        "account": {"newnuvo": "mll"},
+    }
+
+    def _reject_mll(bh: str, db: str) -> Path:
+        raise mod.AdapterError(
+            "ERP_SESSION_ERROR",
+            f"Failed to ensure ERP session for {bh}@{db}: [reject] refusing to log in as protected operator {bh}",
+        )
+
+    ps_calls: list[list[str]] = []
+
+    def _fake_ps(_script: Path, args: list[str], **_kwargs) -> tuple[int, str, str]:
+        ps_calls.append(list(args))
+        return 0, "NUVO_STK~ITEM01~12~2~END\n", ""
+
+    monkeypatch.setattr(mod, "ensure_session", _reject_mll)
+    monkeypatch.setattr(mod, "run_powershell", _fake_ps)
+
+    res = mod.handle_request(
+        {
+            "action": "check_stock",
+            "caller": mll_caller,
+            "arguments": {"warehouse": "10", "items": ["ITEM01"]},
+        }
+    )
+    assert res["ok"] is True
+    assert res["operator"] == "mll"
+    assert res["items"] == [{"item_no": "ITEM01", "stock_now": "12", "pending_out": "2", "available": "10"}]
+    assert len(ps_calls) == 1
+    assert ps_calls[0][:1] == ["query"]
+    assert "-SessionFile" not in ps_calls[0]
+
+    for write_action, extra_args in (
+        ("stock_out_2001", {"warehouse": "10", "items": [{"item_no": "ITEM01", "qty": 1}], "commit": False}),
+        (
+            "stock_draft",
+            {"event_no": "2005", "warehouse": "01", "items": [{"item_no": "ITEM01", "qty": 1}], "commit": False},
+        ),
+    ):
+        with pytest.raises(mod.AdapterError) as exc:
+            mod.handle_request({"action": write_action, "caller": mll_caller, "arguments": extra_args})
+        assert exc.value.code == "ERP_SESSION_ERROR"
+        assert "protected operator mll" in exc.value.message
