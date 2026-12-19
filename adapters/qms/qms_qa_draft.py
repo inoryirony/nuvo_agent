@@ -55,6 +55,12 @@ from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
+from adapters.qms._template_validator import (  # noqa: E402
+    TemplateValidationError,
+    validate_inspection_invariants,
+    validate_positional_text_roundtrip,
+    validate_qms_attachment_file,
+)
 
 PREVIEW_TTL_SEC = 300
 DEFAULT_INSPECTOR_MAP: dict[str, str] = {
@@ -1454,12 +1460,21 @@ def _read_excel_grid(path: Path) -> list[list[str]]:
                 "MISSING_DEPENDENCY",
                 "xlrd is required to parse .xls QA templates; install xlrd in the gateway Python venv.",
             ) from exc
-        wb = xlrd.open_workbook(str(path))
-        sh = wb.sheet_by_index(0)
-        return [
-            [_clean_excel_cell(sh.cell_value(r, c)) for c in range(min(sh.ncols, 12))]
-            for r in range(min(sh.nrows, 50))
-        ]
+        try:
+            wb = xlrd.open_workbook(str(path))
+            sh = wb.sheet_by_index(0)
+            return [
+                [_clean_excel_cell(sh.cell_value(r, c)) for c in range(min(sh.ncols, 12))]
+                for r in range(min(sh.nrows, 50))
+            ]
+        except AdapterError:
+            raise
+        except Exception as exc:
+            raise AdapterError(
+                "INVALID_TEMPLATE",
+                f"Failed to parse .xls QA template {path.name!r}: {exc}",
+                details={"path": str(path), "ext": ext, "parser": "xlrd"},
+            ) from exc
     if ext == ".xlsx":
         try:
             openpyxl = importlib.import_module("openpyxl")
@@ -1468,8 +1483,9 @@ def _read_excel_grid(path: Path) -> list[list[str]]:
                 "MISSING_DEPENDENCY",
                 "openpyxl is required to parse .xlsx QA templates; install openpyxl in the gateway Python venv.",
             ) from exc
-        wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+        wb = None
         try:
+            wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
             sh = wb.worksheets[0]
             rows: list[list[str]] = []
             for r_idx, row in enumerate(sh.iter_rows(min_row=1, max_row=50, min_col=1, max_col=12, values_only=True)):
@@ -1477,8 +1493,17 @@ def _read_excel_grid(path: Path) -> list[list[str]]:
                     break
                 rows.append([_clean_excel_cell(v) for v in row])
             return rows
+        except AdapterError:
+            raise
+        except Exception as exc:
+            raise AdapterError(
+                "INVALID_TEMPLATE",
+                f"Failed to parse .xlsx QA template {path.name!r}: {exc}",
+                details={"path": str(path), "ext": ext, "parser": "openpyxl"},
+            ) from exc
         finally:
-            wb.close()
+            if wb is not None:
+                wb.close()
     raise AdapterError("UNSUPPORTED_FILE_TYPE", f"Unsupported Excel extension: {ext}")
 
 
@@ -1779,6 +1804,20 @@ def _inspect_official_sku_template(item_no: str) -> dict[str, Any] | None:
 
 def parse_qa_source_file(path: Path) -> dict[str, Any]:
     """Parse a user-sent .xls/.xlsx/.txt QA inspection sheet into standard 162-line template data."""
+    try:
+        validate_qms_attachment_file(
+            path,
+            allowed_exts=(".xls", ".xlsx", ".txt"),
+            min_bytes=1,
+            check_ole_or_zip=True,
+        )
+    except TemplateValidationError as exc:
+        err_code = "ENCODING_ERROR" if exc.code == "ATTACHMENT_ENCODING_ERROR" else "INVALID_TEMPLATE"
+        raise AdapterError(
+            err_code,
+            exc.message,
+            details={**exc.details, "validation_code": exc.code},
+        ) from exc
     ext = path.suffix.lower()
     if ext == ".txt":
         lines = _decode_qa_txt_bytes(_read_txt_bytes_safe(path), source_name=path.name)
@@ -2052,7 +2091,100 @@ def load_template_lines(txt_dir: Path, template_record: str) -> tuple[Path, list
     )
 
 
-def render_qa_txt_lines(spec: QaDraftSpec, template_lines: list[str], *, audited_hint: bool | None = None) -> list[str]:
+def _parse_ac_int(raw: str) -> int | None:
+    s = str(raw or "").strip()
+    return int(s) if s.isdigit() else None
+
+
+def _is_within_aql_bounds(
+    *,
+    ac_cr: str,
+    ac_maj: str,
+    ac_min: str,
+    cr_defects: int,
+    maj_defects: int,
+    min_defects: int,
+    defect_qty: int,
+) -> bool:
+    ac_cr_i = _parse_ac_int(ac_cr)
+    ac_maj_i = _parse_ac_int(ac_maj)
+    ac_min_i = _parse_ac_int(ac_min)
+    if ac_cr_i is None or ac_maj_i is None or ac_min_i is None:
+        return False
+    return (
+        cr_defects <= ac_cr_i
+        and maj_defects <= ac_maj_i
+        and min_defects <= ac_min_i
+        and defect_qty <= (ac_cr_i + ac_maj_i + ac_min_i)
+    )
+
+
+def _raise_template_validation_error(exc: TemplateValidationError) -> None:
+    err_code = (
+        "ENCODING_ERROR"
+        if exc.code in ("POSITIONAL_ENCODING_ERROR", "POSITIONAL_ENCODING_MISMATCH", "INVALID_ENCODING")
+        else "INVALID_TEMPLATE"
+    )
+    raise AdapterError(
+        err_code,
+        exc.message,
+        details={**exc.details, "validation_code": exc.code},
+    ) from exc
+
+
+def _qa_draft_expected_fields(spec: QaDraftSpec, total_lines: int) -> dict[int, str]:
+    return {
+        1: spec.qa_no,
+        2: spec.model_spec,
+        5: spec.order_no,
+        8: spec.inspect_date,
+        9: str(spec.inspected_qty),
+        10: str(spec.sample_qty),
+        14: spec.item_no,
+        20: spec.result,
+        total_lines - 4: str(spec.cr_defects),
+        total_lines - 3: str(spec.maj_defects),
+        total_lines - 2: str(spec.min_defects),
+        total_lines: spec.inspector,
+    }
+
+
+def _qa_audit_expected_fields(lines: list[str], auditor: str) -> dict[int, str]:
+    fields: dict[int, str] = {1: lines[0], len(lines): auditor}
+    if len(lines) == 165:
+        fields[162] = lines[161]
+    return fields
+
+
+def _qa_update_expected_fields(
+    qa_no: str,
+    merged: dict[str, Any],
+    inspector: str,
+    base_len: int,
+) -> dict[int, str]:
+    return {
+        1: qa_no,
+        2: merged["model_spec"],
+        5: merged["order_no"],
+        8: merged["inspect_date"],
+        9: str(merged["inspected_qty"]),
+        10: str(merged["sample_qty"]),
+        14: merged["item_no"],
+        20: merged["result"],
+        base_len - 4: str(merged["cr_defects"]),
+        base_len - 3: str(merged["maj_defects"]),
+        base_len - 2: str(merged["min_defects"]),
+        base_len: inspector,
+    }
+
+
+def render_qa_txt_lines(
+    spec: QaDraftSpec,
+    template_lines: list[str],
+    *,
+    audited_hint: bool | None = None,
+    _validate: bool = True,
+) -> list[str]:
     """Render unaudited QA .txt lines (162 lines for standard templates), resetting old defect counts."""
     middle = _reset_middle_item_results(extract_template_middle_lines(template_lines, audited_hint=audited_hint))
     mode_line = "□抽检  ■全检" if spec.is_full_inspect else "■抽检  □全检"
@@ -2090,19 +2222,47 @@ def render_qa_txt_lines(spec: QaDraftSpec, template_lines: list[str], *, audited
         spec.remark or "∕",  # [160] 备注
         spec.inspector,  # [161] 检验员
     ]
-    return header + middle + footer
+    rendered = header + middle + footer
+    if _validate:
+        encode_qa_txt_bytes(
+            rendered,
+            expected_fields=_qa_draft_expected_fields(spec, len(rendered)),
+            min_lines=25,
+        )
+    return rendered
 
 
-def encode_qa_txt_bytes(lines: list[str]) -> bytes:
-    """Encode rendered QA .txt lines in GB18030 with CRLF line endings."""
+def encode_qa_txt_bytes(
+    lines: list[str],
+    *,
+    expected_fields: dict[int, str] | None = None,
+    min_lines: int = 1,
+) -> bytes:
+    """Validate positional QA .txt round-trip invariants and encode in GB18030 with CRLF endings."""
+    if len(lines) < min_lines:
+        raise AdapterError(
+            "INVALID_TEMPLATE",
+            f"Rendered QA .txt has too few lines ({len(lines)} < minimum {min_lines}).",
+            details={"actual_lines": len(lines), "min_lines": min_lines, "validation_code": "POSITIONAL_LINE_COUNT_MISMATCH"},
+        )
     content = "\r\n".join(lines) + "\r\n"
     try:
-        return content.encode("gb18030")
-    except UnicodeEncodeError as exc:
-        raise AdapterError("ENCODING_ERROR", f"Cannot encode QA .txt as GB18030: {exc}") from exc
+        validate_positional_text_roundtrip(
+            content,
+            expected_lines=len(lines),
+            expected_fields=expected_fields or {},
+            line_ending="\r\n",
+            forbid_embedded_newlines=True,
+            require_trailing_newline=True,
+            encoding="gb18030",
+            source_lines=lines,
+        )
+    except TemplateValidationError as exc:
+        _raise_template_validation_error(exc)
+    return content.encode("gb18030")
 
 
-def render_audited_txt_lines(existing_lines: list[str], auditor: str) -> list[str]:
+def render_audited_txt_lines(existing_lines: list[str], auditor: str, *, _validate: bool = True) -> list[str]:
     """Transform an unaudited QA .txt (162 lines) into audited format (165 lines).
 
     Preserves lines 0..161 verbatim, keeps existing workshop comment/signature at 162..163
@@ -2115,8 +2275,18 @@ def render_audited_txt_lines(existing_lines: list[str], auditor: str) -> list[st
             "INVALID_TEMPLATE",
             f"Existing QA .txt has too few lines ({total}); minimum valid length is 25.",
         )
+
+    def _finalize_audited(out: list[str]) -> list[str]:
+        if _validate:
+            encode_qa_txt_bytes(
+                out,
+                expected_fields=_qa_audit_expected_fields(out, auditor),
+                min_lines=25,
+            )
+        return out
+
     if total == 162:
-        return [*existing_lines, "", "", auditor]
+        return _finalize_audited([*existing_lines, "", "", auditor])
     if total == 165:
         existing_auditor = existing_lines[164].strip()
         if existing_auditor and existing_auditor != auditor:
@@ -2125,11 +2295,11 @@ def render_audited_txt_lines(existing_lines: list[str], auditor: str) -> list[st
                 f"Existing QA .txt already has auditor {existing_auditor!r} on line 165; refusing to overwrite.",
                 details={"existing_auditor": existing_auditor, "requested_auditor": auditor},
             )
-        return [*existing_lines[:162], existing_lines[162], existing_lines[163], auditor]
+        return _finalize_audited([*existing_lines[:162], existing_lines[162], existing_lines[163], auditor])
     if total in (163, 164):
         comment = existing_lines[162] if total >= 163 else ""
         sign = existing_lines[163] if total >= 164 else ""
-        return [*existing_lines[:162], comment, sign, auditor]
+        return _finalize_audited([*existing_lines[:162], comment, sign, auditor])
 
     def _three_digits(slice_lines: list[str]) -> bool:
         return len(slice_lines) == 3 and all(_DIGITS_RE.match(s.strip()) for s in slice_lines)
@@ -2142,8 +2312,8 @@ def render_audited_txt_lines(existing_lines: list[str], auditor: str) -> list[st
                 f"Existing QA .txt already has auditor {existing_auditor!r} on trailing line; refusing to overwrite.",
                 details={"existing_auditor": existing_auditor, "requested_auditor": auditor},
             )
-        return [*existing_lines[:-1], auditor]
-    return [*existing_lines, "", "", auditor]
+        return _finalize_audited([*existing_lines[:-1], auditor])
+    return _finalize_audited([*existing_lines, "", "", auditor])
 
 
 def render_updated_draft_txt_lines(
@@ -2153,6 +2323,7 @@ def render_updated_draft_txt_lines(
     merged: dict[str, Any],
     inspector: str,
     item_overrides: tuple[tuple[str, str, str], ...] = (),
+    _validate: bool = True,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Update header (0..19), footer (157..161), and optional slot overrides while preserving untouched items & workshop lines."""
     total = len(existing_lines)
@@ -2220,8 +2391,15 @@ def render_updated_draft_txt_lines(
             item_overrides,
             preserve_defect_notes=True,
         )
+    base_len = len(updated)
     if preserved_trailing:
         updated = updated + preserved_trailing
+    if _validate:
+        encode_qa_txt_bytes(
+            updated,
+            expected_fields=_qa_update_expected_fields(qa_no, merged, inspector, base_len),
+            min_lines=25,
+        )
     return updated, override_changes
 
 
@@ -2249,6 +2427,7 @@ def parse_draft_spec(
     inspector: str,
     *,
     template_aql: tuple[str | None, str | None, str | None] | None = None,
+    strict_aql: bool = False,
 ) -> QaDraftSpec:
     # Block inspector spoofing via arguments
     raw_insp_arg = args.get("inspector")
@@ -2363,6 +2542,41 @@ def parse_draft_spec(
             "Specify either template_record or source_file, not both.",
         )
     item_overrides = _parse_item_overrides(args.get("item_overrides"))
+
+    explicit_result = bool(str(args.get("result") or "").strip())
+    within_aql = _is_within_aql_bounds(
+        ac_cr=ac_cr,
+        ac_maj=ac_maj,
+        ac_min=ac_min,
+        cr_defects=cr_defects,
+        maj_defects=maj_defects,
+        min_defects=min_defects,
+        defect_qty=defect_qty,
+    )
+    ac_cr_i = _parse_ac_int(ac_cr)
+    cr_exceeds_ac = ac_cr_i is None or cr_defects > ac_cr_i
+    enforce_strict = strict_aql or explicit_result or cr_exceeds_ac
+    allow_pass_note: str | None
+    if enforce_strict:
+        allow_pass_note = f"AQL_AC({ac_cr}/{ac_maj}/{ac_min})" if within_aql else None
+    else:
+        allow_pass_note = "QA_DIRECT_SPEC_DEFAULT_RESULT"
+
+    try:
+        validate_inspection_invariants(
+            result=result,
+            sample_qty=base_qty if (strict_aql or explicit_result) else None,
+            pass_qty=pass_qty,
+            fail_qty=defect_qty,
+            extra_defect_counts=(cr_defects, maj_defects, min_defects),
+            allow_fail_on_pass_note=allow_pass_note,
+        )
+    except TemplateValidationError as exc:
+        raise AdapterError(
+            "INVALID_ARG",
+            exc.message,
+            details={**exc.details, "validation_code": exc.code},
+        ) from exc
 
     return QaDraftSpec(
         qa_no=qa_no,
@@ -3105,8 +3319,12 @@ def _handle_audit(args: dict[str, Any], caller: dict[str, Any], auditor: str) ->
     existing_raw = _read_txt_bytes_safe(txt_path)
     existing_txt_sha256 = hashlib.sha256(existing_raw).hexdigest()
     existing_lines = _decode_qa_txt_bytes(existing_raw, source_name=txt_path.name)
-    audited_lines = render_audited_txt_lines(existing_lines, auditor)
-    audited_bytes = encode_qa_txt_bytes(audited_lines)
+    audited_lines = render_audited_txt_lines(existing_lines, auditor, _validate=False)
+    audited_bytes = encode_qa_txt_bytes(
+        audited_lines,
+        expected_fields=_qa_audit_expected_fields(audited_lines, auditor),
+        min_lines=25,
+    )
     content_sha256 = hashlib.sha256(audited_bytes).hexdigest()
     warehoused = _is_truthy_flag(row.get("已入库"))
 
@@ -3448,6 +3666,35 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
     maj_defects = _validate_positive_int("maj_defects", updates["maj_defects"], min_val=0) if "maj_defects" in updates else before_snapshot["maj_defects"]
     min_defects = _validate_positive_int("min_defects", updates["min_defects"], min_val=0) if "min_defects" in updates else before_snapshot["min_defects"]
 
+    if ("result" in updates or result in ALLOWED_RESULTS) and (
+        "result" in updates or qty_touched or any(k in updates for k in ("cr_defects", "maj_defects", "min_defects"))
+    ):
+        within_aql = _is_within_aql_bounds(
+            ac_cr=ac_cr,
+            ac_maj=ac_maj,
+            ac_min=ac_min,
+            cr_defects=cr_defects,
+            maj_defects=maj_defects,
+            min_defects=min_defects,
+            defect_qty=defect_qty,
+        )
+        try:
+            validate_inspection_invariants(
+                result=result,
+                sample_qty=base_qty if qty_touched else None,
+                pass_qty=pass_qty,
+                fail_qty=defect_qty,
+                extra_defect_counts=(cr_defects, maj_defects, min_defects),
+                allow_fail_on_pass_note=f"AQL_AC({ac_cr}/{ac_maj}/{ac_min})" if within_aql else None,
+                allow_pass_plus_fail_le_sample=True,
+            )
+        except TemplateValidationError as exc:
+            raise AdapterError(
+                "INVALID_ARG",
+                exc.message,
+                details={**exc.details, "validation_code": exc.code},
+            ) from exc
+
     check_elec = _validate_bool("check_elec", _pick("check_elec"), orig_check_elec)
     check_acc = _validate_bool("check_acc", _pick("check_acc"), orig_check_acc)
     check_pkg = _validate_bool("check_pkg", _pick("check_pkg"), orig_check_pkg)
@@ -3545,8 +3792,20 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
         merged=after_fields,
         inspector=inspector,
         item_overrides=item_overrides,
+        _validate=False,
     )
-    updated_bytes = encode_qa_txt_bytes(updated_lines)
+    base_len = len(updated_lines)
+    if len(existing_lines) == 165 and (existing_lines[162].strip() or existing_lines[163].strip()):
+        base_len = len(updated_lines) - 3
+    elif len(existing_lines) == 164 and (existing_lines[162].strip() or existing_lines[163].strip()):
+        base_len = len(updated_lines) - 2
+    elif len(existing_lines) == 163 and existing_lines[162].strip():
+        base_len = len(updated_lines) - 1
+    updated_bytes = encode_qa_txt_bytes(
+        updated_lines,
+        expected_fields=_qa_update_expected_fields(qa_no, after_fields, inspector, base_len),
+        min_lines=25,
+    )
     new_txt_sha256 = hashlib.sha256(updated_bytes).hexdigest()
 
     field_diffs: dict[str, dict[str, Any]] = {}
@@ -3686,11 +3945,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             raise AdapterError("INVALID_ARG", "commit must be a boolean")
         commit = commit_raw
 
-        spec_initial = parse_draft_spec(args, inspector)
+        spec_initial = parse_draft_spec(args, inspector, strict_aql=True)
         tpl_name, tpl_path, raw_tpl_lines, tpl_origin = _resolve_template_for_spec(spec_initial)
         tpl_lines, override_changes = apply_item_overrides(raw_tpl_lines, spec_initial.item_overrides)
         tpl_aql = extract_template_aql(tpl_lines)
-        spec = parse_draft_spec(args, inspector, template_aql=tpl_aql)
+        spec = parse_draft_spec(args, inspector, template_aql=tpl_aql, strict_aql=True)
 
         def _aql_src(arg_key: str, tpl_val: str | None) -> str:
             raw_v = args.get(arg_key)
@@ -3704,9 +3963,13 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "min": _aql_src("aql_min", tpl_aql[2]),
         }
 
-        txt_lines = render_qa_txt_lines(spec, tpl_lines)
-        # Validate GB18030 encoding up front before touching SQL Server & hash exact content into token
-        txt_bytes_preview = encode_qa_txt_bytes(txt_lines)
+        txt_lines = render_qa_txt_lines(spec, tpl_lines, _validate=False)
+        # Validate positional round-trip + GB18030 encoding up front in a single pass before touching SQL Server
+        txt_bytes_preview = encode_qa_txt_bytes(
+            txt_lines,
+            expected_fields=_qa_draft_expected_fields(spec, len(txt_lines)),
+            min_lines=25,
+        )
         content_sha256 = hashlib.sha256(txt_bytes_preview).hexdigest()
 
         note = ""

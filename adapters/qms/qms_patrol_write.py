@@ -42,6 +42,11 @@ from adapters._common import (  # noqa: E402
 from adapters.qms._qms_common import (  # noqa: E402
     resolve_qms_operator as _shared_resolve_qms_operator,
 )
+from adapters.qms._template_validator import (  # noqa: E402
+    TemplateValidationError,
+    validate_inspection_invariants,
+    validate_qms_attachment_file,
+)
 
 SERVICE_NAME = "qms_patrol"
 PREVIEW_TTL_SEC = 300
@@ -492,6 +497,19 @@ def _validate_patrol_sheet_structure(nrows: int, ncols: int, first_item_label: s
 
 def parse_patrol_spreadsheet(path: Path) -> dict[str, Any]:
     """Parse an existing QMS 生产现场巡检记录 `.xls` or `.xlsx` file into normalized fields."""
+    try:
+        validate_qms_attachment_file(
+            path,
+            allowed_exts=(".xls", ".xlsx"),
+            min_bytes=1,
+            check_ole_or_zip=True,
+        )
+    except TemplateValidationError as exc:
+        raise AdapterError(
+            "INVALID_PATROL_TEMPLATE",
+            exc.message,
+            details={**exc.details, "validation_code": exc.code},
+        ) from exc
     suffix = path.suffix.lower()
     datemode = 0
 
@@ -500,8 +518,9 @@ def parse_patrol_spreadsheet(path: Path) -> dict[str, Any]:
             xlrd_mod: Any = importlib.import_module("xlrd")
         except ImportError as exc:
             raise AdapterError("MISSING_DEPENDENCY", "xlrd is required to parse .xls patrol files.") from exc
-        wb = xlrd_mod.open_workbook(str(path))
+        wb = None
         try:
+            wb = xlrd_mod.open_workbook(str(path))
             datemode = wb.datemode
             sh = wb.sheet_by_index(0)
             nrows, ncols = sh.nrows, sh.ncols
@@ -510,15 +529,25 @@ def parse_patrol_spreadsheet(path: Path) -> dict[str, Any]:
                 return sh.cell_value(r, c) if r < nrows and c < ncols else ""
 
             return _extract_patrol_cells(_cell_xls, nrows, ncols, datemode)
+        except AdapterError:
+            raise
+        except Exception as exc:
+            raise AdapterError(
+                "INVALID_PATROL_TEMPLATE",
+                f"Failed to parse .xls patrol file {path.name!r}: {exc}",
+                details={"path": str(path), "ext": suffix, "parser": "xlrd"},
+            ) from exc
         finally:
-            wb.release_resources()
+            if wb is not None:
+                wb.release_resources()
 
     try:
         openpyxl_mod: Any = importlib.import_module("openpyxl")
     except ImportError as exc:
         raise AdapterError("MISSING_DEPENDENCY", "openpyxl is required to parse .xlsx patrol files.") from exc
-    wb_x = openpyxl_mod.load_workbook(str(path), data_only=True, read_only=True)
+    wb_x = None
     try:
+        wb_x = openpyxl_mod.load_workbook(str(path), data_only=True, read_only=True)
         ws = wb_x.worksheets[0]
         grid = [list(row) for row in ws.iter_rows(min_row=1, max_row=33, min_col=1, max_col=9, values_only=True)]
         nrows = len(grid)
@@ -528,8 +557,17 @@ def parse_patrol_spreadsheet(path: Path) -> dict[str, Any]:
             return grid[r][c] if r < len(grid) and c < len(grid[r]) else ""
 
         return _extract_patrol_cells(_cell_xlsx, nrows, ncols, datemode)
+    except AdapterError:
+        raise
+    except Exception as exc:
+        raise AdapterError(
+            "INVALID_PATROL_TEMPLATE",
+            f"Failed to parse .xlsx patrol file {path.name!r}: {exc}",
+            details={"path": str(path), "ext": suffix, "parser": "openpyxl"},
+        ) from exc
     finally:
-        wb_x.close()
+        if wb_x is not None:
+            wb_x.close()
 
 
 def _extract_patrol_cells(cell_fn: Any, nrows: int, ncols: int, datemode: int) -> dict[str, Any]:
@@ -729,6 +767,43 @@ def build_patrol_plan(args: dict[str, Any], inspector: str) -> tuple[dict[str, A
 
     _apply_item_overrides(items, args.get("item_overrides"))
     anomaly_text = _derive_anomaly_summary(items, args.get("anomaly_text"))
+
+    ok_marks = sum(1 for it in items for m in it["results"] if m == "√")
+    ng_marks = sum(1 for it in items for m in it["results"] if m == "×")
+    patrol_verdict = "不合格" if ng_marks > 0 else "合格"
+    try:
+        validate_inspection_invariants(
+            result=patrol_verdict,
+            sample_qty=ok_marks + ng_marks,
+            pass_qty=ok_marks,
+            fail_qty=ng_marks,
+        )
+    except TemplateValidationError as exc:
+        raise AdapterError(
+            "INVALID_ARG",
+            exc.message,
+            details={**exc.details, "validation_code": exc.code},
+        ) from exc
+
+    raw_explicit_anomaly = args.get("anomaly_text")
+    if raw_explicit_anomaly is None and parsed_src and not reset_items:
+        raw_explicit_anomaly = parsed_src.get("anomaly_text")
+    explicit_anomaly_clean = str(raw_explicit_anomaly or "").strip()
+    has_explicit_anomaly = explicit_anomaly_clean not in ("", "/", "-")
+    unexplained_ng = [
+        it for it in items
+        if "×" in it["results"] and str(it.get("note") or "").strip() in ("", "/", "-")
+    ]
+    if unexplained_ng and not has_explicit_anomaly:
+        ng_desc = "、".join(f"第{it['index']}项({it['name']})" for it in unexplained_ng)
+        raise AdapterError(
+            "INVALID_ARG",
+            f"巡检项 {ng_desc} 标记了不合格（×），但缺少说明：请为不合格项填写 item_overrides[].note 或提供 anomaly_text。",
+            details={
+                "validation_code": "MISSING_PATROL_ANOMALY_NOTE",
+                "unexplained_ng_items": [it["index"] for it in unexplained_ng],
+            },
+        )
 
     dept_opinion = _validate_clean_text(
         "dept_opinion",
