@@ -148,3 +148,138 @@ def test_json_mode_clamps_limit_runs_post_and_logs_ok(monkeypatch, capsys):
     assert logged and logged[0].get("ok") is True
     payload = json.loads(capsys.readouterr().out)
     assert payload["rows"] == [[1]]
+
+
+def test_resolve_qms_root_and_paths_precedence(tmp_path):
+    assert M.resolve_qms_root({}) == M.DEFAULT_QMS_ROOT
+    assert M.resolve_qms_root({"NUVO_QMS_ROOT": str(tmp_path)}) == str(tmp_path)
+
+    # Export dir: DWS_QMS_EXPORT_DIR > NUVO_QMS_ROOT/exports > DEFAULT_QMS_ROOT/exports
+    assert M.resolve_qms_path("exports", ("DWS_QMS_EXPORT_DIR",), env={"DWS_QMS_EXPORT_DIR": "/explicit", "NUVO_QMS_ROOT": str(tmp_path)}) == "/explicit"
+    assert Path(M.resolve_qms_path("exports", ("DWS_QMS_EXPORT_DIR",), env={"NUVO_QMS_ROOT": str(tmp_path)})) == tmp_path / "exports"
+    assert M.resolve_qms_path("exports", ("DWS_QMS_EXPORT_DIR",), env={}).endswith("exports")
+
+    # Map file: DWS_QMS_WECOM_MAP > QMS_WECOM_MAP > NUVO_QMS_ROOT > existing parent dir > DEFAULT_QMS_ROOT
+    parent_map = tmp_path / "qms-wecom-map.json"
+    parent_map.write_text("{}", encoding="utf-8")
+    assert (
+        M.resolve_qms_path("qms-wecom-map.json", ("DWS_QMS_WECOM_MAP", "QMS_WECOM_MAP"), prefer_parent_if_exists=True, parent_dir=str(tmp_path), env={})
+        == str(parent_map)
+    )
+    assert (
+        Path(
+            M.resolve_qms_path(
+                "qms-wecom-map.json",
+                ("DWS_QMS_WECOM_MAP", "QMS_WECOM_MAP"),
+                prefer_parent_if_exists=True,
+                parent_dir=str(tmp_path),
+                env={"NUVO_QMS_ROOT": "/custom-root"},
+            )
+        )
+        == Path("/custom-root") / "qms-wecom-map.json"
+    )
+    assert (
+        M.resolve_qms_path(
+            "qms-wecom-map.json",
+            ("DWS_QMS_WECOM_MAP", "QMS_WECOM_MAP"),
+            prefer_parent_if_exists=True,
+            parent_dir=str(tmp_path),
+            env={"QMS_WECOM_MAP": "/legacy-map.json", "NUVO_QMS_ROOT": "/custom-root"},
+        )
+        == "/legacy-map.json"
+    )
+
+
+def test_winps_env_and_run_sql_exec_script(monkeypatch, tmp_path):
+    import os
+    import types
+
+    sys_mod = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.delenv("PSModulePath", raising=False)
+        mp.setenv("PSMODULEPATH", r"D:\custom\mods")
+        repaired_env = M.winps_env()
+        assert "PSModulePath" not in repaired_env
+        repaired = repaired_env["PSMODULEPATH"]
+        assert repaired == f"{sys_mod};" + r"D:\custom\mods"
+
+        mp.setenv("PSMODULEPATH", repaired)
+        assert M.winps_env()["PSMODULEPATH"] == repaired
+
+    seen_cmd = []
+    seen_env = {}
+
+    def fake_run(cmd, **kwargs):
+        seen_cmd[:] = cmd
+        seen_env.clear()
+        seen_env.update(kwargs.get("env") or {})
+        out_path = cmd[cmd.index("-Out") + 1]
+        # Simulate PowerShell 5.1 returning a single JSON object instead of a 1-element list
+        Path(out_path).write_text(json.dumps({"id": "q1", "ok": True, "cols": ["a"], "rows": [[1]]}), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    # NUVO_QMS_ROOT containing qms-db.json wires NUVO_QMS_DB_CONFIG into child env
+    db_cfg = tmp_path / "qms-db.json"
+    db_cfg.write_text("{}", encoding="utf-8")
+    monkeypatch.delenv("NUVO_QMS_DB_CONFIG", raising=False)
+    monkeypatch.setenv("NUVO_QMS_ROOT", str(tmp_path))
+    monkeypatch.setattr(M.subprocess, "run", fake_run)
+    res = M.run_sql([("q1", "SELECT 1")], max_rows=10, timeout=15, exec_script="/custom/qms_exec.ps1")
+    assert seen_cmd[seen_cmd.index("-File") + 1] == "/custom/qms_exec.ps1"
+    assert seen_env.get("NUVO_QMS_DB_CONFIG") == str(db_cfg)
+    assert res == [{"id": "q1", "ok": True, "cols": ["a"], "rows": [[1]]}]
+
+    # Whitespace stderr falls back to UTF-8 stdout error without mojibake
+    monkeypatch.setattr(
+        M.subprocess,
+        "run",
+        lambda cmd, **kw: types.SimpleNamespace(returncode=1, stdout="数据库连接失败".encode(), stderr=b"  \r\n "),
+    )
+    with pytest.raises(RuntimeError, match="数据库连接失败"):
+        M.run_sql([("q1", "SELECT 1")])
+
+    # Non-UTF8 GBK error still decodes cleanly via fallback
+    monkeypatch.setattr(
+        M.subprocess,
+        "run",
+        lambda cmd, **kw: types.SimpleNamespace(returncode=1, stdout=b"", stderr="权限不足".encode("gbk")),
+    )
+    with pytest.raises(RuntimeError, match="权限不足"):
+        M.run_sql([("q1", "SELECT 1")])
+
+    # Non-list out.json raises RuntimeError instead of returning bad type
+    def fake_bad_json(cmd, **kw):
+        Path(cmd[cmd.index("-Out") + 1]).write_text("123", encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(M.subprocess, "run", fake_bad_json)
+    with pytest.raises(RuntimeError, match="无效 JSON 类型"):
+        M.run_sql([("q1", "SELECT 1")])
+
+    # Both PS1 scripts preserve UTF-8 BOM and check $env:NUVO_QMS_ROOT for qms-db.json
+    for ps1 in (QMSQUERY_DIR / "qms_exec.ps1", QMSQUERY_DIR.parent / "qms_iqc_write_exec.ps1"):
+        raw = ps1.read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf"), f"Missing UTF-8 BOM: {ps1}"
+        assert "$env:NUVO_QMS_ROOT" in raw[3:].decode("utf-8")
+
+
+def test_standalone_script_and_package_import_safety():
+    import os
+    import subprocess
+
+    from services.kustom_qms.qmsquery import qms_query as pkg_mod
+
+    assert callable(pkg_mod.winps_env)
+    assert callable(pkg_mod.run_sql)
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, str(QMSQUERY_DIR / "qms_query.py"), "list"],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "iqc_records" in proc.stdout

@@ -190,6 +190,82 @@ class QmsIqcWriteTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIsNone(captured["args"].sample_qty)
 
+    def test_run_qms_readonly_sql_delegates_to_shared_runner(self):
+        captured = {}
+
+        def fake_run_sql(jobs, max_rows=201, timeout=90, exec_script=None):
+            captured.update(jobs=jobs, max_rows=max_rows, timeout=timeout, exec_script=exec_script)
+            return [{"id": "q1", "ok": True, "cols": ["sku", "qty"], "rows": [["N123", 10]]}]
+
+        with mock.patch.object(q._qms_query, "run_sql", side_effect=fake_run_sql):
+            rows = q.run_qms_readonly_sql("SELECT 1")
+        self.assertEqual(rows, [{"sku": "N123", "qty": 10}])
+        self.assertEqual(captured["jobs"], [("q1", "SELECT 1")])
+        self.assertEqual(captured["max_rows"], 50)
+        self.assertEqual(captured["timeout"], 20)
+        self.assertEqual(captured["exec_script"], q.QMS_EXEC_PS1)
+
+        with mock.patch.object(q._qms_query, "run_sql", return_value=[{"id": "q1", "ok": False, "error": "boom"}]):
+            with self.assertRaisesRegex(RuntimeError, "qms_exec.ps1 SQL error: boom"):
+                q.run_qms_readonly_sql("SELECT 1")
+
+        with mock.patch.object(q._qms_query, "run_sql", return_value=[]):
+            self.assertEqual(q.run_qms_readonly_sql("SELECT 1"), [])
+
+    def test_pilot_config_path_honors_nuvo_qms_root_and_standalone_cli(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            root_cfg = Path(td) / "qms-iqc-pilot.json"
+            root_cfg.write_text(
+                json.dumps({"pilot_inspectors": {"uid-root": {"qms_name": "沈曙光", "inspector_num": "2"}}}),
+                encoding="utf-8",
+            )
+            env = {k: v for k, v in os.environ.items() if k != "NUVO_QMS_IQC_PILOT_FILE"}
+            env["NUVO_QMS_ROOT"] = td
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(q._pilot_config_path(), root_cfg)
+                loaded = q.load_pilot_inspectors()
+                self.assertIn("uid-root", loaded)
+
+        script = Path(__file__).resolve().parents[1] / "services" / "kustom_qms" / "qms_iqc_write.py"
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, env=clean_env, timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("lookup", proc.stdout)
+
+    def test_pilot_inspectors_fail_closed_when_env_configured_or_malformed(self):
+        # Module-level PILOT_INSPECTORS is empty by default (no import-time disk read)
+        self.assertEqual(q.PILOT_INSPECTORS, {})
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_json = Path(td) / "qms-iqc-pilot.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"NUVO_QMS_IQC_PILOT_FILE": str(bad_json)}):
+                self.assertEqual(q.load_pilot_inspectors(), {})
+
+            bad_root = Path(td) / "arr.json"
+            bad_root.write_text("[1, 2]", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"NUVO_QMS_IQC_PILOT_FILE": str(bad_root)}):
+                self.assertEqual(q.load_pilot_inspectors(), {})
+
+            # Even if legacy PILOT_INSPECTORS dict is populated, explicit NUVO_QMS_ROOT /
+            # NUVO_QMS_IQC_PILOT_FILE fails closed instead of falling back to stale cache.
+            missing_dir = Path(td) / "empty-root"
+            missing_dir.mkdir()
+            env = {k: v for k, v in os.environ.items() if k != "NUVO_QMS_IQC_PILOT_FILE"}
+            env["NUVO_QMS_ROOT"] = str(missing_dir)
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(q, "PILOT_INSPECTORS", {"uid-stale": {"qms_name": "旧缓存"}}),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = q.cmd_create(argparse.Namespace(inspector_ding_id="uid-stale"))
+                self.assertEqual(rc, 1)
+                self.assertIn("未找到 QMS 来料检验试点白名单配置", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,27 +24,47 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
+if __package__:
+    from .qmsquery import qms_query as _qms_query
+else:
+    _QMSQUERY_DIR = str(BASE_DIR / "qmsquery")
+    if _QMSQUERY_DIR not in sys.path:
+        sys.path.insert(0, _QMSQUERY_DIR)
+    import qms_query as _qms_query
+
 WRITE_EXEC_PS1 = BASE_DIR / "qms_iqc_write_exec.ps1"
-QMS_EXEC_PS1 = BASE_DIR / "qmsquery" / "qms_exec.ps1"
+QMS_EXEC_PS1 = Path(_qms_query.EXEC)
 TECH_TPL_DIR = Path(r"\\Zlgl\技术资料\检验模板")
 CAT_TPL_DIR = Path(r"\\ZLGL\N-质量管理\数据列表")
 SAVE_TXT_DIR = Path(r"\\ZLGL\N-质量管理\数据保存")
 
 
 def _pilot_config_path() -> Path:
-    env_cfg = os.environ.get("NUVO_QMS_IQC_PILOT_FILE", "").strip()
-    return Path(env_cfg) if env_cfg else (BASE_DIR / "qms-iqc-pilot.json")
+    return Path(
+        _qms_query.resolve_qms_path(
+            "qms-iqc-pilot.json",
+            ("NUVO_QMS_IQC_PILOT_FILE",),
+            prefer_parent_if_exists=True,
+            parent_dir=str(BASE_DIR),
+        )
+    )
 
 
 def load_pilot_inspectors() -> dict[str, dict[str, Any]]:
     cfg = _pilot_config_path()
-    if cfg.is_file():
+    if not cfg.is_file():
+        return {}
+    try:
         data = json.loads(cfg.read_text(encoding="utf-8-sig"))
-        return dict(data.get("pilot_inspectors") or {})
-    return {}
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    pilots = data.get("pilot_inspectors")
+    return dict(pilots) if isinstance(pilots, dict) else {}
 
 
-PILOT_INSPECTORS: dict[str, dict[str, Any]] = load_pilot_inspectors()
+PILOT_INSPECTORS: dict[str, dict[str, Any]] = {}
 
 # ── GB/T 2828.1 (ISO 2859-1) Normal Single Sampling Table ──────────────────
 # Lot size upper bounds -> code letter for each inspection level
@@ -160,44 +180,23 @@ def label16_of(sku: str) -> str:
     return (sku or "").strip().replace("*", "×").replace("/", "_").replace("\\", "_").replace(":", "_")
 
 
-def _winps_env() -> dict[str, str]:
-    env = os.environ.copy()
-    # Ensure WindowsPowerShell 5.1 modules are discoverable even from stripped Worker/SSH env
-    sys_mod = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
-    cur = env.get("PSModulePath", "")
-    if sys_mod.lower() not in cur.lower():
-        env["PSModulePath"] = sys_mod + (";" + cur if cur else "")
-    return env
+_winps_env = _qms_query.winps_env
 
 
 def run_qms_readonly_sql(sql: str) -> list[dict[str, Any]]:
-    """Run read-only SELECT against NUVOSQL via existing qms_exec.ps1 (-Job/-Out)."""
-    with tempfile.TemporaryDirectory(prefix="qms_ro_") as td:
-        jp = Path(td) / "job.json"
-        op = Path(td) / "out.json"
-        jp.write_text(json.dumps([{"id": "q1", "sql": sql}], ensure_ascii=False), encoding="utf-8")
-        cmd = [
-            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", str(QMS_EXEC_PS1),
-            "-Job", str(jp),
-            "-Out", str(op),
-            "-MaxRows", "50",
-            "-Timeout", "20",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=_winps_env(), timeout=25)
-        if proc.returncode != 0 or not op.exists():
-            raise RuntimeError(f"qms_exec.ps1 failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
-        res_list = json.loads(op.read_text(encoding="utf-8-sig"))
-        if isinstance(res_list, dict):
-            res_list = [res_list]
-        if not res_list:
-            return []
-        r0 = res_list[0]
-        if not r0.get("ok"):
-            raise RuntimeError(f"qms_exec.ps1 SQL error: {r0.get('error')}")
-        cols = r0.get("cols") or []
-        rows = r0.get("rows") or []
-        return [dict(zip(cols, row, strict=False)) for row in rows]
+    """Run read-only SELECT against NUVOSQL via shared qms_query.run_sql."""
+    res_list = _qms_query.run_sql(
+        [("q1", sql)],
+        max_rows=50,
+        timeout=20,
+        exec_script=QMS_EXEC_PS1,
+    )
+    if not res_list:
+        return []
+    r0 = res_list[0]
+    if not r0.get("ok"):
+        raise RuntimeError(f"qms_exec.ps1 SQL error: {r0.get('error')}")
+    return _qms_query.dicts(r0.get("cols") or [], r0.get("rows") or [])
 
 
 def sql_escape(s: str) -> str:
@@ -638,8 +637,15 @@ def cmd_lookup(args: argparse.Namespace) -> int:
 
 
 def cmd_create(args: argparse.Namespace) -> int:
-    # 1. Verify inspector allowlist (reload on demand so env/config updates take effect)
-    pilots = load_pilot_inspectors() or PILOT_INSPECTORS
+    # 1. Verify inspector allowlist (reload on demand so env/config updates take effect;
+    #    fail closed whenever NUVO_QMS_IQC_PILOT_FILE or NUVO_QMS_ROOT is explicitly configured)
+    has_explicit_env = bool(
+        (os.environ.get("NUVO_QMS_IQC_PILOT_FILE") or "").strip()
+        or (os.environ.get("NUVO_QMS_ROOT") or "").strip()
+    )
+    pilots = load_pilot_inspectors()
+    if not pilots and not has_explicit_env:
+        pilots = PILOT_INSPECTORS
     if not pilots:
         cfg = _pilot_config_path()
         print(json.dumps({
@@ -918,7 +924,7 @@ def cmd_rebuild_txt(args: argparse.Namespace) -> int:
                 "backup": str(bak) if bak else "",
                 "note": args.note or "版式修正：检验标准归位到第 8 行（去多余空行）",
             }
-            log_path = Path(__file__).resolve().parent / "qmsquery" / "_logs" / "write-audit.jsonl"
+            log_path = Path(_qms_query.LOG_DIR) / "write-audit.jsonl"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(log_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(audit, ensure_ascii=False) + "\n")

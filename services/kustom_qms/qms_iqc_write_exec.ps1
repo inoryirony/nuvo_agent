@@ -20,6 +20,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $Config) {
   if ($env:NUVO_QMS_DB_CONFIG) { $Config = $env:NUVO_QMS_DB_CONFIG }
+  elseif ($env:NUVO_QMS_ROOT) { $Config = Join-Path $env:NUVO_QMS_ROOT 'qms-db.json' }
   else { $Config = Join-Path $PSScriptRoot 'qms-db.json' }
 }
 $AuditLog = Join-Path $PSScriptRoot 'qmsquery\_logs\write-audit.jsonl'

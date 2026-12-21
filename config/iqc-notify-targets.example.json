@@ -1,55 +1,56 @@
 {
-  "comment": "Copy to D:/work/erp-state/iqc-notify-targets.json on the Windows host and populate real DingTalk userIds.",
+  "comment": "Copy to D:/work/erp-state/iqc-notify-targets.json on the Windows host and populate real DingTalk userIds. Legacy configs without 'rules' (using recipients/receive_recipients/pass_recipients) remain 100% supported.",
   "enabled": true,
   "notify_on_dry_run": true,
-  "recipients": [
-    {
-      "dept": "仓库",
-      "name": "仓库主管",
-      "userId": "<WAREHOUSE_LEAD_UID>"
-    },
-    {
-      "dept": "采购部",
-      "name": "采购经理",
-      "userId": "<PURCHASING_MGR_UID>"
-    },
-    {
-      "dept": "质量部-IQC",
-      "name": "IQC检验员",
-      "userId": "<IQC_INSPECTOR_UID>"
-    },
-    {
-      "dept": "制造办",
-      "name": "制造负责人",
-      "userId": "<MFG_LEAD_UID>"
-    },
-    {
-      "dept": "总经理",
-      "name": "总经理",
-      "userId": "<OWNER_DINGTALK_UID>"
-    }
-  ],
-  "receive_recipients": [
-    {
-      "dept": "质量部-IQC",
-      "name": "IQC检验员",
-      "userId": "<IQC_INSPECTOR_UID>"
-    },
-    {
-      "dept": "仓库",
-      "name": "收料员",
-      "userId": "<WAREHOUSE_RECEIVER_UID>"
-    }
-  ],
-  "pass_recipients": {
-    "board": [
+  "groups": {
+    "iqc_team": [
+      {
+        "dept": "质量部-IQC",
+        "name": "IQC检验员",
+        "userId": "<IQC_INSPECTOR_UID>"
+      }
+    ],
+    "warehouse_receive": [
+      {
+        "dept": "仓库",
+        "name": "收料员",
+        "userId": "<WAREHOUSE_RECEIVER_UID>"
+      }
+    ],
+    "warehouse_reject": [
+      {
+        "dept": "仓库",
+        "name": "仓库主管",
+        "userId": "<WAREHOUSE_LEAD_UID>"
+      }
+    ],
+    "purchasing_lead": [
+      {
+        "dept": "采购部",
+        "name": "采购经理",
+        "userId": "<PURCHASING_MGR_UID>"
+      }
+    ],
+    "management": [
+      {
+        "dept": "制造办",
+        "name": "制造负责人",
+        "userId": "<MFG_LEAD_UID>"
+      },
+      {
+        "dept": "总经理",
+        "name": "总经理",
+        "userId": "<OWNER_DINGTALK_UID>"
+      }
+    ],
+    "line_board": [
       {
         "dept": "三工段（整板+机插）",
         "name": "基板料负责人",
         "userId": "<BOARD_LINE_LEAD_UID>"
       }
     ],
-    "assembly": [
+    "line_assembly": [
       {
         "dept": "二工段",
         "name": "装配料负责人",
@@ -57,6 +58,32 @@
       }
     ]
   },
+  "rules": [
+    {
+      "event": "receive",
+      "groups": ["iqc_team", "warehouse_receive"],
+      "include_buyer": true
+    },
+    {
+      "event": "reject",
+      "groups": ["warehouse_reject", "purchasing_lead", "iqc_team", "management"],
+      "include_buyer": true
+    },
+    {
+      "event": "pass",
+      "match": {
+        "material_group": "board"
+      },
+      "groups": ["line_board"]
+    },
+    {
+      "event": "pass",
+      "match": {
+        "material_group": "assembly"
+      },
+      "groups": ["line_assembly"]
+    }
+  ],
   "buyer_directory": {
     "采购员甲": {
       "dept": "采购部",
@@ -67,5 +94,5 @@
       "userId": "<BUYER_2_UID>"
     }
   },
-  "note": "receive_recipients + responsible buyer receive warehouse-receive alerts; recipients + responsible buyer receive IQC reject alerts; pass_recipients.board/assembly receive IQC pass alerts by material group."
+  "note": "Each rule supports event (string|list|'*'), optional match ({ctx_key: str|list}), groups, inline users, and include_buyer. Recipients are deduplicated by userId while preserving order."
 }

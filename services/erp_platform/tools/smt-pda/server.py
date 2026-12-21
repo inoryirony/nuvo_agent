@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -434,8 +435,190 @@ def classify_material_group(item_no: str = "", item_name: str = "", item_type: s
     return "assembly"
 
 
+def _lookup_buyer(cfg: dict[str, Any], buyer: str) -> dict[str, Any] | None:
+    buyer = str(buyer or "").strip()
+    if not buyer or not isinstance(cfg, dict):
+        return None
+    directory = cfg.get("buyer_directory")
+    if not isinstance(directory, dict):
+        return None
+    entry = directory.get(buyer)
+    if not isinstance(entry, dict):
+        entry = None
+        for k, v in directory.items():
+            if isinstance(v, dict) and (
+                str(k).strip() == buyer or str(v.get("name") or "").strip() == buyer
+            ):
+                entry = v
+                break
+    if entry and str(entry.get("userId") or "").strip():
+        return {**entry, "name": str(entry.get("name") or buyer).strip()}
+    return None
+
+
+def _normalize_match_scalar(val: Any) -> str | None:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (str, int, float)):
+        return str(val).strip().lower()
+    return None
+
+
+def _match_rule_event(rule_event: Any, event: str) -> bool:
+    evt = str(event or "").strip().lower()
+    if not evt:
+        return False
+    if isinstance(rule_event, str):
+        vals: list[Any] = [rule_event]
+    elif isinstance(rule_event, (list, tuple, set)):
+        vals = list(rule_event)
+    else:
+        return False
+    norm = {v.strip().lower() for v in vals if isinstance(v, str) and v.strip()}
+    return "*" in norm or evt in norm
+
+
+def _match_rule_context(match_spec: Any, ctx: dict[str, Any]) -> bool:
+    if match_spec is None:
+        return True
+    if not isinstance(match_spec, dict):
+        return False
+    if not match_spec:
+        return True  # explicit {} means no context filter
+    for key, expected in match_spec.items():
+        if not isinstance(key, str) or key not in ctx or ctx[key] is None:
+            return False
+        actual = _normalize_match_scalar(ctx[key])
+        if actual is None:
+            return False
+        if isinstance(expected, (list, tuple, set)):
+            allowed = {n for v in expected if (n := _normalize_match_scalar(v)) is not None}
+            if not allowed or actual not in allowed:
+                return False
+        else:
+            exp_norm = _normalize_match_scalar(expected)
+            if exp_norm is None or actual != exp_norm:
+                return False
+    return True
+
+
+def resolve_notify_targets(
+    cfg: dict[str, Any],
+    event: str,
+    context: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Resolve deduplicated DingTalk recipients from declarative groups+rules (or legacy keys)."""
+    ctx = context if isinstance(context, dict) else {}
+    evt = str(event or "").strip().lower()
+    buyer = str(ctx.get("buyer") or "").strip()
+
+    recipients: list[dict[str, Any]] = []
+    seen_uids: set[str] = set()
+    buyer_matched = False
+    matched_rules = 0
+    warnings: list[str] = []
+
+    if not isinstance(cfg, dict):
+        warnings.append("invalid_cfg_type")
+        return recipients, {"buyer": buyer, "buyer_matched": False, "matched_rules": 0, "warnings": warnings}
+
+    def _add(entry: Any) -> None:
+        if not isinstance(entry, dict):
+            return
+        uid = str(entry.get("userId") or "").strip()
+        if uid and uid not in seen_uids:
+            seen_uids.add(uid)
+            recipients.append({**entry, "userId": uid})
+
+    def _add_list(entries: Any, label: str) -> None:
+        if entries is None:
+            return
+        if not isinstance(entries, list):
+            warnings.append(f"invalid_list:{label}")
+            return
+        for entry in entries:
+            _add(entry)
+
+    def _add_buyer() -> None:
+        nonlocal buyer_matched
+        b_entry = _lookup_buyer(cfg, buyer)
+        if b_entry:
+            buyer_matched = True
+            _add(b_entry)
+
+    if "rules" not in cfg:
+        if evt == "receive":
+            matched_rules = 1
+            _add_list(cfg.get("receive_recipients"), "receive_recipients")
+            _add_buyer()
+        elif evt == "reject":
+            matched_rules = 1
+            _add_list(cfg.get("recipients"), "recipients")
+            _add_buyer()
+        elif evt == "pass":
+            mg = str(ctx.get("material_group") or "").strip().lower()
+            pass_map = cfg.get("pass_recipients")
+            if pass_map is not None and not isinstance(pass_map, dict):
+                warnings.append("invalid_pass_recipients")
+            elif isinstance(pass_map, dict) and mg in pass_map:
+                matched_rules = 1
+                _add_list(pass_map.get(mg), f"pass_recipients.{mg}")
+        meta: dict[str, Any] = {"buyer": buyer, "buyer_matched": buyer_matched, "matched_rules": matched_rules}
+        if warnings:
+            meta["warnings"] = warnings
+        return recipients, meta
+
+    raw_rules = cfg.get("rules")
+    if not isinstance(raw_rules, list):
+        warnings.append("invalid_rules_type")
+        return recipients, {"buyer": buyer, "buyer_matched": False, "matched_rules": 0, "warnings": warnings}
+
+    raw_groups = cfg.get("groups")
+    if raw_groups is not None and not isinstance(raw_groups, dict):
+        warnings.append("invalid_groups_type")
+        groups_map: dict[str, Any] = {}
+    else:
+        groups_map = raw_groups or {}
+
+    for idx, rule in enumerate(raw_rules):
+        if not isinstance(rule, dict):
+            warnings.append(f"invalid_rule:{idx}")
+            continue
+        if not _match_rule_event(rule.get("event"), evt):
+            continue
+        if not _match_rule_context(rule.get("match"), ctx):
+            continue
+        matched_rules += 1
+        raw_rule_groups = rule.get("groups")
+        if isinstance(raw_rule_groups, str):
+            rule_groups: list[Any] = [raw_rule_groups]
+        elif raw_rule_groups is None:
+            rule_groups = []
+        elif isinstance(raw_rule_groups, list):
+            rule_groups = raw_rule_groups
+        else:
+            warnings.append(f"invalid_rule_groups:{idx}")
+            rule_groups = []
+        for gname in rule_groups:
+            if not isinstance(gname, str):
+                warnings.append(f"invalid_group_name:{idx}")
+                continue
+            if gname not in groups_map:
+                warnings.append(f"unknown_group:{gname}")
+                continue
+            _add_list(groups_map.get(gname), f"groups.{gname}")
+        _add_list(rule.get("users"), f"rule.{idx}.users")
+        if rule.get("include_buyer"):
+            _add_buyer()
+
+    meta = {"buyer": buyer, "buyer_matched": buyer_matched, "matched_rules": matched_rules}
+    if warnings:
+        meta["warnings"] = warnings
+    return recipients, meta
+
+
 class DingTalkIqcNotifier:
-    """Pushes IQC reject alerts via NuVo DingTalk robot (oToMessages/batchSend)."""
+    """Pushes IQC/receive DingTalk notifications via NuVo robot (oToMessages/batchSend)."""
 
     TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
     BATCH_DM_URL = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
@@ -457,10 +640,13 @@ class DingTalkIqcNotifier:
         if not os.path.isfile(self.targets_file):
             return {"enabled": False, "notify_on_dry_run": False, "recipients": [], "load_error": "file_not_found"}
         try:
-            with open(self.targets_file, encoding="utf-8") as fh:
-                return json.load(fh)
+            with open(self.targets_file, encoding="utf-8-sig") as fh:
+                data = json.load(fh)
         except Exception as exc:
             return {"enabled": False, "notify_on_dry_run": False, "recipients": [], "load_error": f"parse_error: {exc}"}
+        if not isinstance(data, dict):
+            return {"enabled": False, "notify_on_dry_run": False, "recipients": [], "load_error": "invalid_root_type"}
+        return data
 
     def _load_creds(self) -> tuple[str, str]:
         cid = os.environ.get("DWS_CLIENT_ID", "").strip()
@@ -493,38 +679,6 @@ class DingTalkIqcNotifier:
             self._token = tok
             self._token_exp = time.time() + float(data.get("expireIn") or 7200)
             return tok
-
-    @staticmethod
-    def _resolve_recipients(
-        base_list: list[dict[str, Any]],
-        cfg: dict[str, Any],
-        buyer_name: str = "",
-    ) -> tuple[list[dict[str, Any]], bool]:
-        merged: list[dict[str, Any]] = []
-        seen_uids: set[str] = set()
-        for r in base_list or []:
-            uid = str(r.get("userId") or "").strip()
-            if uid and uid not in seen_uids:
-                seen_uids.add(uid)
-                merged.append(r)
-
-        buyer = (buyer_name or "").strip()
-        buyer_matched = False
-        if buyer:
-            directory = cfg.get("buyer_directory") or {}
-            entry = directory.get(buyer)
-            if not entry:
-                for k, v in directory.items():
-                    if str(k).strip() == buyer or str((v or {}).get("name") or "").strip() == buyer:
-                        entry = v
-                        break
-            if entry and str(entry.get("userId") or "").strip():
-                buyer_matched = True
-                b_uid = str(entry["userId"]).strip()
-                if b_uid not in seen_uids:
-                    seen_uids.add(b_uid)
-                    merged.append({"name": str(entry.get("name") or buyer), **entry})
-        return merged, buyer_matched
 
     def _send_markdown(
         self,
@@ -585,99 +739,121 @@ class DingTalkIqcNotifier:
                 "buyer_matched": buyer_matched,
             }
 
-    def notify_receive(self, info: dict[str, Any]) -> dict[str, Any]:
-        cfg = self.load_targets()
-        if not cfg.get("enabled"):
-            out: dict[str, Any] = {"sent": False, "reason": "disabled"}
-            if cfg.get("load_error"):
-                out["load_error"] = cfg["load_error"]
+    def _dispatch_event(
+        self,
+        event: str,
+        info: dict[str, Any],
+        build_message: Callable[[bool], tuple[str, str]],
+        *,
+        context: dict[str, Any] | None = None,
+        empty_reason: str = "no_recipients",
+        extra_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            cfg = self.load_targets()
+            if not cfg.get("enabled"):
+                out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+                if cfg.get("load_error"):
+                    out["load_error"] = cfg["load_error"]
+                return out
+            is_dry = info.get("mode") != "commit"
+            if is_dry and not cfg.get("notify_on_dry_run", True):
+                return {"sent": False, "reason": "dry_run_muted"}
+
+            ctx = dict(info)
+            if context:
+                ctx.update(context)
+            recipients, meta = resolve_notify_targets(cfg, event, ctx)
+            buyer = meta["buyer"]
+            buyer_matched = meta["buyer_matched"]
+            if not recipients:
+                out = {"sent": False, "reason": empty_reason, "buyer": buyer, "buyer_matched": buyer_matched}
+                if meta.get("warnings"):
+                    out["warnings"] = meta["warnings"]
+                if extra_fields:
+                    out.update(extra_fields)
+                return out
+
+            title, text = build_message(is_dry)
+            res = self._send_markdown(recipients, title, text, buyer_name=buyer, buyer_matched=buyer_matched)
+            if meta.get("warnings"):
+                res["warnings"] = meta["warnings"]
+            if extra_fields:
+                res.update(extra_fields)
+            return res
+        except Exception as exc:
+            out = {"sent": False, "error": str(exc)}
+            if extra_fields:
+                out.update(extra_fields)
             return out
-        is_dry = info.get("mode") != "commit"
-        if is_dry and not cfg.get("notify_on_dry_run", True):
-            return {"sent": False, "reason": "dry_run_muted"}
+
+    def notify_receive(self, info: dict[str, Any]) -> dict[str, Any]:
         buyer = str(info.get("buyer") or "").strip()
-        recipients, buyer_matched = self._resolve_recipients(cfg.get("receive_recipients") or [], cfg, buyer)
 
-        tag = "【演练测试】" if is_dry else ""
-        title = f"{tag}仓库确认收料提醒：{info.get('item_no') or ''}"
-        lines = [
-            f"### 📦 {tag}仓库 SMT 确认收料提醒（待 IQC 检验）",
-            f"- **物料编码**：`{info.get('item_no') or '-'}`",
-        ]
-        if info.get("item_name"):
-            spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
-            lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
-        if info.get("supplier_name"):
-            lines.append(f"- **供应商**：{info.get('supplier_name')}")
-        if info.get("stock_no"):
-            xh = f"#{info.get('stock_xh')}" if info.get("stock_xh") else ""
-            lines.append(f"- **采购单号**：`{info.get('stock_no')}{xh}`")
-        if buyer:
-            lines.append(f"- **负责采购**：{buyer}")
-        if info.get("delivery_no"):
-            lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
-        if info.get("accept_no"):
-            lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
-        lines.append(f"- **实收数量**：{info.get('qty') or 0}")
-        lines.append(f"- **收料操作员**：{info.get('operator') or '-'}")
-        lines.append("- **下一步**：已进入质量部 IQC 待检队列，请检验员扫码检验。")
-        if is_dry:
-            lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+        def _build(is_dry: bool) -> tuple[str, str]:
+            tag = "【演练测试】" if is_dry else ""
+            title = f"{tag}仓库确认收料提醒：{info.get('item_no') or ''}"
+            lines = [
+                f"### 📦 {tag}仓库 SMT 确认收料提醒（待 IQC 检验）",
+                f"- **物料编码**：`{info.get('item_no') or '-'}`",
+            ]
+            if info.get("item_name"):
+                spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+                lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            if info.get("stock_no"):
+                xh = f"#{info.get('stock_xh')}" if info.get("stock_xh") else ""
+                lines.append(f"- **采购单号**：`{info.get('stock_no')}{xh}`")
+            if buyer:
+                lines.append(f"- **负责采购**：{buyer}")
+            if info.get("delivery_no"):
+                lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
+            if info.get("accept_no"):
+                lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+            lines.append(f"- **实收数量**：{info.get('qty') or 0}")
+            lines.append(f"- **收料操作员**：{info.get('operator') or '-'}")
+            lines.append("- **下一步**：已进入质量部 IQC 待检队列，请检验员扫码检验。")
+            if is_dry:
+                lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+            return title, "\n".join(lines)
 
-        return self._send_markdown(recipients, title, "\n".join(lines), buyer_name=buyer, buyer_matched=buyer_matched)
+        return self._dispatch_event("receive", info, _build)
 
     def notify_reject(self, info: dict[str, Any]) -> dict[str, Any]:
-        cfg = self.load_targets()
-        if not cfg.get("enabled"):
-            out: dict[str, Any] = {"sent": False, "reason": "disabled"}
-            if cfg.get("load_error"):
-                out["load_error"] = cfg["load_error"]
-            return out
-        is_dry = info.get("mode") != "commit"
-        if is_dry and not cfg.get("notify_on_dry_run", True):
-            return {"sent": False, "reason": "dry_run_muted"}
         buyer = str(info.get("buyer") or "").strip()
-        recipients, buyer_matched = self._resolve_recipients(cfg.get("recipients") or [], cfg, buyer)
 
-        tag = "【演练测试】" if is_dry else ""
-        title = f"{tag}IQC来料不合格提醒：{info.get('item_no') or ''}"
-        lines = [
-            f"### ⚠️ {tag}质量部 IQC 来料检验不合格",
-            f"- **物料编码**：`{info.get('item_no') or '-'}`",
-        ]
-        if info.get("item_name"):
-            spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
-            lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
-        if info.get("supplier_name"):
-            lines.append(f"- **供应商**：{info.get('supplier_name')}")
-        if info.get("stock_no"):
-            lines.append(f"- **采购单号**：`{info.get('stock_no')}`")
-        if buyer:
-            lines.append(f"- **负责采购**：{buyer}")
-        if info.get("delivery_no"):
-            lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
-        if info.get("accept_no"):
-            lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
-        lines.append(f"- **数量**：{info.get('qty') or 0}")
-        lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
-        lines.append(f"- **不良说明**：{info.get('note') or '未填写，请联系检验员确认'}")
-        lines.append("- **后续处置**：已推送至仓库 PDA「不合格」队列，**请仓库与采购部人工确认回用或退货**。")
-        if is_dry:
-            lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+        def _build(is_dry: bool) -> tuple[str, str]:
+            tag = "【演练测试】" if is_dry else ""
+            title = f"{tag}IQC来料不合格提醒：{info.get('item_no') or ''}"
+            lines = [
+                f"### ⚠️ {tag}质量部 IQC 来料检验不合格",
+                f"- **物料编码**：`{info.get('item_no') or '-'}`",
+            ]
+            if info.get("item_name"):
+                spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+                lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            if info.get("stock_no"):
+                lines.append(f"- **采购单号**：`{info.get('stock_no')}`")
+            if buyer:
+                lines.append(f"- **负责采购**：{buyer}")
+            if info.get("delivery_no"):
+                lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
+            if info.get("accept_no"):
+                lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+            lines.append(f"- **数量**：{info.get('qty') or 0}")
+            lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
+            lines.append(f"- **不良说明**：{info.get('note') or '未填写，请联系检验员确认'}")
+            lines.append("- **后续处置**：已推送至仓库 PDA「不合格」队列，**请仓库与采购部人工确认回用或退货**。")
+            if is_dry:
+                lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+            return title, "\n".join(lines)
 
-        return self._send_markdown(recipients, title, "\n".join(lines), buyer_name=buyer, buyer_matched=buyer_matched)
+        return self._dispatch_event("reject", info, _build)
 
     def notify_pass(self, info: dict[str, Any]) -> dict[str, Any]:
-        cfg = self.load_targets()
-        if not cfg.get("enabled"):
-            out: dict[str, Any] = {"sent": False, "reason": "disabled"}
-            if cfg.get("load_error"):
-                out["load_error"] = cfg["load_error"]
-            return out
-        is_dry = info.get("mode") != "commit"
-        if is_dry and not cfg.get("notify_on_dry_run", True):
-            return {"sent": False, "reason": "dry_run_muted"}
-        pass_map = cfg.get("pass_recipients") or {}
         group = str(info.get("material_group") or "").strip().lower()
         if group not in ("board", "assembly"):
             group = classify_material_group(
@@ -686,46 +862,43 @@ class DingTalkIqcNotifier:
                 item_type=str(info.get("item_type") or ""),
             )
         label = "基板料" if group == "board" else "装配料"
-        recipients: list[dict[str, Any]] = []
-        seen_uids: set[str] = set()
-        for r in pass_map.get(group) or []:
-            uid = str(r.get("userId") or "").strip()
-            if uid and uid not in seen_uids:
-                seen_uids.add(uid)
-                recipients.append({**r, "userId": uid})
-        if not recipients:
-            return {"sent": False, "reason": "no_pass_recipients", "material_group": group, "material_label": label}
 
-        tag = "【演练测试】" if is_dry else ""
-        title = f"{tag}IQC来料检验合格（{label}）：{info.get('item_no') or ''}"
-        lines = [
-            f"### ✅ {tag}质量部 IQC 来料检验合格（{label}）",
-            f"- **物料编码**：`{info.get('item_no') or '-'}`",
-        ]
-        if info.get("item_name"):
-            spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
-            lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
-        lines.append(f"- **物料归类**：{label}")
-        if info.get("supplier_name"):
-            lines.append(f"- **供应商**：{info.get('supplier_name')}")
-        if info.get("stock_no"):
-            lines.append(f"- **采购单号**：`{info.get('stock_no')}`")
-        if info.get("delivery_no"):
-            lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
-        if info.get("accept_no"):
-            lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
-        lines.append(f"- **合格数量**：{info.get('qty') or 0}")
-        lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
-        if info.get("note"):
-            lines.append(f"- **检验备注**：{info.get('note')}")
-        lines.append("- **下一步**：已进入待上架队列，请知悉并安排后续领料/生产。")
-        if is_dry:
-            lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+        def _build(is_dry: bool) -> tuple[str, str]:
+            tag = "【演练测试】" if is_dry else ""
+            title = f"{tag}IQC来料检验合格（{label}）：{info.get('item_no') or ''}"
+            lines = [
+                f"### ✅ {tag}质量部 IQC 来料检验合格（{label}）",
+                f"- **物料编码**：`{info.get('item_no') or '-'}`",
+            ]
+            if info.get("item_name"):
+                spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+                lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+            lines.append(f"- **物料归类**：{label}")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            if info.get("stock_no"):
+                lines.append(f"- **采购单号**：`{info.get('stock_no')}`")
+            if info.get("delivery_no"):
+                lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
+            if info.get("accept_no"):
+                lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+            lines.append(f"- **合格数量**：{info.get('qty') or 0}")
+            lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
+            if info.get("note"):
+                lines.append(f"- **检验备注**：{info.get('note')}")
+            lines.append("- **下一步**：已进入待上架队列，请知悉并安排后续领料/生产。")
+            if is_dry:
+                lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+            return title, "\n".join(lines)
 
-        res = self._send_markdown(recipients, title, "\n".join(lines))
-        res["material_group"] = group
-        res["material_label"] = label
-        return res
+        return self._dispatch_event(
+            "pass",
+            info,
+            _build,
+            context={"material_group": group},
+            empty_reason="no_pass_recipients",
+            extra_fields={"material_group": group, "material_label": label},
+        )
 
 
 class SmtPdaApp:
@@ -948,21 +1121,24 @@ class SmtPdaApp:
             recv_notify: dict[str, Any] | None = None
             notify_fn = getattr(self.notifier, "notify_receive", None)
             if callable(notify_fn) and bool(body.get("notify_dingtalk", True)):
-                recv_notify = notify_fn({
-                    "mode": mode,
-                    "operator": str(res.get("operator_name") or operator_bh),
-                    "accept_no": flow_acc,
-                    "record": int(res.get("record") or 1),
-                    "stock_no": stock_no,
-                    "stock_xh": stock_xh,
-                    "buyer": buyer,
-                    "item_no": item_no_val,
-                    "item_name": item_name_val,
-                    "item_spec": item_spec_val,
-                    "supplier_name": supplier_val,
-                    "delivery_no": delivery_no,
-                    "qty": qty,
-                })
+                try:
+                    recv_notify = notify_fn({
+                        "mode": mode,
+                        "operator": str(res.get("operator_name") or operator_bh),
+                        "accept_no": flow_acc,
+                        "record": int(res.get("record") or 1),
+                        "stock_no": stock_no,
+                        "stock_xh": stock_xh,
+                        "buyer": buyer,
+                        "item_no": item_no_val,
+                        "item_name": item_name_val,
+                        "item_spec": item_spec_val,
+                        "supplier_name": supplier_val,
+                        "delivery_no": delivery_no,
+                        "qty": qty,
+                    })
+                except Exception as exc:
+                    recv_notify = {"sent": False, "error": str(exc)}
             res["dingtalk_notify"] = recv_notify
             self.store.record_audit("receive", operator_bh, mode, body, True, res, client_tx_id=tx_id)
             return {"ok": True, "result": res}
@@ -1099,10 +1275,20 @@ class SmtPdaApp:
         notify_summary = {"enabled": False, "recipients": []}
         if hasattr(self.notifier, "load_targets"):
             cfg = self.notifier.load_targets()
+            reject_recs, _ = resolve_notify_targets(cfg, "reject")
+            has_buyer_dir = isinstance(cfg.get("buyer_directory"), dict) and bool(cfg.get("buyer_directory"))
+            if "rules" not in cfg:
+                uses_buyer = True
+            else:
+                raw_rules = cfg.get("rules")
+                uses_buyer = isinstance(raw_rules, list) and any(
+                    isinstance(r, dict) and _match_rule_event(r.get("event"), "reject") and bool(r.get("include_buyer"))
+                    for r in raw_rules
+                )
             notify_summary = {
                 "enabled": bool(cfg.get("enabled")),
-                "dynamic_buyer": bool(cfg.get("buyer_directory")),
-                "recipients": [{"dept": r.get("dept", ""), "name": r.get("name", "")} for r in (cfg.get("recipients") or [])],
+                "dynamic_buyer": bool(has_buyer_dir and uses_buyer),
+                "recipients": [{"dept": r.get("dept", ""), "name": r.get("name", "")} for r in reject_recs],
             }
         return {
             "ok": True,
@@ -1260,43 +1446,51 @@ class SmtPdaApp:
         dingtalk_notify: dict[str, Any] | None = None
         if result == "reject" and self.notifier and bool(body.get("notify_dingtalk", True)):
             buyer = self._resolve_buyer(body, res=erp_res, flow_rec=flow_rec)
-            dingtalk_notify = self.notifier.notify_reject({
-                "mode": eff_mode,
-                "inspector": ins["name"],
-                "accept_no": eff_accept_no,
-                "record": record,
-                "stock_no": str(flow_rec.get("stock_no") or stock_no),
-                "buyer": buyer,
-                "item_no": flow_rec["item_no"],
-                "item_name": eff_item_name,
-                "item_spec": eff_item_spec,
-                "supplier_name": eff_supplier,
-                "delivery_no": eff_delivery_no,
-                "qty": eff_qty,
-                "note": note,
-            })
+            try:
+                dingtalk_notify = self.notifier.notify_reject({
+                    "mode": eff_mode,
+                    "inspector": ins["name"],
+                    "accept_no": eff_accept_no,
+                    "record": record,
+                    "stock_no": str(flow_rec.get("stock_no") or stock_no),
+                    "buyer": buyer,
+                    "item_no": flow_rec["item_no"],
+                    "item_name": eff_item_name,
+                    "item_spec": eff_item_spec,
+                    "supplier_name": eff_supplier,
+                    "delivery_no": eff_delivery_no,
+                    "qty": eff_qty,
+                    "note": note,
+                })
+            except Exception as exc:
+                dingtalk_notify = {"sent": False, "error": str(exc)}
         elif result == "pass" and self.notifier and hasattr(self.notifier, "notify_pass") and bool(body.get("notify_dingtalk", True)):
+            buyer = self._resolve_buyer(body, res=erp_res, flow_rec=flow_rec)
             item_type = str(body.get("item_type") or "").strip()
             if not item_type and hasattr(self.ops, "resolve_item_type"):
                 try:
                     item_type = self.ops.resolve_item_type(flow_rec["item_no"])
                 except Exception:
                     item_type = ""
-            dingtalk_notify = self.notifier.notify_pass({
-                "mode": eff_mode,
-                "inspector": ins["name"],
-                "accept_no": eff_accept_no,
-                "record": record,
-                "stock_no": str(flow_rec.get("stock_no") or stock_no),
-                "item_no": flow_rec["item_no"],
-                "item_name": eff_item_name,
-                "item_spec": eff_item_spec,
-                "item_type": item_type,
-                "supplier_name": eff_supplier,
-                "delivery_no": eff_delivery_no,
-                "qty": eff_qty,
-                "note": note,
-            })
+            try:
+                dingtalk_notify = self.notifier.notify_pass({
+                    "mode": eff_mode,
+                    "inspector": ins["name"],
+                    "accept_no": eff_accept_no,
+                    "record": record,
+                    "stock_no": str(flow_rec.get("stock_no") or stock_no),
+                    "buyer": buyer,
+                    "item_no": flow_rec["item_no"],
+                    "item_name": eff_item_name,
+                    "item_spec": eff_item_spec,
+                    "item_type": item_type,
+                    "supplier_name": eff_supplier,
+                    "delivery_no": eff_delivery_no,
+                    "qty": eff_qty,
+                    "note": note,
+                })
+            except Exception as exc:
+                dingtalk_notify = {"sent": False, "error": str(exc)}
 
         out: dict[str, Any] = {
             "ok": True,

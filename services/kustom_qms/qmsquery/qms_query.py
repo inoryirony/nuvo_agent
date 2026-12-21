@@ -18,24 +18,50 @@ import datetime
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-import qms_queries as Q
-import qms_sheets as S
-
 HERE = os.path.dirname(os.path.abspath(__file__))
+if __package__:
+    from . import qms_queries as Q, qms_sheets as S
+else:
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import qms_queries as Q
+    import qms_sheets as S
+
+DEFAULT_QMS_ROOT = r"D:\work\kustom-qms"
 EXEC = os.path.join(HERE, "qms_exec.ps1")
 LOG_DIR = os.path.join(HERE, "_logs")
-EXPORT_DIR = os.environ.get("DWS_QMS_EXPORT_DIR") or r"D:\work\kustom-qms\exports"
-_PARENT_MAP = os.path.join(os.path.dirname(HERE), "qms-wecom-map.json")
-MAP_FILE = (
-    os.environ.get("DWS_QMS_WECOM_MAP")
-    or os.environ.get("QMS_WECOM_MAP")
-    or (_PARENT_MAP if os.path.exists(_PARENT_MAP) else r"D:\work\kustom-qms\qms-wecom-map.json")
+
+
+def resolve_qms_root(env=None):
+    e = os.environ if env is None else env
+    return (e.get("NUVO_QMS_ROOT") or "").strip() or DEFAULT_QMS_ROOT
+
+
+def resolve_qms_path(rel_name, env_keys=(), *, prefer_parent_if_exists=False, parent_dir=None, env=None):
+    e = os.environ if env is None else env
+    for key in env_keys:
+        val = (e.get(key) or "").strip()
+        if val:
+            return val
+    if (e.get("NUVO_QMS_ROOT") or "").strip():
+        return os.path.join(resolve_qms_root(e), rel_name)
+    if prefer_parent_if_exists:
+        parent_candidate = os.path.join(parent_dir or os.path.dirname(HERE), rel_name)
+        if os.path.exists(parent_candidate):
+            return parent_candidate
+    return os.path.join(resolve_qms_root(e), rel_name)
+
+
+EXPORT_DIR = resolve_qms_path("exports", ("DWS_QMS_EXPORT_DIR",))
+MAP_FILE = resolve_qms_path(
+    "qms-wecom-map.json",
+    ("DWS_QMS_WECOM_MAP", "QMS_WECOM_MAP"),
+    prefer_parent_if_exists=True,
 )
 DBNAME = {"nuvo": "NUVOSQL", "kustom": "KUSTOMSQL"}
 
@@ -56,29 +82,60 @@ class Usage(Exception):
 
 
 # ---------------------------------------------------------------- 执行 SQL
-def run_sql(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90):
-    """jobs = [(id, sql), ...] → [{id, ok, ms, cols, rows} | {id, ok: False, ms, error}]"""
-    tmp = tempfile.mkdtemp(prefix="qms-q-")
-    jp, op = os.path.join(tmp, "job.json"), os.path.join(tmp, "out.json")
+def winps_env():
+    """Ensure WindowsPowerShell 5.1 modules are discoverable even from stripped Worker/SSH env."""
+    env = os.environ.copy()
+    if os.name == "nt":
+        sys_mod = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+        mp_key = next((k for k in env if k.lower() == "psmodulepath"), "PSModulePath")
+        cur_mp = env.get(mp_key, "")
+        if sys_mod.lower() not in cur_mp.lower():
+            env[mp_key] = f"{sys_mod};{cur_mp}" if cur_mp else sys_mod
+    return env
+
+
+def _decode_ps_output(raw):
     try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", "replace")
+
+
+def run_sql(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90, exec_script=None):
+    """jobs = [(id, sql), ...] → [{id, ok, ms, cols, rows} | {id, ok: False, ms, error}]"""
+    script = str(EXEC if exec_script is None else exec_script)
+    env = winps_env()
+    if not any(k.lower() == "nuvo_qms_db_config" and (env.get(k) or "").strip() for k in env):
+        db_cfg = resolve_qms_path("qms-db.json", ("NUVO_QMS_DB_CONFIG",), prefer_parent_if_exists=True, env=env)
+        if os.path.isfile(db_cfg):
+            env["NUVO_QMS_DB_CONFIG"] = db_cfg
+    with tempfile.TemporaryDirectory(prefix="qms-q-", ignore_cleanup_errors=True) as tmp:
+        jp, op = os.path.join(tmp, "job.json"), os.path.join(tmp, "out.json")
         with open(jp, "w", encoding="utf-8") as f:
             json.dump([{"id": i, "sql": s} for i, s in jobs], f, ensure_ascii=False)
-        env = os.environ.copy()
-        if os.name == "nt":
-            sys_mod = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
-            cur_mp = env.get("PSModulePath", "")
-            if sys_mod.lower() not in cur_mp.lower():
-                env["PSModulePath"] = f"{sys_mod};{cur_mp}" if cur_mp else sys_mod
-        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", EXEC, "-Job", jp, "-Out", op,
-                            "-MaxRows", str(int(max_rows)), "-Timeout", str(int(timeout))],
-                           capture_output=True, env=env, timeout=max(30, int(timeout) + 30))
-        if not os.path.exists(op):
-            err = (p.stderr or p.stdout or b"").decode("gbk", "replace").strip()
+        p = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", script,
+                "-Job", jp, "-Out", op,
+                "-MaxRows", str(int(max_rows)),
+                "-Timeout", str(int(timeout)),
+            ],
+            capture_output=True,
+            env=env,
+            timeout=max(30, int(timeout) + 30),
+        )
+        if p.returncode != 0 or not os.path.exists(op):
+            raw_err = (p.stderr or b"").strip() or (p.stdout or b"").strip()
+            err = _decode_ps_output(raw_err).strip() if raw_err else ""
             raise RuntimeError("查询程序没有返回结果（%s）" % (err[:300] or "退出码 %s" % p.returncode))
         with open(op, encoding="utf-8-sig") as f:
-            return json.load(f)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+            data = json.load(f)
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            raise RuntimeError(f"查询程序返回了无效 JSON 类型：{type(data).__name__}")
+        return data
 
 
 def fetch(sql, n, rec=None):

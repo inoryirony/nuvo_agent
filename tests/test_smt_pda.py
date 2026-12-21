@@ -638,3 +638,355 @@ def test_putaway_matches_smt_ops_signature_and_print_label_unpacks_list():
             lbl = app.print_label({"item_no": "N1S2FR10700BQ", "qty": 100, "dry_run": True})
         assert lbl["ok"] is True
         assert mock_lbl.call_args.kwargs["item_name"] == "贴片二极管"
+
+
+def test_resolve_notify_targets_groups_rules_custom_match_and_dedup():
+    resolve_notify_targets = _pda_server.resolve_notify_targets
+
+    cfg = {
+        "enabled": True,
+        "groups": {
+            "iqc": [
+                {"dept": "质量部-IQC", "name": "汪燕玲", "userId": "u-wyl"},
+                {"dept": "质量部-IQC", "name": "沈曙光", "userId": "u-ssg"},
+            ],
+            "wh_recv": [
+                {"dept": "仓库", "name": "赵利燕", "userId": "u-zly"},
+            ],
+            "wh_reject": [
+                {"dept": "仓库", "name": "赵利燕", "userId": "u-zly"},
+                {"dept": "采购部", "name": "柯尚水", "userId": "u-kss"},
+            ],
+            "line_board": [
+                {"dept": "三工段", "name": "于小敏", "userId": "u-yxm"},
+            ],
+            "line_assembly": [
+                {"dept": "二工段", "name": "杨金武", "userId": "u-yjw"},
+            ],
+        },
+        "rules": [
+            {"event": "receive", "groups": ["iqc", "wh_recv"], "include_buyer": True},
+            {"event": "reject", "groups": ["wh_reject", "iqc"], "include_buyer": True},
+            {"event": "pass", "match": {"material_group": "board"}, "groups": ["line_board"]},
+            {"event": "pass", "match": {"material_group": "assembly"}, "groups": ["line_assembly"]},
+            {
+                "event": ["receive", "reject"],
+                "match": {"supplier_name": [" 云汉芯城 ", "立创商城"]},
+                "users": [
+                    {"dept": "质量部-IQC", "name": "汪燕玲(重复)", "userId": "u-wyl"},
+                    {"dept": "SQE", "name": "供应商质量", "userId": "u-sqe"},
+                ],
+            },
+            {
+                "event": "*",
+                "match": {"priority": "URGENT"},
+                "users": [{"dept": "制造办", "name": "值班主管", "userId": "u-duty"}],
+            },
+        ],
+        "buyer_directory": {
+            "柯尚水": {"dept": "采购部", "userId": "u-kss"},
+            "杨建芳": {"dept": "采购部", "userId": "u-yjf"},
+        },
+    }
+
+    # 1. receive + matching list-valued supplier_name + buyer + deduplication preserving order
+    recs, meta = resolve_notify_targets(
+        cfg,
+        "receive",
+        {"buyer": "杨建芳", "supplier_name": "云汉芯城"},
+    )
+    assert [r["userId"] for r in recs] == ["u-wyl", "u-ssg", "u-zly", "u-yjf", "u-sqe"]
+    assert [r["name"] for r in recs] == ["汪燕玲", "沈曙光", "赵利燕", "杨建芳", "供应商质量"]
+    assert meta == {"buyer": "杨建芳", "buyer_matched": True, "matched_rules": 2}
+
+    # 2. reject + overlapping buyer (柯尚水 already in wh_reject) + wildcard rule case-insensitive match
+    recs_rej, meta_rej = resolve_notify_targets(
+        cfg,
+        "reject",
+        {"buyer": "柯尚水", "supplier_name": "其他厂", "priority": " urgent "},
+    )
+    assert [r["userId"] for r in recs_rej] == ["u-zly", "u-kss", "u-wyl", "u-ssg", "u-duty"]
+    assert meta_rej == {"buyer": "柯尚水", "buyer_matched": True, "matched_rules": 2}
+
+    # 3. pass board & assembly
+    recs_b, meta_b = resolve_notify_targets(cfg, "pass", {"material_group": "BOARD"})
+    assert [r["userId"] for r in recs_b] == ["u-yxm"]
+    assert meta_b == {"buyer": "", "buyer_matched": False, "matched_rules": 1}
+
+    recs_a, meta_a = resolve_notify_targets(cfg, "pass", {"material_group": "assembly"})
+    assert [r["userId"] for r in recs_a] == ["u-yjw"]
+    assert meta_a == {"buyer": "", "buyer_matched": False, "matched_rules": 1}
+
+    # 4. Legacy config without 'rules' remains 100% compatible
+    legacy_cfg = {
+        "receive_recipients": [{"name": "收料员", "userId": "u-r1"}],
+        "recipients": [{"name": "仓库主管", "userId": "u-w1"}],
+        "pass_recipients": {"board": [{"name": "于小敏", "userId": "u-yxm"}]},
+        "buyer_directory": {"杨建芳": {"dept": "采购部", "userId": "u-yjf"}},
+    }
+    l_recv, l_recv_meta = resolve_notify_targets(legacy_cfg, "receive", {"buyer": "杨建芳"})
+    assert [r["userId"] for r in l_recv] == ["u-r1", "u-yjf"]
+    assert l_recv_meta["buyer_matched"] is True
+    l_pass, l_pass_meta = resolve_notify_targets(legacy_cfg, "pass", {"material_group": "assembly", "buyer": "杨建芳"})
+    assert l_pass == []
+    assert l_pass_meta["buyer_matched"] is False
+
+
+def test_notifier_declarative_rules_dispatch_and_example_config():
+    from unittest.mock import patch
+
+    DingTalkIqcNotifier = _pda_server.DingTalkIqcNotifier
+    resolve_notify_targets = _pda_server.resolve_notify_targets
+
+    # Example config ships with valid groups+rules schema
+    example_path = Path(__file__).resolve().parents[1] / "config" / "iqc-notify-targets.example.json"
+    example_cfg = json.loads(example_path.read_text(encoding="utf-8"))
+    assert "groups" in example_cfg and "rules" in example_cfg
+    assert resolve_notify_targets(example_cfg, "receive", {"buyer": "采购员甲"})[0]
+    assert resolve_notify_targets(example_cfg, "reject", {"buyer": "采购员乙"})[0]
+    assert len(resolve_notify_targets(example_cfg, "pass", {"material_group": "board"})[0]) == 1
+    assert len(resolve_notify_targets(example_cfg, "pass", {"material_group": "assembly"})[0]) == 1
+
+    cfg = {
+        "enabled": True,
+        "notify_on_dry_run": True,
+        "groups": {
+            "iqc": [{"dept": "质量部-IQC", "name": "汪燕玲", "userId": "u-wyl"}],
+            "wh": [{"dept": "仓库", "name": "赵利燕", "userId": "u-zly"}],
+            "board_line": [{"dept": "三工段", "name": "于小敏", "userId": "u-yxm"}],
+        },
+        "rules": [
+            {"event": "receive", "groups": ["iqc", "wh"], "include_buyer": True},
+            {"event": "reject", "groups": ["wh", "iqc"], "include_buyer": True},
+            {"event": "pass", "match": {"material_group": "board"}, "groups": ["board_line"]},
+            {
+                "event": "reject",
+                "match": {"supplier_name": "云汉芯城"},
+                "users": [{"dept": "SQE", "name": "专职SQE", "userId": "u-sqe"}],
+            },
+        ],
+        "buyer_directory": {"翁杏娟": {"dept": "采购部", "userId": "u-wxj"}},
+    }
+
+    class _FakeResp:
+        def __init__(self, body_dict):
+            self._raw = json.dumps(body_dict).encode("utf-8")
+        def read(self):
+            return self._raw
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    sent_payloads = []
+
+    def _fake_urlopen(req, timeout=8.0):
+        data = json.loads(req.data.decode("utf-8"))
+        if "accessToken" in req.full_url:
+            return _FakeResp({"accessToken": "tok-2", "expireIn": 7200})
+        sent_payloads.append(data)
+        return _FakeResp({"processQueryKey": "pqk-2", "invalidStaffIdList": []})
+
+    with tempfile.TemporaryDirectory() as td:
+        tf = os.path.join(td, "targets.json")
+        ef = os.path.join(td, "env.json")
+        Path(tf).write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        Path(ef).write_text(json.dumps({"DWS_CLIENT_ID": "cid", "DWS_CLIENT_SECRET": "sec"}), encoding="utf-8")
+        notifier = DingTalkIqcNotifier(targets_file=tf, pilot_env_file=ef)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            r_recv = notifier.notify_receive({"mode": "dry_run", "item_no": "N1S2FR10700BQ", "buyer": "翁杏娟"})
+            assert r_recv["sent"] is True
+            assert r_recv["recipient_names"] == ["汪燕玲", "赵利燕", "翁杏娟"]
+
+            r_rej = notifier.notify_reject({
+                "mode": "commit",
+                "item_no": "N1S2FR10700BQ",
+                "supplier_name": "云汉芯城",
+                "buyer": "翁杏娟",
+                "inspector": "沈曙光",
+            })
+            assert r_rej["sent"] is True
+            assert r_rej["recipient_names"] == ["赵利燕", "汪燕玲", "翁杏娟", "专职SQE"]
+
+            r_pass_board = notifier.notify_pass({"mode": "commit", "item_no": "N713WPENDA2AQ", "item_name": "PCB", "item_type": "7"})
+            assert r_pass_board["sent"] is True
+            assert r_pass_board["material_group"] == "board"
+            assert r_pass_board["material_label"] == "基板料"
+            assert r_pass_board["recipient_names"] == ["于小敏"]
+
+            # Unmatched assembly pass preserves reason='no_pass_recipients' + material_group/label
+            r_pass_asm = notifier.notify_pass({"mode": "commit", "item_no": "N5210001Q", "item_name": "纸箱", "item_type": "5"})
+            assert r_pass_asm["sent"] is False
+            assert r_pass_asm["reason"] == "no_pass_recipients"
+            assert r_pass_asm["material_group"] == "assembly"
+            assert r_pass_asm["material_label"] == "装配料"
+
+        # iqc_meta resolves reject recipients under declarative rules config
+        app = SmtPdaApp(ops=StubOps(), store=SmtStore(os.path.join(td, "pda.sqlite3")), commit=False, notifier=notifier)
+        meta = app.iqc_meta()
+        assert meta["reject_notify"]["enabled"] is True
+        assert [r["name"] for r in meta["reject_notify"]["recipients"]] == ["赵利燕", "汪燕玲"]
+
+        # dry_run_muted and missing targets file load_error preserved
+        cfg["notify_on_dry_run"] = False
+        Path(tf).write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        assert notifier.notify_receive({"mode": "dry_run", "item_no": "X"}) == {"sent": False, "reason": "dry_run_muted"}
+
+        missing_notifier = DingTalkIqcNotifier(targets_file=os.path.join(td, "missing.json"), pilot_env_file=ef)
+        assert missing_notifier.notify_reject({"mode": "commit", "item_no": "X"}) == {
+            "sent": False,
+            "reason": "disabled",
+            "load_error": "file_not_found",
+        }
+
+
+def test_notify_fail_closed_malformed_configs_match_and_post_erp_safety():
+    resolve_notify_targets = _pda_server.resolve_notify_targets
+    DingTalkIqcNotifier = _pda_server.DingTalkIqcNotifier
+
+    # 1. _match_rule_event rejects empty event and ignores non-string entries
+    assert _pda_server._match_rule_event("*", "") is False
+    assert _pda_server._match_rule_event(["", None, 123], "   ") is False
+    assert _pda_server._match_rule_event([None, 123, "reject"], "reject") is True
+
+    # 2. _match_rule_context fail-closed on non-dict truthy/falsy values, missing keys, 0/False/None
+    assert _pda_server._match_rule_context(None, {}) is True
+    assert _pda_server._match_rule_context({}, {}) is True
+    for bad_spec in ([], "", False, 0, 123):
+        assert _pda_server._match_rule_context(bad_spec, {"a": "b"}) is False
+    assert _pda_server._match_rule_context({"supplier_name": ""}, {}) is False
+    assert _pda_server._match_rule_context({"supplier_name": ""}, {"supplier_name": ""}) is True
+    assert _pda_server._match_rule_context({"qty": 0}, {"qty": 0}) is True
+    assert _pda_server._match_rule_context({"qty": 0}, {"qty": ""}) is False
+    assert _pda_server._match_rule_context({"flag": False}, {"flag": False}) is True
+    assert _pda_server._match_rule_context({"flag": False}, {"flag": ""}) is False
+    assert _pda_server._match_rule_context({"k": None}, {"k": "x"}) is False
+    assert _pda_server._match_rule_context({"k": {}}, {"k": "x"}) is False
+    assert _pda_server._match_rule_context({"k": []}, {"k": "x"}) is False
+
+    # 3. _lookup_buyer strips buyer and does not let blank entry['name'] clobber buyer name
+    b_cfg = {"buyer_directory": {"  杨建芳  ": {"dept": "采购部", "name": "", "userId": "u-yjf"}}}
+    found = _pda_server._lookup_buyer(b_cfg, "  杨建芳 ")
+    assert found is not None and found["name"] == "杨建芳" and found["userId"] == "u-yjf"
+
+    # 4. Malformed configs fail closed with observable warnings and never crash
+    recs, meta = resolve_notify_targets({"rules": [], "recipients": [{"userId": "u1"}]}, "reject")
+    assert recs == [] and meta["matched_rules"] == 0
+
+    recs, meta = resolve_notify_targets({"rules": "bad", "recipients": [{"userId": "u1"}]}, "reject")
+    assert recs == [] and "invalid_rules_type" in meta["warnings"]
+
+    recs, meta = resolve_notify_targets(
+        {
+            "groups": {"ok_g": [{"name": "A", "userId": "u-a"}], "bad_g": "not-a-list"},
+            "rules": [
+                "not-a-dict",
+                {"event": "reject", "groups": [{"unhashable": 1}, "ghost_g", "bad_g", "ok_g"], "users": "bad-users"},
+            ],
+        },
+        "reject",
+    )
+    assert [r["userId"] for r in recs] == ["u-a"]
+    assert "invalid_rule:0" in meta["warnings"]
+    assert "invalid_group_name:1" in meta["warnings"]
+    assert "unknown_group:ghost_g" in meta["warnings"]
+    assert "invalid_list:groups.bad_g" in meta["warnings"]
+    assert "invalid_list:rule.1.users" in meta["warnings"]
+
+    # Legacy malformed lists fail closed cleanly
+    recs, meta = resolve_notify_targets({"recipients": "bad-str"}, "reject")
+    assert recs == [] and "invalid_list:recipients" in meta["warnings"]
+
+    # 5. load_targets handles UTF-8 BOM and non-dict root JSON
+    with tempfile.TemporaryDirectory() as td:
+        bom_file = Path(td) / "bom.json"
+        bom_file.write_bytes(b"\xef\xbb\xbf" + json.dumps({"enabled": True, "rules": []}).encode("utf-8"))
+        assert DingTalkIqcNotifier(targets_file=str(bom_file)).load_targets()["enabled"] is True
+
+        arr_file = Path(td) / "arr.json"
+        arr_file.write_text("[1, 2, 3]", encoding="utf-8")
+        arr_notifier = DingTalkIqcNotifier(targets_file=str(arr_file))
+        assert arr_notifier.notify_reject({"mode": "commit", "item_no": "X"}) == {
+            "sent": False,
+            "reason": "disabled",
+            "load_error": "invalid_root_type",
+        }
+
+        # 6. iqc_meta dynamic_buyer is accurate for rules with vs without include_buyer
+        no_buyer_cfg = {
+            "enabled": True,
+            "groups": {"wh": [{"dept": "仓库", "name": "赵利燕", "userId": "u-zly"}]},
+            "rules": [{"event": "reject", "groups": ["wh"], "include_buyer": False}],
+            "buyer_directory": {"翁杏娟": {"dept": "采购部", "userId": "u-wxj"}},
+        }
+        tf = Path(td) / "no_buyer.json"
+        tf.write_text(json.dumps(no_buyer_cfg, ensure_ascii=False), encoding="utf-8")
+        app_nb = SmtPdaApp(
+            ops=StubOps(),
+            store=SmtStore(os.path.join(td, "pda1.sqlite3")),
+            commit=False,
+            notifier=DingTalkIqcNotifier(targets_file=str(tf)),
+        )
+        assert app_nb.iqc_meta()["reject_notify"]["dynamic_buyer"] is False
+
+        # 7. iqc_decide pass passes buyer so include_buyer works on pass/* rules
+        seen_pass_info = {}
+
+        class _CaptureNotifier:
+            def notify_pass(self, info):
+                seen_pass_info.update(info)
+                return {"sent": True, "buyer": info.get("buyer", ""), "buyer_matched": bool(info.get("buyer"))}
+
+        app_pass = SmtPdaApp(
+            ops=StubOps(),
+            store=SmtStore(os.path.join(td, "pda2.sqlite3")),
+            commit=False,
+            notifier=_CaptureNotifier(),
+        )
+        dec_res = app_pass.iqc_decide({
+            "inspector": "汪燕玲",
+            "result": "pass",
+            "item_no": "N713WPENDA2AQ",
+            "stock_no": "PO2026000999",
+            "buyer": "翁杏娟",
+            "qty": 50,
+            "client_tx_id": "tx-pass-buyer",
+        })
+        assert dec_res["ok"] is True
+        assert seen_pass_info["buyer"] == "翁杏娟"
+
+        # 8. Post-ERP crash protection: exploding notifier never aborts receive/iqc_decide or client_tx_id audit
+        class _BoomNotifier:
+            def notify_receive(self, info):
+                raise RuntimeError("boom-recv")
+            def notify_reject(self, info):
+                raise RuntimeError("boom-rej")
+            def notify_pass(self, info):
+                raise RuntimeError("boom-pass")
+
+        store = SmtStore(os.path.join(td, "pda3.sqlite3"))
+        app_boom = SmtPdaApp(ops=StubOps(), store=store, commit=False, notifier=_BoomNotifier())
+        r1 = app_boom.receive({
+            "operator_bh": "26",
+            "stock_no": "PO2026000001",
+            "stock_xh": 1,
+            "qty": 100,
+            "delivery_no": "DLV-SAFE-1",
+            "client_tx_id": "tx-boom-recv",
+        })
+        assert r1["ok"] is True
+        assert r1["result"]["dingtalk_notify"] == {"sent": False, "error": "boom-recv"}
+        assert store.get_tx("tx-boom-recv") is not None
+
+        d1 = app_boom.iqc_decide({
+            "inspector": "沈曙光",
+            "result": "reject",
+            "item_no": "N1S2FR10700BQ",
+            "qty": 10,
+            "note": "bad",
+            "client_tx_id": "tx-boom-rej",
+        })
+        assert d1["ok"] is True
+        assert d1["result"]["dingtalk_notify"] == {"sent": False, "error": "boom-rej"}
+        assert store.get_tx("tx-boom-rej") is not None
