@@ -8,6 +8,10 @@ config/*.json
 .env
 .env.*
 pilot-env.json
+qms-db.json
+qms-iqc-pilot.json
+qms-wecom-map.json
+_logs/
 sessions/
 .stock_out_2001_used.json
 

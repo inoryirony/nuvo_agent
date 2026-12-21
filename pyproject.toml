@@ -65,6 +65,7 @@ combine-as-imports = true
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["ASYNC", "B011", "DTZ005", "S108", "S602"]
+"services/kustom_qms/qmsquery/*.py" = ["UP031"]
 
 [tool.ty.environment]
 python-version = "3.11"
