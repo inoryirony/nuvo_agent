@@ -315,6 +315,76 @@ def default_erp_ps1_runner(
     return {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr}
 
 
+_PROTECTED_SESSION_OPS = {"mll", "agent001"}
+_SESSION_NAME_RE = re.compile(r"^erp-([A-Za-z0-9_-]+)-([A-Za-z0-9_-]+)\.json$", re.IGNORECASE)
+
+
+def _ensure_fresh_session(
+    session_file: str,
+    db: str,
+    ps1_path: str = ERP_PS1_PATH,
+    min_remaining_sec: int = 600,
+) -> None:
+    """Refresh an expired/expiring per-operator ERP session file via `erp.ps1 login -FromStore`."""
+    if not session_file:
+        return
+    bh = ""
+    needs_refresh = not os.path.isfile(session_file)
+    if not needs_refresh:
+        try:
+            with open(session_file, encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+            bh = _clean(data.get("bh"))
+            exp_raw = _clean(data.get("expires"))
+            sess_db = _clean(data.get("db"))
+            if not exp_raw or (sess_db and sess_db.lower() != _clean(db).lower()):
+                needs_refresh = True
+            else:
+                exp_dt = _dt.datetime.fromisoformat(exp_raw)
+                if exp_dt.tzinfo is not None:
+                    now_dt = _dt.datetime.now(exp_dt.tzinfo)
+                else:
+                    now_dt = _dt.datetime.now()
+                if (exp_dt - now_dt).total_seconds() < min_remaining_sec:
+                    needs_refresh = True
+        except (OSError, ValueError, TypeError):
+            needs_refresh = True
+    if not needs_refresh:
+        return
+    if not bh:
+        m = _SESSION_NAME_RE.match(os.path.basename(session_file))
+        if m:
+            bh = m.group(1)
+    if not bh or bh.lower() in _PROTECTED_SESSION_OPS:
+        return
+    if not os.path.isfile(ps1_path):
+        return
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        ps1_path,
+        "login",
+        "-User",
+        bh,
+        "-FromStore",
+        "-Database",
+        db,
+        "-SessionFile",
+        session_file,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    if proc.returncode != 0:
+        out = (proc.stdout or proc.stderr or "").strip()
+        raise SmtOpsError(
+            "session_refresh_failed",
+            f"自动刷新操作员 {bh} 的 ERP 会话失败 (rc={proc.returncode}): {out}",
+            {"operator_bh": bh, "returncode": proc.returncode, "output": out},
+        )
+
+
 def default_erp_smt_runner(
     command: str,
     payload: dict[str, Any],
@@ -324,7 +394,13 @@ def default_erp_smt_runner(
     ps1_path: str = ERP_PS1_PATH,
 ) -> dict[str, Any]:
     """Commit a dedicated guarded SMT verb (`smt-accept-new` / `smt-accept-to-1001`) via erp.ps1."""
-    if not session_file or not os.path.isfile(session_file):
+    if not session_file:
+        raise SmtOpsError(
+            "session_file_required",
+            "实写提交(-Commit)必须提供有效的个人操作员会话文件 (-SessionFile)，禁止用默认管理员会话写入",
+        )
+    _ensure_fresh_session(session_file, db=db, ps1_path=ps1_path)
+    if not os.path.isfile(session_file):
         raise SmtOpsError(
             "session_file_required",
             "实写提交(-Commit)必须提供有效的个人操作员会话文件 (-SessionFile)，禁止用默认管理员会话写入",

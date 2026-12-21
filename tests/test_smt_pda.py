@@ -1207,3 +1207,15 @@ def test_commit_mode_local_iqc_flow_skips_010719_and_enforces_gate():
         })
         assert r_erp_final["ok"] is False
         assert r_erp_final["code"] == "already_finalized"
+
+        # 11. Per-operator session resolution routes sibling sessions cleanly and protects admin ops
+        app_sess = SmtPdaApp(
+            ops=ops,
+            store=store,
+            commit=True,
+            session_file=os.path.join(td, "erp-wly-newnuvo.json"),
+            notifier=_NoopNotifier(),
+        )
+        assert app_sess._resolve_session_file("wly").endswith("erp-wly-newnuvo.json")
+        assert app_sess._resolve_session_file("zly").endswith("erp-zly-newnuvo.json")
+        assert app_sess._resolve_session_file("mll").endswith("erp-wly-newnuvo.json")

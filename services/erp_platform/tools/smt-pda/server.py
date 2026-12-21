@@ -922,6 +922,24 @@ class SmtPdaApp:
         self._flow_locks_guard = threading.Lock()
         self._flow_locks: dict[tuple[str, int], threading.Lock] = {}
 
+    def _resolve_session_file(self, operator_bh: str) -> str:
+        """Resolve per-operator ERP session file so xt_rz records the actual PDA operator."""
+        bh = re.sub(r"[^A-Za-z0-9_-]", "", (operator_bh or "").strip()).lower()
+        db = getattr(self.ops, "db", "newnuvo") or "newnuvo"
+        base = (self.session_file or "").strip()
+        if not base:
+            if not bh or bh in ("mll", "agent001"):
+                return ""
+            return os.path.join(r"D:\work\sksoft-erp\sessions", f"erp-{bh}-{db}.json")
+        if os.path.isdir(base):
+            if not bh or bh in ("mll", "agent001"):
+                return ""
+            return os.path.join(base, f"erp-{bh}-{db}.json")
+        m = re.match(r"^erp-([A-Za-z0-9_-]+)-([A-Za-z0-9_-]+)\.json$", os.path.basename(base), re.IGNORECASE)
+        if m and bh and bh not in ("mll", "agent001") and m.group(1).lower() != bh:
+            return os.path.join(os.path.dirname(base), f"erp-{bh}-{m.group(2)}.json")
+        return base
+
     def _lock_for(self, accept_no: str, record: int) -> threading.Lock:
         key = ((accept_no or "").strip(), int(record or 1))
         with self._flow_locks_guard:
@@ -1087,7 +1105,7 @@ class SmtPdaApp:
                 operator_bh=operator_bh,
                 note=note or f"PDA扫码收货:{delivery_no}",
                 commit=do_commit,
-                session_file=self.session_file,
+                session_file=self._resolve_session_file(operator_bh),
             )
             # Optional auto-log short/over exception if requested
             if body.get("log_short_over") and body.get("expected_qty"):
@@ -1234,7 +1252,7 @@ class SmtPdaApp:
                 "dj_no": delivery_no,
                 "commit": do_commit,
                 "note": f"PDA扫码上架:{accept_no}#{record}@{location}",
-                "session_file": self.session_file,
+                "session_file": self._resolve_session_file(operator_bh),
             }
             if local_iqc_pass and flow_rec:
                 putaway_kwargs["allow_local_iqc_pass"] = True
