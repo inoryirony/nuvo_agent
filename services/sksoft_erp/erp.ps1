@@ -61,7 +61,8 @@ param(
   [switch]$AllowLocMismatch,
   [string]$PlanJsonB64 = '',
   [string]$PoJsonB64 = '',
-  [string]$SmtJsonB64 = ''
+  [string]$SmtJsonB64 = '',
+  [string]$MrpJsonB64 = ''
 )
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -1513,6 +1514,139 @@ switch($Command.ToLower()){
     }
     $verifySql = 'SELECT ''NUVO_PO_CONFIRM_ROW~'' + LTRIM(RTRIM(m.stock_no)) + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(m.status,''''))),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(m.ok_man,''''))),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + CAST(ISNULL(da.d_total,0) AS varchar(16)) + ''~'' + CAST(ISNULL(da.d_matched,0) AS varchar(16)) + ''~END'' FROM cg_stock_master m LEFT JOIN (SELECT LTRIM(RTRIM(d.stock_no)) AS stock_no, COUNT(*) AS d_total, ' + $detMatchExpr + ' AS d_matched FROM cg_stock_detail d WHERE LTRIM(RTRIM(d.stock_no)) IN (' + $inList + ') GROUP BY LTRIM(RTRIM(d.stock_no))) da ON da.stock_no = LTRIM(RTRIM(m.stock_no)) WHERE LTRIM(RTRIM(m.stock_no)) IN (' + $inList + ') ORDER BY LTRIM(RTRIM(m.stock_no))'
     Invoke-ErpWrite $stmts $verifySql $cdbh $Database
+  }
+
+  'mrp-compile' {   # 010604 物料需求计划编制 (kc_ddjh 已审核 -> BOM展开写入 kc_mrp + kc_ddjh.status='已编制')
+    if(-not $MrpJsonB64){ Write-Host 'usage: erp.ps1 mrp-compile -MrpJsonB64 <base64-utf8-json> [-Database newnuvo] -SessionFile <sf> [-Commit -Note "..."]'; exit 1 }
+    if($MrpJsonB64.Length -gt 24000){ Write-Host '[reject] MrpJsonB64 exceeds max size (24000 chars)'; exit 1 }
+    try {
+      $jsonBytes = [System.Convert]::FromBase64String($MrpJsonB64)
+      $jsonText = [System.Text.Encoding]::UTF8.GetString($jsonBytes)
+      $mrpReq = $jsonText | ConvertFrom-Json
+    } catch {
+      Write-Host ('[reject] invalid MrpJsonB64: ' + $_.Exception.Message); exit 1
+    }
+    $rawItems = @($mrpReq.items)
+    if($rawItems.Count -lt 1 -or $rawItems.Count -gt 20){ Write-Host '[reject] items must have 1..20 entries'; exit 1 }
+    $gbk = [System.Text.Encoding]::GetEncoding(936)
+    $cleanPairs = @()
+    $seenPairs = @{}
+    $invCult = [Globalization.CultureInfo]::InvariantCulture
+    $decStyles = [Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint
+    foreach($it in $rawItems){
+      $ord = $(if($null -ne $it.order_no){ ([string]$it.order_no).Trim() } else { '' })
+      $ino = $(if($null -ne $it.item_no){ ([string]$it.item_no).Trim() } else { '' })
+      if(-not $ord -or -not $ino){ Write-Host '[reject] each item requires non-empty order_no and item_no'; exit 1 }
+      if($ord -match '[\x00-\x1f\x7f''"`$\\;~]' -or $ord -match '(--|/\*|\*/)'){ Write-Host ('[reject] forbidden character in order_no: ' + $ord); exit 1 }
+      if($ino -match '[\x00-\x1f\x7f''"`$\\;~]' -or $ino -match '(--|/\*|\*/)'){ Write-Host ('[reject] forbidden character in item_no: ' + $ino); exit 1 }
+      $ordBytes = $gbk.GetBytes($ord)
+      $inoBytes = $gbk.GetBytes($ino)
+      if($ordBytes.Length -gt 20 -or $gbk.GetString($ordBytes) -ne $ord){ Write-Host ('[reject] order_no exceeds 20 GBK bytes or is not CP936-representable: ' + $ord); exit 1 }
+      if($inoBytes.Length -gt 40 -or $gbk.GetString($inoBytes) -ne $ino){ Write-Host ('[reject] item_no exceeds 40 GBK bytes or is not CP936-representable: ' + $ino); exit 1 }
+      $pairKey = ($ord.ToUpper() + "`0" + $ino.ToUpper())
+      if($seenPairs.ContainsKey($pairKey)){ Write-Host ('[reject] duplicate (order_no, item_no) in batch: ' + $ord + ' / ' + $ino); exit 1 }
+      $seenPairs[$pairKey] = $true
+      $hasExp = ($null -ne $it.PSObject.Properties['expected_mrp_cnt'])
+      if($Commit -and -not $hasExp){ Write-Host ('[reject] -Commit requires expected_* baseline fields for item: ' + $ord + ' / ' + $ino); exit 1 }
+      $expObj = $null
+      if($hasExp){
+        $expScsl = [decimal]0
+        $expSum  = [decimal]0
+        $expCnt  = 0; $expLvl = 0; $expM = 0; $expW = 0; $expX = 0; $expRkbjN = 0; $expCli = 0; $expC2Yes = 0
+        if(-not [decimal]::TryParse(([string]$it.expected_scsl).Trim(), $decStyles, $invCult, [ref]$expScsl) -or $expScsl -le 0){ Write-Host '[reject] invalid expected_scsl'; exit 1 }
+        if(-not [decimal]::TryParse(([string]$it.expected_sum_xqsl).Trim(), $decStyles, $invCult, [ref]$expSum) -or $expSum -lt 0){ Write-Host '[reject] invalid expected_sum_xqsl'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_mrp_cnt, [ref]$expCnt) -or $expCnt -lt 2 -or $expCnt -gt 5000){ Write-Host '[reject] invalid expected_mrp_cnt'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_max_lvl, [ref]$expLvl) -or $expLvl -lt 2 -or $expLvl -gt 20){ Write-Host '[reject] invalid expected_max_lvl'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_m_cnt, [ref]$expM) -or $expM -lt 0){ Write-Host '[reject] invalid expected_m_cnt'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_w_cnt, [ref]$expW) -or $expW -lt 0){ Write-Host '[reject] invalid expected_w_cnt'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_x_cnt, [ref]$expX) -or $expX -lt 0){ Write-Host '[reject] invalid expected_x_cnt'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_rkbj_n_cnt, [ref]$expRkbjN) -or $expRkbjN -lt 0){ Write-Host '[reject] invalid expected_rkbj_n_cnt'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_client_no_cnt, [ref]$expCli) -or $expCli -lt 0){ Write-Host '[reject] invalid expected_client_no_cnt'; exit 1 }
+        if(-not [int]::TryParse([string]$it.expected_custom2_yes_cnt, [ref]$expC2Yes) -or $expC2Yes -lt 0){ Write-Host '[reject] invalid expected_custom2_yes_cnt'; exit 1 }
+        $expObj = [pscustomobject]@{
+          scsl = $expScsl.ToString('0.######', $invCult)
+          sum_xqsl = $expSum.ToString('0.######', $invCult)
+          mrp_cnt = $expCnt; max_lvl = $expLvl
+          m_cnt = $expM; w_cnt = $expW; x_cnt = $expX
+          rkbj_n_cnt = $expRkbjN; client_no_cnt = $expCli; custom2_yes_cnt = $expC2Yes
+        }
+      }
+      $cleanPairs += [pscustomobject]@{ order_no = $ord; item_no = $ino; expected = $expObj }
+    }
+    $cleanPairs = @($cleanPairs | Sort-Object order_no, item_no)
+    $mrpNote = $(if($null -ne $mrpReq.note){ ([string]$mrpReq.note).Trim() } else { '' })
+    if($mrpNote){ $Note = $mrpNote }
+    $sess1 = Require-Session
+    if(-not $PSBoundParameters.ContainsKey('Database') -or -not $Database){ $Database = $sess1.db }
+    if($Database.Trim().ToLower() -ne $sess1.db.Trim().ToLower()){
+      Write-Host ('[reject] database mismatch: requested ' + $Database + ' vs session ' + $sess1.db); exit 1
+    }
+    if([string]::IsNullOrWhiteSpace([string]$sess1.yhmc)){
+      Write-Host ('[reject] session yhmc is empty for operator ' + $sess1.bh); exit 1
+    }
+    Test-Permit '010604'
+    $ksRows = Invoke-ErpQuery ('SELECT CAST(COUNT(*) AS varchar) FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $sess1.bh) + ' AND cdbh=''010604'' AND qx=1 AND ks=1') $sess1.db 3
+    $ksOk = @($ksRows | Where-Object { $_ -match '^\d+$' })
+    if(-not ($ksOk.Count -gt 0 -and [int]$ksOk[0] -ge 1)){
+      Write-Host ('[denied] operator ' + $sess1.bh + ' lacks visible permit (ks=1) for menu 010604 (live check)'); exit 3
+    }
+    $Target = ($cleanPairs | ForEach-Object { $_.order_no + ':' + $_.item_no }) -join ','
+    if($Target.Length -gt 120){ $Target = $Target.Substring(0, 120) }
+    $manLit = SqlLit ([string]$sess1.yhmc).Trim()
+    $stmts = @()
+    $stmts += 'SET NOCOUNT ON'
+    $stmts += 'DECLARE @mrp_tmp TABLE (order_no varchar(20), m_item_no varchar(40), f_item_no varchar(40), item_no varchar(40), r_amount_theory decimal(18,4), r_amount decimal(18,4), r_date datetime, item_source varchar(1), dept_no varchar(20), warehouse varchar(20), remark varchar(200), supply_no varchar(20), item_custom2 varchar(30), split_level int)'
+    $stmts += 'DECLARE @lvl int'
+    $stmts += 'DECLARE @rc int'
+    $stmts += 'DECLARE @tot int'
+    $stmts += 'DECLARE @m_src varchar(1)'
+    $ddjhPreds = @()
+    $mrpPreds  = @()
+    foreach($cp in $cleanPairs){
+      $ordLit = SqlLit $cp.order_no
+      $inoLit = SqlLit $cp.item_no
+      $ddjhPreds += '(d.order_no=' + $ordLit + ' AND d.item_no=' + $inoLit + ')'
+      $mrpPreds  += '(m.order_no=' + $ordLit + ' AND m.m_item_no=' + $inoLit + ')'
+      $stmts += 'IF (SELECT COUNT(*) FROM kc_ddjh WITH (UPDLOCK, HOLDLOCK) WHERE order_no=' + $ordLit + ' AND item_no=' + $inoLit + ') <> 1 BEGIN RAISERROR(''mrp-compile precheck failed: kc_ddjh missing or duplicated'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'IF (SELECT COUNT(*) FROM kc_ddjh WHERE order_no=' + $ordLit + ' AND item_no=' + $inoLit + ' AND LTRIM(RTRIM(ISNULL(status,'''')))=''已审核'') <> 1 BEGIN RAISERROR(''mrp-compile precheck failed: kc_ddjh not 已审核'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'IF EXISTS (SELECT 1 FROM kc_ddjh WHERE order_no=' + $ordLit + ' AND item_no=' + $inoLit + ' AND LTRIM(RTRIM(ISNULL(status,'''')))=''已审核'' AND ISNULL(scsl,0) <= 0) BEGIN RAISERROR(''mrp-compile precheck failed: scsl must be > 0'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'IF EXISTS (SELECT 1 FROM kc_mrp WITH (UPDLOCK, HOLDLOCK) WHERE order_no=' + $ordLit + ' AND m_item_no=' + $inoLit + ') BEGIN RAISERROR(''mrp-compile precheck failed: kc_mrp rows already exist'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'IF NOT EXISTS (SELECT 1 FROM jc_itemdata WHERE item_no=' + $inoLit + ') BEGIN RAISERROR(''mrp-compile precheck failed: item_no missing in jc_itemdata'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'IF NOT EXISTS (SELECT 1 FROM jc_bom WHERE f_item_no=' + $inoLit + ') BEGIN RAISERROR(''mrp-compile precheck failed: product has no BOM in jc_bom'', 16, 1); ROLLBACK TRAN; RETURN END'
+      if($null -ne $cp.expected){
+        $stmts += 'IF NOT EXISTS (SELECT 1 FROM kc_ddjh WHERE order_no=' + $ordLit + ' AND item_no=' + $inoLit + ' AND CAST(ISNULL(scsl,0) AS decimal(18,4)) = CAST(' + $cp.expected.scsl + ' AS decimal(18,4))) BEGIN RAISERROR(''mrp-compile failed: TOCTOU scsl changed before commit'', 16, 1); ROLLBACK TRAN; RETURN END'
+      }
+      $stmts += 'DELETE FROM @mrp_tmp WHERE 1=1'
+      $stmts += 'INSERT INTO @mrp_tmp (order_no, m_item_no, f_item_no, item_no, r_amount_theory, r_amount, r_date, item_source, dept_no, warehouse, remark, supply_no, item_custom2, split_level) SELECT LTRIM(RTRIM(d.order_no)), LTRIM(RTRIM(d.item_no)), LTRIM(RTRIM(d.item_no)), LTRIM(RTRIM(d.item_no)), CAST(d.scsl AS decimal(18,4)), CAST(d.scsl AS decimal(18,4)), d.jhrq, LEFT(LTRIM(RTRIM(ISNULL(i.item_source,''''))),1), LTRIM(RTRIM(ISNULL(i.produce_shop,''''))), LTRIM(RTRIM(ISNULL(i.warehouse,''''))), ISNULL(d.remark,''''), LTRIM(RTRIM(ISNULL(i.supply_no,''''))), LTRIM(RTRIM(ISNULL(i.custom2,''''))), 1 FROM kc_ddjh d INNER JOIN jc_itemdata i ON d.item_no=i.item_no WHERE d.order_no=' + $ordLit + ' AND d.item_no=' + $inoLit + ' AND LTRIM(RTRIM(ISNULL(d.status,'''')))=''已审核'''
+      $stmts += 'SET @rc = @@ROWCOUNT'
+      $stmts += 'SET @tot = @rc'
+      $stmts += 'SET @lvl = 1'
+      $stmts += 'WHILE @rc > 0 AND @lvl <= 20'
+      $stmts += 'BEGIN'
+      $stmts += 'IF EXISTS (SELECT 1 FROM @mrp_tmp t INNER JOIN jc_bom b ON b.f_item_no=t.item_no LEFT JOIN jc_itemdata a ON a.item_no=b.item_no WHERE t.split_level=@lvl AND a.item_no IS NULL) BEGIN RAISERROR(''mrp-compile failed: BOM child missing in jc_itemdata'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'IF EXISTS (SELECT 1 FROM @mrp_tmp t INNER JOIN jc_bom b ON b.f_item_no=t.item_no WHERE t.split_level=@lvl AND (ISNULL(b.amount,0) < 0 OR ISNULL(b.fpl,0) < 0)) BEGIN RAISERROR(''mrp-compile failed: negative BOM amount or scrap rate'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'INSERT INTO @mrp_tmp (order_no, m_item_no, f_item_no, item_no, r_amount_theory, r_amount, r_date, item_source, dept_no, warehouse, remark, supply_no, item_custom2, split_level) SELECT t.order_no, t.m_item_no, LTRIM(RTRIM(b.f_item_no)), LTRIM(RTRIM(b.item_no)), CAST(ISNULL(b.amount,0) AS decimal(18,4)), CAST(t.r_amount * CAST(ISNULL(b.amount,0) AS decimal(18,6)) * (CAST(1 AS decimal(18,6)) + CAST(ISNULL(b.fpl,0) AS decimal(18,6))) AS decimal(18,4)), t.r_date, LEFT(LTRIM(RTRIM(ISNULL(a.item_source,''''))),1), LTRIM(RTRIM(ISNULL(a.produce_shop,''''))), LTRIM(RTRIM(ISNULL(a.warehouse,''''))), t.remark, LTRIM(RTRIM(ISNULL(a.supply_no,''''))), LTRIM(RTRIM(ISNULL(a.custom2,''''))), @lvl + 1 FROM @mrp_tmp t INNER JOIN jc_bom b ON b.f_item_no=t.item_no INNER JOIN jc_itemdata a ON a.item_no=b.item_no WHERE t.split_level = @lvl'
+      $stmts += 'SET @rc = @@ROWCOUNT'
+      $stmts += 'SET @tot = @tot + @rc'
+      $stmts += 'IF @tot > 5000 BEGIN RAISERROR(''mrp-compile failed: BOM explosion exceeded 5000 rows'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'SET @lvl = @lvl + 1'
+      $stmts += 'END'
+      $stmts += 'IF @lvl > 20 AND @rc > 0 BEGIN RAISERROR(''mrp-compile failed: BOM depth exceeded 20 levels'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts += 'SET @m_src = '''''
+      $stmts += 'SELECT @m_src = LEFT(UPPER(LTRIM(RTRIM(ISNULL(item_source,'''')))),1) FROM jc_itemdata WHERE item_no=' + $inoLit
+      $stmts += 'INSERT INTO kc_mrp (order_no, m_item_no, f_item_no, scsl, item_no, item_source, rkbj, dept_no, warehouse, one_sl, xqsl, xqrq, bzrq, bz_man, ok_man, ok_date, sfsl, flrq, update_man, remark, custom4, custom5, client_no, custom2, status) SELECT order_no, m_item_no, f_item_no, 0, item_no, item_source, CASE WHEN LOWER(item_custom2)=''n'' THEN ''n'' ELSE ''y'' END, dept_no, warehouse, r_amount_theory, ROUND(r_amount, 0), r_date, GETDATE(), ' + $manLit + ', '''', NULL, 0, NULL, '''', remark, ROUND(r_amount, 0), split_level, CASE WHEN UPPER(item_source)=''X'' THEN NULLIF(supply_no,'''') ELSE NULL END, CASE WHEN UPPER(item_source)=''X'' AND @m_src=''X'' AND item_no=m_item_no THEN ''是'' WHEN UPPER(item_source)=''X'' THEN ''否'' ELSE NULL END, ''新计划'' FROM @mrp_tmp'
+      $stmts += 'IF @@ROWCOUNT < 2 BEGIN RAISERROR(''mrp-compile failed: fewer than 2 kc_mrp rows inserted'', 16, 1); ROLLBACK TRAN; RETURN END'
+      if($null -ne $cp.expected){
+        $e = $cp.expected
+        $stmts += 'IF NOT EXISTS (SELECT 1 FROM kc_mrp WHERE order_no=' + $ordLit + ' AND m_item_no=' + $inoLit + ' HAVING COUNT(*)=' + $e.mrp_cnt + ' AND MAX(CAST(ISNULL(custom5,0) AS int))=' + $e.max_lvl + ' AND SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(item_source,''''))))=''M'' THEN 1 ELSE 0 END)=' + $e.m_cnt + ' AND SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(item_source,''''))))=''W'' THEN 1 ELSE 0 END)=' + $e.w_cnt + ' AND SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(item_source,''''))))=''X'' THEN 1 ELSE 0 END)=' + $e.x_cnt + ' AND CAST(ISNULL(SUM(ISNULL(xqsl,0)),0) AS decimal(38,4))=CAST(' + $e.sum_xqsl + ' AS decimal(38,4)) AND SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(rkbj,''''))))=''n'' THEN 1 ELSE 0 END)=' + $e.rkbj_n_cnt + ' AND SUM(CASE WHEN LTRIM(RTRIM(ISNULL(client_no,'''')))<>'''' THEN 1 ELSE 0 END)=' + $e.client_no_cnt + ' AND SUM(CASE WHEN LTRIM(RTRIM(ISNULL(custom2,'''')))=''是'' THEN 1 ELSE 0 END)=' + $e.custom2_yes_cnt + ') BEGIN RAISERROR(''mrp-compile failed: TOCTOU baseline mismatch before commit'', 16, 1); ROLLBACK TRAN; RETURN END'
+      }
+      $stmts += 'UPDATE kc_ddjh SET status = ''已编制'' WHERE order_no=' + $ordLit + ' AND item_no=' + $inoLit + ' AND LTRIM(RTRIM(ISNULL(status,'''')))=''已审核'''
+      $stmts += 'IF @@ROWCOUNT <> 1 BEGIN RAISERROR(''mrp-compile failed: kc_ddjh status update rowcount mismatch'', 16, 1); ROLLBACK TRAN; RETURN END'
+    }
+    $ddjhWhere = ($ddjhPreds -join ' OR ')
+    $mrpWhere  = ($mrpPreds -join ' OR ')
+    $verifySql = 'SELECT ''NUVO_MRP_COMPILE_ROW~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(d.order_no)),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(d.item_no)),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(d.status,''''))),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + CAST(ISNULL(ma.mrp_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.max_lvl,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.m_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.w_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.x_cnt,0) AS varchar(16)) + ''~'' + CAST(CAST(ISNULL(ma.sum_xqsl,0) AS decimal(38,4)) AS varchar(40)) + ''~'' + CAST(ISNULL(ma.rkbj_n_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.client_no_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.custom2_yes_cnt,0) AS varchar(16)) + ''~END'' FROM kc_ddjh d LEFT JOIN (SELECT LTRIM(RTRIM(m.order_no)) AS order_no, LTRIM(RTRIM(m.m_item_no)) AS m_item_no, COUNT(*) AS mrp_cnt, MAX(CAST(ISNULL(m.custom5,0) AS int)) AS max_lvl, SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(m.item_source,''''))))=''M'' THEN 1 ELSE 0 END) AS m_cnt, SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(m.item_source,''''))))=''W'' THEN 1 ELSE 0 END) AS w_cnt, SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(m.item_source,''''))))=''X'' THEN 1 ELSE 0 END) AS x_cnt, SUM(ISNULL(m.xqsl,0)) AS sum_xqsl, SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(m.rkbj,''''))))=''n'' THEN 1 ELSE 0 END) AS rkbj_n_cnt, SUM(CASE WHEN LTRIM(RTRIM(ISNULL(m.client_no,'''')))<>'''' THEN 1 ELSE 0 END) AS client_no_cnt, SUM(CASE WHEN LTRIM(RTRIM(ISNULL(m.custom2,'''')))=''是'' THEN 1 ELSE 0 END) AS custom2_yes_cnt FROM kc_mrp m WHERE ' + $mrpWhere + ' GROUP BY LTRIM(RTRIM(m.order_no)), LTRIM(RTRIM(m.m_item_no))) ma ON ma.order_no = LTRIM(RTRIM(d.order_no)) AND ma.m_item_no = LTRIM(RTRIM(d.item_no)) WHERE ' + $ddjhWhere + ' ORDER BY LTRIM(RTRIM(d.order_no)), LTRIM(RTRIM(d.item_no))'
+    Invoke-ErpWrite $stmts $verifySql '010604' $Database
   }
 
   'smt-accept-new' {   # 010718 SMT PDA receiving -> cg_accept_account (status='新单')

@@ -408,6 +408,13 @@ def parse_sentinel_rows(
 ) -> list[list[str]]:
     """Parse tilde-delimited sentinel rows from `erp.ps1 query` output with optional DONE verification."""
     _check_stream_errors(stdout, "", error_code="ERP_QUERY_ERROR")
+    for raw_line in stdout.splitlines():
+        t_line = raw_line.strip()
+        if t_line == "...[truncated]" or t_line.endswith("...[truncated]"):
+            raise AdapterError(
+                "ERP_QUERY_INCOMPLETE",
+                f"ERP query output was truncated before completion: {t_line[:140]!r}",
+            )
     prefix_token = row_prefix if row_prefix.endswith("~") else f"{row_prefix}~"
     rows: list[list[str]] = []
     saw_done = False

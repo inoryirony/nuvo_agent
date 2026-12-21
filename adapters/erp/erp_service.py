@@ -18,7 +18,12 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
-from adapters.erp import erp_plan_draft, erp_po_confirm, erp_stock_draft  # noqa: E402
+from adapters.erp import (  # noqa: E402
+    erp_mrp_compile,
+    erp_plan_draft,
+    erp_po_confirm,
+    erp_stock_draft,
+)
 
 SERVICE_NAME = "erp"
 _STRIP_PREFIXES: tuple[str, ...] = ("mcp__erp__", "mcp__erp_plan__")
@@ -28,6 +33,7 @@ CHILD_MODULES: tuple[Any, ...] = (
     erp_stock_draft,
     erp_plan_draft,
     erp_po_confirm,
+    erp_mrp_compile,
 )
 
 # Legacy action aliases kept for backward compatibility during erp_plan -> erp migration.

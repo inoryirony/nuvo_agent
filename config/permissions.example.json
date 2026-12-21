@@ -26,6 +26,7 @@
         "erp_stock_out",
         "erp_plan_draft",
         "erp_po_confirm",
+        "erp_mrp_compile",
         "erp_admin",
         "qms_reader",
         "workspace_reader",
@@ -122,6 +123,7 @@
       "tools": [
         "mcp__erp__check_stock",
         "mcp__erp__erp_po_confirm_list",
+        "mcp__erp__erp_mrp_compile_list",
         "mcp__erp__query_*"
       ],
       "allow": [
@@ -181,6 +183,19 @@
       "allow": [
         "owner",
         "role:erp_po_confirm"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "erp_mrp_compile": {
+      "description": "ERP 010604 物料需求计划编制（kc_ddjh 已审核 -> 多层 BOM 展开写入 kc_mrp 并将计划状态流转至已编制；仅私聊、双阶段 preview_token 确认、实时核验 ERP 010604 权限）",
+      "tools": [
+        "mcp__erp__erp_mrp_compile"
+      ],
+      "confirm_tools": [],
+      "allow": [
+        "owner",
+        "role:erp_mrp_compile"
       ],
       "allow_groups": [],
       "allow_synthetic": false

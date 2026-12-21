@@ -178,7 +178,7 @@ def _make_guard() -> TwoPhaseGuard:
         used_store_path=_state_path("NUVO_ERP_PO_CONFIRM_USED_STORE", "po-confirm-used-tokens.json"),
         minted_store_path=_state_path("NUVO_ERP_PO_CONFIRM_MINTED_STORE", "po-confirm-minted-tokens.json"),
         ttl_sec=PREVIEW_TTL_SEC,
-        known_prefixes=(PREVIEW_PREFIX, "pplan", "p2001", "pstock", "pproc", "ppat", "ptrk", "pqa"),
+        known_prefixes=(PREVIEW_PREFIX, "pplan", "pmrp", "p2001", "pstock", "pproc", "ppat", "ptrk", "pqa"),
     )
 
 

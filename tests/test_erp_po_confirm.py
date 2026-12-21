@@ -1056,6 +1056,8 @@ def test_tc14_erp_service_describe_routing_and_cli() -> None:
         "erp_plan_draft",
         "erp_po_confirm_list",
         "erp_po_confirm",
+        "erp_mrp_compile_list",
+        "erp_mrp_compile",
     ]
     by_name = {t["name"]: t for t in tools}
     assert by_name["erp_po_confirm_list"]["lock"] == "erp_read"

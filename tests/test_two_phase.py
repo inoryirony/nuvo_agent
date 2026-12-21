@@ -14,6 +14,7 @@ import pytest
 from adapters import _two_phase as tp
 from adapters.erp import (
     _erp_cli as erp_cli,
+    erp_mrp_compile,
     erp_plan_draft,
     erp_po_confirm,
     erp_service,
@@ -715,9 +716,11 @@ def test_erp_service_describe_tools_uniqueness_and_count() -> None:
         "erp_plan_draft",
         "erp_po_confirm_list",
         "erp_po_confirm",
+        "erp_mrp_compile_list",
+        "erp_mrp_compile",
     ]
-    assert len(names) == len(set(names)) == 6
-    assert len(actions) == len(set(actions)) == 6
+    assert len(names) == len(set(names)) == 8
+    assert len(actions) == len(set(actions)) == 8
 
 
 def test_erp_service_routing_for_all_tools_and_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -735,9 +738,14 @@ def test_erp_service_routing_for_all_tools_and_prefixes(monkeypatch: pytest.Monk
         seen.append(("po", req))
         return {"ok": True, "owner": "po", "action": req.get("action")}
 
+    def _fake_mrp(req: dict[str, Any]) -> dict[str, Any]:
+        seen.append(("mrp", req))
+        return {"ok": True, "owner": "mrp", "action": req.get("action")}
+
     monkeypatch.setattr(erp_stock_draft, "handle_request", _fake_stock)
     monkeypatch.setattr(erp_plan_draft, "handle_request", _fake_plan)
     monkeypatch.setattr(erp_po_confirm, "handle_request", _fake_po)
+    monkeypatch.setattr(erp_mrp_compile, "handle_request", _fake_mrp)
     monkeypatch.setattr(erp_service, "TOOL_ROUTER", erp_service._build_router())
 
     cases = [
@@ -753,6 +761,10 @@ def test_erp_service_routing_for_all_tools_and_prefixes(monkeypatch: pytest.Monk
         ({"action": "erp_po_confirm_list", "arguments": {}, "caller": {}}, "po", "erp_po_confirm_list"),
         ({"tool": "mcp__erp__erp_po_confirm", "arguments": {}, "caller": {}}, "po", "erp_po_confirm"),
         ({"action": "erp_po_confirm", "arguments": {}, "caller": {}}, "po", "erp_po_confirm"),
+        ({"tool": "mcp__erp__erp_mrp_compile_list", "arguments": {}, "caller": {}}, "mrp", "erp_mrp_compile_list"),
+        ({"action": "erp_mrp_compile_list", "arguments": {}, "caller": {}}, "mrp", "erp_mrp_compile_list"),
+        ({"tool": "mcp__erp__erp_mrp_compile", "arguments": {}, "caller": {}}, "mrp", "erp_mrp_compile"),
+        ({"action": "erp_mrp_compile", "arguments": {}, "caller": {}}, "mrp", "erp_mrp_compile"),
     ]
     for req, expected_owner, expected_action in cases:
         res = erp_service.handle_request(req)
@@ -788,6 +800,8 @@ def test_erp_service_cli_subprocess_describe_and_child_error() -> None:
         "erp_plan_draft",
         "erp_po_confirm_list",
         "erp_po_confirm",
+        "erp_mrp_compile_list",
+        "erp_mrp_compile",
     ]
 
     # Child AdapterError (e.g. UNBOUND_ERP_ACCOUNT from erp_stock_draft) serializes cleanly
