@@ -18,7 +18,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Config) { $Config = Join-Path (Split-Path $PSScriptRoot -Parent) 'qms-db.json' }
+if (-not $Config) {
+  if ($env:NUVO_QMS_DB_CONFIG) { $Config = $env:NUVO_QMS_DB_CONFIG }
+  else { $Config = Join-Path (Split-Path $PSScriptRoot -Parent) 'qms-db.json' }
+}
 
 function Get-ConnPartsFromSource {
   param([string]$Path)

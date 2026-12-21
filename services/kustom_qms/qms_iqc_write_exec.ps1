@@ -18,7 +18,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Config) { $Config = Join-Path $PSScriptRoot 'qms-db.json' }
+if (-not $Config) {
+  if ($env:NUVO_QMS_DB_CONFIG) { $Config = $env:NUVO_QMS_DB_CONFIG }
+  else { $Config = Join-Path $PSScriptRoot 'qms-db.json' }
+}
 $AuditLog = Join-Path $PSScriptRoot 'qmsquery\_logs\write-audit.jsonl'
 
 function Test-SqlDeadlockException {
