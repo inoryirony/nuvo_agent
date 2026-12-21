@@ -1,0 +1,52 @@
+{
+  "version": "1",
+  "workflow_id": "smt-daily-digest",
+  "ui": {
+    "title": "SMT 贴片库每日 17:30 日清与异常汇总",
+    "allow_kill": true,
+    "allow_steer": false
+  },
+  "start_trigger": {
+    "kind": "wall_clock",
+    "cron": "30 17 * * 1-6"
+  },
+  "max_concurrent_runs": 1,
+  "priority": 0,
+  "resources": [
+    {
+      "name": "smt:daily-digest",
+      "ttl_ms": 120000,
+      "max_total_lease_ms": 0,
+      "on_timeout": "kill_run"
+    }
+  ],
+  "entry_node": "digest",
+  "nodes": {
+    "digest": {
+      "node_id": "digest",
+      "kind": "worker",
+      "adapter_id": "command.v1",
+      "cwd": "D:\\work\\erp-platform",
+      "command": [
+        "D:\\work\\pulsar\\.venv\\Scripts\\python.exe",
+        "D:\\work\\erp-platform\\workflows\\smt\\worker_smt_digest.py"
+      ],
+      "env_passthrough": [
+        "PATH",
+        "SYSTEMROOT",
+        "PYTHONUTF8",
+        "SMT_STATE_DB"
+      ],
+      "next_nodes": [],
+      "on_triggers": [],
+      "resources": [],
+      "retry_max": 0,
+      "timeout_ms": 60000
+    }
+  },
+  "on_triggers": [],
+  "deliver": {
+    "kind": "noop",
+    "config": {}
+  }
+}

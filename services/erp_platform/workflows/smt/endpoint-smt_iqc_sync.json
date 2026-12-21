@@ -1,0 +1,26 @@
+{
+  "name": "smt_iqc_sync",
+  "kind": "command",
+  "command": [
+    "D:\\work\\pulsar\\.venv\\Scripts\\python.exe",
+    "D:\\work\\erp-platform\\workflows\\smt\\probe_smt_iqc.py"
+  ],
+  "env_passthrough": [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SYSTEMROOT",
+    "WINDIR",
+    "USERPROFILE",
+    "PSModulePath",
+    "PYTHONUTF8",
+    "SMT_STATE_DB",
+    "SMT_QMS_ACCOUNT",
+    "SMT_IQC_LOOKBACK_DAYS"
+  ],
+  "poll_interval_ms": 60000,
+  "timeout_sec": 30.0
+}

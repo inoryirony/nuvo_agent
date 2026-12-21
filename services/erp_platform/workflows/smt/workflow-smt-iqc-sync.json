@@ -1,0 +1,61 @@
+{
+  "version": "1",
+  "workflow_id": "smt-iqc-sync",
+  "ui": {
+    "title": "SMT 来料检验结果自动联动 ERP（Dry-Run 默认）",
+    "allow_kill": true,
+    "allow_steer": false
+  },
+  "start_trigger": {
+    "kind": "endpoint_event",
+    "source": "smt_iqc_sync"
+  },
+  "max_concurrent_runs": 1,
+  "priority": 10,
+  "resources": [
+    {
+      "name": "smt:iqc-sync",
+      "ttl_ms": 120000,
+      "max_total_lease_ms": 0,
+      "on_timeout": "kill_run"
+    }
+  ],
+  "entry_node": "sync",
+  "nodes": {
+    "sync": {
+      "node_id": "sync",
+      "kind": "worker",
+      "adapter_id": "command.v1",
+      "cwd": "D:\\work\\erp-platform",
+      "command": [
+        "D:\\work\\pulsar\\.venv\\Scripts\\python.exe",
+        "D:\\work\\erp-platform\\workflows\\smt\\worker_smt_iqc.py"
+      ],
+      "env_passthrough": [
+        "PATH",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "PYTHONUTF8",
+        "PULSAR_EVENT_PAYLOAD",
+        "PULSAR_TRIGGER_PAYLOAD",
+        "SMT_STATE_DB",
+        "SMT_ERP_SESSION_FILE",
+        "SMT_IQC_OPERATOR"
+      ],
+      "next_nodes": [],
+      "on_triggers": [],
+      "resources": [],
+      "retry_max": 1,
+      "timeout_ms": 60000
+    }
+  },
+  "on_triggers": [],
+  "deliver": {
+    "kind": "noop",
+    "config": {}
+  }
+}

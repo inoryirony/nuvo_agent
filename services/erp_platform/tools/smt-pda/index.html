@@ -1,0 +1,898 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>罗孚 SMT 扫码助手</title>
+<style>
+:root{
+  --bg:#f4f6f9;--card:#ffffff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;
+  --brand:#1d4ed8;--brand-soft:#eff6ff;
+  --ok:#15803d;--ok-bg:#dcfce7;
+  --warn:#b45309;--warn-bg:#fef3c7;
+  --err:#b91c1c;--err-bg:#fee2e2;
+  --radius:14px;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);padding-bottom:112px;font-size:15px}
+.topbar{position:sticky;top:0;z-index:20;background:#0f172a;color:#fff;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;flex-shrink:0}
+.dot-ok{background:#22c55e}.dot-warn{background:#f59e0b}.dot-err{background:#ef4444}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.pill-dry{background:#1e3a8a;color:#bfdbfe}
+.pill-live{background:#14532d;color:#bbf7d0}
+.pill-ok{background:var(--ok-bg);color:var(--ok)}
+.pill-warn{background:var(--warn-bg);color:var(--warn)}
+.pill-err{background:var(--err-bg);color:var(--err)}
+.pill-muted{background:#e2e8f0;color:#334155}
+.op-bar{background:#1e293b;color:#e2e8f0;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px}
+.op-bar select{background:#0f172a;color:#fff;border:1px solid #475569;border-radius:8px;padding:6px 10px;font-size:14px;font-weight:600}
+.wrap{max-width:720px;margin:0 auto;padding:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin-bottom:12px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+.scan-box{display:flex;gap:8px}
+.scan-input{flex:1;min-width:0;height:48px;border:2px solid var(--brand);border-radius:12px;padding:0 14px;font-size:17px;font-weight:600;background:#fff;color:var(--ink)}
+.scan-input:focus{outline:none;box-shadow:0 0 0 3px rgba(29,78,216,.18)}
+.btn{height:46px;padding:0 16px;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:transform .05s}
+.btn:active{transform:scale(.98)}
+.btn-primary{background:var(--brand);color:#fff}
+.btn-ok{background:var(--ok);color:#fff}
+.btn-warn{background:var(--warn);color:#fff}
+.btn-err{background:var(--err);color:#fff}
+.btn-ghost{background:#f1f5f9;color:var(--ink);border:1px solid var(--line)}
+.btn-sm{height:36px;padding:0 12px;font-size:13px;border-radius:10px}
+.btn-block{width:100%}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.loc-badge{display:inline-block;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:20px;font-weight:800;letter-spacing:.5px;padding:4px 10px;border-radius:10px;background:#fef9c3;color:#854d0e;border:1px solid #fde047}
+.code-mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-weight:700}
+.field{margin-top:10px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px;font-weight:600}
+.field input,.field select,.field textarea{width:100%;height:44px;border:1px solid #cbd5e1;border-radius:10px;padding:0 12px;font-size:15px;background:#fff;color:var(--ink)}
+.field textarea{height:72px;padding:10px 12px;resize:vertical}
+.list-item{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:8px;background:#fff;cursor:pointer}
+.list-item.selected{border:2px solid var(--brand);background:var(--brand-soft)}
+.list-item.checked{background:#f0fdf4;border-color:#86efac}
+.subtabs{display:flex;gap:6px;margin-bottom:10px;overflow-x:auto}
+.subtab{flex:1;min-width:74px;text-align:center;padding:8px 6px;border-radius:10px;background:#e2e8f0;color:#334155;font-weight:700;font-size:13px;border:none;cursor:pointer}
+.subtab.active{background:var(--brand);color:#fff}
+.nav{position:fixed;bottom:0;left:0;right:0;height:66px;background:#fff;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(4,1fr);z-index:30}
+.nav button{border:none;background:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:700;color:var(--muted);cursor:pointer}
+.nav button .ico{font-size:20px;line-height:1}
+.nav button.active{color:var(--brand)}
+.toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:50;padding:10px 18px;border-radius:12px;font-weight:700;font-size:14px;box-shadow:0 8px 24px rgba(0,0,0,.18);display:none;max-width:92vw}
+.toast.show{display:block}
+.toast-ok{background:#14532d;color:#fff}
+.toast-warn{background:#92400e;color:#fff}
+.toast-err{background:#991b1b;color:#fff}
+.hidden{display:none!important}
+.muted{color:var(--muted);font-size:13px}
+.title{font-size:16px;font-weight:800;margin:0 0 8px}
+.kv{display:flex;justify-content:space-between;padding:4px 0;font-size:13px;border-bottom:1px dashed #f1f5f9}
+.kv:last-child{border-bottom:none}
+.cam-box{margin-top:10px;position:relative;border-radius:12px;overflow:hidden;background:#000}
+.cam-box video{width:100%;max-height:220px;object-fit:cover;display:block}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">
+    <span id="erpDot" class="dot dot-warn"></span>
+    <span>罗孚 SMT 扫码</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:6px">
+    <button id="offlineBtn" class="pill pill-err hidden" style="border:none;cursor:pointer" onclick="flushOffline()">离线待传 <span id="offlineCnt">0</span></button>
+    <span id="modePill" class="pill pill-dry">演练 DRY-RUN</span>
+  </div>
+</div>
+
+<div class="op-bar">
+  <div style="display:flex;align-items:center;gap:6px">
+    <span>工号</span>
+    <select id="opSelect" onchange="onOperatorChange()"></select>
+  </div>
+  <span id="opPermBadge" class="pill pill-muted">加载中</span>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<div class="wrap">
+  <!-- TAB 1: RECEIVING -->
+  <section id="tab-receive">
+    <div class="card">
+      <div class="scan-box">
+        <input id="recvScan" class="scan-input" placeholder="扫供应商码 / 我司料号 (连续扫自动清空)" autocomplete="off" onfocus="this.select()">
+        <button class="btn btn-primary" onclick="doScanParse()">解析</button>
+        <button class="btn btn-ghost" title="摄像头扫码" onclick="toggleCamera('recvScan', doScanParse)">📷</button>
+      </div>
+      <div id="camBox" class="cam-box hidden">
+        <video id="camVideo" playsinline autoplay muted></video>
+        <button class="btn btn-err btn-sm" style="position:absolute;top:8px;right:8px" onclick="stopCamera()">关闭</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <span id="recvScanHint" class="muted">支持激光枪连续扫码（自动清空上次条码）；陌生条码 1 次绑定永久识别</span>
+        <div style="display:flex;gap:6px"><button class="btn btn-ghost btn-sm" onclick="loadOpenPos()">查在途PO</button></div>
+      </div>
+    </div>
+
+    <!-- Matched Item + PO selection -->
+    <div id="recvMatched" class="card hidden">
+      <div class="row">
+        <div>
+          <div class="code-mono" style="font-size:17px" id="mItemNo"></div>
+          <div class="muted" id="mItemName"></div>
+        </div>
+        <div style="text-align:right">
+          <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px"><div id="mMatchBadge" class="pill pill-ok"></div><button id="btnUnbindBarcode" class="btn btn-warn btn-sm hidden" style="height:28px;padding:0 10px;font-size:12px" onclick="unbindMatchedBarcode()">解绑重选</button></div>
+          <div style="margin-top:4px"><span class="loc-badge" id="mLoc">--</span></div>
+        </div>
+      </div>
+      <div style="margin-top:10px"><button id="btnPrintMatched" class="btn btn-primary btn-block" onclick="printMatchedLabel()">🖨️ 打印本料标签</button></div>
+      <div id="mQmsBanner" class="hidden" style="margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--ok-bg);color:var(--ok);font-weight:700;font-size:13px"></div>
+      <div id="mPoList" style="margin-top:10px"></div>
+      <div class="grid2">
+        <div class="field"><label>实收数量</label><input id="recvQty" type="number" step="any" inputmode="decimal"></div>
+        <div class="field"><label>送货单号</label><input id="recvDeliv" placeholder="必填或扫送货单"></div>
+      </div>
+      <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px">
+        <label style="font-size:13px;display:flex;align-items:center;gap:6px"><input type="checkbox" id="chkShortOver"> 同时登记超/短装异常</label>
+        <button class="btn btn-ok btn-block" onclick="submitReceive()">确认收货入待检</button>
+      </div>
+      <div id="recvResult" class="hidden" style="margin-top:10px"></div>
+    </div>
+
+    <!-- Unknown barcode -> Scan-to-learn -->
+    <div id="recvLearn" class="card hidden">
+      <div class="row">
+        <div class="title" style="margin:0">🆕 首次识别此条码 · 点选在途PO完成学习</div>
+        <span class="pill pill-warn">边扫边学</span>
+      </div>
+      <div class="muted" style="margin-top:4px">条码：<span id="learnRaw" class="code-mono"></span></div>
+      <div class="field"><input id="learnFilter" placeholder="搜料号 / 型号 / 供应商（全库实时搜）..." oninput="onLearnFilterInput()"></div>
+      <div id="learnPoList"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn btn-warn btn-sm" onclick="quickNoPoException()">无采购单 → 记无单到货</button>
+        <button class="btn btn-primary" onclick="confirmLearn()">绑定并继续收货</button>
+      </div>
+    </div>
+
+    <!-- Open PO browser -->
+    <div id="openPoCard" class="card hidden">
+      <div class="row"><div class="title" style="margin:0">在途贴片采购单</div><button class="btn btn-ghost btn-sm" onclick="document.getElementById('openPoCard').classList.add('hidden')">收起</button></div>
+      <div id="openPoBody"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: PUTAWAY & QUEUE -->
+  <section id="tab-putaway" class="hidden">
+    <div class="subtabs">
+      <button class="subtab active" data-q="ready_putaway" onclick="switchQueueTab(this)">可上架 <span id="cntReady">0</span></button>
+      <button class="subtab" data-q="pending_iqc" onclick="switchQueueTab(this)">待检 <span id="cntPend">0</span></button>
+      <button class="subtab" data-q="unaudited_1001" onclick="switchQueueTab(this)">待审1001 <span id="cntUnaud">0</span></button>
+      <button class="subtab" data-q="qc_rejected" onclick="switchQueueTab(this)">不合格 <span id="cntRej">0</span></button>
+    </div>
+
+    <div id="putawayForm" class="card hidden">
+      <div class="row">
+        <div>
+          <div class="code-mono" id="pAccept"></div>
+          <div class="muted" id="pItem"></div>
+        </div>
+        <span class="loc-badge" id="pRecLoc">--</span>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>扫描货位码核对</label><input id="pLocScan" placeholder="扫货架货位码"></div>
+        <div class="field"><label>上架数量</label><input id="pQty" type="number" step="any"></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('putawayForm').classList.add('hidden')">取消</button>
+        <button class="btn btn-ok" onclick="submitPutaway()">生成 1001 入库单</button>
+      </div>
+      <div id="putawayResult" class="hidden" style="margin-top:10px"></div>
+    </div>
+
+    <div id="queueList"></div>
+  </section>
+
+  <!-- TAB 3: PICKING BY LOCATION -->
+  <section id="tab-pick" class="hidden">
+    <div class="card">
+      <div class="row">
+        <div class="title" style="margin:0">按货位顺序拣料（领料单）</div>
+        <button class="btn btn-ghost btn-sm" onclick="loadPicks()">刷新</button>
+      </div>
+      <div class="field">
+        <select id="pickSelect" onchange="loadPickDetail(this.value)"></select>
+      </div>
+      <div class="scan-box" style="margin-top:8px">
+        <input id="pickVerifyInput" class="scan-input" placeholder="扫货位码或料号核对打勾 (回车)">
+        <button class="btn btn-primary" onclick="verifyPickScan()">核对</button>
+      </div>
+    </div>
+    <div id="pickProgress" class="card hidden">
+      <div class="row"><strong id="pickTitle"></strong><span id="pickStat" class="pill pill-ok">0/0</span></div>
+    </div>
+    <div id="pickLines"></div>
+  </section>
+
+  <!-- TAB 4: EXCEPTIONS & LEARNED BARCODES -->
+  <section id="tab-exc" class="hidden">
+    <div class="card">
+      <div class="row">
+        <div class="title" style="margin:0">4 类异常台账</div>
+        <div style="display:flex;gap:6px">
+          <a class="btn btn-ghost btn-sm" style="text-decoration:none" href="/api/exceptions/export.csv" target="_blank">导出CSV</a>
+          <button class="btn btn-primary btn-sm" onclick="toggleNewExc()">+ 登记</button>
+        </div>
+      </div>
+      <div id="newExcBox" class="hidden" style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px">
+        <div class="grid2">
+          <div class="field"><label>异常类别</label>
+            <select id="exType">
+              <option value="no_po">无单到货</option>
+              <option value="short_over">超短装</option>
+              <option value="qc_reject">不合格退货</option>
+              <option value="loc_or_label">货位/标签异常</option>
+            </select>
+          </div>
+          <div class="field"><label>物料编码</label><input id="exItem" placeholder="可空"></div>
+        </div>
+        <div class="grid2">
+          <div class="field"><label>供应商/送货单</label><input id="exSup" placeholder="供应商或送货单号"></div>
+          <div class="field"><label>实收数量</label><input id="exQty" type="number" step="any"></div>
+        </div>
+        <div class="field"><label>异常说明</label><textarea id="exDetail" placeholder="现场情况简述"></textarea></div>
+        <button class="btn btn-warn btn-block" style="margin-top:8px" onclick="submitException()">提交异常台账</button>
+      </div>
+    </div>
+    <div id="excList"></div>
+    <div class="card" style="margin-top:14px">
+      <div class="row"><div class="title" style="margin:0">已学习条码库</div><span id="bmCnt" class="pill pill-muted">0</span></div>
+      <div id="bmList"></div>
+    </div>
+  </section>
+</div>
+
+<nav class="nav">
+  <button class="active" data-tab="receive" onclick="switchTab('receive', this)"><span class="ico">📥</span><span>收货</span></button>
+  <button data-tab="putaway" onclick="switchTab('putaway', this)"><span class="ico">📦</span><span>上架</span></button>
+  <button data-tab="pick" onclick="switchTab('pick', this)"><span class="ico">🧭</span><span>拣料</span></button>
+  <button data-tab="exc" onclick="switchTab('exc', this)"><span class="ico">⚠️</span><span>异常</span></button>
+</nav>
+
+<script>
+const S = {
+  mode: 'dry_run',
+  operators: [],
+  op: localStorage.getItem('smt_op') || 'wly',
+  matched: null,
+  selectedPoIdx: 0,
+  learnCtx: null,
+  learnSelectedIdx: -1,
+  queue: null,
+  queueTab: 'ready_putaway',
+  putawayTarget: null,
+  pickDetail: null,
+  pickChecked: new Set(),
+  camStream: null,
+  camTimer: null,
+};
+
+function beep(type='ok'){
+  try{
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.connect(g); g.connect(ctx.destination);
+    osc.frequency.value = type==='ok' ? 1100 : (type==='warn' ? 660 : 280);
+    g.gain.value = 0.12;
+    osc.start();
+    osc.stop(ctx.currentTime + (type==='err' ? 0.28 : 0.1));
+  }catch(e){}
+}
+
+function toast(msg, kind='ok'){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show toast-' + kind;
+  beep(kind);
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+function genTxId(){ return 'tx-' + Date.now() + '-' + Math.random().toString(36).slice(2,8); }
+
+// Offline queue (max 500 records per PPT spec)
+function getOffline(){ try{ return JSON.parse(localStorage.getItem('smt_offline_q')||'[]'); }catch(e){ return []; } }
+function saveOffline(arr){
+  localStorage.setItem('smt_offline_q', JSON.stringify(arr.slice(-500)));
+  renderOfflineBadge();
+}
+function enqueueOffline(action, payload){
+  const q = getOffline();
+  const tx = payload.client_tx_id || genTxId();
+  q.push({client_tx_id: tx, action, payload, ts: new Date().toISOString()});
+  saveOffline(q);
+  toast(`已离线暂存(${q.length}/500)，联网后自动回传`, 'warn');
+}
+function renderOfflineBadge(){
+  const n = getOffline().length;
+  const btn = document.getElementById('offlineBtn');
+  document.getElementById('offlineCnt').textContent = n;
+  btn.classList.toggle('hidden', n===0);
+}
+async function flushOffline(){
+  const q = getOffline();
+  if(!q.length) return;
+  try{
+    const res = await api('/api/offline/flush', 'POST', {items: q});
+    const failed = [];
+    let okCount = 0;
+    (res.results||[]).forEach((r, i) => {
+      if(r.result && r.result.ok) okCount++; else failed.push(q[i]);
+    });
+    saveOffline(failed);
+    toast(`离线回传完成：成功 ${okCount}，待处理 ${failed.length}`, failed.length ? 'warn' : 'ok');
+    loadQueue(); loadExceptions();
+  }catch(e){ toast('仍未联网，稍后重试', 'err'); }
+}
+
+async function api(url, method='GET', body=null){
+  const opt = {method, headers:{'Content-Type':'application/json'}};
+  if(body) opt.body = JSON.stringify(body);
+  const resp = await fetch(url, opt);
+  const data = await resp.json();
+  if(!resp.ok && data && data.error) return data;
+  return data;
+}
+
+async function init(){
+  renderOfflineBadge();
+  try{
+    const [h, o] = await Promise.all([api('/api/health'), api('/api/operators')]);
+    S.mode = h.mode || 'dry_run';
+    const mp = document.getElementById('modePill');
+    mp.textContent = S.mode==='commit' ? '生产 COMMIT' : '演练 DRY-RUN';
+    mp.className = 'pill ' + (S.mode==='commit' ? 'pill-live' : 'pill-dry');
+    document.getElementById('erpDot').className = 'dot ' + (h.erp_ping && h.erp_ping.ok ? 'dot-ok' : 'dot-err');
+
+    S.operators = o.operators || [];
+    const sel = document.getElementById('opSelect');
+    sel.innerHTML = S.operators.map(x => `<option value="${esc(x.yhbh)}">${esc(x.yhmc)} (${esc(x.yhbh)})</option>`).join('');
+    if(S.operators.some(x => x.yhbh===S.op)) sel.value = S.op;
+    else if(S.operators.length) { S.op = S.operators[0].yhbh; sel.value = S.op; }
+    onOperatorChange();
+  }catch(e){
+    document.getElementById('erpDot').className = 'dot dot-err';
+    toast('后端连接失败，离线缓存可用', 'err');
+  }
+  document.getElementById('recvScan').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); doScanParse(); } });
+  document.getElementById('pickVerifyInput').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); verifyPickScan(); } });
+  document.getElementById('recvScan').focus();
+  document.addEventListener('keydown', e => {
+    const tabRecv = document.getElementById('tab-receive');
+    if(!tabRecv || tabRecv.classList.contains('hidden')) return;
+    if(e.ctrlKey || e.metaKey || e.altKey) return;
+    const ae = document.activeElement;
+    if(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return;
+    if(e.key && e.key.length === 1){
+      const inp = document.getElementById('recvScan');
+      if(inp){ inp.focus(); inp.value = ''; }
+    }
+  });
+}
+
+function onOperatorChange(){
+  S.op = document.getElementById('opSelect').value;
+  localStorage.setItem('smt_op', S.op);
+  const info = S.operators.find(x => x.yhbh===S.op);
+  const b = document.getElementById('opPermBadge');
+  if(!info){ b.textContent='未知'; return; }
+  const p = info.perms || {};
+  const hasRec = p['010718'], hasPut = p['011001'];
+  if(hasRec && hasPut){ b.textContent='收货+上架权限 ✓'; b.className='pill pill-ok'; }
+  else { b.textContent=`ERP权限待开(010718:${hasRec?'✓':'✗'} 011001:${hasPut?'✓':'✗'})`; b.className='pill pill-warn'; }
+}
+
+function switchTab(name, btn){
+  ['receive','putaway','pick','exc'].forEach(t => document.getElementById('tab-'+t).classList.toggle('hidden', t!==name));
+  document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('active', b===btn));
+  if(name==='receive') setTimeout(()=>document.getElementById('recvScan').focus(), 60);
+  if(name==='putaway') loadQueue();
+  if(name==='pick') loadPicks();
+  if(name==='exc') { loadExceptions(); loadBarcodes(); }
+}
+
+// ---- TAB 1: SCAN & RECEIVE ----
+async function doScanParse(){
+  const input = document.getElementById('recvScan');
+  const code = input.value.trim();
+  if(!code) return;
+  input.value = '';
+  const hint = document.getElementById('recvScanHint');
+  if(hint) hint.innerHTML = '上次扫码：<strong class="code-mono">' + esc(code) + '</strong>（可直接扫下一盘）';
+  try{
+    const res = await api('/api/scan/parse', 'POST', {code});
+    document.getElementById('recvResult').classList.add('hidden');
+    setTimeout(() => { const el = document.getElementById('recvScan'); if(el) el.focus(); }, 30);
+    if(res.status === 'matched'){
+      S.matched = res; S.selectedPoIdx = 0;
+      document.getElementById('recvLearn').classList.add('hidden');
+      document.getElementById('recvMatched').classList.remove('hidden');
+      document.getElementById('mItemNo').textContent = res.item.item_no;
+      document.getElementById('mItemName').textContent = `${res.item.item_name||''} ${res.item.item_spec||''}`;
+      document.getElementById('mLoc').textContent = res.item.location || '待建货位';
+      const srcMap = {barcode_map:'已学习条码', item_no:'我司料号', erp_code:'我司料号', bar_code:'ERP条码', erp_barcode:'ERP条码', client_wlbh:'供方对照表', xhgg:'规格匹配', erp_spec_fuzzy:'型号匹配'};
+      document.getElementById('mMatchBadge').textContent = srcMap[res.matched_source] || res.matched_source;
+      const ubBtn = document.getElementById('btnUnbindBarcode');
+      if(ubBtn){
+        if(res.matched_source === 'barcode_map' && res.learned && res.learned.id) ubBtn.classList.remove('hidden');
+        else ubBtn.classList.add('hidden');
+      }
+      const pBtn = document.getElementById('btnPrintMatched');
+      if(pBtn) pBtn.textContent = '🖨️ 打印本料标签 · ' + res.item.item_no;
+      document.getElementById('recvQty').value = (res.parsed && res.parsed.qty) || res.default_qty || '';
+      const qb = document.getElementById('mQmsBanner');
+      if(res.qms_precheck && res.qms_precheck.length){
+        const q0 = res.qms_precheck[0];
+        qb.textContent = `✓ QMS已有近期预检：${q0.inspect_date} ${q0.qc_result} (合格:${q0.pass_qty} / 检验单:${q0.qms_record_no})`;
+        qb.classList.remove('hidden');
+      } else qb.classList.add('hidden');
+      renderMatchedPos();
+      beep('ok');
+    } else {
+      S.matched = null;
+      S.learnCtx = res; S.learnSelectedIdx = -1;
+      document.getElementById('recvMatched').classList.add('hidden');
+      document.getElementById('recvLearn').classList.remove('hidden');
+      document.getElementById('learnRaw').textContent = res.parsed.raw;
+      document.getElementById('learnFilter').value = '';
+      S._remoteLearnPos = null; S._remoteLearnItems = null;
+      renderLearnPos();
+      beep('warn');
+    }
+  }catch(e){ toast('解析失败: ' + e.message, 'err'); }
+}
+
+function renderMatchedPos(){
+  const pos = (S.matched && S.matched.open_pos) || [];
+  const el = document.getElementById('mPoList');
+  if(!pos.length){
+    el.innerHTML = `<div class="pill pill-err">无在途已确认采购单</div> <button class="btn btn-warn btn-sm" style="margin-top:6px" onclick="quickNoPoException()">记入「无单到货」</button>`;
+    return;
+  }
+  el.innerHTML = pos.map((p, i) => `
+    <div class="list-item ${i===S.selectedPoIdx?'selected':''}" onclick="selectMatchedPo(${i})">
+      <div class="row"><strong>PO ${esc(p.stock_no)} #${p.stock_xh}</strong><span class="pill pill-ok">未交 ${p.remaining_qty}</span></div>
+      <div class="muted">${esc(p.supplier_name)} · 订购 ${p.po_qty} · 交期 ${esc(p.delivery_date)}</div>
+    </div>`).join('');
+  const cur = pos[S.selectedPoIdx] || pos[0];
+  document.getElementById('recvQty').value = S.matched.default_qty || cur.remaining_qty || '';
+}
+function selectMatchedPo(i){ S.selectedPoIdx = i; renderMatchedPos(); }
+
+let _learnSearchTimer = null;
+function onLearnFilterInput(){
+  S.learnSelectedIdx = -1;
+  renderLearnPos();
+  const kw = (document.getElementById('learnFilter').value || '').trim();
+  if(_learnSearchTimer) clearTimeout(_learnSearchTimer);
+  if(!kw){
+    S._remoteLearnPos = null;
+    S._remoteLearnItems = null;
+    renderLearnPos();
+    return;
+  }
+  _learnSearchTimer = setTimeout(async () => {
+    try{
+      const [poRes, itemRes] = await Promise.all([
+        api('/api/pos/open?q=' + encodeURIComponent(kw)),
+        kw.length >= 2 ? api('/api/items/search?q=' + encodeURIComponent(kw)) : Promise.resolve({rows:[]})
+      ]);
+      if((document.getElementById('learnFilter').value || '').trim() !== kw) return;
+      S._remoteLearnPos = poRes.rows || [];
+      S._remoteLearnItems = itemRes.rows || [];
+      renderLearnPos();
+    }catch(e){}
+  }, 250);
+}
+function renderLearnPos(){
+  const kw = (document.getElementById('learnFilter').value || '').trim().toLowerCase();
+  const basePos = (kw && Array.isArray(S._remoteLearnPos))
+    ? S._remoteLearnPos
+    : ((S.learnCtx && S.learnCtx.recent_open_pos) || []).filter(p =>
+        !kw || (p.item_no+p.item_name+(p.item_spec||'')+p.supplier_name+p.stock_no).toLowerCase().includes(kw)
+      );
+  const seenItems = new Set(basePos.map(p => p.item_no));
+  const extraItems = (kw && Array.isArray(S._remoteLearnItems))
+    ? S._remoteLearnItems.filter(it => !seenItems.has(it.item_no)).map(it => ({
+        item_no: it.item_no,
+        item_name: it.item_name || '',
+        item_spec: it.item_spec || '',
+        supplier_name: '',
+        client_no: '',
+        stock_no: '',
+        stock_xh: 0,
+        remaining_qty: 0,
+        _isErpOnly: true,
+      }))
+    : [];
+  const list = basePos.concat(extraItems);
+  S._filteredLearn = list;
+  document.getElementById('learnPoList').innerHTML = list.slice(0, 20).map((p, i) => `
+    <div class="list-item ${i===S.learnSelectedIdx?'selected':''}" onclick="S.learnSelectedIdx=${i};renderLearnPos()">
+      <div class="row"><strong class="code-mono">${esc(p.item_no)}</strong>${p._isErpOnly ? '<span class="pill pill-warn">ERP物料(无在途PO)</span>' : '<span class="pill pill-muted">未交 ' + p.remaining_qty + '</span>'}</div>
+      <div class="muted">${esc(p.item_name)} ${esc(p.item_spec)}</div>
+      ${p._isErpOnly ? '<div class="muted">直接绑定该料号 · 无在途采购单</div>' : `<div class="muted">PO ${esc(p.stock_no)} #${p.stock_xh} · ${esc(p.supplier_name)}</div>`}
+    </div>`).join('') || '<div class="muted">无匹配在途PO或ERP物料，请换关键词（料号/型号/供应商）再试</div>';
+}
+
+async function confirmLearn(){
+  const p = (S._filteredLearn||[])[S.learnSelectedIdx];
+  if(!p) return toast('请先点选对应的在途PO行', 'warn');
+  const raw = S.learnCtx.parsed.raw;
+  await api('/api/barcode/learn', 'POST', {
+    raw_code: raw,
+    item_no: p.item_no,
+    item_name: p.item_name,
+    supplier_no: p.client_no || '',
+    supplier_name: p.supplier_name,
+    supplier_part_no: S.learnCtx.parsed.supplier_part || '',
+    default_qty: S.learnCtx.parsed.qty || 0,
+    operator_bh: S.op,
+  });
+  toast(`已记住条码 → ${p.item_no}，下次自动秒识`, 'ok');
+  document.getElementById('recvScan').value = raw;
+  doScanParse();
+}
+
+async function submitReceive(){
+  const pos = (S.matched && S.matched.open_pos) || [];
+  const po = pos[S.selectedPoIdx];
+  if(!po) return toast('请选择在途采购单', 'warn');
+  const qty = parseFloat(document.getElementById('recvQty').value || '0');
+  const deliv = document.getElementById('recvDeliv').value.trim();
+  if(!(qty > 0)) return toast('请输入有效实收数量', 'warn');
+  const payload = {
+    client_tx_id: genTxId(),
+    operator_bh: S.op,
+    stock_no: po.stock_no,
+    stock_xh: po.stock_xh,
+    qty,
+    delivery_no: deliv,
+    expected_qty: po.remaining_qty,
+    log_short_over: document.getElementById('chkShortOver').checked,
+  };
+  try{
+    const res = await api('/api/receive', 'POST', payload);
+    const box = document.getElementById('recvResult');
+    box.classList.remove('hidden');
+    if(res.ok){
+      const r = res.result;
+      const accNo = r.accept_no || r.drill_accept_no || r.preview_accept_no || '';
+      const nt = r.dingtalk_notify || {};
+      const ntMsg = nt.sent ? ` · 已钉钉提醒 ${nt.recipient_count} 人` : '';
+      box.innerHTML = `<div class="pill pill-ok">${r.mode==='commit'?'已写入ERP':'DRY-RUN 预览通过'} · 收货单 ${esc(accNo)}#${r.record}</div>
+        <div class="muted" style="margin-top:4px">剩余未交：${r.remaining_after} · 操作人：${esc(r.operator_name || S.op)}${esc(ntMsg)}</div>`;
+      toast(`收货成功 ${accNo}${ntMsg}`, 'ok');
+      document.getElementById('recvScan').value = '';
+      document.getElementById('recvScan').focus();
+    } else {
+      box.innerHTML = `<div class="pill pill-err">${esc(res.code||'拦截')}：${esc(res.message||res.error)}</div>`;
+      toast(res.message || res.error || '提交被拦截', 'err');
+    }
+  }catch(e){
+    enqueueOffline('receive', payload);
+  }
+}
+
+async function loadOpenPos(){
+  const card = document.getElementById('openPoCard');
+  card.classList.remove('hidden');
+  const res = await api('/api/pos/open');
+  document.getElementById('openPoBody').innerHTML = (res.rows||[]).slice(0, 20).map(p => `
+    <div class="list-item" data-item="${esc(p.item_no)}" onclick="pickOpenPoItem(this.dataset.item)">
+      <div class="row"><strong class="code-mono">${esc(p.item_no)}</strong><span class="pill pill-ok">未交 ${p.remaining_qty}</span></div>
+      <div class="muted">${esc(p.item_name)} · 货位 ${esc(p.location||'待建')}</div>
+      <div class="muted">PO ${esc(p.stock_no)} #${p.stock_xh} · ${esc(p.supplier_name)}</div>
+    </div>`).join('');
+}
+function cardHide(id){ document.getElementById(id).classList.add('hidden'); }
+function pickOpenPoItem(code){ document.getElementById('recvScan').value=code; cardHide('openPoCard'); doScanParse(); }
+
+function quickNoPoException(){
+  const raw = (S.learnCtx && S.learnCtx.parsed && S.learnCtx.parsed.raw) || (S.matched && S.matched.item && S.matched.item.item_no) || '';
+  switchTab('exc', document.querySelector('.nav button[data-tab="exc"]'));
+  document.getElementById('newExcBox').classList.remove('hidden');
+  document.getElementById('exType').value = 'no_po';
+  document.getElementById('exItem').value = raw;
+  document.getElementById('exDetail').value = '到货无对应已确认采购单，条码：' + raw;
+}
+
+// ---- TAB 2: PUTAWAY ----
+async function loadQueue(){
+  const res = await api('/api/queue?days=21');
+  S.queue = res;
+  document.getElementById('cntReady').textContent = (res.ready_putaway||[]).length;
+  document.getElementById('cntPend').textContent = (res.pending_iqc||[]).length;
+  document.getElementById('cntUnaud').textContent = (res.unaudited_1001||[]).length;
+  document.getElementById('cntRej').textContent = (res.qc_rejected||[]).length;
+  renderQueue();
+}
+function switchQueueTab(btn){
+  S.queueTab = btn.dataset.q;
+  document.querySelectorAll('.subtab').forEach(b => b.classList.toggle('active', b===btn));
+  renderQueue();
+}
+function renderQueue(){
+  const el = document.getElementById('queueList');
+  if(!S.queue){ el.innerHTML=''; return; }
+  const rows = S.queue[S.queueTab] || [];
+  if(!rows.length){ el.innerHTML = '<div class="card muted" style="text-align:center">当前队列为空</div>'; return; }
+  if(S.queueTab === 'unaudited_1001'){
+    el.innerHTML = rows.map(u => `
+      <div class="card">
+        <div class="row"><strong class="code-mono">${esc(u.id)}</strong><span class="pill pill-warn">待ERP 011006 审核</span></div>
+        <div class="muted">${esc(u.bill_date)} · ${esc(u.supplier_name)} · ${u.line_count}行 · 制单:${esc(u.maker)}</div>
+      </div>`).join('');
+    return;
+  }
+  el.innerHTML = rows.map((r, i) => `
+    <div class="card">
+      <div class="row">
+        <div>
+          <strong class="code-mono">${esc(r.item_no)}</strong>
+          <div class="muted">${esc(r.item_name)}</div>
+        </div>
+        <span class="loc-badge">${esc(r.location||'待建')}</span>
+      </div>
+      <div class="kv"><span>收货单 / PO</span><span class="code-mono">${esc(r.accept_no)}#${r.record} / ${esc(r.stock_no)}</span></div>
+      <div class="kv"><span>供应商 / 数量</span><span>${esc(r.supplier_name)} · <b>${r.amount || r.should_amount}</b></span></div>
+      ${r.is_drill ? `<span class="pill pill-dry" style="margin-top:6px">演练联调</span>` : ''}
+      ${r.check_man && S.queueTab==='ready_putaway' ? `<div class="pill pill-ok" style="margin-top:6px">IQC合格 · 检验员:${esc(r.check_man)} ${esc((r.check_date||'').replace('T',' '))}</div>` : ''}
+      ${S.queueTab==='qc_rejected' ? `<div class="pill pill-err" style="margin-top:6px">⚠️ 不合格 · 待仓库人工确认（回用 / 退货）</div><div class="muted" style="margin-top:4px">检验员:${esc(r.check_man||'-')} · ${esc(r.check_info||'请联系质量/采购确认')}</div>` : ''}
+      ${r.qms_precheck && r.qms_precheck.length ? `<div class="pill pill-ok" style="margin-top:6px">QMS预检:${esc(r.qms_precheck[0].qc_result)} (${esc(r.qms_precheck[0].qms_record_no)})</div>` : ''}
+      ${S.queueTab==='ready_putaway' ? `<button class="btn btn-ok btn-sm btn-block" style="margin-top:8px" onclick="openPutaway(${i})">扫码上架 → 生1001入库单</button>` : ''}
+    </div>`).join('');
+}
+function openPutaway(idx){
+  const r = S.queue.ready_putaway[idx];
+  S.putawayTarget = r;
+  document.getElementById('pAccept').textContent = `收货单 ${r.accept_no}#${r.record}`;
+  document.getElementById('pItem').textContent = `${r.item_no} · ${r.item_name}`;
+  document.getElementById('pRecLoc').textContent = r.location || '待建货位';
+  document.getElementById('pLocScan').value = r.location || '';
+  document.getElementById('pQty').value = r.amount || r.should_amount;
+  document.getElementById('putawayResult').classList.add('hidden');
+  document.getElementById('putawayForm').classList.remove('hidden');
+  document.getElementById('pLocScan').focus();
+}
+async function submitPutaway(){
+  const r = S.putawayTarget;
+  if(!r) return;
+  const loc = document.getElementById('pLocScan').value.trim();
+  const qty = parseFloat(document.getElementById('pQty').value || '0');
+  if(!loc) return toast('请扫描货位码', 'warn');
+  if(r.location && loc.toUpperCase() !== r.location.toUpperCase()){
+    return toast(`货位不符！推荐 ${r.location}，实扫 ${loc}（防串位已拦截）`, 'err');
+  }
+  const payload = {
+    client_tx_id: genTxId(), operator_bh: S.op,
+    accept_no: r.accept_no, record: r.record, location: loc, qty, delivery_no: r.delivery_no || '',
+  };
+  try{
+    const res = await api('/api/putaway', 'POST', payload);
+    const box = document.getElementById('putawayResult');
+    box.classList.remove('hidden');
+    if(res.ok){
+      const d = res.result;
+      box.innerHTML = `<div class="pill pill-ok">${d.mode==='commit'?'已生成1001新单':'DRY-RUN 预览通过'} · ${esc(d.rkd_id)}</div>
+        <div class="muted" style="margin-top:4px">已绑定 plan_no=${esc(d.plan_no)}#${d.plan_xh} · 货位 ${esc(d.location)}</div>`;
+      toast(`已生成 1001 单据 ${d.rkd_id}`, 'ok');
+      loadQueue();
+    } else {
+      box.innerHTML = `<div class="pill pill-err">${esc(res.code||'拦截')}：${esc(res.message||res.error)}</div>`;
+      toast(res.message || res.error || '上架被拦截', 'err');
+    }
+  }catch(e){ enqueueOffline('putaway', payload); }
+}
+
+// ---- TAB 3: PICK BY LOCATION ----
+async function loadPicks(){
+  const res = await api('/api/picks?days=30');
+  const sel = document.getElementById('pickSelect');
+  const rows = res.rows || [];
+  sel.innerHTML = rows.length
+    ? rows.map(r => `<option value="${esc(r.slip_id)}">${esc(r.slip_id)} · ${esc(r.event_name)} · 部门:${esc(r.dept_no||'-')} (${r.smt_line_count}行 / ${esc(r.status)})</option>`).join('')
+    : '<option value="">近期无贴片领料单</option>';
+  if(rows.length) loadPickDetail(rows[0].slip_id);
+}
+async function loadPickDetail(slipId){
+  if(!slipId) return;
+  const res = await api('/api/picks/' + encodeURIComponent(slipId));
+  S.pickDetail = res; S.pickChecked = new Set();
+  document.getElementById('pickProgress').classList.remove('hidden');
+  document.getElementById('pickTitle').textContent = `${res.header.slip_id} · 部门:${res.header.dept_no||'-'} (${res.header.status})`;
+  renderPickLines();
+}
+function renderPickLines(){
+  const lines = (S.pickDetail && S.pickDetail.lines) || [];
+  document.getElementById('pickStat').textContent = `${S.pickChecked.size}/${lines.length}`;
+  document.getElementById('pickLines').innerHTML = lines.map((l, i) => {
+    const done = S.pickChecked.has(i);
+    return `<div class="list-item ${done?'checked':''}" onclick="togglePick(${i})">
+      <div class="row">
+        <span class="loc-badge">${esc(l.location||'无货位')}</span>
+        <span class="pill ${done?'pill-ok':'pill-warn'}">${done?'✓ 已拣':'待拣'} · 领 ${l.qty}</span>
+      </div>
+      <div style="margin-top:6px"><strong class="code-mono">${esc(l.item_no)}</strong> · ${esc(l.item_name)}</div>
+      <div class="muted">${esc(l.item_spec)} · 现存 ${l.stock_now}</div>
+    </div>`;
+  }).join('');
+}
+function togglePick(i){
+  if(S.pickChecked.has(i)) S.pickChecked.delete(i); else { S.pickChecked.add(i); beep('ok'); }
+  renderPickLines();
+}
+function verifyPickScan(){
+  const inp = document.getElementById('pickVerifyInput');
+  const v = inp.value.trim().toUpperCase();
+  if(!v || !S.pickDetail) return;
+  const idx = (S.pickDetail.lines||[]).findIndex((l, i) => !S.pickChecked.has(i) && (l.location.toUpperCase()===v || l.item_no.toUpperCase()===v));
+  if(idx >= 0){
+    S.pickChecked.add(idx);
+    renderPickLines();
+    toast(`已核对第 ${idx+1} 行 (${S.pickDetail.lines[idx].location})`, 'ok');
+  } else {
+    toast('未匹配到待拣货位或料号', 'err');
+  }
+  inp.value = ''; inp.focus();
+}
+
+// ---- TAB 4: EXCEPTIONS & BARCODES ----
+function toggleNewExc(){ document.getElementById('newExcBox').classList.toggle('hidden'); }
+async function submitException(){
+  const payload = {
+    ex_type: document.getElementById('exType').value,
+    item_no: document.getElementById('exItem').value.trim(),
+    supplier_name: document.getElementById('exSup').value.trim(),
+    actual_qty: parseFloat(document.getElementById('exQty').value || '0'),
+    detail: document.getElementById('exDetail').value.trim(),
+    operator_bh: S.op,
+  };
+  if(!payload.detail) return toast('请填写异常说明', 'warn');
+  try{
+    await api('/api/exceptions', 'POST', payload);
+    toast('已登记异常台账', 'ok');
+    document.getElementById('exDetail').value = '';
+    document.getElementById('newExcBox').classList.add('hidden');
+    loadExceptions();
+  }catch(e){ enqueueOffline('exception', payload); }
+}
+async function loadExceptions(){
+  const res = await api('/api/exceptions');
+  const rows = res.rows || [];
+  document.getElementById('excList').innerHTML = rows.length ? rows.map(e => `
+    <div class="card">
+      <div class="row">
+        <span class="pill ${e.status==='open'?'pill-err':'pill-ok'}">#${e.id} ${esc(e.ex_type_label)} · ${e.status==='open'?'未结案':'已结案'}</span>
+        <span class="muted">${esc(e.created_at.slice(5,16))}</span>
+      </div>
+      <div style="margin-top:6px"><strong class="code-mono">${esc(e.item_no)}</strong> ${esc(e.supplier_name)}</div>
+      <div class="muted" style="margin-top:4px">${esc(e.detail)}</div>
+      ${e.status==='open' ? `<button class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="resolveExc(${e.id})">标记结案</button>` : `<div class="muted" style="margin-top:4px">结案：${esc(e.resolved_by)} ${esc(e.resolve_note)}</div>`}
+    </div>`).join('') : '<div class="card muted" style="text-align:center">暂无异常记录</div>';
+}
+async function resolveExc(id){
+  const note = prompt('结案处理说明（可简写）：', '已处理');
+  if(note === null) return;
+  await api(`/api/exceptions/${id}/resolve`, 'POST', {resolved_by: S.op, resolve_note: note});
+  toast('已结案', 'ok');
+  loadExceptions();
+}
+async function loadBarcodes(){
+  const res = await api('/api/barcodes');
+  const rows = res.rows || [];
+  document.getElementById('bmCnt').textContent = rows.length;
+  document.getElementById('bmList').innerHTML = rows.slice(0, 30).map(b => `
+    <div class="kv"><span class="code-mono">${esc(b.raw_code.slice(0,22))}</span><span>→ <b>${esc(b.item_no)}</b> (×${b.hit_count})</span></div>`).join('') || '<div class="muted">扫码收货时自动沉淀</div>';
+}
+
+// ---- CAMERA BARCODE SCANNER (Native BarcodeDetector, zero CDN) ----
+async function toggleCamera(inputId, onDetected){
+  if(S.camStream) return stopCamera();
+  if(!('BarcodeDetector' in window)){
+    return toast('当前浏览器不支持内置摄像头解码，请直接使用PDA激光头或微信/Chrome新版', 'warn');
+  }
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    S.camStream = stream;
+    const v = document.getElementById('camVideo');
+    v.srcObject = stream;
+    document.getElementById('camBox').classList.remove('hidden');
+    const det = new BarcodeDetector();
+    S.camTimer = setInterval(async () => {
+      try{
+        const codes = await det.detect(v);
+        if(codes && codes.length){
+          document.getElementById(inputId).value = codes[0].rawValue;
+          stopCamera();
+          onDetected();
+        }
+      }catch(e){}
+    }, 300);
+  }catch(e){ toast('无法打开摄像头(局域网HTTP受限请用PDA激光头)', 'warn'); }
+}
+function stopCamera(){
+  clearInterval(S.camTimer); S.camTimer = null;
+  if(S.camStream){ S.camStream.getTracks().forEach(t=>t.stop()); S.camStream = null; }
+  document.getElementById('camBox').classList.add('hidden');
+}
+
+window.addEventListener('online', () => { if(getOffline().length) flushOffline(); });
+
+async function printTestLabel(){
+  try{
+    toast('正在发送到 Godex G530...', 'ok');
+    const res = await api('/api/label/print', 'POST', {
+      is_test: true,
+      item_no: 'N1S2BAS16LTAQ',
+      item_name: '贴片开关二极管',
+      item_spec: 'BAS16 SOT-23',
+      location: '1-55-B1-3-04',
+      qty: '3000',
+      copies: 1
+    });
+    if(res.ok){ toast('✓ 已出纸测试标签 (70×50mm)', 'ok'); beep('ok'); }
+    else { toast(res.error || '打印失败', 'err'); beep('err'); }
+  }catch(e){ toast('打印失败: ' + e.message, 'err'); beep('err'); }
+}
+
+async function unbindMatchedBarcode(){
+  if(!S.matched || !S.matched.learned || !S.matched.learned.id){
+    toast('当前匹配不是手动学习的条码，无需解绑', 'warn');
+    return;
+  }
+  const bm = S.matched.learned;
+  if(!confirm(`确定解绑条码「${bm.raw_code}」与料号「${bm.item_no}」的关联并重新选择吗？`)) return;
+  try{
+    const res = await api('/api/barcode/unbind', 'POST', {
+      id: bm.id,
+      raw_code: bm.raw_code,
+      operator_bh: S.op || '',
+    });
+    if(res.ok){
+      toast(`✓ 已解绑 ${bm.raw_code}，请重新选择正确料号`, 'ok');
+      document.getElementById('recvScan').value = bm.raw_code;
+      await doScanParse();
+    } else {
+      toast('解绑失败: ' + (res.error || '未知错误'), 'err');
+    }
+  }catch(e){ toast('解绑失败: ' + e.message, 'err'); }
+}
+
+async function printMatchedLabel(){
+  if(!S.matched || !S.matched.item){ toast('请先扫料号', 'err'); return; }
+  const it = S.matched.item;
+  const qty = document.getElementById('recvQty').value || (S.matched.parsed && S.matched.parsed.qty) || '';
+  const lot = (S.matched.parsed && S.matched.parsed.lot) || '';
+  try{
+    toast('正在打标签 ' + it.item_no + '...', 'ok');
+    const res = await api('/api/label/print', 'POST', {
+      item_no: it.item_no,
+      item_name: it.item_name || '',
+      item_spec: it.item_spec || '',
+      location: it.location || '',
+      lot: lot,
+      qty: qty,
+      copies: 1
+    });
+    if(res.ok){ toast('✓ 已打印 ' + it.item_no + ' (70×50mm)', 'ok'); beep('ok'); setTimeout(() => { const el = document.getElementById('recvScan'); if(el){ el.value=''; el.focus(); } }, 50); }
+    else { toast(res.error || '打印失败', 'err'); beep('err'); }
+  }catch(e){ toast('打印失败: ' + e.message, 'err'); beep('err'); }
+}
+
+init();
+</script>
+</body>
+</html>

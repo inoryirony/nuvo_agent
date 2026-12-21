@@ -1,0 +1,71 @@
+{
+  "comment": "Copy to D:/work/erp-state/iqc-notify-targets.json on the Windows host and populate real DingTalk userIds.",
+  "enabled": true,
+  "notify_on_dry_run": true,
+  "recipients": [
+    {
+      "dept": "仓库",
+      "name": "仓库主管",
+      "userId": "<WAREHOUSE_LEAD_UID>"
+    },
+    {
+      "dept": "采购部",
+      "name": "采购经理",
+      "userId": "<PURCHASING_MGR_UID>"
+    },
+    {
+      "dept": "质量部-IQC",
+      "name": "IQC检验员",
+      "userId": "<IQC_INSPECTOR_UID>"
+    },
+    {
+      "dept": "制造办",
+      "name": "制造负责人",
+      "userId": "<MFG_LEAD_UID>"
+    },
+    {
+      "dept": "总经理",
+      "name": "总经理",
+      "userId": "<OWNER_DINGTALK_UID>"
+    }
+  ],
+  "receive_recipients": [
+    {
+      "dept": "质量部-IQC",
+      "name": "IQC检验员",
+      "userId": "<IQC_INSPECTOR_UID>"
+    },
+    {
+      "dept": "仓库",
+      "name": "收料员",
+      "userId": "<WAREHOUSE_RECEIVER_UID>"
+    }
+  ],
+  "pass_recipients": {
+    "board": [
+      {
+        "dept": "三工段（整板+机插）",
+        "name": "基板料负责人",
+        "userId": "<BOARD_LINE_LEAD_UID>"
+      }
+    ],
+    "assembly": [
+      {
+        "dept": "二工段",
+        "name": "装配料负责人",
+        "userId": "<ASSEMBLY_LINE_LEAD_UID>"
+      }
+    ]
+  },
+  "buyer_directory": {
+    "采购员甲": {
+      "dept": "采购部",
+      "userId": "<BUYER_1_UID>"
+    },
+    "采购员乙": {
+      "dept": "采购部",
+      "userId": "<BUYER_2_UID>"
+    }
+  },
+  "note": "receive_recipients + responsible buyer receive warehouse-receive alerts; recipients + responsible buyer receive IQC reject alerts; pass_recipients.board/assembly receive IQC pass alerts by material group."
+}

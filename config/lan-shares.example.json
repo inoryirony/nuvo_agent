@@ -1,0 +1,26 @@
+{
+  "comment": "Copy to D:/work/lan-share/lan-shares.json on the Windows host with real DingTalk userIds and SMB UNC paths.",
+  "version": 1,
+  "admins": [
+    "<OWNER_DINGTALK_UID>",
+    "<ADMIN_DINGTALK_UID>"
+  ],
+  "shares": {
+    "bom_share": {
+      "name": "产品明细表（材料明细表）",
+      "description": "内网共享的各系列产品材料明细表（BOM清单）",
+      "path": "\\\\FILESERVER\\BOM",
+      "aliases": [
+        "产品明细表",
+        "材料明细表",
+        "BOM"
+      ],
+      "enabled": true,
+      "allow_in_group": false,
+      "allow_users": {
+        "<OWNER_DINGTALK_UID>": "总经理",
+        "<ENG_USER_UID>": "工程师"
+      }
+    }
+  }
+}

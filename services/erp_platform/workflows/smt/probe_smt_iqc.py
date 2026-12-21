@@ -1,0 +1,154 @@
+"""Pulsar command endpoint probe: SMT IQC sync (QMS NUVOSQL -> ERP cg_accept_account).
+
+Follows exact Pulsar `command` endpoint contract:
+  stdout -> {"events": [{"event_id": "...", "payload": {...}}]}
+
+Key safety improvement over `custom_pack_iqc_alert.py`:
+  Does NOT blindly mark records seen before worker execution. Instead, cross-checks
+  live ERP `cg_accept_account` (`status='新单'`) AND `qms_precheck_cache` so any
+  un-synced ERP receipt is reliably retried until ERP `check_result='y'` or `status='检验'`.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+from pathlib import Path
+
+_ERP_PLATFORM_ROOT = str(Path(__file__).resolve().parents[2])
+if _ERP_PLATFORM_ROOT not in sys.path:
+    sys.path.insert(0, _ERP_PLATFORM_ROOT)
+from integration.sksoft.smt_ops import SmtErpOps  # noqa: E402
+from integration.smt_store import SmtStore  # noqa: E402
+
+QMS_QUERY_PY = os.environ.get("SMT_QMS_QUERY_PY", r"D:\work\kustom-qms\qmsquery\qms_query.py")
+QMS_ACCOUNT = os.environ.get("SMT_QMS_ACCOUNT", "zhy")
+LOOKBACK_DAYS = int(os.environ.get("SMT_IQC_LOOKBACK_DAYS", "7"))
+
+
+def is_smt_item(code: str, name: str) -> bool:
+    c = (code or "").strip().upper()
+    n = (name or "").strip()
+    return c.startswith(("N1S", "1S", "N11C", "11C")) or "贴片" in n or "集成电路" in n
+
+
+def fetch_qms_smt_records(days: int = LOOKBACK_DAYS) -> list[dict[str, Any]]:
+    today = _dt.date.today()
+    start = today - _dt.timedelta(days=max(1, days))
+    cmd = [
+        sys.executable, QMS_QUERY_PY, "iqc_records",
+        "--account", QMS_ACCOUNT,
+        "--since", start.isoformat(),
+        "--until", today.isoformat(),
+        "--limit", "1000",
+        "--json",
+    ]
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    ps_mod = env.get("PSModulePath") or ""
+    if "WindowsPowerShell" not in ps_mod:
+        env["PSModulePath"] = r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules" + (";" + ps_mod if ps_mod else "")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=25)
+    if proc.returncode != 0:
+        print(f"[probe_smt_iqc] qms_query rc={proc.returncode}: {(proc.stderr or proc.stdout)[:300]}", file=sys.stderr)
+        return []
+    data = json.loads(proc.stdout)
+    cols = data.get("cols") or []
+    idx = {c: i for i, c in enumerate(cols)}
+    need = ["送货日期", "物料编码", "物料名", "供应商名", "数量", "合格数", "不合格数",
+            "检验结果", "不合格处理", "检验人员", "检验记录", "送货单号"]
+    if any(k not in idx for k in need):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in data.get("rows") or []:
+        code = str(row[idx["物料编码"]] or "").strip()
+        name = str(row[idx["物料名"]] or "").strip()
+        if not is_smt_item(code, name):
+            continue
+        # Only pick finalized/inspected records (must have non-empty 检验结果)
+        result = str(row[idx["检验结果"]] or "").strip()
+        if not result:
+            continue
+        rec_no = str(row[idx["检验记录"]] or "").strip()
+        if not rec_no:
+            rec_no = f"{code}@{str(row[idx['送货日期']])[:10]}@{row[idx['送货单号']]}"
+        out.append({
+            "qms_record_no": rec_no,
+            "item_no": code,
+            "item_name": name,
+            "supplier_name": str(row[idx["供应商名"]] or "").strip(),
+            "delivery_no": str(row[idx["送货单号"]] or "").strip(),
+            "inspect_date": str(row[idx["送货日期"]] or "")[:10],
+            "qty": float(row[idx["数量"]] or 0),
+            "pass_qty": float(row[idx["合格数"]] or 0),
+            "reject_qty": float(row[idx["不合格数"]] or 0),
+            "qc_result": result,
+            "handle_note": str(row[idx["不合格处理"]] or "").strip(),
+            "inspector": str(row[idx["检验人员"]] or "").strip(),
+            "buyer": str(row[idx["采购"]] or "").strip() if "采购" in idx else "",
+        })
+    return out
+
+
+def build_events(
+    qms_records: list[dict[str, Any]],
+    erp_pending: list[dict[str, Any]],
+    store: SmtStore,
+) -> list[dict[str, Any]]:
+    """Emit deterministic Pulsar events for QMS records needing ERP sync or pre-check caching."""
+    pending_by_item: dict[str, list[dict[str, Any]]] = {}
+    for row in erp_pending:
+        if row.get("stage") == "pending_iqc":
+            pending_by_item.setdefault(row["item_no"], []).append(row)
+
+    events: list[dict[str, Any]] = []
+    for rec in qms_records:
+        rec_no = rec["qms_record_no"]
+        item_no = rec["item_no"]
+        candidates = pending_by_item.get(item_no, [])
+        cached = store.find_qms_precheck(item_no, days=LOOKBACK_DAYS + 7)
+        already_cached = any(c["qms_record_no"] == rec_no for c in cached)
+
+        # Case A: there is an ERP pending_iqc row for this item -> always emit so worker matches & syncs
+        if candidates:
+            events.append({
+                "event_id": f"smt-iqc-sync:{rec_no}:{candidates[0]['accept_no']}",
+                "payload": {"kind": "erp_sync", "qms": rec},
+            })
+        # Case B: QMS inspected BEFORE dock arrival & not cached yet -> emit once to cache + flag reject
+        elif not already_cached:
+            events.append({
+                "event_id": f"smt-iqc-precheck:{rec_no}",
+                "payload": {"kind": "precheck_cache", "qms": rec},
+            })
+    return events
+
+
+def main() -> int:
+    try:
+        qms_recs = fetch_qms_smt_records()
+        if not qms_recs:
+            print(json.dumps({"events": []}, ensure_ascii=False))
+            return 0
+        ops = SmtErpOps()
+        erp_pending = ops.list_smt_queue(status_filter=["新单"], days=LOOKBACK_DAYS + 7, limit=300)
+        store = SmtStore()
+        events = build_events(qms_recs, erp_pending, store)
+        print(json.dumps({"events": events}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        # Never crash Pulsar endpoint scanner; emit empty events + stderr diagnostic
+        print(f"[probe_smt_iqc error] {exc}", file=sys.stderr)
+        print(json.dumps({"events": []}, ensure_ascii=False))
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

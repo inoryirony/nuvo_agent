@@ -1,0 +1,17 @@
+{
+  "comment": "Copy to D:/work/kustom-qms/qms-iqc-pilot.json (or set NUVO_QMS_IQC_PILOT_FILE) on the Windows host with real DingTalk userIds.",
+  "pilot_inspectors": {
+    "<INSPECTOR_DINGTALK_UID_1>": {
+      "qms_name": "检验员甲",
+      "ding_name": "检验员甲",
+      "inspector_num": 3,
+      "qms_code": "ins1"
+    },
+    "<INSPECTOR_DINGTALK_UID_2>": {
+      "qms_name": "检验员乙",
+      "ding_name": "检验员乙",
+      "inspector_num": 2,
+      "qms_code": "ins2"
+    }
+  }
+}

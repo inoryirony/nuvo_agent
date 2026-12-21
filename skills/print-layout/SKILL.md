@@ -1,0 +1,71 @@
+---
+name: print-layout
+description: 准备并提交任何打印任务（图片/发票/截图、Excel/Word、单据/通知/报表、或现成 PDF）时加载本 skill：先把非 PDF 素材按 A4 规范排版为 PDF，再用 PyMuPDF 渲染成 PNG 并调用 read 视觉自检（无乱码、无截断、无重叠、无孤儿尾页、方向正确），最后查打印机状态并调用 print_file 提交。
+---
+
+# print-layout — 先排版、看图验收、再打印
+
+`print_file` 只接受排版好的 `.pdf`，**严禁盲打**。每次打印都必须走完「**生成/检查 PDF → 渲染 PNG 用 `read` 肉眼看图 → 查打印机并提交**」三步闭环。
+
+## 1. 按素材类型生成干净的 A4 PDF
+
+生成物**必须**落到当前会话允许目录（环境变量 `DWS_ERP_EXPORT_DIR` 指向的 `exports` 目录、同会话 `artifacts`/`tmp` 目录，或 `D:/work/sksoft-erp/exports`），**严禁写到 `C:\Users\...\AppData\Local\Temp` 等系统临时目录**（会被 `print_file` 路径白名单拦截）；直接用 `python` / `msedge` / `soffice`，**不写解释器绝对路径、不 `pip install`、不改系统环境**。
+
+- **图片 / 手机拍发票 / 截图（PNG / JPG / WEBP）**
+  1. 先用 `PIL.ImageOps.exif_transpose(img)` 纠正手机 EXIF 旋转，避免打出来倒置或横躺。
+  2. 嵌入自包含 A4 HTML（`@page { size: A4 portrait; margin: 10mm; }`，宽图自动改 `landscape` 或等比居中；多张小票/电子发票按需合理 2-up 拼页），用 Edge 无头渲染为 PDF：
+     ```bash
+     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="<out.pdf>" "<html_file_uri>"
+     ```
+- **通知 / 检验单 / 对账表 / 图表报告**
+  - 优先写自包含 HTML + CSS `@page` + `font-family: "Microsoft YaHei", sans-serif`（表格加 `border-collapse: collapse`，行块加 `break-inside: avoid`），走上面 `msedge --print-to-pdf`。
+  - 避免用未注册中文字体的 `reportlab` 直接画中文（容易打出一页黑方块）。
+- **现成 `.docx` / `.xlsx` 原样打印**
+  - `.docx`：可用 `soffice --headless --convert-to pdf --outdir "<dir>" "<file>"`。
+  - `.xlsx`：直接转 PDF 极易把宽表硬拆成多页零碎纸。转换前先用 `openpyxl` 调整页面设置（按列宽设 `orientation = "landscape"`、`fitToWidth = 1`、`fitToHeight = 0`、`sheet_properties.pageSetUpPr.fitToPage = True`），再转 PDF；或提取有效表数据用 HTML 表格重排。
+- **对方发来的现成 `.pdf`**
+  - 无需重新排版，直接进入第 2 步查页数与看图确认（防止误把几十页大文件整本打出，或页面严重异常）。
+
+## 2. 打印前强制视觉自检（渲染 PNG + `read` 看图）
+
+调用 `print_file` **之前**，必须用 `pymupdf`（`import pymupdf`）检查页数并渲染 PNG，再调用 `read` 工具**实际查看图片**：
+
+```python
+import pymupdf
+doc = pymupdf.open(pdf_path)
+print("pages:", len(doc), "size:", doc[0].rect)
+# <=4 页全部渲染；>4 页至少渲染第 1 页、第 2 页和最后 1 页
+pages_to_check = list(range(len(doc))) if len(doc) <= 4 else [0, 1, len(doc) - 1]
+for idx in pages_to_check:
+    doc[idx].get_pixmap(dpi=130).save(f"{preview_dir}/page_{idx+1}.png")
+```
+
+用 `read` 逐张检查以下 **5 项**，任一项不通过就**先改版再重看，严禁带着瑕疵硬打**：
+1. **文字与符号**：中文、数字、符号清晰无乱码、无黑方块；
+2. **表格与边界**：列宽完整不被裁断、边框清晰、数字对齐；
+3. **图文关系**：无文字与图片/标题重叠遮挡，照片方向正确未倒置；
+4. **分页合理**：没有多余空白页，也没有“最后一页只孤零零掉出 1–2 行”的孤儿尾页（出现时微调边距/字号/行距压回整页）；
+5. **页数风险**：若总页数 **超过 10 页**且用户未明确说“全部打印”，先告知总页数请用户确认范围后再打。
+
+## 3. 查设备 → 提交打印 → 核对回执
+
+1. **先调 `printers`**：查看所有可用打印机的真实 WMI 状态（`printer_status`、`printer_state`、端口、黑白/彩机）。
+   - 彩色图表/红章/彩色单据优先选彩机，普通黑白文字/表单优先选黑白机；若用户已指定打印机则按指定执行。
+   - 目标机为 `Offline` / `Error` / `Paused` 等异常状态时，**不要强塞队列**，如实告知原始状态并给出其他在线机供选择。
+2. **再调 `print_file`**：
+   - `print_settings` 默认用 `"fit"` 防止裁边；按需组合 `"1-3,fit"`、`"duplex"`、`"monochrome"`、`"landscape"`；需要严格 1:1 原尺寸（如标贴/条码尺）时用 `"noscale"`。
+   - 失败时直接根据工具返回的原始 JSON 字段（`error`、`exit_code`、`stdout`、`stderr`、`printer_status`）定位原因并如实告知，不编造理由。
+3. **复查与回复**：
+   - 提交成功后可按需调 `print_status(job_id=..., printer=...)` 复查状态；
+   - 回复写明：**打印机名称、总页数、任务号（`job_id`）、当前队列状态**，不承诺物理已出纸；
+   - 若经过重新排版/拼页且方便对方核对留底，可顺手用 `deliver_file` 把这份最终 PDF 发给对方。
+
+## 8. 罗孚财务凭证半页（A5）缩打与本机打印机口径
+
+- **财务报销 / 钉钉审批凭证（半张 A4 缩打）**：
+  - 凡财务报销单、付款审批单、钉钉审批打印凭证，内容总高度控制在**半张 A4 以内**（推荐 `@page { size: 210mm 148mm; margin: 8mm 10mm; }` 即 A5 横向，或在 A4 纵向页上半区 `max-height: 138mm` 紧排、下半页留白便于裁切贴凭证）。
+  - 字号可紧凑至 `8.5pt–9.5pt`、行距 `1.25`，保留单号、事由、金额大小写、附件/发票摘要、完整审批节点与时间，视觉自检确认单页完结、金额数字清晰无裁切；打印时传 `print_settings="noscale"`（若走 A4 上半页）或 `"fit"`（若打印机仅装 A4 纸盒时优先用 A4 上半页布局 + `noscale` 确保物理尺寸严格 ≤ 半张 A4！）。
+- **QA 成品检验单打印**：
+  - 页眉：居中 `杭州罗孚音响有限公司`，右对齐 `NK-QR-16-13`；明细必须保留 `序列号` 栏。
+- **本机打印机**：
+  - 打印前以 `printers` 工具实时列表为准。默认稳定在线机为 `HPC01803AAD1FF(HP Laser MFP 131 133 135-138)`（二楼办公室 HP 黑白激光）；彩打可选 `NPIAD71CF (HP Color LaserJet MFP M180n)`（在线时）。IQC 彩机 `IQC EPSON L310` 与质量部黑白机 `QA HP P1007` 均已挂载就绪，按人员默认路由自动选择；切勿臆测未出现在 `printers` 列表中的机器名。

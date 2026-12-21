@@ -1,0 +1,1650 @@
+"""Thin, stateless H5 PDA barcode server for Nuvo SMT warehouse.
+
+Strict architecture boundary:
+  - ZERO background polling threads, ZERO second scheduler/lock control plane.
+  - Handles ONLY synchronous (<300ms) barcode scan UI requests.
+  - Delegates all ERP reads/writes to `integration.sksoft.smt_ops.SmtErpOps`.
+  - Delegates barcode learning / 4 exception ledgers / offline tx idempotency to `integration.smt_store.SmtStore`.
+  - Defaults to safe DRY-RUN mode; live ERP writes require explicit `--commit --session-file ...`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+_ERP_PLATFORM_ROOT = str(Path(__file__).resolve().parents[2])
+if _ERP_PLATFORM_ROOT not in sys.path:
+    sys.path.insert(0, _ERP_PLATFORM_ROOT)
+from integration.sksoft.smt_ops import SmtErpOps, SmtOpsError  # noqa: E402
+from integration.smt_store import EXCEPTION_TYPES, SmtStore  # noqa: E402
+
+STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def parse_barcode_tokens(raw: str) -> dict[str, Any]:
+    """Extract structured hints from common SMT reel barcodes (LCSC/ICKey/MPN|QTY|LOT/JSON/1D)."""
+    text = (raw or "").strip()
+    hints: dict[str, Any] = {"raw": text, "candidates": [], "qty": None, "lot": "", "supplier_part": ""}
+    if not text:
+        return hints
+
+    # 1) JSON QR (some modern distributors)
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                for k in ("item_no", "pn", "PN", "mpn", "MPN", "part", "code", "material", "C", "pc"):
+                    if obj.get(k):
+                        hints["candidates"].append(str(obj[k]).strip())
+                for k in ("qty", "QTY", "Q", "quantity"):
+                    if obj.get(k) is not None:
+                        try:
+                            hints["qty"] = float(obj[k])
+                        except ValueError:
+                            pass
+                for k in ("lot", "LOT", "dc", "DC", "batch"):
+                    if obj.get(k):
+                        hints["lot"] = str(obj[k]).strip()
+                if hints["candidates"]:
+                    hints["supplier_part"] = hints["candidates"][0]
+                return hints
+        except Exception:
+            pass
+
+    # 2) Key-value QR (e.g. "P:GRM188R71H104K;Q:4000;D:2612" or "pc=C12345&pm=XXX&qty=3000")
+    kv_pairs = re.findall(r"(?:^|[;,\|&\s])([A-Za-z_]{1,12})\s*[:=]\s*([^;,\|&\s]+)", text)
+    if len(kv_pairs) >= 2:
+        kv = {k.upper(): v.strip() for k, v in kv_pairs}
+        for k in ("ITEM", "ITEM_NO", "P", "PN", "MPN", "PM", "PC", "PART", "MODEL", "CODE", "SKU"):
+            if kv.get(k):
+                hints["candidates"].append(kv[k])
+        for k in ("Q", "QTY", "QUANTITY"):
+            if kv.get(k):
+                try:
+                    hints["qty"] = float(re.sub(r"[^0-9.]", "", kv[k]))
+                except ValueError:
+                    pass
+        for k in ("LOT", "DC", "D", "BATCH", "DATE"):
+            if kv.get(k):
+                hints["lot"] = kv[k]
+        if hints["candidates"]:
+            hints["supplier_part"] = hints["candidates"][0]
+        return hints
+
+    # 3) Delimited QR (e.g. "N1S2FR10700BQ|3000|261209" or "GRM188R71H104K,4000,LOT1")
+    for sep in ("|", ",", ";", "\t"):
+        if sep in text:
+            parts = [p.strip() for p in text.split(sep) if p.strip()]
+            if len(parts) >= 2:
+                hints["candidates"].append(parts[0])
+                hints["supplier_part"] = parts[0]
+                for p in parts[1:]:
+                    if hints["qty"] is None and re.fullmatch(r"\d+(?:\.\d+)?", p) and len(p) <= 7:
+                        hints["qty"] = float(p)
+                    elif not hints["lot"]:
+                        hints["lot"] = p
+                return hints
+
+    # 4) Plain 1D barcode / internal code / MPN
+    hints["candidates"].append(text)
+    hints["supplier_part"] = text
+    return hints
+
+
+
+DEFAULT_LABEL_SHARE = r"\\192.168.1.35\Godex_G530"
+DEFAULT_LABEL_PRINTER_NAME = "Warehouse Godex G530"
+
+
+def _send_raw_via_winspool(printer_name: str, data: bytes, doc_name: str = "NuVo SMT Label") -> tuple[bool, str]:
+    """Send raw EZPL bytes directly through the local Windows Print Spooler (RAW datatype).
+    Avoids per-logon-session SMB UNC credential mismatches (e.g., UAC elevated vs limited tokens)."""
+    if sys.platform != "win32" or not printer_name:
+        return False, "not_windows_or_empty_printer"
+    import ctypes
+    from ctypes import wintypes
+
+    class DOC_INFO_1W(ctypes.Structure):
+        _fields_ = [
+            ("pDocName", wintypes.LPWSTR),
+            ("pOutputFile", wintypes.LPWSTR),
+            ("pDatatype", wintypes.LPWSTR),
+        ]
+
+    winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+    winspool.OpenPrinterW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.HANDLE), ctypes.c_void_p]
+    winspool.OpenPrinterW.restype = wintypes.BOOL
+    winspool.StartDocPrinterW.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(DOC_INFO_1W)]
+    winspool.StartDocPrinterW.restype = wintypes.DWORD
+    winspool.StartPagePrinter.argtypes = [wintypes.HANDLE]
+    winspool.StartPagePrinter.restype = wintypes.BOOL
+    winspool.WritePrinter.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    winspool.WritePrinter.restype = wintypes.BOOL
+    winspool.EndPagePrinter.argtypes = [wintypes.HANDLE]
+    winspool.EndPagePrinter.restype = wintypes.BOOL
+    winspool.EndDocPrinter.argtypes = [wintypes.HANDLE]
+    winspool.EndDocPrinter.restype = wintypes.BOOL
+    winspool.ClosePrinter.argtypes = [wintypes.HANDLE]
+    winspool.ClosePrinter.restype = wintypes.BOOL
+
+    hprinter = wintypes.HANDLE()
+    if not winspool.OpenPrinterW(printer_name, ctypes.byref(hprinter), None):
+        return False, f"OpenPrinterW failed err={ctypes.get_last_error()}"
+    doc_started = False
+    page_started = False
+    try:
+        doc_info = DOC_INFO_1W(doc_name, None, "RAW")
+        job_id = winspool.StartDocPrinterW(hprinter, 1, ctypes.byref(doc_info))
+        if not job_id:
+            return False, f"StartDocPrinterW failed err={ctypes.get_last_error()}"
+        doc_started = True
+        if not winspool.StartPagePrinter(hprinter):
+            return False, f"StartPagePrinter failed err={ctypes.get_last_error()}"
+        page_started = True
+        written = wintypes.DWORD(0)
+        buf = ctypes.create_string_buffer(data, len(data))
+        if not winspool.WritePrinter(hprinter, buf, len(data), ctypes.byref(written)):
+            return False, f"WritePrinter failed err={ctypes.get_last_error()}"
+        if written.value != len(data):
+            return False, f"WritePrinter short write {written.value}/{len(data)}"
+        return True, f"spooler_job={job_id}"
+    finally:
+        if page_started:
+            winspool.EndPagePrinter(hprinter)
+        if doc_started:
+            winspool.EndDocPrinter(hprinter)
+        winspool.ClosePrinter(hprinter)
+
+
+def _ezpl_clean(value: Any, max_len: int = 32) -> str:
+    s = re.sub(r"[^A-Za-z0-9._:/\- ]", "", str(value or "").strip())
+    return s[:max_len]
+
+
+DEFAULT_LABEL_SIZE_MM = "70x50"
+DEFAULT_THERMAL_MODE = "AT"  # AT=Thermal Transfer (铜版纸+碳带), AD=Direct Thermal (热敏纸)
+
+
+def _ezpl_text_clean(value: Any, max_len: int = 40) -> str:
+    """Clean Unicode text (Chinese/symbols/ASCII) for bitmap rendering."""
+    s = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(value or "")).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s[:max_len]
+
+
+def _render_text_bitmap_win32(
+    text: str,
+    width_px: int = 512,
+    height_px: int = 40,
+    font_px: int = 30,
+    font_name: str = "Microsoft YaHei",
+) -> bytes | None:
+    """Render Unicode/Chinese text to a top-down 1-bit monochrome bitmap (1=black, 0=white)
+    via Windows GDI32 (zero third-party dependencies). Returns None on non-Windows.
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    if width_px % 32 != 0:
+        raise ValueError("width_px must be a multiple of 32 for 1-bit DIB alignment")
+    w_bytes = width_px // 8
+    size = w_bytes * height_px
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class RGBQUAD(ctypes.Structure):
+        _fields_ = [
+            ("rgbBlue", wintypes.BYTE),
+            ("rgbGreen", wintypes.BYTE),
+            ("rgbRed", wintypes.BYTE),
+            ("rgbReserved", wintypes.BYTE),
+        ]
+
+    class BITMAPINFO1(ctypes.Structure):
+        _fields_ = [
+            ("bmiHeader", BITMAPINFOHEADER),
+            ("bmiColors", RGBQUAD * 2),
+        ]
+
+    gdi32 = ctypes.windll.gdi32
+    user32 = ctypes.windll.user32
+    bmi = BITMAPINFO1()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = width_px
+    bmi.bmiHeader.biHeight = -height_px  # top-down
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 1
+    bmi.bmiHeader.biCompression = 0  # BI_RGB
+    bmi.bmiHeader.biSizeImage = size
+    bmi.bmiColors[0] = RGBQUAD(255, 255, 255, 0)  # bit 0 = white
+    bmi.bmiColors[1] = RGBQUAD(0, 0, 0, 0)        # bit 1 = black
+
+    hdc = gdi32.CreateCompatibleDC(0)
+    if not hdc:
+        return None
+    hbmp = 0
+    hfont = 0
+    old_bmp = 0
+    old_font = 0
+    try:
+        bits = ctypes.c_void_p()
+        hbmp = gdi32.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), 0, 0)
+        if not hbmp or not bits.value:
+            return None
+        old_bmp = gdi32.SelectObject(hdc, hbmp)
+        ctypes.memset(bits, 0, size)
+        hfont = gdi32.CreateFontW(-font_px, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 3, 0, font_name)
+        if hfont:
+            old_font = gdi32.SelectObject(hdc, hfont)
+        gdi32.SetBkMode(hdc, 1)          # TRANSPARENT
+        gdi32.SetTextColor(hdc, 0x00000000)  # black -> bit 1
+        rect = wintypes.RECT(0, 0, width_px, height_px)
+        # DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+        user32.DrawTextW(hdc, text, -1, ctypes.byref(rect), 0x8824)
+        gdi32.GdiFlush()
+        return ctypes.string_at(bits, size)
+    finally:
+        if old_font:
+            gdi32.SelectObject(hdc, old_font)
+        if old_bmp:
+            gdi32.SelectObject(hdc, old_bmp)
+        if hfont:
+            gdi32.DeleteObject(hfont)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc)
+
+
+def build_ezpl_label(
+    item_no: str,
+    *,
+    item_name: str = "",
+    item_spec: str = "",
+    lot: str = "",
+    qty: Any = "",
+    location: str = "",
+    is_test: bool = False,
+    copies: int = 1,
+    thermal_mode: str = "",
+) -> tuple[bytes, str]:
+    """Build 300-DPI 70x50mm EZPL commands for Godex G530.
+
+    Includes item_name (物料名称) and item_spec (规格型号) rendered via 1-bit GDI
+    bitmap (GoDEX EZPL `Qx,y,w,h`) so Chinese & symbols print crisply without
+    requiring built-in printer Chinese ROM fonts.
+    Returns (ezpl_bytes, qr_payload) where qr_payload uses native PN/LOT/QTY
+    key-value syntax so parse_barcode() round-trips cleanly on PDA rescan.
+    """
+    pn = _ezpl_clean(item_no, 28) or "01KQM650G1BQ"
+    name_c = _ezpl_text_clean(item_name, 32)
+    spec_c = _ezpl_text_clean(item_spec, 36)
+    lot_c = _ezpl_clean(lot, 24) or time.strftime("%Y%m%d")
+    qty_raw = "" if qty in (None, "") else str(qty).strip()
+    if qty_raw.endswith(".0"):
+        qty_raw = qty_raw[:-2]
+    qty_c = _ezpl_clean(qty_raw, 16)
+    loc_c = _ezpl_clean(location, 20) or "--"
+    copies_i = max(1, min(int(copies or 1), 5))
+
+    mode_raw = (thermal_mode or os.environ.get("SMT_PDA_THERMAL_MODE", DEFAULT_THERMAL_MODE)).strip().upper()
+    mode_cmd = "^AD" if mode_raw in ("AD", "DIRECT", "DT") else "^AT"
+
+    qr_parts = [f"PN:{pn}", f"LOT:{lot_c}"]
+    if qty_c:
+        qr_parts.append(f"QTY:{qty_c}")
+    qr_payload = ";".join(qr_parts)
+
+    header = "NUVO SMT TEST" if is_test else "NUVO SMT LABEL"
+    bc_narrow, bc_wide = (3, 7) if len(pn) <= 18 else (2, 5)
+
+    # 70x50mm @ 300 DPI => 827x590 dots; safe printable box x=20..804, y=14..530
+    chunks: list[bytes] = []
+
+    def add_line(cmd: str) -> None:
+        chunks.append((cmd + "\r\n").encode("ascii"))
+
+    def add_unicode_row(
+        x: int,
+        y: int,
+        text_cn: str,
+        ascii_fallback: str,
+        *,
+        width_px: int = 512,
+        height_px: int = 40,
+        font_px: int = 30,
+        ascii_font: str = "AB",
+    ) -> None:
+        bmp = _render_text_bitmap_win32(text_cn, width_px=width_px, height_px=height_px, font_px=font_px)
+        if bmp is not None:
+            w_bytes = width_px // 8
+            chunks.append(f"Q{x},{y},{w_bytes},{height_px}\r\n".encode("ascii"))
+            chunks.append(bmp)
+            chunks.append(b"\r\n")
+        else:
+            add_line(f"{ascii_font},{x},{y + 4},1,1,0,0,{_ezpl_clean(ascii_fallback, 32)}")
+
+    for cmd in (
+        "^Q50,3",
+        "^W70",
+        "^H13",
+        f"^P{copies_i}",
+        "^S2",
+        mode_cmd,
+        "^C1",
+        "^R0",
+        "~Q+0",
+        "^O0",
+        "^D0",
+        "^E12",
+        "~R255",
+        "^L",
+        "Dy2-me-dd",
+        "Th:m:s",
+    ):
+        add_line(cmd)
+
+    # Unified Microsoft YaHei Bold shifted left for balanced 70x50mm margins & solid ribbon ink
+    add_unicode_row(4, 14, header, header, width_px=768, height_px=38, font_px=28, ascii_font="AC")
+    add_line("Lo,4,56,776,59")
+    add_unicode_row(4, 66, f"料号: {pn}", f"PN: {pn}", width_px=512, height_px=44, font_px=34, ascii_font="AD")
+    add_unicode_row(4, 114, f"名称: {name_c or '--'}", f"NAME: {name_c or '--'}", width_px=512, height_px=40, font_px=30)
+    add_unicode_row(4, 158, f"型号: {spec_c or '--'}", f"SPEC: {spec_c or '--'}", width_px=512, height_px=40, font_px=30)
+    add_unicode_row(4, 202, f"货位: {loc_c}", f"LOC: {loc_c}", width_px=512, height_px=40, font_px=30)
+    add_unicode_row(4, 246, f"批次: {lot_c}", f"LOT: {lot_c}", width_px=512, height_px=40, font_px=30)
+    add_unicode_row(4, 290, f"数量: {qty_c or '--'}", f"QTY: {qty_c or '--'}", width_px=512, height_px=40, font_px=30)
+
+    for cmd in (
+        f"W544,86,5,2,M,8,7,{len(qr_payload)},0",
+        qr_payload,
+        "Lo,4,344,776,347",
+        f"BQ,8,366,{bc_narrow},{bc_wide},120,0,1,{pn}",
+        "E",
+    ):
+        add_line(cmd)
+
+    return b"".join(chunks), qr_payload
+
+
+IQC_INSPECTORS: list[dict[str, str]] = [
+    {"id": "wyl", "name": "汪燕玲", "erp_bh": "n-iqc"},
+    {"id": "ssg", "name": "沈曙光", "erp_bh": "ssg"},
+]
+IQC_INSPECTOR_BY_KEY: dict[str, dict[str, str]] = {}
+for _ins in IQC_INSPECTORS:
+    IQC_INSPECTOR_BY_KEY[_ins["id"].lower()] = _ins
+    IQC_INSPECTOR_BY_KEY[_ins["name"]] = _ins
+
+
+DEFAULT_NOTIFY_TARGETS_FILE = os.environ.get(
+    "SMT_IQC_NOTIFY_TARGETS",
+    r"D:\work\erp-state\iqc-notify-targets.json",
+)
+DEFAULT_PILOT_ENV_FILE = os.environ.get(
+    "SMT_PILOT_ENV_FILE",
+    r"D:\work\erp-pilot\pilot-env.json",
+)
+
+
+def classify_material_group(item_no: str = "", item_name: str = "", item_type: str = "") -> str:
+    """Classify an incoming material into 'board' (基板料) or 'assembly' (装配料).
+
+    Factory rule confirmed by Zhang Chunfeng (2026-12-21):
+      - board (基板料 -> 于小敏): 元器件 (item_type=1), 集成电路 (item_type=11), PCB板 (N713*/713* or PCB/线路板/印制板/基板)
+      - assembly (装配料 -> 杨金武): all other categories (紧固件/结构件/印刷/包装/木箱/非PCB外协件/辅料等)
+    """
+    it = (item_type or "").strip().upper()
+    ino = (item_no or "").strip().upper()
+    nm = (item_name or "").strip()
+    nm_u = nm.upper()
+
+    if it in {"1", "11"}:
+        return "board"
+    if ino.startswith(("N713", "713")) or any(k in nm_u for k in ("PCB", "线路板", "印制板", "基板")):
+        return "board"
+    if not it:
+        if ino.startswith(("N1", "11", "1S", "1R", "1C", "1J", "1D", "1P", "1K")) or any(
+            k in nm for k in ("贴片", "集成电路", "元器件")
+        ):
+            return "board"
+    return "assembly"
+
+
+class DingTalkIqcNotifier:
+    """Pushes IQC reject alerts via NuVo DingTalk robot (oToMessages/batchSend)."""
+
+    TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
+    BATCH_DM_URL = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
+
+    def __init__(
+        self,
+        targets_file: str = DEFAULT_NOTIFY_TARGETS_FILE,
+        pilot_env_file: str = DEFAULT_PILOT_ENV_FILE,
+        timeout_s: float = 8.0,
+    ):
+        self.targets_file = targets_file
+        self.pilot_env_file = pilot_env_file
+        self.timeout_s = timeout_s
+        self._lock = threading.Lock()
+        self._token = ""
+        self._token_exp = 0.0
+
+    def load_targets(self) -> dict[str, Any]:
+        if not os.path.isfile(self.targets_file):
+            return {"enabled": False, "notify_on_dry_run": False, "recipients": [], "load_error": "file_not_found"}
+        try:
+            with open(self.targets_file, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            return {"enabled": False, "notify_on_dry_run": False, "recipients": [], "load_error": f"parse_error: {exc}"}
+
+    def _load_creds(self) -> tuple[str, str]:
+        cid = os.environ.get("DWS_CLIENT_ID", "").strip()
+        csec = os.environ.get("DWS_CLIENT_SECRET", "").strip()
+        if cid and csec:
+            return cid, csec
+        try:
+            with open(self.pilot_env_file, encoding="utf-8") as fh:
+                env = json.load(fh)
+            return str(env.get("DWS_CLIENT_ID") or "").strip(), str(env.get("DWS_CLIENT_SECRET") or "").strip()
+        except Exception:
+            return "", ""
+
+    def _get_token(self, cid: str, csec: str) -> str:
+        now = time.time()
+        with self._lock:
+            if self._token and now < self._token_exp - 60:
+                return self._token
+            req = urllib.request.Request(
+                self.TOKEN_URL,
+                data=json.dumps({"appKey": cid, "appSecret": csec}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            tok = str(data.get("accessToken") or "").strip()
+            if not tok:
+                raise RuntimeError(f"DingTalk token missing: {data}")
+            self._token = tok
+            self._token_exp = time.time() + float(data.get("expireIn") or 7200)
+            return tok
+
+    @staticmethod
+    def _resolve_recipients(
+        base_list: list[dict[str, Any]],
+        cfg: dict[str, Any],
+        buyer_name: str = "",
+    ) -> tuple[list[dict[str, Any]], bool]:
+        merged: list[dict[str, Any]] = []
+        seen_uids: set[str] = set()
+        for r in base_list or []:
+            uid = str(r.get("userId") or "").strip()
+            if uid and uid not in seen_uids:
+                seen_uids.add(uid)
+                merged.append(r)
+
+        buyer = (buyer_name or "").strip()
+        buyer_matched = False
+        if buyer:
+            directory = cfg.get("buyer_directory") or {}
+            entry = directory.get(buyer)
+            if not entry:
+                for k, v in directory.items():
+                    if str(k).strip() == buyer or str((v or {}).get("name") or "").strip() == buyer:
+                        entry = v
+                        break
+            if entry and str(entry.get("userId") or "").strip():
+                buyer_matched = True
+                b_uid = str(entry["userId"]).strip()
+                if b_uid not in seen_uids:
+                    seen_uids.add(b_uid)
+                    merged.append({"name": str(entry.get("name") or buyer), **entry})
+        return merged, buyer_matched
+
+    def _send_markdown(
+        self,
+        recipients: list[dict[str, Any]],
+        title: str,
+        text: str,
+        buyer_name: str = "",
+        buyer_matched: bool = False,
+    ) -> dict[str, Any]:
+        if not recipients:
+            return {"sent": False, "reason": "no_recipients", "buyer": buyer_name, "buyer_matched": buyer_matched}
+        cid, csec = self._load_creds()
+        if not cid or not csec:
+            return {"sent": False, "reason": "missing_robot_creds", "buyer": buyer_name, "buyer_matched": buyer_matched}
+
+        user_ids = [str(r["userId"]).strip() for r in recipients]
+        try:
+            tok = self._get_token(cid, csec)
+            sent_chunks = []
+            for i in range(0, len(user_ids), 20):
+                chunk = user_ids[i:i + 20]
+                body = {
+                    "robotCode": cid,
+                    "userIds": chunk,
+                    "msgKey": "sampleMarkdown",
+                    "msgParam": json.dumps({"title": title, "text": text}, ensure_ascii=False),
+                }
+                req = urllib.request.Request(
+                    self.BATCH_DM_URL,
+                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-acs-dingtalk-access-token": tok,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                sent_chunks.append({
+                    "count": len(chunk),
+                    "processQueryKey": resp_data.get("processQueryKey", ""),
+                    "invalid": resp_data.get("invalidStaffIdList") or [],
+                })
+            return {
+                "sent": True,
+                "recipient_count": len(user_ids),
+                "recipient_names": [r.get("name", "") for r in recipients],
+                "buyer": buyer_name,
+                "buyer_matched": buyer_matched,
+                "chunks": sent_chunks,
+            }
+        except Exception as exc:
+            return {
+                "sent": False,
+                "error": str(exc),
+                "recipient_count": len(user_ids),
+                "buyer": buyer_name,
+                "buyer_matched": buyer_matched,
+            }
+
+    def notify_receive(self, info: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.load_targets()
+        if not cfg.get("enabled"):
+            out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+            if cfg.get("load_error"):
+                out["load_error"] = cfg["load_error"]
+            return out
+        is_dry = info.get("mode") != "commit"
+        if is_dry and not cfg.get("notify_on_dry_run", True):
+            return {"sent": False, "reason": "dry_run_muted"}
+        buyer = str(info.get("buyer") or "").strip()
+        recipients, buyer_matched = self._resolve_recipients(cfg.get("receive_recipients") or [], cfg, buyer)
+
+        tag = "【演练测试】" if is_dry else ""
+        title = f"{tag}仓库确认收料提醒：{info.get('item_no') or ''}"
+        lines = [
+            f"### 📦 {tag}仓库 SMT 确认收料提醒（待 IQC 检验）",
+            f"- **物料编码**：`{info.get('item_no') or '-'}`",
+        ]
+        if info.get("item_name"):
+            spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+            lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+        if info.get("supplier_name"):
+            lines.append(f"- **供应商**：{info.get('supplier_name')}")
+        if info.get("stock_no"):
+            xh = f"#{info.get('stock_xh')}" if info.get("stock_xh") else ""
+            lines.append(f"- **采购单号**：`{info.get('stock_no')}{xh}`")
+        if buyer:
+            lines.append(f"- **负责采购**：{buyer}")
+        if info.get("delivery_no"):
+            lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
+        if info.get("accept_no"):
+            lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+        lines.append(f"- **实收数量**：{info.get('qty') or 0}")
+        lines.append(f"- **收料操作员**：{info.get('operator') or '-'}")
+        lines.append("- **下一步**：已进入质量部 IQC 待检队列，请检验员扫码检验。")
+        if is_dry:
+            lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+
+        return self._send_markdown(recipients, title, "\n".join(lines), buyer_name=buyer, buyer_matched=buyer_matched)
+
+    def notify_reject(self, info: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.load_targets()
+        if not cfg.get("enabled"):
+            out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+            if cfg.get("load_error"):
+                out["load_error"] = cfg["load_error"]
+            return out
+        is_dry = info.get("mode") != "commit"
+        if is_dry and not cfg.get("notify_on_dry_run", True):
+            return {"sent": False, "reason": "dry_run_muted"}
+        buyer = str(info.get("buyer") or "").strip()
+        recipients, buyer_matched = self._resolve_recipients(cfg.get("recipients") or [], cfg, buyer)
+
+        tag = "【演练测试】" if is_dry else ""
+        title = f"{tag}IQC来料不合格提醒：{info.get('item_no') or ''}"
+        lines = [
+            f"### ⚠️ {tag}质量部 IQC 来料检验不合格",
+            f"- **物料编码**：`{info.get('item_no') or '-'}`",
+        ]
+        if info.get("item_name"):
+            spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+            lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+        if info.get("supplier_name"):
+            lines.append(f"- **供应商**：{info.get('supplier_name')}")
+        if info.get("stock_no"):
+            lines.append(f"- **采购单号**：`{info.get('stock_no')}`")
+        if buyer:
+            lines.append(f"- **负责采购**：{buyer}")
+        if info.get("delivery_no"):
+            lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
+        if info.get("accept_no"):
+            lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+        lines.append(f"- **数量**：{info.get('qty') or 0}")
+        lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
+        lines.append(f"- **不良说明**：{info.get('note') or '未填写，请联系检验员确认'}")
+        lines.append("- **后续处置**：已推送至仓库 PDA「不合格」队列，**请仓库与采购部人工确认回用或退货**。")
+        if is_dry:
+            lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+
+        return self._send_markdown(recipients, title, "\n".join(lines), buyer_name=buyer, buyer_matched=buyer_matched)
+
+    def notify_pass(self, info: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.load_targets()
+        if not cfg.get("enabled"):
+            out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+            if cfg.get("load_error"):
+                out["load_error"] = cfg["load_error"]
+            return out
+        is_dry = info.get("mode") != "commit"
+        if is_dry and not cfg.get("notify_on_dry_run", True):
+            return {"sent": False, "reason": "dry_run_muted"}
+        pass_map = cfg.get("pass_recipients") or {}
+        group = str(info.get("material_group") or "").strip().lower()
+        if group not in ("board", "assembly"):
+            group = classify_material_group(
+                item_no=str(info.get("item_no") or ""),
+                item_name=str(info.get("item_name") or ""),
+                item_type=str(info.get("item_type") or ""),
+            )
+        label = "基板料" if group == "board" else "装配料"
+        recipients: list[dict[str, Any]] = []
+        seen_uids: set[str] = set()
+        for r in pass_map.get(group) or []:
+            uid = str(r.get("userId") or "").strip()
+            if uid and uid not in seen_uids:
+                seen_uids.add(uid)
+                recipients.append({**r, "userId": uid})
+        if not recipients:
+            return {"sent": False, "reason": "no_pass_recipients", "material_group": group, "material_label": label}
+
+        tag = "【演练测试】" if is_dry else ""
+        title = f"{tag}IQC来料检验合格（{label}）：{info.get('item_no') or ''}"
+        lines = [
+            f"### ✅ {tag}质量部 IQC 来料检验合格（{label}）",
+            f"- **物料编码**：`{info.get('item_no') or '-'}`",
+        ]
+        if info.get("item_name"):
+            spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+            lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+        lines.append(f"- **物料归类**：{label}")
+        if info.get("supplier_name"):
+            lines.append(f"- **供应商**：{info.get('supplier_name')}")
+        if info.get("stock_no"):
+            lines.append(f"- **采购单号**：`{info.get('stock_no')}`")
+        if info.get("delivery_no"):
+            lines.append(f"- **送货单/批号**：`{info.get('delivery_no')}`")
+        if info.get("accept_no"):
+            lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+        lines.append(f"- **合格数量**：{info.get('qty') or 0}")
+        lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
+        if info.get("note"):
+            lines.append(f"- **检验备注**：{info.get('note')}")
+        lines.append("- **下一步**：已进入待上架队列，请知悉并安排后续领料/生产。")
+        if is_dry:
+            lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+
+        res = self._send_markdown(recipients, title, "\n".join(lines))
+        res["material_group"] = group
+        res["material_label"] = label
+        return res
+
+
+class SmtPdaApp:
+    """Testable application logic decoupled from HTTP transport."""
+
+    def __init__(
+        self,
+        ops: SmtErpOps | None = None,
+        store: SmtStore | None = None,
+        commit: bool = False,
+        session_file: str = "",
+        notifier: Any = None,
+    ):
+        self.ops = ops or SmtErpOps()
+        self.store = store or SmtStore()
+        self.commit = bool(commit)
+        self.session_file = session_file or ""
+        self.notifier = notifier if notifier is not None else DingTalkIqcNotifier()
+
+    def health(self) -> dict[str, Any]:
+        ping = self.ops.ping()
+        return {
+            "ok": True,
+            "mode": "commit" if self.commit else "dry_run",
+            "erp_ping": ping,
+            "exception_types": EXCEPTION_TYPES,
+        }
+
+    def operators(self) -> dict[str, Any]:
+        return {"ok": True, "operators": self.ops.list_smt_operators()}
+
+    def scan_parse(self, raw_code: str) -> dict[str, Any]:
+        parsed = parse_barcode_tokens(raw_code)
+        raw = parsed["raw"]
+        if not raw:
+            return {"ok": False, "error": "条码为空"}
+
+        matched_source = ""
+        item: dict[str, Any] | None = None
+        learned: dict[str, Any] | None = None
+
+        # Step 1: check scan-to-learn barcode_map (exact raw or supplier_part)
+        for cand in [raw] + parsed["candidates"]:
+            bm = self.store.find_barcode(cand)
+            if bm:
+                learned = bm
+                matched_source = "barcode_map"
+                hits = self.ops.lookup_item_by_code(bm["item_no"])
+                if hits:
+                    item = hits[0]
+                else:
+                    item = {"item_no": bm["item_no"], "item_name": bm["item_name"], "xhgg": "", "unit": "", "location": ""}
+                break
+
+        # Step 2: check ERP jc_itemdata / cg_supply_item_info
+        erp_candidates: list[dict[str, Any]] = []
+        if not item:
+            for cand in parsed["candidates"] or [raw]:
+                hits = self.ops.lookup_item_by_code(cand)
+                if len(hits) == 1:
+                    item = hits[0]
+                    matched_source = hits[0].get("match_source", "erp")
+                    break
+                if hits:
+                    erp_candidates.extend(hits)
+
+        if item:
+            open_pos = self.ops.list_open_smt_pos(item_no=item["item_no"], limit=30)
+            prechecks = self.store.find_qms_precheck(item["item_no"], days=14)
+            default_qty = parsed["qty"] or (learned["default_qty"] if learned and learned.get("default_qty") else None)
+            return {
+                "ok": True,
+                "status": "matched",
+                "matched_source": matched_source,
+                "parsed": parsed,
+                "item": item,
+                "default_qty": default_qty,
+                "open_pos": open_pos,
+                "qms_precheck": prechecks[:3],
+                "learned": learned,
+            }
+
+        # Unknown barcode -> return candidate ERP items + recent open POs for 1-tap scan-to-learn
+        recent_pos = self.ops.list_open_smt_pos(keyword=parsed["supplier_part"][:12], limit=20)
+        if not recent_pos:
+            recent_pos = self.ops.list_open_smt_pos(limit=30)
+        return {
+            "ok": True,
+            "status": "unknown",
+            "parsed": parsed,
+            "erp_candidates": erp_candidates[:10],
+            "recent_open_pos": recent_pos,
+        }
+
+    def learn_barcode(self, body: dict[str, Any]) -> dict[str, Any]:
+        rec = self.store.learn_barcode(
+            raw_code=str(body.get("raw_code", "")),
+            item_no=str(body.get("item_no", "")),
+            item_name=str(body.get("item_name", "")),
+            supplier_no=str(body.get("supplier_no", "")),
+            supplier_name=str(body.get("supplier_name", "")),
+            supplier_part_no=str(body.get("supplier_part_no", "")),
+            default_qty=float(body.get("default_qty") or 0),
+            code_type=str(body.get("code_type", "supplier_barcode")),
+            operator_bh=str(body.get("operator_bh", "")),
+        )
+        return {"ok": True, "learned": rec}
+
+    def unbind_barcode(self, body: dict[str, Any]) -> dict[str, Any]:
+        raw_id = body.get("id")
+        barcode_id = int(raw_id) if raw_id not in (None, "") else None
+        raw_code = str(body.get("raw_code", "") or body.get("code", "")).strip()
+        if barcode_id is None and not raw_code:
+            return {"ok": False, "error": "MISSING_BARCODE_ID_OR_CODE"}
+        deleted = self.store.delete_barcode(barcode_id=barcode_id, raw_code=raw_code)
+        if not deleted:
+            return {"ok": False, "error": "BARCODE_NOT_FOUND"}
+        self.store.record_audit(
+            action="barcode_unbind",
+            operator_bh=str(body.get("operator_bh", "") or ""),
+            erp_mode="local",
+            payload={"id": barcode_id, "raw_code": raw_code},
+            result_ok=True,
+            result={"deleted": deleted},
+        )
+        return {"ok": True, "deleted": deleted}
+
+    def _resolve_buyer(
+        self,
+        body: dict[str, Any],
+        res: dict[str, Any] | None = None,
+        flow_rec: dict[str, Any] | None = None,
+    ) -> str:
+        for src in (body or {}, res or {}, flow_rec or {}):
+            for k in ("buyer", "stock_man"):
+                val = str(src.get(k) or "").strip()
+                if val:
+                    return val
+        resolver = getattr(self.ops, "resolve_buyer", None)
+        if not callable(resolver):
+            return ""
+        stock_no = str((body or {}).get("stock_no") or (res or {}).get("stock_no") or (res or {}).get("po_no") or (flow_rec or {}).get("stock_no") or "").strip()
+        accept_no = str((body or {}).get("accept_no") or (res or {}).get("accept_no") or (flow_rec or {}).get("accept_no") or "").strip()
+        record = int((body or {}).get("record") or (res or {}).get("record") or (flow_rec or {}).get("record") or 1)
+        item_no = str((body or {}).get("item_no") or (res or {}).get("item_no") or (flow_rec or {}).get("item_no") or "").strip()
+        try:
+            return str(resolver(stock_no=stock_no, accept_no=accept_no, record=record, item_no=item_no) or "").strip()
+        except Exception:
+            return ""
+
+    def receive(self, body: dict[str, Any]) -> dict[str, Any]:
+        tx_id = str(body.get("client_tx_id", "")).strip()
+        if tx_id:
+            prev = self.store.get_tx(tx_id)
+            if prev:
+                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+
+        operator_bh = str(body.get("operator_bh", "")).strip()
+        stock_no = str(body.get("stock_no", "")).strip()
+        stock_xh = int(body.get("stock_xh") or 0)
+        qty = float(body.get("qty") or 0)
+        delivery_no = str(body.get("delivery_no", "")).strip()
+        note = str(body.get("note", "")).strip()
+        # Only allow server-side commit when server started with --commit
+        do_commit = self.commit and bool(body.get("commit", True))
+
+        try:
+            res = self.ops.accept_new(
+                po_no=stock_no,
+                po_xh=stock_xh,
+                qty=qty,
+                delivery_no=delivery_no,
+                operator_bh=operator_bh,
+                note=note or f"PDA扫码收货:{delivery_no}",
+                commit=do_commit,
+                session_file=self.session_file,
+            )
+            # Optional auto-log short/over exception if requested
+            if body.get("log_short_over") and body.get("expected_qty"):
+                self.store.create_exception(
+                    ex_type="short_over",
+                    item_no=res.get("item_no", ""),
+                    item_name=res.get("item_name", ""),
+                    po_no=stock_no,
+                    accept_no=res.get("accept_no", ""),
+                    delivery_no=delivery_no,
+                    supplier_name=res.get("supplier_name", ""),
+                    expected_qty=float(body.get("expected_qty") or 0),
+                    actual_qty=qty,
+                    detail=f"收货差异: 应到{body.get('expected_qty')}, 实收{qty}",
+                    operator_bh=operator_bh,
+                )
+            mode = res.get("mode", "dry_run")
+            flow_acc = res.get("accept_no", "")
+            if mode != "commit":
+                flow_acc = self.store.next_drill_accept_no()
+                res["drill_accept_no"] = flow_acc
+            item_no_val = str(res.get("item_no") or body.get("item_no") or "")
+            item_name_val = str(res.get("item_name") or body.get("item_name") or "")
+            item_spec_val = str(res.get("item_spec") or body.get("item_spec") or "")
+            supplier_val = str(res.get("supplier_name") or body.get("supplier_name") or "")
+            flow_rec = self.store.upsert_iqc_flow_receive(
+                accept_no=flow_acc,
+                record=int(res.get("record") or 1),
+                item_no=item_no_val,
+                item_name=item_name_val,
+                item_spec=item_spec_val,
+                supplier_name=supplier_val,
+                stock_no=stock_no,
+                stock_xh=stock_xh,
+                delivery_no=delivery_no,
+                qty=qty,
+                location=str(res.get("location") or body.get("location") or ""),
+                erp_mode=mode,
+                received_by=operator_bh,
+            )
+            buyer = self._resolve_buyer(body, res=res, flow_rec=flow_rec)
+            if buyer:
+                res["stock_man"] = buyer
+            recv_notify: dict[str, Any] | None = None
+            notify_fn = getattr(self.notifier, "notify_receive", None)
+            if callable(notify_fn) and bool(body.get("notify_dingtalk", True)):
+                recv_notify = notify_fn({
+                    "mode": mode,
+                    "operator": str(res.get("operator_name") or operator_bh),
+                    "accept_no": flow_acc,
+                    "record": int(res.get("record") or 1),
+                    "stock_no": stock_no,
+                    "stock_xh": stock_xh,
+                    "buyer": buyer,
+                    "item_no": item_no_val,
+                    "item_name": item_name_val,
+                    "item_spec": item_spec_val,
+                    "supplier_name": supplier_val,
+                    "delivery_no": delivery_no,
+                    "qty": qty,
+                })
+            res["dingtalk_notify"] = recv_notify
+            self.store.record_audit("receive", operator_bh, mode, body, True, res, client_tx_id=tx_id)
+            return {"ok": True, "result": res}
+        except SmtOpsError as exc:
+            err = exc.to_dict()
+            self.store.record_audit(
+                "receive",
+                operator_bh,
+                "error",
+                body,
+                False,
+                err,
+                client_tx_id=tx_id if exc.code in ("DUPLICATE", "duplicate_delivery_scan") else None,
+            )
+            return err
+
+    def putaway(self, body: dict[str, Any]) -> dict[str, Any]:
+        tx_id = str(body.get("client_tx_id", "")).strip()
+        if tx_id:
+            prev = self.store.get_tx(tx_id)
+            if prev:
+                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+
+        operator_bh = str(body.get("operator_bh", "")).strip()
+        accept_no = str(body.get("accept_no", "")).strip()
+        record = int(body.get("record") or 0)
+        location = str(body.get("location", "")).strip()
+        qty = float(body["qty"]) if body.get("qty") not in (None, "") else None
+        delivery_no = str(body.get("delivery_no", "")).strip()
+        do_commit = self.commit and bool(body.get("commit", True))
+
+        if not do_commit and accept_no.startswith("DRILL-"):
+            self.store.mark_iqc_flow_completed(accept_no, record=record or 1, erp_mode="dry_run")
+            res = {
+                "ok": True,
+                "mode": "dry_run",
+                "rkd_id": f"DRILL-1001-{accept_no.split('-')[-1]}",
+                "plan_no": accept_no,
+                "plan_xh": record or 1,
+                "location": location,
+                "qty": qty,
+            }
+            self.store.record_audit("putaway", operator_bh, "dry_run", body, True, res, client_tx_id=tx_id)
+            return {"ok": True, "result": res}
+
+        try:
+            res = self.ops.accept_to_1001(
+                accept_no=accept_no,
+                records=[record],
+                location_map={record: location},
+                operator_bh=operator_bh,
+                dj_no=delivery_no,
+                commit=do_commit,
+                note=f"PDA扫码上架:{accept_no}#{record}@{location}",
+                session_file=self.session_file,
+            )
+            self.store.mark_iqc_flow_completed(accept_no, record=record or 1, erp_mode=res.get("mode", "dry_run"))
+            self.store.record_audit("putaway", operator_bh, res.get("mode", "dry_run"), body, True, res, client_tx_id=tx_id)
+            return {"ok": True, "result": res}
+        except SmtOpsError as exc:
+            err = exc.to_dict()
+            self.store.record_audit("putaway", operator_bh, "error", body, False, err)
+            return err
+
+    @staticmethod
+    def _flow_row_to_queue_item(fr: dict[str, Any]) -> dict[str, Any]:
+        qc_res = fr.get("qc_result") or ""
+        qc_note = fr.get("qc_note") or ""
+        info = qc_note
+        if qc_res == "reject":
+            prefix = "不合格(待仓库人工确认：回用/退货)"
+            info = f"{prefix} {qc_note}".strip()
+        elif qc_res == "pass" and not info:
+            info = "IQC合格放行"
+        return {
+            "accept_no": fr["accept_no"],
+            "record": fr["record"],
+            "accept_date": (fr.get("received_at") or fr.get("updated_at") or "")[:10],
+            "supplier_name": fr.get("supplier_name") or "",
+            "stock_no": fr.get("stock_no") or "",
+            "stock_xh": fr.get("stock_xh") or 0,
+            "item_no": fr["item_no"],
+            "item_name": fr.get("item_name") or "",
+            "item_spec": fr.get("item_spec") or "",
+            "should_amount": fr.get("qty") or 0.0,
+            "amount": fr.get("qty") or 0.0,
+            "delivery_no": fr.get("delivery_no") or "",
+            "location": fr.get("location") or "",
+            "check_result": "y" if qc_res == "pass" else ("n" if qc_res == "reject" else ""),
+            "check_man": fr.get("qc_inspector") or "",
+            "check_date": fr.get("qc_at") or "",
+            "check_info": info,
+            "disposition": fr.get("disposition") or "",
+            "stage": fr["stage"],
+            "is_drill": fr.get("erp_mode") != "commit",
+            "qms_precheck": [],
+        }
+
+    def queue(self, days: int = 14) -> dict[str, Any]:
+        rows = self.ops.list_smt_queue(days=days, limit=200)
+        unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100)
+        for r in rows:
+            if r["stage"] == "pending_iqc":
+                pc = self.store.find_qms_precheck(r["item_no"], r.get("delivery_no", ""), days=14)
+                r["qms_precheck"] = pc[:1]
+        pending_iqc = [r for r in rows if r["stage"] == "pending_iqc"]
+        ready_putaway = [r for r in rows if r["stage"] == "ready_putaway"]
+        qc_rejected = [r for r in rows if r["stage"] == "qc_rejected"]
+        completed_recent = [r for r in rows if r["stage"] == "completed"][:30]
+
+        if not self.commit:
+            drill_rows = [self._flow_row_to_queue_item(fr) for fr in self.store.list_iqc_flow(erp_mode="dry_run", limit=100)]
+            pending_iqc = [r for r in drill_rows if r["stage"] == "pending_iqc"] + pending_iqc
+            ready_putaway = [r for r in drill_rows if r["stage"] == "ready_putaway"] + ready_putaway
+            qc_rejected = [r for r in drill_rows if r["stage"] == "qc_rejected"] + qc_rejected
+
+        iqc_recent = self.store.list_iqc_flow(
+            erp_mode="commit" if self.commit else "dry_run",
+            judged_only=True,
+            limit=80,
+        )
+        return {
+            "ok": True,
+            "mode": "commit" if self.commit else "dry_run",
+            "pending_iqc": pending_iqc,
+            "ready_putaway": ready_putaway,
+            "qc_rejected": qc_rejected,
+            "completed_recent": completed_recent,
+            "unaudited_1001": unaudited,
+            "iqc_recent": iqc_recent,
+        }
+
+    def iqc_meta(self) -> dict[str, Any]:
+        notify_summary = {"enabled": False, "recipients": []}
+        if hasattr(self.notifier, "load_targets"):
+            cfg = self.notifier.load_targets()
+            notify_summary = {
+                "enabled": bool(cfg.get("enabled")),
+                "dynamic_buyer": bool(cfg.get("buyer_directory")),
+                "recipients": [{"dept": r.get("dept", ""), "name": r.get("name", "")} for r in (cfg.get("recipients") or [])],
+            }
+        return {
+            "ok": True,
+            "mode": "commit" if self.commit else "dry_run",
+            "inspectors": IQC_INSPECTORS,
+            "reject_notify": notify_summary,
+            "erp": self.ops.ping(),
+        }
+
+    def iqc_scan(self, raw_code: str) -> dict[str, Any]:
+        raw = (raw_code or "").strip()
+        if not raw:
+            return {"ok": False, "error": "条码为空"}
+        scan_res = self.scan_parse(raw)
+        parsed = scan_res.get("parsed") or {}
+        matched_item = scan_res.get("item") or scan_res.get("matched_item")
+        item_no = (matched_item.get("item_no") if matched_item else "") or ""
+        lot = str(parsed.get("lot") or "").strip()
+        q = self.queue(days=14)
+        pending = q.get("pending_iqc") or []
+
+        raw_u = raw.upper()
+        item_u = item_no.upper()
+        lot_u = lot.upper()
+        exact_acc = []
+        exact_item_lot = []
+        exact_item = []
+        lot_hits = []
+        for row in pending:
+            r_acc = str(row.get("accept_no") or "").upper()
+            r_item = str(row.get("item_no") or "").upper()
+            r_deliv = str(row.get("delivery_no") or "").upper()
+            if r_acc and r_acc == raw_u:
+                exact_acc.append(row)
+            elif item_u and r_item == item_u and lot_u and (r_deliv == lot_u or lot_u in r_deliv or r_deliv in lot_u):
+                exact_item_lot.append(row)
+            elif item_u and r_item == item_u:
+                exact_item.append(row)
+            elif (lot_u and r_deliv and lot_u in r_deliv) or (r_deliv and raw_u == r_deliv):
+                lot_hits.append(row)
+
+        matches = exact_acc or exact_item_lot or exact_item or lot_hits
+        return {
+            "ok": True,
+            "raw": raw,
+            "parsed": parsed,
+            "matched_source": scan_res.get("matched_source") or "",
+            "matched_item": matched_item,
+            "pending_matches": matches,
+            "all_pending_count": len(pending),
+        }
+
+    def iqc_decide(self, body: dict[str, Any]) -> dict[str, Any]:
+        tx_id = str(body.get("client_tx_id", "")).strip()
+        if tx_id:
+            prev = self.store.get_tx(tx_id)
+            if prev:
+                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+
+        raw_ins = str(body.get("inspector") or body.get("operator_bh") or "").strip()
+        ins = IQC_INSPECTOR_BY_KEY.get(raw_ins) or IQC_INSPECTOR_BY_KEY.get(raw_ins.lower())
+        if not ins:
+            return {"ok": False, "code": "invalid_inspector", "message": "仅限质量部检验员（汪燕玲 / 沈曙光）操作"}
+
+        result = str(body.get("result") or "").strip().lower()
+        if result not in ("pass", "reject"):
+            return {"ok": False, "code": "invalid_qc_result", "message": "检验判定仅支持 pass(合格) 或 reject(不合格)"}
+
+        accept_no = str(body.get("accept_no") or "").strip()
+        record = int(body.get("record") or 1)
+        item_no = str(body.get("item_no") or "").strip()
+        item_name = str(body.get("item_name") or "").strip()
+        item_spec = str(body.get("item_spec") or "").strip()
+        supplier_name = str(body.get("supplier_name") or "").strip()
+        stock_no = str(body.get("stock_no") or "").strip()
+        stock_xh = int(body.get("stock_xh") or 0)
+        delivery_no = str(body.get("delivery_no") or "").strip()
+        location = str(body.get("location") or "").strip()
+        note = str(body.get("note") or "").strip()
+        qty = float(body.get("qty") or 0.0)
+        if not item_no and not accept_no:
+            return {"ok": False, "code": "missing_target", "message": "请先扫码或从待检列表选择物料"}
+
+        do_commit = self.commit and bool(body.get("commit", True)) and bool(accept_no) and not accept_no.startswith("DRILL-")
+        erp_res: dict[str, Any] | None = None
+        if do_commit:
+            pass_qty = qty if result == "pass" else 0.0
+            reject_qty = 0.0 if result == "pass" else (qty if qty > 0 else 1.0)
+            info = (f"合格 {note}".strip() if result == "pass" else f"不合格(待仓库确认回用/退货) {note}".strip())
+            try:
+                erp_res = self.ops.accept_qc_pass(
+                    accept_no=accept_no,
+                    record=record,
+                    result=result,
+                    pass_qty=pass_qty,
+                    reject_qty=reject_qty,
+                    check_man=ins["name"],
+                    check_info=info,
+                    operator_bh=ins["erp_bh"],
+                    commit=True,
+                    note=f"PDA-IQC:{ins['name']}:{result}",
+                    session_file=self.session_file,
+                )
+            except SmtOpsError as exc:
+                err = exc.to_dict()
+                self.store.record_audit("iqc_decide", ins["name"], "error", body, False, err)
+                return err
+
+        eff_mode = "commit" if do_commit else "dry_run"
+        eff_accept_no = accept_no or self.store.next_drill_accept_no()
+        flow_rec = self.store.record_iqc_decision(
+            accept_no=eff_accept_no,
+            record=record,
+            result=result,
+            inspector=ins["name"],
+            item_no=item_no or (erp_res.get("item_no", "") if erp_res else ""),
+            item_name=item_name,
+            item_spec=item_spec,
+            supplier_name=supplier_name,
+            stock_no=stock_no,
+            stock_xh=stock_xh,
+            delivery_no=delivery_no,
+            qty=qty,
+            location=location,
+            note=note,
+            erp_mode=eff_mode,
+        )
+
+        ex_rec = None
+        if result == "reject":
+            detail = f"IQC不合格({ins['name']}) 待仓库人工确认：回用或退货"
+            if note:
+                detail += f" | 原因：{note}"
+            ex_rec = self.store.create_exception(
+                ex_type="qc_reject",
+                item_no=flow_rec["item_no"],
+                item_name=item_name,
+                po_no=stock_no,
+                accept_no=eff_accept_no,
+                delivery_no=delivery_no,
+                supplier_name=supplier_name,
+                expected_qty=qty,
+                actual_qty=0.0,
+                detail=detail,
+                operator_bh=ins["name"],
+                dedup_key=f"iqc_reject:{eff_mode}:{eff_accept_no}:{record}",
+            )
+
+        eff_item_name = item_name or str(flow_rec.get("item_name") or "")
+        eff_item_spec = item_spec or str(flow_rec.get("item_spec") or "")
+        eff_supplier = supplier_name or str(flow_rec.get("supplier_name") or "")
+        eff_delivery_no = delivery_no or str(flow_rec.get("delivery_no") or "")
+        eff_qty = qty or float(flow_rec.get("qty") or 0)
+
+        dingtalk_notify: dict[str, Any] | None = None
+        if result == "reject" and self.notifier and bool(body.get("notify_dingtalk", True)):
+            buyer = self._resolve_buyer(body, res=erp_res, flow_rec=flow_rec)
+            dingtalk_notify = self.notifier.notify_reject({
+                "mode": eff_mode,
+                "inspector": ins["name"],
+                "accept_no": eff_accept_no,
+                "record": record,
+                "stock_no": str(flow_rec.get("stock_no") or stock_no),
+                "buyer": buyer,
+                "item_no": flow_rec["item_no"],
+                "item_name": eff_item_name,
+                "item_spec": eff_item_spec,
+                "supplier_name": eff_supplier,
+                "delivery_no": eff_delivery_no,
+                "qty": eff_qty,
+                "note": note,
+            })
+        elif result == "pass" and self.notifier and hasattr(self.notifier, "notify_pass") and bool(body.get("notify_dingtalk", True)):
+            item_type = str(body.get("item_type") or "").strip()
+            if not item_type and hasattr(self.ops, "resolve_item_type"):
+                try:
+                    item_type = self.ops.resolve_item_type(flow_rec["item_no"])
+                except Exception:
+                    item_type = ""
+            dingtalk_notify = self.notifier.notify_pass({
+                "mode": eff_mode,
+                "inspector": ins["name"],
+                "accept_no": eff_accept_no,
+                "record": record,
+                "stock_no": str(flow_rec.get("stock_no") or stock_no),
+                "item_no": flow_rec["item_no"],
+                "item_name": eff_item_name,
+                "item_spec": eff_item_spec,
+                "item_type": item_type,
+                "supplier_name": eff_supplier,
+                "delivery_no": eff_delivery_no,
+                "qty": eff_qty,
+                "note": note,
+            })
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "mode": eff_mode,
+            "result": result,
+            "inspector": ins["name"],
+            "accept_no": eff_accept_no,
+            "record": record,
+            "item_no": flow_rec["item_no"],
+            "delivery_no": delivery_no,
+            "qty": qty,
+            "note": note,
+            "warehouse_queue": "可上架" if result == "pass" else "不合格（待仓库人工确认：回用或退货）",
+            "flow": flow_rec,
+            "exception": ex_rec,
+            "erp_result": erp_res,
+            "dingtalk_notify": dingtalk_notify,
+        }
+        self.store.record_audit("iqc_decide", ins["name"], eff_mode, body, True, out, client_tx_id=tx_id)
+        return {"ok": True, "result": out}
+
+    def offline_flush(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        results = []
+        for entry in items[:500]:
+            action = entry.get("action")
+            body = entry.get("payload") or {}
+            if entry.get("client_tx_id"):
+                body["client_tx_id"] = entry["client_tx_id"]
+            if action == "receive":
+                r = self.receive(body)
+            elif action == "putaway":
+                r = self.putaway(body)
+            elif action == "iqc_decide":
+                r = self.iqc_decide(body)
+            elif action == "exception":
+                ex = self.store.create_exception(**{k: v for k, v in body.items() if k in (
+                    "ex_type", "detail", "operator_bh", "item_no", "item_name", "po_no",
+                    "accept_no", "delivery_no", "supplier_name", "expected_qty", "actual_qty", "dedup_key",
+                )})
+                r = {"ok": True, "exception": ex}
+            else:
+                r = {"ok": False, "error": f"unknown action: {action}"}
+            results.append({"client_tx_id": entry.get("client_tx_id"), "action": action, "result": r})
+        return {"ok": True, "count": len(results), "results": results}
+
+
+    def print_label(self, payload: dict[str, Any]) -> dict[str, Any]:
+        is_test = bool(payload.get("is_test"))
+        item_no = str(payload.get("item_no") or "").strip()
+        if is_test and not item_no:
+            item_no = "01KQM650G1BQ"
+        if not item_no:
+            return {"ok": False, "error": "缺少料号 item_no"}
+        item_name = str(payload.get("item_name") or "").strip()
+        item_spec = str(payload.get("item_spec") or "").strip()
+        lot = str(payload.get("lot") or "").strip()
+        qty = payload.get("qty", "")
+        location = str(payload.get("location") or "").strip()
+        if (not item_name or not item_spec) and self.ops is not None:
+            try:
+                raw_hit = self.ops.lookup_item_by_code(item_no)
+                hit = raw_hit[0] if isinstance(raw_hit, list) and raw_hit else (raw_hit if isinstance(raw_hit, dict) else None)
+                if hit:
+                    item_name = item_name or str(hit.get("item_name") or "").strip()
+                    item_spec = item_spec or str(hit.get("item_spec") or "").strip()
+                    location = location or str(hit.get("location") or "").strip()
+            except Exception as exc:
+                sys.stderr.write(f"[print_label] lookup_item_by_code({item_no}) failed: {exc}\n")
+        try:
+            copies = int(payload.get("copies") or 1)
+        except (TypeError, ValueError):
+            copies = 1
+        copies = max(1, min(copies, 5))
+        dry_run = bool(payload.get("dry_run"))
+        share = os.environ.get("SMT_PDA_LABEL_SHARE", DEFAULT_LABEL_SHARE).strip() or DEFAULT_LABEL_SHARE
+
+        ezpl_bytes, qr_payload = build_ezpl_label(
+            item_no,
+            item_name=item_name,
+            item_spec=item_spec,
+            lot=lot,
+            qty=qty,
+            location=location,
+            is_test=is_test,
+            copies=copies,
+        )
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "printer": share,
+                "qr_payload": qr_payload,
+                "copies": copies,
+                "label_size_mm": DEFAULT_LABEL_SIZE_MM,
+                "bytes": len(ezpl_bytes),
+            }
+
+        printer_name = os.environ.get("SMT_PDA_PRINTER_NAME", DEFAULT_LABEL_PRINTER_NAME).strip()
+        spool_ok, spool_msg = _send_raw_via_winspool(printer_name, ezpl_bytes, doc_name=f"SMT-{item_no}")
+        if spool_ok:
+            return {
+                "ok": True,
+                "dry_run": False,
+                "printer": printer_name,
+                "transport": "winspool_raw",
+                "spool_detail": spool_msg,
+                "qr_payload": qr_payload,
+                "copies": copies,
+                "label_size_mm": DEFAULT_LABEL_SIZE_MM,
+                "bytes": len(ezpl_bytes),
+            }
+
+        import subprocess
+        import tempfile
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix="ezpl_", suffix=".txt", delete=False) as tf:
+                tf.write(ezpl_bytes)
+                tmp_path = tf.name
+            r = subprocess.run(
+                ["cmd", "/c", "copy", "/b", tmp_path, share],
+                capture_output=True,
+                encoding="mbcs",
+                errors="replace",
+                timeout=15,
+            )
+            if r.returncode != 0:
+                err_msg = (r.stderr or r.stdout or f"exit={r.returncode}").strip()
+                return {"ok": False, "printer": share, "error": f"打印失败: {err_msg} (spooler: {spool_msg})"}
+            return {
+                "ok": True,
+                "dry_run": False,
+                "printer": share,
+                "transport": "smb_copy",
+                "qr_payload": qr_payload,
+                "copies": copies,
+                "label_size_mm": DEFAULT_LABEL_SIZE_MM,
+                "bytes": len(ezpl_bytes),
+            }
+        except Exception as exc:
+            return {"ok": False, "printer": share, "error": f"打印异常: {exc} (spooler: {spool_msg})"}
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+
+def make_handler(app: SmtPdaApp):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            sys.stderr.write(f"[smt-pda] {self.address_string()} - {fmt % args}\n")
+
+        def _send_json(self, obj: Any, status: int = 200):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 5_000_000:
+                return {}
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            try:
+                if u.path in ("/", "/index.html"):
+                    with open(os.path.join(STATIC_DIR, "index.html"), "rb") as _fh:
+                        html = _fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                if u.path in ("/iqc", "/iqc/", "/iqc.html"):
+                    with open(os.path.join(STATIC_DIR, "iqc.html"), "rb") as _fh:
+                        html = _fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                if u.path in ("/dl", "/dl/"):
+                    apk_path = os.path.join(STATIC_DIR, "downloads", "sogou-ime.apk")
+                    sz_mb = (os.path.getsize(apk_path) / (1024 * 1024)) if os.path.exists(apk_path) else 0.0
+                    dl_html = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PDA 内网软件下载</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#f4f7f6;margin:0;padding:16px;color:#0f172a}}.card{{background:#fff;border-radius:16px;padding:18px;box-shadow:0 2px 10px rgba(0,0,0,.06);max-width:460px;margin:0 auto}}h1{{font-size:20px;margin:0 0 8px;color:#0f766e}}p,li{{font-size:14px;line-height:1.6;color:#334155}}.btn{{display:block;text-align:center;background:#0f766e;color:#fff;text-decoration:none;font-size:17px;font-weight:800;padding:15px;border-radius:12px;margin:14px 0}}.sub{{display:flex;gap:10px;margin-top:16px}}.sub a{{flex:1;text-align:center;background:#f1f5f9;color:#0f172a;text-decoration:none;padding:11px;border-radius:10px;font-weight:700;font-size:14px}}</style></head><body><div class="card"><h1>PDA 中文输入法（内网直装）</h1><p>来源：搜狗输入法官网安卓正版 v20.22.1（约 {sz_mb:.1f} MB，支持拼音/手写）</p><a class="btn" href="/dl/sogou-ime.apk">⬇️ 点击下载搜狗输入法 APK</a><ol style="padding-left:18px;margin:8px 0"><li>点击上方绿色按钮下载，完成后点状态栏或弹窗里的「打开/安装」；</li><li>如提示“未知来源”，点「设置」允许 Chrome 安装应用后继续；</li><li>装好后打开系统 <b>设置 → 系统 → 语言和输入法 → 虚拟键盘</b>，勾选启用并切换为「搜狗输入法」。</li></ol><div class="sub"><a href="/iqc">返回质量部 IQC</a><a href="/">返回仓库 PDA</a></div></div></body></html>""".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(dl_html)))
+                    self.end_headers()
+                    self.wfile.write(dl_html)
+                    return
+                if u.path == "/dl/sogou-ime.apk":
+                    apk_path = os.path.join(STATIC_DIR, "downloads", "sogou-ime.apk")
+                    if not os.path.isfile(apk_path):
+                        self.send_error(404, "APK not found")
+                        return
+                    size = os.path.getsize(apk_path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.android.package-archive")
+                    self.send_header("Content-Disposition", 'attachment; filename="SogouInput_20.22.1.apk"')
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    with open(apk_path, "rb") as _fh:
+                        while True:
+                            chunk = _fh.read(262144)
+                            if not chunk:
+                                break
+                            try:
+                                self.wfile.write(chunk)
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                                break
+                    return
+                if u.path == "/api/iqc/meta":
+                    return self._send_json(app.iqc_meta())
+                if u.path == "/api/health":
+                    return self._send_json(app.health())
+                if u.path == "/api/operators":
+                    return self._send_json(app.operators())
+                if u.path == "/api/pos/open":
+                    kw = (qs.get("q") or [""])[0]
+                    item_no = (qs.get("item_no") or [""])[0]
+                    return self._send_json({"ok": True, "rows": app.ops.list_open_smt_pos(item_no=item_no, keyword=kw, limit=80)})
+                if u.path == "/api/items/search":
+                    kw = (qs.get("q") or [""])[0].strip()
+                    return self._send_json({"ok": True, "rows": app.ops.lookup_item_by_code(kw) if kw else []})
+                if u.path == "/api/queue":
+                    days = int((qs.get("days") or ["14"])[0])
+                    return self._send_json(app.queue(days=days))
+                if u.path == "/api/picks":
+                    days = int((qs.get("days") or ["14"])[0])
+                    return self._send_json({"ok": True, "rows": app.ops.list_smt_pick_slips(days=days, limit=50)})
+                if u.path.startswith("/api/picks/"):
+                    slip_id = urllib.parse.unquote(u.path[len("/api/picks/"):]).strip()
+                    return self._send_json(app.ops.get_pick_slip_by_location(slip_id))
+                if u.path == "/api/barcodes":
+                    return self._send_json({"ok": True, "rows": app.store.list_barcodes(limit=200)})
+                if u.path == "/api/exceptions":
+                    st = (qs.get("status") or [None])[0]
+                    et = (qs.get("ex_type") or [None])[0]
+                    return self._send_json({"ok": True, "rows": app.store.list_exceptions(status=st, ex_type=et, limit=300)})
+                if u.path == "/api/exceptions/export.csv":
+                    csv_data = app.store.export_exceptions_csv().encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="smt_exceptions.csv"')
+                    self.send_header("Content-Length", str(len(csv_data)))
+                    self.end_headers()
+                    self.wfile.write(csv_data)
+                    return
+                self._send_json({"ok": False, "error": "not_found"}, status=404)
+            except SmtOpsError as exc:
+                self._send_json(exc.to_dict(), status=400)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            try:
+                body = self._read_json()
+                if u.path == "/api/scan/parse":
+                    return self._send_json(app.scan_parse(str(body.get("code", ""))))
+                if u.path == "/api/barcode/learn":
+                    return self._send_json(app.learn_barcode(body))
+                if u.path == "/api/barcode/unbind":
+                    res = app.unbind_barcode(body)
+                    return self._send_json(res, status=200 if res.get("ok") else 404)
+                if u.path == "/api/receive":
+                    res = app.receive(body)
+                    return self._send_json(res, status=200 if res.get("ok") else 400)
+                if u.path == "/api/putaway":
+                    res = app.putaway(body)
+                    return self._send_json(res, status=200 if res.get("ok") else 400)
+                if u.path == "/api/exceptions":
+                    ex = app.store.create_exception(
+                        ex_type=str(body.get("ex_type", "")),
+                        detail=str(body.get("detail", "")),
+                        operator_bh=str(body.get("operator_bh", "")),
+                        item_no=str(body.get("item_no", "")),
+                        item_name=str(body.get("item_name", "")),
+                        po_no=str(body.get("po_no", "")),
+                        accept_no=str(body.get("accept_no", "")),
+                        delivery_no=str(body.get("delivery_no", "")),
+                        supplier_name=str(body.get("supplier_name", "")),
+                        expected_qty=float(body.get("expected_qty") or 0),
+                        actual_qty=float(body.get("actual_qty") or 0),
+                    )
+                    return self._send_json({"ok": True, "exception": ex})
+                if u.path.startswith("/api/exceptions/") and u.path.endswith("/resolve"):
+                    ex_id = int(u.path.split("/")[3])
+                    ex = app.store.resolve_exception(
+                        ex_id,
+                        resolved_by=str(body.get("resolved_by", "")),
+                        resolve_note=str(body.get("resolve_note", "")),
+                    )
+                    return self._send_json({"ok": bool(ex), "exception": ex})
+                if u.path == "/api/offline/flush":
+                    return self._send_json(app.offline_flush(body.get("items") or []))
+                if u.path == "/api/iqc/scan":
+                    return self._send_json(app.iqc_scan(str(body.get("code", ""))))
+                if u.path == "/api/iqc/decide":
+                    res = app.iqc_decide(body)
+                    return self._send_json(res, status=200 if res.get("ok") else 400)
+                if u.path == "/api/label/print":
+                    res = app.print_label(body)
+                    return self._send_json(res, status=200 if res.get("ok") else 400)
+                self._send_json({"ok": False, "error": "not_found"}, status=404)
+            except SmtOpsError as exc:
+                self._send_json(exc.to_dict(), status=400)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+    return Handler
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Nuvo SMT Thin H5 Barcode PDA Server")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8860)
+    ap.add_argument("--commit", action="store_true", help="Enable live ERP writes (default: safe DRY-RUN)")
+    ap.add_argument("--session-file", default=os.environ.get("SMT_ERP_SESSION_FILE", ""))
+    args = ap.parse_args(argv)
+
+    app = SmtPdaApp(commit=args.commit, session_file=args.session_file)
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
+    mode = "COMMIT (LIVE ERP WRITE)" if args.commit else "DRY-RUN (SAFE PREVIEW)"
+    print(f"[smt-pda] Listening on http://{args.host}:{args.port} | mode={mode}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

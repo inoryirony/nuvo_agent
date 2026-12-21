@@ -1,0 +1,49 @@
+{
+  "comment": "Copy to D:/work/erp-pilot/scripts/engram_dream_config.json on the Windows host.",
+  "host_id": "nuvo-erp",
+  "engram_version": 5,
+  "engram_url": "http://127.0.0.1:8700",
+  "engram_toml": "D:/work/engram/engram.toml",
+  "engram_db": "D:/work/engram/data/engram.db",
+  "viewer": "u:admin",
+  "author": "u:admin",
+  "state_file": "D:/work/erp-pilot/engram-dream-state.json",
+  "allowed_scope_prefixes": [
+    "O:公司/ERP共享记忆",
+    "GROUP:",
+    "INDIVIDUAL:",
+    "G:nuvo/"
+  ],
+  "write_allowed_scopes": [
+    "O:公司/ERP共享记忆",
+    "GROUP:",
+    "G:nuvo/"
+  ],
+  "banned_scopes": [],
+  "org_scopes": [
+    "O:公司/ERP共享记忆"
+  ],
+  "org_scope_prefixes": [
+    "GROUP:",
+    "G:nuvo/"
+  ],
+  "forbidden_cross_org_terms": [
+    "<OTHER_ORG_TERM_1>",
+    "<OTHER_ORG_TERM_2>"
+  ],
+  "sources": {
+    "board_db": "D:/work/erp-pilot/aide-board.db",
+    "git_repos": [
+      "D:/work/nuvo_agent"
+    ],
+    "session_dirs": [
+      "D:/work/erp-pilot/lanes"
+    ]
+  },
+  "caps": {
+    "max_retire_per_run": 8,
+    "max_write_per_run": 6,
+    "protected_min_indegree": 5,
+    "max_digest_chars": 28000
+  }
+}

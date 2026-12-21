@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>罗孚 IQC 扫码检验</title>
+<style>
+:root{
+  --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --line:#e2e8f0;
+  --brand:#0f766e; --brand-soft:#f0fdfa; --ok:#15803d; --ok-soft:#dcfce7;
+  --warn:#b45309; --warn-soft:#fef3c7; --err:#b91c1c; --err-soft:#fee2e2;
+  --r:14px;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;padding-bottom:78px}
+.topbar{position:sticky;top:0;z-index:20;background:#134e4a;color:#fff;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.brand{font-weight:800;font-size:16px;display:flex;align-items:center;gap:8px}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.dot-ok{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.28)}
+.dot-err{background:#ef4444}
+.dot-warn{background:#f59e0b}
+.pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700}
+.pill-dry{background:#fef3c7;color:#92400e}
+.pill-live{background:#dcfce7;color:#166534}
+.pill-ok{background:var(--ok-soft);color:var(--ok)}
+.pill-warn{background:var(--warn-soft);color:var(--warn)}
+.pill-err{background:var(--err-soft);color:var(--err)}
+.pill-muted{background:#e2e8f0;color:#475569}
+.ins-bar{background:#fff;border-bottom:1px solid var(--line);padding:9px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ins-pills{display:flex;gap:8px}
+.ins-btn{border:2px solid var(--line);background:#f8fafc;color:#334155;border-radius:10px;padding:7px 14px;font-size:15px;font-weight:800;cursor:pointer}
+.ins-btn.active{border-color:var(--brand);background:var(--brand-soft);color:var(--brand)}
+.wrap{padding:12px;max-width:640px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:12px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.scan-box{display:flex;gap:8px;align-items:center}
+.scan-input{min-width:0;flex:1;height:50px;border:2px solid var(--brand);border-radius:12px;padding:0 12px;font-size:16px;font-weight:600;outline:none;background:#fff}
+.scan-input:focus{box-shadow:0 0 0 3px rgba(15,118,110,.18)}
+.btn{height:46px;padding:0 14px;border:none;border-radius:12px;font-size:15px;font-weight:800;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;flex-shrink:0}
+.btn:active{transform:scale(.98)}
+.btn-brand{background:var(--brand);color:#fff}
+.btn-ok{background:var(--ok);color:#fff}
+.btn-err{background:var(--err);color:#fff}
+.btn-ghost{background:#f1f5f9;color:var(--ink)}
+.btn-sm{height:34px;padding:0 12px;font-size:13px;border-radius:10px}
+.btn-block{width:100%}
+.btn-big{height:60px;font-size:17px;border-radius:14px;flex-direction:column;gap:2px;line-height:1.15;padding:6px 8px}
+.action-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.code-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:800;letter-spacing:.2px}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:5px 0;font-size:13px;border-bottom:1px dashed #f1f5f9}
+.kv:last-child{border-bottom:none}
+.kv span:last-child{text-align:right;font-weight:600}
+.muted{color:var(--muted);font-size:13px}
+.title{font-size:16px;font-weight:800;margin:0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 8px}
+.chip{border:1px solid #cbd5e1;background:#f8fafc;color:#334155;border-radius:999px;padding:5px 11px;font-size:12px;font-weight:700;cursor:pointer}
+.chip.active{border-color:var(--err);background:var(--err-soft);color:var(--err)}
+textarea.note-input{width:100%;min-height:66px;border:1.5px solid #cbd5e1;border-radius:10px;padding:9px 11px;font-size:14px;font-family:inherit;outline:none;resize:vertical}
+textarea.note-input:focus{border-color:var(--brand)}
+.list-item{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:8px;background:#fff;cursor:pointer}
+.list-item.selected{border:2px solid var(--brand);background:var(--brand-soft)}
+.notify-hint{margin-top:10px;padding:8px 10px;border-radius:10px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;line-height:1.45}
+.result-box{margin-top:10px;padding:12px;border-radius:12px;font-size:14px;line-height:1.5}
+.result-ok{background:#f0fdf4;border:1px solid #86efac;color:#14532d}
+.result-rej{background:#fef2f2;border:1px solid #fca5a5;color:#7f1d1d}
+.subtabs{display:flex;gap:6px;margin-bottom:10px}
+.subtab{flex:1;text-align:center;padding:8px 6px;border-radius:10px;background:#e2e8f0;color:#334155;font-weight:700;font-size:13px;border:none;cursor:pointer}
+.subtab.active{background:var(--brand);color:#fff}
+.nav{position:fixed;bottom:0;left:0;right:0;height:66px;background:#fff;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(2,1fr);z-index:30}
+.nav button{border:none;background:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:13px;font-weight:800;color:var(--muted);cursor:pointer}
+.nav button .ico{font-size:20px;line-height:1}
+.nav button.active{color:var(--brand)}
+.toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:50;padding:10px 18px;border-radius:12px;font-weight:700;font-size:14px;box-shadow:0 8px 24px rgba(0,0,0,.18);display:none;max-width:92vw}
+.toast.show{display:block}
+.toast-ok{background:#14532d;color:#fff}
+.toast-warn{background:#92400e;color:#fff}
+.toast-err{background:#991b1b;color:#fff}
+.hidden{display:none!important}
+.cam-box{margin-top:10px;position:relative;border-radius:12px;overflow:hidden;background:#000}
+.cam-box video{width:100%;max-height:220px;object-fit:cover;display:block}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">
+    <span id="erpDot" class="dot dot-warn"></span>
+    <span>罗孚 IQC 扫码检验</span>
+  </div>
+  <span id="modePill" class="pill pill-dry">演练 DRY-RUN</span>
+</div>
+
+<div class="ins-bar">
+  <div style="display:flex;align-items:center;gap:8px">
+    <span class="muted" style="font-weight:700">检验员</span>
+    <div id="insPills" class="ins-pills"></div>
+  </div>
+  <span class="pill pill-muted">质量部专用</span>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<div class="wrap">
+  <!-- TAB 1: SCAN & JUDGE -->
+  <section id="tab-scan">
+    <div class="card">
+      <div class="scan-box">
+        <input id="iqcScan" class="scan-input" placeholder="扫仓库贴纸二维码 / 料盘码 (连续扫自动清空)" autocomplete="off" onfocus="this.select()">
+        <button class="btn btn-brand" onclick="doIqcScan()">识别</button>
+        <button class="btn btn-ghost" style="padding:0 11px" title="摄像头扫码" onclick="toggleCamera()">📷</button>
+      </div>
+      <div id="camBox" class="cam-box hidden">
+        <video id="camVideo" playsinline autoplay muted></video>
+        <button class="btn btn-err btn-sm" style="position:absolute;top:8px;right:8px" onclick="stopCamera()">关闭</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <span id="scanHint" class="muted">支持激光枪连续扫码，或直接在下方「待检清单」点选</span>
+        <button class="btn btn-ghost btn-sm" onclick="loadQueue()">刷新</button>
+      </div>
+    </div>
+
+    <!-- Multiple pending batches picker -->
+    <div id="multiMatchCard" class="card hidden">
+      <div class="title">匹配到多笔待检批次，请点选：</div>
+      <div id="multiMatchList"></div>
+    </div>
+
+    <!-- Active Judgment Card -->
+    <div id="judgeCard" class="card hidden">
+      <div class="row">
+        <div>
+          <div class="code-mono" style="font-size:18px" id="jItemNo"></div>
+          <div class="muted" id="jItemDesc"></div>
+        </div>
+        <span id="jSourceBadge" class="pill pill-ok">待检匹配</span>
+      </div>
+      <div style="margin-top:8px">
+        <div class="kv"><span>收货单 / PO</span><span class="code-mono" id="jAccPo">-</span></div>
+        <div class="kv"><span>供应商</span><span id="jSupplier">-</span></div>
+        <div class="kv"><span>送货单 / 批号</span><span class="code-mono" id="jDelivery">-</span></div>
+        <div class="kv"><span>数量 / 推荐货位</span><span id="jQtyLoc">-</span></div>
+      </div>
+
+      <div class="chips" id="reasonChips">
+        <button type="button" class="chip" onclick="toggleChip(this)">外观不良</button>
+        <button type="button" class="chip" onclick="toggleChip(this)">型号/规格不符</button>
+        <button type="button" class="chip" onclick="toggleChip(this)">尺寸超差</button>
+        <button type="button" class="chip" onclick="toggleChip(this)">包装破损/受潮</button>
+        <button type="button" class="chip" onclick="toggleChip(this)">丝印/批号异常</button>
+        <button type="button" class="chip" onclick="toggleChip(this)">电性能不良</button>
+      </div>
+      <textarea id="jNote" class="note-input" placeholder="备注 / 不良说明（合格可不填；不合格建议写清现象，便于仓库与采购确认回用或退货）"></textarea>
+
+      <div class="action-grid">
+        <button id="btnPass" class="btn btn-ok btn-big" onclick="submitDecision('pass')"><span>✅ 合格</span><span style="font-size:11.5px;font-weight:600;opacity:.92">推回仓库上架</span></button>
+        <button id="btnReject" class="btn btn-err btn-big" onclick="submitDecision('reject')"><span>⚠️ 不合格</span><span style="font-size:11.5px;font-weight:600;opacity:.92">推回仓库定夺</span></button>
+      </div>
+      <div id="notifyHint" class="notify-hint">
+        判定<b>不合格</b>后，将同步推送至仓库 PDA「不合格」队列并自动发钉钉通知给<b>仓库、采购部、质量部全体及管理层</b>，具体回用或退货由人工确认。
+      </div>
+      <div id="judgeResult" class="hidden"></div>
+    </div>
+
+    <!-- Pending IQC List -->
+    <div class="card">
+      <div class="row" style="margin-bottom:4px">
+        <div class="title">待检清单 <span id="pendingCnt" class="pill pill-warn">0</span></div>
+        <span class="muted">每 15 秒自动同步</span>
+      </div>
+      <div id="pendingList"><div class="muted" style="text-align:center;padding:16px 0">加载中...</div></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: JUDGED HISTORY -->
+  <section id="tab-history" class="hidden">
+    <div class="subtabs">
+      <button class="subtab active" data-f="all" onclick="switchHistFilter(this)">全部 <span id="hAll">0</span></button>
+      <button class="subtab" data-f="pass" onclick="switchHistFilter(this)">合格 <span id="hPass">0</span></button>
+      <button class="subtab" data-f="reject" onclick="switchHistFilter(this)">不合格 <span id="hRej">0</span></button>
+    </div>
+    <div id="histList"></div>
+  </section>
+</div>
+
+<nav class="nav">
+  <button id="navScan" class="active" onclick="switchTab('scan')"><span class="ico">🔍</span><span>扫码检验</span></button>
+  <button id="navHist" onclick="switchTab('history')"><span class="ico">📋</span><span>已判记录</span></button>
+</nav>
+
+<script>
+const S = {
+  inspector: localStorage.getItem('iqc_inspector') || '汪燕玲',
+  inspectors: [{id:'wyl',name:'汪燕玲'},{id:'ssg',name:'沈曙光'}],
+  mode: 'dry_run',
+  tab: 'scan',
+  histFilter: 'all',
+  pending: [],
+  recent: [],
+  target: null,
+  busy: false,
+  camStream: null,
+  camTimer: null,
+};
+
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function toast(msg, kind='ok'){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show toast-' + kind;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 3200);
+}
+function genTxId(){ return 'iqc-' + Date.now() + '-' + Math.random().toString(36).slice(2,8); }
+async function api(path, method='GET', body=null){
+  const opt = {method, headers:{}};
+  if(body !== null){ opt.headers['Content-Type']='application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  return await r.json();
+}
+
+function renderInspectors(){
+  const box = document.getElementById('insPills');
+  if(!S.inspectors.some(x => x.name === S.inspector)) S.inspector = S.inspectors[0].name;
+  box.innerHTML = S.inspectors.map(x =>
+    `<button type="button" class="ins-btn ${x.name===S.inspector?'active':''}" onclick="selectInspector('${esc(x.name)}')">${esc(x.name)}</button>`
+  ).join('');
+}
+function selectInspector(name){
+  S.inspector = name;
+  localStorage.setItem('iqc_inspector', name);
+  renderInspectors();
+  toast('当前检验员：' + name, 'ok');
+  focusScanner();
+}
+
+function focusScanner(){
+  if(S.tab !== 'scan') return;
+  const inp = document.getElementById('iqcScan');
+  if(inp) setTimeout(() => inp.focus(), 60);
+}
+
+function switchTab(tab){
+  S.tab = tab;
+  document.getElementById('tab-scan').classList.toggle('hidden', tab !== 'scan');
+  document.getElementById('tab-history').classList.toggle('hidden', tab !== 'history');
+  document.getElementById('navScan').classList.toggle('active', tab === 'scan');
+  document.getElementById('navHist').classList.toggle('active', tab === 'history');
+  if(tab === 'history') renderHistory();
+  else focusScanner();
+}
+
+function switchHistFilter(btn){
+  S.histFilter = btn.dataset.f;
+  document.querySelectorAll('.subtab').forEach(b => b.classList.toggle('active', b === btn));
+  renderHistory();
+}
+
+function toggleChip(btn){
+  btn.classList.toggle('active');
+  const active = Array.from(document.querySelectorAll('#reasonChips .chip.active')).map(b => b.textContent.trim());
+  const ta = document.getElementById('jNote');
+  const existing = ta.value.trim();
+  const customParts = existing ? existing.split(/[；;]/).map(s=>s.trim()).filter(s => s && !['外观不良','型号/规格不符','尺寸超差','包装破损/受潮','丝印/批号异常','电性能不良'].includes(s)) : [];
+  ta.value = [...active, ...customParts].join('；');
+}
+
+function openJudgeTarget(t, badgeText='待检匹配'){
+  S.target = t;
+  document.getElementById('multiMatchCard').classList.add('hidden');
+  document.getElementById('judgeCard').classList.remove('hidden');
+  document.getElementById('judgeResult').classList.add('hidden');
+  document.getElementById('jItemNo').textContent = t.item_no || '(未知料号)';
+  document.getElementById('jItemDesc').textContent = [t.item_name, t.item_spec].filter(Boolean).join(' · ') || '—';
+  document.getElementById('jSourceBadge').textContent = badgeText;
+  document.getElementById('jAccPo').textContent = t.accept_no ? `${t.accept_no}#${t.record||1}${t.stock_no?' / PO '+t.stock_no:''}` : '贴纸直接扫码';
+  document.getElementById('jSupplier').textContent = t.supplier_name || '—';
+  document.getElementById('jDelivery').textContent = t.delivery_no || '—';
+  document.getElementById('jQtyLoc').textContent = `${t.qty || t.amount || t.should_amount || 0}  /  ${t.location || '待建货位'}`;
+  document.querySelectorAll('#reasonChips .chip').forEach(b => b.classList.remove('active'));
+  document.getElementById('jNote').value = '';
+  document.getElementById('judgeCard').scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+
+async function doIqcScan(){
+  const inp = document.getElementById('iqcScan');
+  const code = (inp.value || '').trim();
+  if(!code) return toast('请先扫描条码或二维码', 'warn');
+  inp.value = '';
+  document.getElementById('scanHint').textContent = '上次扫码：' + (code.length > 44 ? code.slice(0, 44) + '…' : code);
+  try{
+    const res = await api('/api/iqc/scan', 'POST', {code});
+    if(!res.ok) return toast(res.error || '扫码解析失败', 'err');
+    const pm = res.pending_matches || [];
+    if(pm.length === 1){
+      openJudgeTarget(pm[0], pm[0].is_drill ? '演练待检' : 'ERP待检');
+      toast('已匹配待检料号 ' + pm[0].item_no, 'ok');
+    } else if(pm.length > 1){
+      document.getElementById('multiMatchCard').classList.remove('hidden');
+      document.getElementById('multiMatchList').innerHTML = pm.map((r, i) => `
+        <div class="list-item" onclick="pickMultiMatch(${i})">
+          <div class="row"><strong class="code-mono">${esc(r.item_no)}</strong><span class="pill pill-warn">${esc(r.accept_no)}#${r.record}</span></div>
+          <div class="muted">${esc(r.supplier_name)} · 批号 ${esc(r.delivery_no||'-')} · 数量 <b>${r.amount||r.should_amount}</b></div>
+        </div>`).join('');
+      S._multiMatches = pm;
+      toast(`匹配到 ${pm.length} 笔待检批次，请点选`, 'warn');
+    } else if(res.matched_item){
+      const it = res.matched_item;
+      const p = res.parsed || {};
+      openJudgeTarget({
+        accept_no: '',
+        record: 1,
+        item_no: it.item_no,
+        item_name: it.item_name || '',
+        item_spec: it.item_spec || '',
+        supplier_name: it.supplier_name || '',
+        delivery_no: p.lot || '',
+        qty: p.qty || it.default_qty || 0,
+        location: it.location || '',
+      }, '贴纸直接判定');
+      toast('已识别料号 ' + it.item_no + '（未匹配到ERP待检行，可直接判定并推送仓库）', 'warn');
+    } else {
+      toast('未识别该条码：' + code + '，可从下方待检清单直接点选', 'err');
+    }
+  }catch(e){
+    toast('网络异常，请检查公司内网 Wi-Fi', 'err');
+  } finally {
+    focusScanner();
+  }
+}
+
+function pickMultiMatch(i){
+  const r = (S._multiMatches || [])[i];
+  if(r) openJudgeTarget(r, r.is_drill ? '演练待检' : 'ERP待检');
+}
+
+async function submitDecision(result){
+  if(S.busy || !S.target) return;
+  const note = document.getElementById('jNote').value.trim();
+  const t = S.target;
+  S.busy = true;
+  document.getElementById('btnPass').disabled = true;
+  document.getElementById('btnReject').disabled = true;
+  try{
+    const payload = {
+      client_tx_id: genTxId(),
+      inspector: S.inspector,
+      result,
+      accept_no: t.accept_no || '',
+      record: t.record || 1,
+      item_no: t.item_no || '',
+      item_name: t.item_name || '',
+      item_spec: t.item_spec || '',
+      supplier_name: t.supplier_name || '',
+      stock_no: t.stock_no || '',
+      stock_xh: t.stock_xh || 0,
+      delivery_no: t.delivery_no || '',
+      qty: Number(t.qty || t.amount || t.should_amount || 0),
+      location: t.location || '',
+      note,
+    };
+    const res = await api('/api/iqc/decide', 'POST', payload);
+    const box = document.getElementById('judgeResult');
+    box.classList.remove('hidden');
+    if(res.ok){
+      const d = res.result;
+      if(result === 'pass'){
+        box.className = 'result-box result-ok';
+        box.innerHTML = `<b>✅ 已判定合格（检验员：${esc(d.inspector)}）</b><br>已推送返还至仓库 PDA「可上架」队列 · 单号 <span class="code-mono">${esc(d.accept_no)}</span>`;
+        toast('已判定合格并推回仓库上架', 'ok');
+      } else {
+        const nt = d.dingtalk_notify || {};
+        const ntMsg = nt.sent
+          ? `已发送钉钉通知（共 ${nt.recipient_count} 人：${S.notifySummary || '仓库/采购/质量部及管理层'}）`
+          : `钉钉通知状态：${esc(nt.reason || nt.error || '未启用')}`;
+        box.className = 'result-box result-rej';
+        box.innerHTML = `<b>⚠️ 已判定不合格（检验员：${esc(d.inspector)}）</b><br>已推送至仓库 PDA「不合格」队列（待人工确认回用或退货）<br>${ntMsg}`;
+        toast('已判定不合格，已推回仓库并推送钉钉通知', 'warn');
+      }
+      await loadQueue();
+    } else {
+      box.className = 'result-box result-rej';
+      box.innerHTML = `<b>提交失败</b>：${esc(res.message || res.error || '未知错误')}`;
+      toast(res.message || res.error || '提交失败', 'err');
+    }
+  }catch(e){
+    toast('网络请求失败，请重试', 'err');
+  } finally {
+    S.busy = false;
+    document.getElementById('btnPass').disabled = false;
+    document.getElementById('btnReject').disabled = false;
+    focusScanner();
+  }
+}
+
+function renderPending(){
+  document.getElementById('pendingCnt').textContent = S.pending.length;
+  const el = document.getElementById('pendingList');
+  if(!S.pending.length){
+    el.innerHTML = '<div class="muted" style="text-align:center;padding:18px 0">当前无待检物料（可直接扫仓库贴纸检验）</div>';
+    return;
+  }
+  el.innerHTML = S.pending.map((r, i) => `
+    <div class="list-item ${S.target && S.target.accept_no===r.accept_no && S.target.record===r.record ? 'selected':''}" onclick="selectPending(${i})">
+      <div class="row">
+        <div>
+          <strong class="code-mono">${esc(r.item_no)}</strong>
+          ${r.is_drill ? '<span class="pill pill-dry" style="margin-left:4px">演练</span>' : ''}
+          <div class="muted">${esc(r.item_name||'')}${r.item_spec ? ' · ' + esc(r.item_spec) : ''}</div>
+        </div>
+        <span class="pill pill-warn">数量 ${r.amount || r.should_amount || 0}</span>
+      </div>
+      <div class="muted" style="margin-top:6px">单号 ${esc(r.accept_no)}#${r.record} · 批号 ${esc(r.delivery_no||'-')} · ${esc(r.supplier_name||'-')}</div>
+    </div>`).join('');
+}
+
+function selectPending(i){
+  const r = S.pending[i];
+  if(r) openJudgeTarget(r, r.is_drill ? '演练待检' : 'ERP待检');
+}
+
+function renderHistory(){
+  const all = S.recent || [];
+  const passCnt = all.filter(x => x.qc_result === 'pass').length;
+  const rejCnt = all.filter(x => x.qc_result === 'reject').length;
+  document.getElementById('hAll').textContent = all.length;
+  document.getElementById('hPass').textContent = passCnt;
+  document.getElementById('hRej').textContent = rejCnt;
+  const rows = S.histFilter === 'all' ? all : all.filter(x => x.qc_result === S.histFilter);
+  const el = document.getElementById('histList');
+  if(!rows.length){
+    el.innerHTML = '<div class="card muted" style="text-align:center">暂无已判记录</div>';
+    return;
+  }
+  el.innerHTML = rows.map(r => `
+    <div class="card">
+      <div class="row">
+        <div>
+          <strong class="code-mono">${esc(r.item_no)}</strong>
+          <div class="muted">${esc(r.item_name||'')}</div>
+        </div>
+        <span class="pill ${r.qc_result==='pass'?'pill-ok':'pill-err'}">${r.qc_result==='pass'?'✅ 合格 → 仓库可上架':'⚠️ 不合格 → 待仓库定夺'}</span>
+      </div>
+      <div class="kv"><span>检验员 / 时间</span><span>${esc(r.qc_inspector)} · ${esc((r.qc_at||'').replace('T',' '))}</span></div>
+      <div class="kv"><span>单号 / 批号 / 数量</span><span class="code-mono">${esc(r.accept_no)} · ${esc(r.delivery_no||'-')} · ${r.qty||0}</span></div>
+      ${r.qc_note ? `<div class="kv"><span>备注/原因</span><span>${esc(r.qc_note)}</span></div>` : ''}
+    </div>`).join('');
+}
+
+async function loadQueue(){
+  try{
+    const res = await api('/api/queue?days=14');
+    if(!res.ok) return;
+    S.pending = res.pending_iqc || [];
+    S.recent = res.iqc_recent || [];
+    renderPending();
+    if(S.tab === 'history') renderHistory();
+  }catch(e){}
+}
+
+async function init(){
+  renderInspectors();
+  try{
+    const meta = await api('/api/iqc/meta');
+    if(meta.ok){
+      S.mode = meta.mode || 'dry_run';
+      if(meta.inspectors && meta.inspectors.length){
+        S.inspectors = meta.inspectors;
+        renderInspectors();
+      }
+      const mp = document.getElementById('modePill');
+      if(S.mode === 'commit'){ mp.textContent = '正式 LIVE'; mp.className = 'pill pill-live'; }
+      else { mp.textContent = '演练 DRY-RUN'; mp.className = 'pill pill-dry'; }
+      const dot = document.getElementById('erpDot');
+      dot.className = 'dot ' + (meta.erp && meta.erp.ok ? 'dot-ok' : 'dot-err');
+      const rn = meta.reject_notify || {};
+      if(rn.enabled && rn.recipients && rn.recipients.length){
+        const wh = rn.recipients.filter(x => x.dept === '仓库').length;
+        const po = rn.recipients.filter(x => x.dept === '采购部').length;
+        const qa = rn.recipients.filter(x => (x.dept || '').startsWith('质量部')).length;
+        const mg = rn.recipients.filter(x => x.dept !== '仓库' && x.dept !== '采购部' && !(x.dept || '').startsWith('质量部'));
+        const parts = [];
+        if (wh) parts.push(`仓库全体(${wh}人)`);
+        if (po) parts.push(`采购部全体(${po}人)`);
+        if (qa) parts.push(`质量部全体(${qa}人)`);
+        if (mg.length) parts.push(`${mg.map(x => x.name).join('、')}(${mg.length}人)`);
+        S.notifySummary = parts.join(' + ');
+        const cntLabel = rn.dynamic_buyer ? `固定 ${rn.recipients.length} 人 + 对应采购员` : `共 ${rn.recipients.length} 人`;
+        document.getElementById('notifyHint').innerHTML =
+          `判定<b>不合格</b>后，将推送至仓库 PDA「不合格」队列，并自动发钉钉消息通知<b>${esc(S.notifySummary)}</b>（${cntLabel}），具体回用或退货由人工确认。`;
+      }
+    }
+  }catch(e){
+    document.getElementById('erpDot').className = 'dot dot-err';
+  }
+  await loadQueue();
+  focusScanner();
+  setInterval(loadQueue, 15000);
+}
+
+// Laser scanner Enter submit & global focus capture on scan tab
+document.getElementById('iqcScan').addEventListener('keydown', e => {
+  if(e.key === 'Enter'){ e.preventDefault(); doIqcScan(); }
+});
+document.addEventListener('keydown', e => {
+  if(S.tab !== 'scan') return;
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if(e.ctrlKey || e.metaKey || e.altKey) return;
+  if(e.key.length === 1 || e.key === 'Enter'){
+    const inp = document.getElementById('iqcScan');
+    if(inp){ inp.focus(); }
+  }
+});
+
+// Camera fallback via BarcodeDetector
+async function toggleCamera(){
+  if(S.camStream){ stopCamera(); return; }
+  if(!('BarcodeDetector' in window)){ return toast('当前浏览器不支持摄像头扫码，请使用激光扫码枪', 'warn'); }
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    S.camStream = stream;
+    const v = document.getElementById('camVideo');
+    v.srcObject = stream;
+    document.getElementById('camBox').classList.remove('hidden');
+    const det = new BarcodeDetector({formats:['qr_code','code_128','code_39','ean_13','data_matrix']});
+    S.camTimer = setInterval(async () => {
+      try{
+        const codes = await det.detect(v);
+        if(codes && codes.length){
+          document.getElementById('iqcScan').value = codes[0].rawValue;
+          stopCamera();
+          doIqcScan();
+        }
+      }catch(_){}
+    }, 350);
+  }catch(e){ toast('无法打开摄像头：' + e.message, 'err'); }
+}
+function stopCamera(){
+  clearInterval(S.camTimer); S.camTimer = null;
+  if(S.camStream){ S.camStream.getTracks().forEach(t => t.stop()); S.camStream = null; }
+  document.getElementById('camBox').classList.add('hidden');
+}
+
+init();
+</script>
+</body>
+</html>
