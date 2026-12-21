@@ -196,6 +196,174 @@ class TestSmtOps(unittest.TestCase):
             _ops(fake_mis).accept_to_1001("2026005250", [1], {1: "1-99-WRONG"}, "wly")
         self.assertEqual(ctx2.exception.code, "location_mismatch_blocked")
 
+    def test_accept_to_1001_local_iqc_pass_promotes_new_row_and_blocks_bad_states(self):
+        def _make_fake(status: str, check_result: str):
+            return FakePipeClient([
+                {
+                    "perm": {"allowed": True, "noacct": False},
+                    "op": {"ok": True, "cols": ["yhbh", "yhmc"], "rows": [["wly", "吴丽英"]]},
+                    "acc": {
+                        "ok": True,
+                        "cols": ["accept_no", "record", "client_no", "stock_no", "stock_xh", "item_no", "price", "amount", "money",
+                                 "status", "check_result", "delivery_no", "dept_no"],
+                        "rows": [["2026005455", 1, "22373", "2026003100", 1, "1S3MBFJ112AQ", "0.46", "3000", "1380", status, check_result, "2111892*", "0111"]],
+                    },
+                    "dup1001": {"ok": True, "cols": [], "rows": []},
+                    "seq": {"ok": True, "cols": ["next_seq"], "rows": [["5902"]]},
+                },
+                [{"item_no": "1S3MBFJ112AQ", "location": "1-56-A2-1-05", "amount_now": "500"}],
+            ])
+
+        # Default (allow_local_iqc_pass=False) MUST reject status='新单'
+        with self.assertRaises(SmtOpsError) as ctx_strict:
+            _ops(_make_fake("新单", "n")).accept_to_1001("2026005455", [1], {1: "1-56-A2-1-05"}, "wly")
+        self.assertEqual(ctx_strict.exception.code, "iqc_not_passed")
+
+        # Option A (allow_local_iqc_pass=True): atomically promotes 新单 -> 可入库/y + inserts 1001
+        r = _ops(_make_fake("新单", "n")).accept_to_1001(
+            "2026005455",
+            [1],
+            {1: "1-56-A2-1-05"},
+            "wly",
+            allow_local_iqc_pass=True,
+            iqc_inspector="汪燕玲",
+            iqc_note="QMS抽检合格;抽检5pcs",
+        )
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["rkd_id"], "s202605902")
+        self.assertIn("UPDATE cg_accept_account SET status = '可入库', check_result = 'y'", r["sql_preview"])
+        self.assertIn("fact_amount = 3000", r["sql_preview"])
+        self.assertIn("check_man = '汪燕玲'", r["sql_preview"])
+        self.assertIn("QMS抽检合格；抽检5pcs", r["sql_preview"])
+        self.assertIn("IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_state_changed', 16, 1) ROLLBACK TRAN RETURN END", r["sql_preview"])
+        self.assertIn("duplicate_1001_blocked", r["sql_preview"])
+        self.assertIn("rkd_id_collision", r["sql_preview"])
+        self.assertIn("INSERT INTO kc_account_master", r["sql_preview"])
+        self.assertEqual(r["smt_command"], "smt-accept-to-1001")
+        self.assertTrue(r["smt_payload"]["lines"][0]["promote"])
+
+        # Multi-record with allow_local_iqc_pass=True MUST reject
+        with self.assertRaises(SmtOpsError) as ctx_multi:
+            _ops(_make_fake("新单", "n")).accept_to_1001("2026005455", [1, 2], {1: "1-56-A2-1-05", 2: "1-56-A2-1-05"}, "wly", allow_local_iqc_pass=True)
+        self.assertEqual(ctx_multi.exception.code, "single_record_required")
+
+        # Rejected ('检验') and finalized ('已入库') MUST still hard-block even with allow_local_iqc_pass=True
+        with self.assertRaises(SmtOpsError) as ctx_rej:
+            _ops(_make_fake("检验", "n")).accept_to_1001("2026005455", [1], {1: "1-56-A2-1-05"}, "wly", allow_local_iqc_pass=True)
+        self.assertEqual(ctx_rej.exception.code, "iqc_rejected")
+
+        with self.assertRaises(SmtOpsError) as ctx_fin:
+            _ops(_make_fake("已入库", "y")).accept_to_1001("2026005455", [1], {1: "1-56-A2-1-05"}, "wly", allow_local_iqc_pass=True)
+        self.assertEqual(ctx_fin.exception.code, "already_finalized")
+
+    def test_commit_extracts_actual_created_ids_strictly_and_fails_loud(self):
+        captured: list[str] = []
+
+        def fake_commit(sql_batch, db, note, session_file):
+            captured.append(sql_batch)
+            if "created_accept_no" in sql_batch:
+                # Real erp.ps1 Show-Result / sentinel format with decoy PO number before sentinel
+                return {"returncode": 0, "stdout": "po=2026003100\nNUVO_SMT_ACCEPT~2026005999~END\n[committed]\n", "stderr": ""}
+            return {"returncode": 0, "stdout": "NUVO_SMT_1001~s202609999~END\n[committed]\n", "stderr": ""}
+
+        fake_acc = FakePipeClient([{
+            "perm": {"allowed": True, "noacct": False},
+            "po": {
+                "ok": True,
+                "cols": ["stock_no", "stock_xh", "po_status", "line_status", "client_no", "supplier_name",
+                         "stock_man", "money_code", "item_no", "item_name", "unit", "price", "po_qty", "delivered_qty"],
+                "rows": [["2026003100", 1, "已确认", "", "22373", "长晶", "kss", "RMB", "1S3MBFJ112AQ", "贴片整流桥", "PCS", "0.46", "5000", "0"]],
+            },
+            "pend": {"ok": True, "cols": ["pend_qty"], "rows": [["0"]]},
+            "dup": {"ok": True, "cols": ["accept_no", "record", "status"], "rows": []},
+            "seq": {"ok": True, "cols": ["next_seq"], "rows": [["5455"]]},
+        }])
+        ops = SmtErpOps(client=fake_acc, commit_runner=fake_commit)
+        r_acc = ops.accept_new("2026003100", 1, 1000, "DLV-999", "wly", commit=True, note="测试实写收货", session_file="fake.json")
+        self.assertEqual(r_acc["preview_accept_no"], "2026005455")
+        self.assertEqual(r_acc["accept_no"], "2026005999")
+
+        # Noise stdout without sentinel or exact header MUST fail-loud (never grab decoy PO number or stale preview)
+        fake_acc2 = FakePipeClient([{
+            "perm": {"allowed": True, "noacct": False},
+            "po": {
+                "ok": True,
+                "cols": ["stock_no", "stock_xh", "po_status", "line_status", "client_no", "supplier_name",
+                         "stock_man", "money_code", "item_no", "item_name", "unit", "price", "po_qty", "delivered_qty"],
+                "rows": [["2026003100", 1, "已确认", "", "22373", "长晶", "kss", "RMB", "1S3MBFJ112AQ", "贴片整流桥", "PCS", "0.46", "5000", "0"]],
+            },
+            "pend": {"ok": True, "cols": ["pend_qty"], "rows": [["0"]]},
+            "dup": {"ok": True, "cols": ["accept_no", "record", "status"], "rows": []},
+            "seq": {"ok": True, "cols": ["next_seq"], "rows": [["5455"]]},
+        }])
+        ops_bad = SmtErpOps(client=fake_acc2, commit_runner=lambda *a: {"returncode": 0, "stdout": "po 2026003100 ok\n[committed]\n", "stderr": ""})
+        with self.assertRaises(SmtOpsError) as ctx_parse:
+            ops_bad.accept_new("2026003100", 1, 1000, "DLV-999", "wly", commit=True, note="测试实写解析失败", session_file="fake.json")
+        self.assertEqual(ctx_parse.exception.code, "created_id_parse_failed")
+
+        # Desktop 010718 row with amount=0, should_amount=1000 promotes cleanly using should_amount
+        fake_1001 = FakePipeClient([
+            {
+                "perm": {"allowed": True, "noacct": False},
+                "op": {"ok": True, "cols": ["yhbh", "yhmc"], "rows": [["wly", "吴丽英"]]},
+                "acc": {
+                    "ok": True,
+                    "cols": ["accept_no", "record", "client_no", "stock_no", "stock_xh", "item_no", "price",
+                             "should_amount", "amount", "money", "status", "check_result", "delivery_no", "dept_no"],
+                    "rows": [["2026005999", 1, "22373", "2026003100", 1, "1S3MBFJ112AQ", "0.46", "1000", "0", "0", "新单", "n", "DLV-999", "0111"]],
+                },
+                "dup1001": {"ok": True, "cols": [], "rows": []},
+                "seq": {"ok": True, "cols": ["next_seq"], "rows": [["5901"]]},
+            },
+            [{"item_no": "1S3MBFJ112AQ", "location": "1-56-A2-1-05", "amount_now": "500"}],
+        ])
+        ops2 = SmtErpOps(client=fake_1001, commit_runner=fake_commit)
+        r_1001 = ops2.accept_to_1001(
+            "2026005999", [1], {1: "1-56-A2-1-05"}, "wly",
+            allow_local_iqc_pass=True, iqc_inspector="汪燕玲",
+            commit=True, note="测试实写上架", session_file="fake.json",
+        )
+        self.assertEqual(r_1001["preview_1001_id"], "s202605901")
+        self.assertEqual(r_1001["created_1001_id"], "s202609999")
+        self.assertEqual(r_1001["rkd_id"], "s202609999")
+        self.assertEqual(r_1001["lines"][0]["amount"], 1000.0)
+
+    def test_production_smt_runner_path_and_check_accept_editable_fail_closed(self):
+        calls = []
+
+        def fake_smt_runner(verb, payload, db, note, session_file):
+            calls.append((verb, payload, db, note, session_file))
+            if verb == "smt-accept-new":
+                return {"returncode": 0, "stdout": "NUVO_SMT_ACCEPT~2026006123~END\n[committed]\n", "stderr": ""}
+            return {"returncode": 0, "stdout": "NUVO_SMT_1001~s202606123~END\n[committed]\n", "stderr": ""}
+
+        fake_acc = FakePipeClient([{
+            "perm": {"allowed": True, "noacct": False},
+            "po": {
+                "ok": True,
+                "cols": ["stock_no", "stock_xh", "po_status", "line_status", "client_no", "supplier_name",
+                         "stock_man", "money_code", "item_no", "item_name", "unit", "price", "po_qty", "delivered_qty"],
+                "rows": [["2026003100", 1, "已确认", "", "22373", "长晶", "kss", "RMB", "1S3MBFJ112AQ", "贴片整流桥", "PCS", "0.46", "5000", "0"]],
+            },
+            "pend": {"ok": True, "cols": ["pend_qty"], "rows": [["0"]]},
+            "dup": {"ok": True, "cols": ["accept_no", "record", "status"], "rows": []},
+            "seq": {"ok": True, "cols": ["next_seq"], "rows": [["5455"]]},
+        }])
+        ops = SmtErpOps(client=fake_acc, smt_runner=fake_smt_runner)
+        r_acc = ops.accept_new("2026003100", 1, 1000, "DLV-PROD-1", "wly", commit=True, note="生产路径实写", session_file="erp-wly-newnuvo.json")
+        self.assertEqual(r_acc["accept_no"], "2026006123")
+        self.assertEqual(calls[0][0], "smt-accept-new")
+        self.assertEqual(calls[0][1]["allow_over"], False)
+
+        # check_accept_line_editable MUST fail-closed when dup1001 query fails
+        fake_fail_dup = FakePipeClient([{
+            "acc": {"ok": True, "cols": ["status", "check_result"], "rows": [["新单", "n"]]},
+            "dup1001": {"ok": False, "error": "pipe_timeout"},
+        }])
+        chk = SmtErpOps(client=fake_fail_dup).check_accept_line_editable("2026006123", 1)
+        self.assertFalse(chk["editable"])
+        self.assertEqual(chk["code"], "erp_query_failed")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

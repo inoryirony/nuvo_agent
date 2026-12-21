@@ -16,6 +16,7 @@ Design principles:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as _dt
 import json
 import os
@@ -56,7 +57,8 @@ def sql_lit(value: Any, max_gbk_bytes: int | None = None) -> str:
     """Safely format a Python string into a SQL Server 2000 single-quoted literal."""
     if value is None:
         return "NULL"
-    s = str(value).replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
+    # Replace ASCII ';' with full-width '；' so naive ';' splitters (e.g. erp.ps1 exec) never bisect literals.
+    s = str(value).replace("\x00", "").replace("\r", " ").replace("\n", " ").replace(";", "；").strip()
     if max_gbk_bytes is not None:
         # Truncate cleanly on character boundaries so GBK column width is never exceeded
         encoded = s.encode("gbk", errors="replace")
@@ -126,6 +128,50 @@ def natural_loc_key(loc: str) -> tuple[int, list[tuple[int, Any]]]:
         else:
             parts.append((1, tok))
     return (rank, parts)
+
+
+def _extract_created_id(stdout: str, label: str, pattern: str, sentinel_prefix: str = "") -> str:
+    """Strictly extract an ERP-generated document number from erp.ps1 stdout.
+
+    Prefers exact `SENTINEL~<id>~END` lines emitted by `erp.ps1 smt-*` commands;
+    otherwise requires an exact `label` header line followed by a matching data line.
+    Never falls back to scanning arbitrary stdout text (prevents matching PO/timestamp noise).
+    """
+    text = str(stdout or "")
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines()]
+    if sentinel_prefix:
+        s_re = re.compile(rf"^{re.escape(sentinel_prefix)}~({pattern})~END$")
+        for ln in lines:
+            m = s_re.fullmatch(ln)
+            if m:
+                return m.group(1)
+    id_re = re.compile(rf"^(?:{pattern})$")
+    for idx, ln in enumerate(lines):
+        if ln == label:
+            for nxt in lines[idx + 1 :]:
+                if not nxt or set(nxt) <= {"-", "="}:
+                    continue
+                m = id_re.fullmatch(nxt)
+                return m.group(1) if (m and m.lastindex) else (m.group(0) if m else "")
+            return ""
+    return ""
+
+
+def _truncate_gbk(value: Any, max_gbk_bytes: int) -> str:
+    s = str(value or "").replace("\x00", "").replace("\r", " ").replace("\n", " ").replace(";", "；").strip()
+    if len(s.encode("gbk", errors="replace")) <= max_gbk_bytes:
+        return s
+    buf: list[str] = []
+    used = 0
+    for ch in s:
+        ch_b = ch.encode("gbk", errors="replace")
+        if used + len(ch_b) > max_gbk_bytes:
+            break
+        buf.append(ch)
+        used += len(ch_b)
+    return "".join(buf)
 
 
 def _append_write_log(entry: dict[str, Any]) -> None:
@@ -269,6 +315,56 @@ def default_erp_ps1_runner(
     return {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr}
 
 
+def default_erp_smt_runner(
+    command: str,
+    payload: dict[str, Any],
+    db: str,
+    note: str,
+    session_file: str,
+    ps1_path: str = ERP_PS1_PATH,
+) -> dict[str, Any]:
+    """Commit a dedicated guarded SMT verb (`smt-accept-new` / `smt-accept-to-1001`) via erp.ps1."""
+    if not session_file or not os.path.isfile(session_file):
+        raise SmtOpsError(
+            "session_file_required",
+            "实写提交(-Commit)必须提供有效的个人操作员会话文件 (-SessionFile)，禁止用默认管理员会话写入",
+        )
+    if len(_clean(note)) < 4:
+        raise SmtOpsError("note_required", "实写提交(-Commit)必须提供至少 4 字审批/业务说明 (-Note)")
+    b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        ps1_path,
+        command,
+        "-Database",
+        db,
+        "-SessionFile",
+        session_file,
+        "-SmtJsonB64",
+        b64,
+        "-Commit",
+        "-Note",
+        note,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45)
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        hint = ""
+        if "pipe open failed: 5" in stdout or "pipe open failed: 5" in stderr:
+            hint = "（检测到非交互会话 SMB/NTLM 隔离错误 5：实写提交须在宿主机交互桌面会话或交互服务中运行）"
+        raise SmtOpsError(
+            "erp_commit_failed",
+            f"erp.ps1 {command} 提交失败 (rc={proc.returncode}){hint}: {stdout or stderr}",
+            {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr, "command": command},
+        )
+    return {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr, "command": command}
+
+
 class SmtErpOps:
     """High-level SMT ERP read + atomic dry-run/commit write operations."""
 
@@ -276,11 +372,14 @@ class SmtErpOps:
         self,
         client: ErpPipeClient | None = None,
         commit_runner: Callable[..., dict[str, Any]] | None = None,
+        smt_runner: Callable[..., dict[str, Any]] | None = None,
         warehouse: str = DEFAULT_WAREHOUSE,
         db: str = DEFAULT_DB,
     ):
         self.client = client or ErpPipeClient(db=db)
+        self._custom_commit_runner = commit_runner
         self.commit_runner = commit_runner or default_erp_ps1_runner
+        self.smt_runner = smt_runner or default_erp_smt_runner
         self.warehouse = warehouse
         self.db = db
 
@@ -650,16 +749,16 @@ class SmtErpOps:
             st = _clean(r.get("status"))
             cr = _clean(r.get("check_result")).lower()
             l1001, l1001_st = link_map.get((_clean(r.get("accept_no")), _to_int(r.get("record"))), ("", ""))
-            if st == "新单":
+            if st in ("已入库", "已审核"):
+                stage = "completed"
+            elif l1001 and l1001_st == "新单":
+                stage = "pending_1001_audit"
+            elif st == "新单":
                 stage = "pending_iqc"
             elif st == "检验":
                 stage = "qc_rejected"
             elif st == "可入库" and cr == "y" and not l1001:
                 stage = "ready_putaway"
-            elif l1001 and l1001_st == "新单":
-                stage = "pending_1001_audit"
-            elif st in ("已入库", "已审核"):
-                stage = "completed"
             else:
                 stage = "other"
             loc = _clean(r.get("location"))
@@ -1097,6 +1196,23 @@ class SmtErpOps:
             "SELECT RTRIM(@accept_no) AS created_accept_no",
         ]
         sql_batch = "\n".join(sql_stmts)
+        smt_payload = {
+            "po_no": po_c,
+            "po_xh": xh_i,
+            "qty": qty_f,
+            "delivery_no": _truncate_gbk(deliv_c, 30),
+            "accept_date": dt_str,
+            "warehouse": self.warehouse,
+            "client_no": _clean(po["client_no"]),
+            "item_no": item_no,
+            "unit": _clean(po["unit"]),
+            "price": price,
+            "money": money,
+            "money_code": _clean(po["money_code"]) or "RMB",
+            "stock_man": _clean(po["stock_man"]),
+            "remark": _truncate_gbk(remark or ("PDA扫码收货:" + op_c), 60),
+            "allow_over": bool(allow_over),
+        }
         result: dict[str, Any] = {
             "ok": True,
             "action": "accept_new",
@@ -1119,10 +1235,28 @@ class SmtErpOps:
             "remaining_after": round(remaining - qty_f, 4),
             "operator_bh": op_c,
             "sql_preview": sql_batch,
+            "smt_command": "smt-accept-new",
+            "smt_payload": smt_payload,
         }
         if commit:
-            exec_res = self.commit_runner(sql_batch, self.db, note, session_file)
+            if self._custom_commit_runner is not None:
+                exec_res = self._custom_commit_runner(sql_batch, self.db, note, session_file)
+            else:
+                exec_res = self.smt_runner("smt-accept-new", smt_payload, self.db, note, session_file)
             result["commit_result"] = exec_res
+            created_acc = _extract_created_id(
+                exec_res.get("stdout", ""),
+                "created_accept_no",
+                r"20\d{8}",
+                sentinel_prefix="NUVO_SMT_ACCEPT",
+            )
+            if not created_acc:
+                raise SmtOpsError(
+                    "created_id_parse_failed",
+                    "ERP 收货单提交后未能从回显中解析出真实收货单号，为防止单号错绑已中止流程，请核对 ERP 后再操作",
+                    {"preview_accept_no": preview_accept_no, "stdout": (exec_res.get("stdout") or "")[:400]},
+                )
+            result["accept_no"] = created_acc
         _append_write_log({
             "ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "action": "accept_new",
@@ -1133,10 +1267,52 @@ class SmtErpOps:
             "item_no": item_no,
             "qty": qty_f,
             "delivery_no": deliv_c,
+            "accept_no": result["accept_no"],
             "preview_accept_no": preview_accept_no,
             "note": _clean(note),
         })
         return result
+
+    def check_accept_line_editable(self, accept_no: str, record: int = 1) -> dict[str, Any]:
+        """Read-only check whether an ERP cg_accept_account row can still receive an IQC decision."""
+        acc_c = _clean(accept_no)
+        rec_i = int(record or 1)
+        if not acc_c or rec_i <= 0:
+            return {"editable": False, "code": "invalid_accept", "message": "收货单号或行号无效"}
+        res = self.client.query_batch([
+            {
+                "id": "acc",
+                "max_rows": 5,
+                "sql": (
+                    "SELECT RTRIM(accept_no) AS accept_no, record, RTRIM(ISNULL(status,'')) AS status, "
+                    "RTRIM(ISNULL(check_result,'')) AS check_result "
+                    f"FROM cg_accept_account WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {rec_i}"
+                ),
+            },
+            {
+                "id": "dup1001",
+                "max_rows": 5,
+                "sql": (
+                    "SELECT RTRIM(d.id) AS id, RTRIM(m.status) AS status "
+                    "FROM kc_account_detail d JOIN kc_account_master m ON d.id = m.id "
+                    f"WHERE RTRIM(d.plan_no) = {sql_lit(acc_c, 10)} AND d.plan_xh = {rec_i} AND m.event_no = '1001'"
+                ),
+            },
+        ])
+        if not res["acc"].get("ok") or not res["acc"].get("rows"):
+            return {"editable": False, "code": "accept_not_found", "message": f"ERP 中未找到收货行 {acc_c}#{rec_i}"}
+        acc = dict(zip(res["acc"]["cols"], res["acc"]["rows"][0], strict=False))
+        st = _clean(acc.get("status"))
+        if st in ("已入库", "已审核"):
+            return {"editable": False, "code": "already_finalized", "message": f"ERP 收货行 {acc_c}#{rec_i} 已为 {st}，不可修改 IQC 判定"}
+        if st == "检验":
+            return {"editable": False, "code": "erp_rejected", "message": f"ERP 收货行 {acc_c}#{rec_i} 已在桌面判为检验不合格"}
+        if not res["dup1001"].get("ok"):
+            return {"editable": False, "code": "erp_query_failed", "message": "无法校验 ERP 1001 关联状态，请重试"}
+        if res["dup1001"].get("rows"):
+            l_id = _clean(res["dup1001"]["rows"][0][0])
+            return {"editable": False, "code": "already_putaway", "message": f"ERP 收货行 {acc_c}#{rec_i} 已关联入库单 {l_id}，不可修改 IQC 判定"}
+        return {"editable": True, "status": st, "check_result": _clean(acc.get("check_result")).lower()}
 
     # ------------------------------------------------------------------ WRITE 2: accept-qc-pass
     def accept_qc_pass(
@@ -1274,6 +1450,9 @@ class SmtErpOps:
         dj_no: str = "",
         remark: str = "",
         allow_loc_mismatch: bool = False,
+        allow_local_iqc_pass: bool = False,
+        iqc_inspector: str = "",
+        iqc_note: str = "",
         commit: bool = False,
         note: str = "",
         session_file: str = "",
@@ -1283,6 +1462,8 @@ class SmtErpOps:
         rec_list = sorted({int(r) for r in records if int(r) > 0})
         if not acc_c or not rec_list:
             raise SmtOpsError("invalid_args", "收货单号或行号列表不能为空")
+        if allow_local_iqc_pass and len(rec_list) != 1:
+            raise SmtOpsError("single_record_required", "启用本地 IQC 放行晋升时，仅允许单行上架提交")
         if not op_c:
             raise SmtOpsError("missing_operator", "个人操作员账号不能为空")
 
@@ -1303,6 +1484,7 @@ class SmtErpOps:
                     SELECT RTRIM(a.accept_no) AS accept_no, a.record, RTRIM(ISNULL(a.client_no,'')) AS client_no,
                            RTRIM(ISNULL(a.stock_no,'')) AS stock_no, ISNULL(a.stock_xh, 0) AS stock_xh,
                            RTRIM(a.item_no) AS item_no, ISNULL(a.price, 0) AS price,
+                           ISNULL(a.should_amount, 0) AS should_amount,
                            ISNULL(a.amount, 0) AS amount, ISNULL(a.money, 0) AS money,
                            RTRIM(ISNULL(a.status,'')) AS status, RTRIM(ISNULL(a.check_result,'')) AS check_result,
                            RTRIM(ISNULL(a.custom2,'')) AS delivery_no,
@@ -1365,17 +1547,38 @@ class SmtErpOps:
         clients = set()
         stock_nos = set()
         prepared_lines: list[dict[str, Any]] = []
+        promote_recs: list[int] = []
         for idx, row in enumerate(acc_rows, 1):
             rec_i = _to_int(row["record"])
             item_no = _clean(row["item_no"])
             st = _clean(row["status"])
             cr = _clean(row["check_result"]).lower()
-            if st != "可入库" or cr != "y":
+            if st in ("已入库", "已审核"):
+                raise SmtOpsError(
+                    "already_finalized",
+                    f"收货行 {acc_c}#{rec_i} ({item_no}) 已为 {st}，不可重复生成 1001 入库单",
+                )
+            if st == "检验":
+                raise SmtOpsError(
+                    "iqc_rejected",
+                    f"收货行 {acc_c}#{rec_i} ({item_no}) 当前 status=检验(不合格)，禁止上架入库",
+                )
+            if allow_local_iqc_pass:
+                if st == "新单":
+                    promote_recs.append(rec_i)
+                elif st != "可入库" or cr != "y":
+                    raise SmtOpsError(
+                        "iqc_not_passed",
+                        f"收货行 {acc_c}#{rec_i} ({item_no}) 当前 status={st}, check_result={cr}，状态异常不可上架入库",
+                    )
+            elif st != "可入库" or cr != "y":
                 raise SmtOpsError(
                     "iqc_not_passed",
                     f"收货行 {acc_c}#{rec_i} ({item_no}) 当前 status={st}, check_result={cr}，必须经 IQC 放行(可入库/y)方可上架入库",
                 )
             amt = _to_float(row["amount"])
+            if amt <= 0 and allow_local_iqc_pass and st == "新单":
+                amt = _to_float(row.get("should_amount"))
             if amt <= 0:
                 raise SmtOpsError("zero_amount", f"收货行 {acc_c}#{rec_i} 合格数量为 0，不可入库")
             scanned_loc = _clean(location_map.get(rec_i) or location_map.get(str(rec_i)))
@@ -1414,6 +1617,7 @@ class SmtErpOps:
                 "amount": amt,
                 "price": price,
                 "money": money,
+                "promote": rec_i in promote_recs,
             })
 
         if len(clients) > 1:
@@ -1427,11 +1631,42 @@ class SmtErpOps:
         next_seq = _to_int(res["seq"]["rows"][0][0], 1) if res["seq"].get("rows") else 1
         preview_id = f"s{yr}{next_seq:05d}"
 
-        sql_stmts = [
+        sql_stmts: list[str] = []
+        chk_man = _clean(iqc_inspector) or "IQC"
+        chk_info = _clean(iqc_note) or "PDA-IQC合格放行"
+        for ln in prepared_lines:
+            sql_stmts.append(
+                "IF EXISTS (SELECT 1 FROM kc_account_detail d WITH (UPDLOCK, HOLDLOCK) "
+                "JOIN kc_account_master m ON d.id = m.id "
+                f"WHERE RTRIM(d.plan_no) = {sql_lit(acc_c, 10)} AND d.plan_xh = {ln['plan_xh']} AND m.event_no = '1001') "
+                "BEGIN RAISERROR('duplicate_1001_blocked', 16, 1) ROLLBACK TRAN RETURN END"
+            )
+            if ln["promote"]:
+                sql_stmts.append(
+                    "UPDATE cg_accept_account SET "
+                    "status = '可入库', check_result = 'y', "
+                    f"fact_amount = {sql_num(ln['amount'], 4)}, refuse_amount = 0, "
+                    f"amount = {sql_num(ln['amount'], 4)}, money = {sql_num(ln['money'], 2)}, "
+                    f"check_man = {sql_lit(chk_man, 10)}, check_date = GETDATE(), "
+                    f"check_info = {sql_lit(chk_info, 60)} "
+                    f"WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {ln['plan_xh']} "
+                    "AND RTRIM(ISNULL(status,'')) = '新单'\n"
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_state_changed', 16, 1) ROLLBACK TRAN RETURN END"
+                )
+            else:
+                sql_stmts.append(
+                    "IF NOT EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+                    f"WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {ln['plan_xh']} "
+                    "AND RTRIM(ISNULL(status,'')) = '可入库' AND LOWER(RTRIM(ISNULL(check_result,''))) = 'y') "
+                    "BEGIN RAISERROR('cg_accept_account_not_ready', 16, 1) ROLLBACK TRAN RETURN END"
+                )
+        sql_stmts.extend([
             "DECLARE @rkd_id CHAR(10)",
             f"SELECT @rkd_id = 's' + {sql_lit(yr, 4)} + RIGHT('00000' + CAST(ISNULL(MAX(CAST(SUBSTRING(id,6,5) AS INT)),0) + 1 AS VARCHAR(5)), 5) "
             f"FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) "
             f"WHERE id LIKE {sql_lit('s' + yr + '%', 10)} AND LEN(RTRIM(id)) = 10 AND ISNUMERIC(SUBSTRING(id,6,5)) = 1",
+            "IF EXISTS (SELECT 1 FROM kc_account_detail WHERE id = @rkd_id) "
+            "BEGIN RAISERROR('rkd_id_collision', 16, 1) ROLLBACK TRAN RETURN END",
             (
                 "INSERT INTO kc_account_master ("
                 "id, dj_no, event_no, sf_flag, is_tzd, warehouse, client_no, dept_no, kd_man, "
@@ -1442,7 +1677,7 @@ class SmtErpOps:
                 f"{sql_lit(today_str, 10)}, GETDATE(), '', '新单', {sql_lit(remark_val, 100)}"
                 ")"
             ),
-        ]
+        ])
         for ln in prepared_lines:
             sql_stmts.append(
                 "INSERT INTO kc_account_detail ("
@@ -1457,23 +1692,73 @@ class SmtErpOps:
         sql_stmts.append("SELECT RTRIM(@rkd_id) AS created_1001_id")
         sql_batch = "\n".join(sql_stmts)
 
+        smt_payload = {
+            "accept_no": acc_c,
+            "warehouse": self.warehouse,
+            "client_no": client_no,
+            "dept_no": dept_no,
+            "dj_no": _truncate_gbk(dj_val, 10),
+            "remark": _truncate_gbk(remark_val, 100),
+            "bill_date": today_str,
+            "iqc_inspector": _truncate_gbk(chk_man, 10),
+            "iqc_note": _truncate_gbk(chk_info, 60),
+            "lines": [
+                {
+                    "xh": ln["xh"],
+                    "plan_no": ln["plan_no"],
+                    "plan_xh": ln["plan_xh"],
+                    "order_no": ln["order_no"],
+                    "item_no": ln["item_no"],
+                    "location": _truncate_gbk(ln["location"], 40),
+                    "amount": ln["amount"],
+                    "price": ln["price"],
+                    "money": ln["money"],
+                    "promote": ln["promote"],
+                }
+                for ln in prepared_lines
+            ],
+        }
         out: dict[str, Any] = {
             "ok": True,
             "action": "accept_to_1001",
             "mode": "commit" if commit else "dry_run",
+            "rkd_id": preview_id,
             "preview_1001_id": preview_id,
             "accept_no": acc_c,
+            "plan_no": acc_c,
+            "plan_xh": prepared_lines[0]["plan_xh"],
+            "location": prepared_lines[0]["location"],
             "client_no": client_no,
-            "dj_no": dj_val[:10],
+            "dj_no": _truncate_gbk(dj_val, 10),
             "operator_bh": op_c,
             "operator_name": op_name,
             "lines": prepared_lines,
             "warnings": warnings,
             "next_step": "在 ERP 桌面 011006 审核此单据（自动闭环 cg_accept_account / PO / kc_kczz / 财务应付）",
             "sql_preview": sql_batch,
+            "smt_command": "smt-accept-to-1001",
+            "smt_payload": smt_payload,
         }
         if commit:
-            out["commit_result"] = self.commit_runner(sql_batch, self.db, note, session_file)
+            if self._custom_commit_runner is not None:
+                exec_res = self._custom_commit_runner(sql_batch, self.db, note, session_file)
+            else:
+                exec_res = self.smt_runner("smt-accept-to-1001", smt_payload, self.db, note, session_file)
+            out["commit_result"] = exec_res
+            created_1001 = _extract_created_id(
+                exec_res.get("stdout", ""),
+                "created_1001_id",
+                r"s20\d{7}",
+                sentinel_prefix="NUVO_SMT_1001",
+            )
+            if not created_1001:
+                raise SmtOpsError(
+                    "created_id_parse_failed",
+                    "ERP 1001 入库单提交后未能从回显中解析出真实入库单号，请核对 ERP 后再操作",
+                    {"preview_1001_id": preview_id, "stdout": (exec_res.get("stdout") or "")[:400]},
+                )
+            out["created_1001_id"] = created_1001
+            out["rkd_id"] = created_1001
         _append_write_log({
             "ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "action": "accept_to_1001",
@@ -1481,6 +1766,7 @@ class SmtErpOps:
             "operator_bh": op_c,
             "accept_no": acc_c,
             "records": rec_list,
+            "rkd_id": out["rkd_id"],
             "preview_1001_id": preview_id,
             "note": _clean(note),
         })

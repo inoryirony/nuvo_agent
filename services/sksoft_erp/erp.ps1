@@ -60,7 +60,8 @@ param(
   [switch]$AllowOver,
   [switch]$AllowLocMismatch,
   [string]$PlanJsonB64 = '',
-  [string]$PoJsonB64 = ''
+  [string]$PoJsonB64 = '',
+  [string]$SmtJsonB64 = ''
 )
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -1512,6 +1513,121 @@ switch($Command.ToLower()){
     }
     $verifySql = 'SELECT ''NUVO_PO_CONFIRM_ROW~'' + LTRIM(RTRIM(m.stock_no)) + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(m.status,''''))),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(m.ok_man,''''))),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + CAST(ISNULL(da.d_total,0) AS varchar(16)) + ''~'' + CAST(ISNULL(da.d_matched,0) AS varchar(16)) + ''~END'' FROM cg_stock_master m LEFT JOIN (SELECT LTRIM(RTRIM(d.stock_no)) AS stock_no, COUNT(*) AS d_total, ' + $detMatchExpr + ' AS d_matched FROM cg_stock_detail d WHERE LTRIM(RTRIM(d.stock_no)) IN (' + $inList + ') GROUP BY LTRIM(RTRIM(d.stock_no))) da ON da.stock_no = LTRIM(RTRIM(m.stock_no)) WHERE LTRIM(RTRIM(m.stock_no)) IN (' + $inList + ') ORDER BY LTRIM(RTRIM(m.stock_no))'
     Invoke-ErpWrite $stmts $verifySql $cdbh $Database
+  }
+
+  'smt-accept-new' {   # 010718 SMT PDA receiving -> cg_accept_account (status='新单')
+    Test-Permit '010718'
+    $sess1 = Require-Session
+    if($Database -and $Database -ne $sess1.db){ Write-Host ('[reject] write commands are bound to the session database (' + $sess1.db + ')'); exit 3 }
+    if(-not $SmtJsonB64){ Write-Host 'usage: erp.ps1 smt-accept-new -SmtJsonB64 <base64-utf8-json> -SessionFile <sf> [-Commit -Note "..."]'; exit 1 }
+    if($SmtJsonB64.Length -gt 24000){ Write-Host '[reject] SmtJsonB64 exceeds max size (24000 chars)'; exit 1 }
+    try {
+      $req = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($SmtJsonB64))) | ConvertFrom-Json
+    } catch {
+      Write-Host ('[reject] invalid SmtJsonB64: ' + $_.Exception.Message); exit 1
+    }
+    $poNo    = $(if($null -ne $req.po_no){ ([string]$req.po_no).Trim() } else { '' })
+    $poXh    = 0
+    if(-not [int]::TryParse([string]$req.po_xh, [ref]$poXh) -or $poXh -le 0){ Write-Host '[reject] invalid po_xh'; exit 1 }
+    $qty     = 0.0
+    if(-not [double]::TryParse([string]$req.qty, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$qty) -or [double]::IsNaN($qty) -or [double]::IsInfinity($qty) -or $qty -le 0){ Write-Host '[reject] invalid qty'; exit 1 }
+    $price   = 0.0
+    if($null -ne $req.price -and ([string]$req.price).Trim() -ne ''){
+      if(-not [double]::TryParse([string]$req.price, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$price) -or [double]::IsNaN($price) -or [double]::IsInfinity($price) -or $price -lt 0){ Write-Host '[reject] invalid price'; exit 1 }
+    }
+    $money   = [Math]::Round($price * $qty, 2)
+    $delivNo = $(if($null -ne $req.delivery_no){ ([string]$req.delivery_no -replace '[\x00\r\n]', ' ').Trim() } else { '' })
+    $dtStr   = $(if($null -ne $req.accept_date){ ([string]$req.accept_date).Trim() } else { (Get-Date).ToString('yyyy-MM-dd') })
+    try { $null = [DateTime]::ParseExact($dtStr, 'yyyy-MM-dd', $null) } catch { Write-Host '[reject] accept_date must be yyyy-MM-dd'; exit 1 }
+    $yr      = $dtStr.Substring(0, 4)
+    $wh      = $(if($null -ne $req.warehouse -and ([string]$req.warehouse).Trim()){ ([string]$req.warehouse).Trim() } else { '01' })
+    $client  = $(if($null -ne $req.client_no){ ([string]$req.client_no).Trim() } else { '' })
+    $itemNo  = $(if($null -ne $req.item_no){ ([string]$req.item_no).Trim() } else { '' })
+    $unit    = $(if($null -ne $req.unit){ ([string]$req.unit).Trim() } else { '' })
+    $mCode   = $(if($null -ne $req.money_code){ ([string]$req.money_code).Trim() } else { 'RMB' })
+    $sMan    = $(if($null -ne $req.stock_man){ ([string]$req.stock_man).Trim() } else { '' })
+    $rmk     = $(if($null -ne $req.remark){ ([string]$req.remark -replace '[\x00\r\n]', ' ').Trim() } else { 'PDA扫码收货:' + $sess1.bh })
+    if(-not $poNo -or -not $delivNo -or -not $client -or -not $itemNo){ Write-Host '[reject] po_no, delivery_no, client_no, item_no are required'; exit 1 }
+    $allowOver = [bool]$req.allow_over
+    $Target = $poNo + '#' + $poXh
+    $stmts = @(
+      ('IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse=' + (SqlLit $wh) + ') BEGIN RAISERROR(''unknown_warehouse'', 16, 1); ROLLBACK TRAN; RETURN END'),
+      ('IF NOT EXISTS (SELECT 1 FROM cg_stock_master m WITH (UPDLOCK, HOLDLOCK) JOIN cg_stock_detail d ON m.stock_no = d.stock_no WHERE RTRIM(m.stock_no)=' + (SqlLit $poNo) + ' AND d.record=' + $poXh + ' AND RTRIM(m.client_no)=' + (SqlLit $client) + ' AND RTRIM(d.item_no)=' + (SqlLit $itemNo) + ' AND RTRIM(ISNULL(m.status,''''))=''已确认'' AND RTRIM(ISNULL(d.status,'''')) NOT IN (''已完成'',''已取消'',''中止'',''关闭'')) BEGIN RAISERROR(''po_not_confirmed_or_closed'', 16, 1); ROLLBACK TRAN; RETURN END'),
+      ('IF EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) WHERE RTRIM(stock_no)=' + (SqlLit $poNo) + ' AND stock_xh=' + $poXh + ' AND RTRIM(ISNULL(custom2,''''))=' + (SqlLit $delivNo) + ') BEGIN RAISERROR(''duplicate_delivery_scan'', 16, 1); ROLLBACK TRAN; RETURN END')
+    )
+    if(-not $allowOver){
+      $stmts += ('IF EXISTS (SELECT 1 FROM cg_stock_detail d WHERE RTRIM(d.stock_no)=' + (SqlLit $poNo) + ' AND d.record=' + $poXh + ' AND ' + (NumLit $qty) + ' > (ISNULL(d.amount,0) - ISNULL(d.delivery_amount,0) - ISNULL((SELECT SUM(ISNULL(a.should_amount,0)) FROM cg_accept_account a WHERE RTRIM(a.stock_no)=RTRIM(d.stock_no) AND a.stock_xh=d.record AND RTRIM(ISNULL(a.status,'''')) IN (''新单'',''可入库'',''检验'')), 0) + 0.0001)) BEGIN RAISERROR(''over_delivery_blocked'', 16, 1); ROLLBACK TRAN; RETURN END')
+    }
+    $stmts += 'DECLARE @accept_no CHAR(10)'
+    $stmts += ('SELECT @accept_no = ' + (SqlLit $yr) + ' + RIGHT(''000000'' + CAST(ISNULL(MAX(CAST(SUBSTRING(accept_no,5,6) AS INT)),0) + 1 AS VARCHAR(6)), 6) FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) WHERE SUBSTRING(accept_no,1,4) = ' + (SqlLit $yr) + ' AND LEN(RTRIM(accept_no)) = 10 AND ISNUMERIC(SUBSTRING(accept_no,5,6)) = 1')
+    $stmts += ('INSERT INTO cg_accept_account (accept_no, record, client_no, stock_no, stock_xh, accept_date, item_no, unit, price, money_code, should_amount, fact_amount, refuse_amount, amount, money, check_info, check_man, check_date, check_result, store_no, store_man, stock_man, invoice_bz, status, remark, custom2) VALUES (@accept_no, 1, ' + (SqlLit $client) + ', ' + (SqlLit $poNo) + ', ' + $poXh + ', ' + (SqlLit $dtStr) + ', ' + (SqlLit $itemNo) + ', ' + (SqlLit $unit) + ', ' + (NumLit $price) + ', ' + (SqlLit $mCode) + ', ' + (NumLit $qty) + ', ' + (NumLit $qty) + ', 0, ' + (NumLit $qty) + ', ' + (NumLit $money) + ', '''', '''', NULL, ''n'', ' + (SqlLit $wh) + ', '''', ' + (SqlLit $sMan) + ', ''n'', ''新单'', ' + (SqlLit $rmk) + ', ' + (SqlLit $delivNo) + ')')
+    $verifySql = 'SELECT ''NUVO_SMT_ACCEPT~'' + RTRIM(@accept_no) + ''~END'''
+    Invoke-ErpWrite $stmts $verifySql '010718' $Database
+  }
+
+  'smt-accept-to-1001' {   # 011001 SMT PDA putaway -> optional atomic cg_accept_account promotion + 1001 draft
+    Test-Permit '011001'
+    $sess1 = Require-Session
+    if($Database -and $Database -ne $sess1.db){ Write-Host ('[reject] write commands are bound to the session database (' + $sess1.db + ')'); exit 3 }
+    if(-not $SmtJsonB64){ Write-Host 'usage: erp.ps1 smt-accept-to-1001 -SmtJsonB64 <base64-utf8-json> -SessionFile <sf> [-Commit -Note "..."]'; exit 1 }
+    if($SmtJsonB64.Length -gt 24000){ Write-Host '[reject] SmtJsonB64 exceeds max size (24000 chars)'; exit 1 }
+    try {
+      $req = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($SmtJsonB64))) | ConvertFrom-Json
+    } catch {
+      Write-Host ('[reject] invalid SmtJsonB64: ' + $_.Exception.Message); exit 1
+    }
+    $accNo   = $(if($null -ne $req.accept_no){ ([string]$req.accept_no).Trim() } else { '' })
+    $wh      = $(if($null -ne $req.warehouse -and ([string]$req.warehouse).Trim()){ ([string]$req.warehouse).Trim() } else { '01' })
+    $client  = $(if($null -ne $req.client_no){ ([string]$req.client_no).Trim() } else { '' })
+    $deptNo  = $(if($null -ne $req.dept_no -and ([string]$req.dept_no).Trim()){ ([string]$req.dept_no).Trim() } else { '0111' })
+    $djVal   = $(if($null -ne $req.dj_no){ ([string]$req.dj_no -replace '[\x00\r\n]', ' ').Trim() } else { '' })
+    $rmk     = $(if($null -ne $req.remark){ ([string]$req.remark -replace '[\x00\r\n]', ' ').Trim() } else { '' })
+    $today   = $(if($null -ne $req.bill_date -and ([string]$req.bill_date).Trim()){ ([string]$req.bill_date).Trim() } else { (Get-Date).ToString('yyyy-MM-dd') })
+    try { $null = [DateTime]::ParseExact($today, 'yyyy-MM-dd', $null) } catch { Write-Host '[reject] bill_date must be yyyy-MM-dd'; exit 1 }
+    $yr      = $today.Substring(0, 4)
+    $chkMan  = $(if($null -ne $req.iqc_inspector -and ([string]$req.iqc_inspector).Trim()){ ([string]$req.iqc_inspector -replace '[\x00\r\n]', ' ').Trim() } else { 'IQC' })
+    $chkInfo = $(if($null -ne $req.iqc_note -and ([string]$req.iqc_note).Trim()){ ([string]$req.iqc_note -replace '[\x00\r\n]', ' ').Trim() } else { 'PDA-IQC合格放行' })
+    $reqLines = @($req.lines)
+    if(-not $accNo -or -not $client -or $reqLines.Count -eq 0 -or $reqLines.Count -gt 50){ Write-Host '[reject] accept_no, client_no and 1..50 lines are required'; exit 1 }
+    $Target = $accNo
+    $opName = $(if($sess1.yhmc){ [string]$sess1.yhmc } else { [string]$sess1.bh })
+    $stmts = @(
+      ('IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse=' + (SqlLit $wh) + ') BEGIN RAISERROR(''unknown_warehouse'', 16, 1); ROLLBACK TRAN; RETURN END'),
+      ('IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no=' + (SqlLit $deptNo) + ') BEGIN RAISERROR(''unknown_dept'', 16, 1); ROLLBACK TRAN; RETURN END')
+    )
+    $detailStmts = @()
+    $seenXh = @{}
+    $seenPlanXh = @{}
+    foreach($ln in $reqLines){
+      $xh = 0; $planXh = 0; $amt = 0.0; $prc = 0.0
+      if(-not [int]::TryParse([string]$ln.xh, [ref]$xh) -or $xh -le 0){ Write-Host '[reject] invalid line xh'; exit 1 }
+      if(-not [int]::TryParse([string]$ln.plan_xh, [ref]$planXh) -or $planXh -le 0){ Write-Host '[reject] invalid plan_xh'; exit 1 }
+      if($seenXh.ContainsKey($xh) -or $seenPlanXh.ContainsKey($planXh)){ Write-Host '[reject] duplicate xh or plan_xh in lines'; exit 1 }
+      $seenXh[$xh] = $true; $seenPlanXh[$planXh] = $true
+      if(-not [double]::TryParse([string]$ln.amount, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$amt) -or [double]::IsNaN($amt) -or [double]::IsInfinity($amt) -or $amt -le 0){ Write-Host '[reject] invalid line amount'; exit 1 }
+      if(-not [double]::TryParse([string]$ln.price, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$prc) -or [double]::IsNaN($prc) -or [double]::IsInfinity($prc) -or $prc -lt 0){ Write-Host '[reject] invalid line price'; exit 1 }
+      $mny = [Math]::Round($prc * $amt, 2)
+      $ino = $(if($null -ne $ln.item_no){ ([string]$ln.item_no).Trim() } else { '' })
+      $loc = $(if($null -ne $ln.location){ ([string]$ln.location -replace '[\x00\r\n]', ' ').Trim() } else { '' })
+      $ord = $(if($null -ne $ln.order_no){ ([string]$ln.order_no).Trim() } else { '' })
+      if(-not $ino -or -not $loc){ Write-Host '[reject] line item_no and location are required'; exit 1 }
+      $stmts += ('IF (SELECT COUNT(*) FROM kc_kczz WHERE RTRIM(item_no)=' + (SqlLit $ino) + ' AND warehouse=' + (SqlLit $wh) + ') > 1 BEGIN RAISERROR(''multi_location_redline'', 16, 1); ROLLBACK TRAN; RETURN END')
+      $stmts += ('IF EXISTS (SELECT 1 FROM kc_account_detail d WITH (UPDLOCK, HOLDLOCK) JOIN kc_account_master m ON d.id = m.id WHERE RTRIM(d.plan_no)=' + (SqlLit $accNo) + ' AND d.plan_xh=' + $planXh + ' AND m.event_no=''1001'') BEGIN RAISERROR(''duplicate_1001_blocked'', 16, 1); ROLLBACK TRAN; RETURN END')
+      if([bool]$ln.promote){
+        $stmts += ('UPDATE cg_accept_account SET status=''可入库'', check_result=''y'', fact_amount=' + (NumLit $amt) + ', refuse_amount=0, amount=' + (NumLit $amt) + ', money=' + (NumLit $mny) + ', check_man=' + (SqlLit $chkMan) + ', check_date=GETDATE(), check_info=' + (SqlLit $chkInfo) + ' WHERE RTRIM(accept_no)=' + (SqlLit $accNo) + ' AND record=' + $planXh + ' AND RTRIM(item_no)=' + (SqlLit $ino) + ' AND RTRIM(client_no)=' + (SqlLit $client) + ' AND RTRIM(ISNULL(status,''''))=''新单''')
+        $stmts += 'IF @@ROWCOUNT <> 1 BEGIN RAISERROR(''cg_accept_account_state_changed'', 16, 1); ROLLBACK TRAN; RETURN END'
+      } else {
+        $stmts += ('IF NOT EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) WHERE RTRIM(accept_no)=' + (SqlLit $accNo) + ' AND record=' + $planXh + ' AND RTRIM(item_no)=' + (SqlLit $ino) + ' AND RTRIM(client_no)=' + (SqlLit $client) + ' AND RTRIM(ISNULL(status,''''))=''可入库'' AND LOWER(RTRIM(ISNULL(check_result,'''')))=''y'') BEGIN RAISERROR(''cg_accept_account_not_ready'', 16, 1); ROLLBACK TRAN; RETURN END')
+      }
+      $detailStmts += ('INSERT INTO kc_account_detail (id, xh, item_no, location, order_no, h_amount, amount, price, money, plan_no, plan_xh, status) VALUES (@rkd_id, ' + $xh + ', ' + (SqlLit $ino) + ', ' + (SqlLit $loc) + ', ' + (SqlLit $ord) + ', ' + (NumLit $amt) + ', ' + (NumLit $amt) + ', ' + (NumLit $prc) + ', ' + (NumLit $mny) + ', ' + (SqlLit $accNo) + ', ' + $planXh + ', '''')')
+    }
+    $stmts += 'DECLARE @rkd_id CHAR(10)'
+    $stmts += ('SELECT @rkd_id = ''s'' + ' + (SqlLit $yr) + ' + RIGHT(''00000'' + CAST(ISNULL(MAX(CAST(SUBSTRING(id,6,5) AS INT)),0) + 1 AS VARCHAR(5)), 5) FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) WHERE id LIKE ' + (SqlLit ('s' + $yr + '%')) + ' AND LEN(RTRIM(id)) = 10 AND ISNUMERIC(SUBSTRING(id,6,5)) = 1')
+    $stmts += 'IF EXISTS (SELECT 1 FROM kc_account_detail WHERE id = @rkd_id) BEGIN RAISERROR(''rkd_id_collision'', 16, 1); ROLLBACK TRAN; RETURN END'
+    $stmts += ('INSERT INTO kc_account_master (id, dj_no, event_no, sf_flag, is_tzd, warehouse, client_no, dept_no, kd_man, h_date, i_date, by_man, status, remark) VALUES (@rkd_id, ' + (SqlLit $djVal) + ', ''1001'', ''s'', ''n'', ' + (SqlLit $wh) + ', ' + (SqlLit $client) + ', ' + (SqlLit $deptNo) + ', ' + (SqlLit $opName) + ', ' + (SqlLit $today) + ', GETDATE(), '''', ''新单'', ' + (SqlLit $rmk) + ')')
+    $stmts += $detailStmts
+    $verifySql = 'SELECT ''NUVO_SMT_1001~'' + RTRIM(@rkd_id) + ''~END'''
+    Invoke-ErpWrite $stmts $verifySql '011001' $Database
   }
 
   default {

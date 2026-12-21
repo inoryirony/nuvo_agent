@@ -308,8 +308,8 @@ class TestSmtPda(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["code"], "invalid_inspector")
 
-        # 6. Commit mode delegates directly to ops.accept_qc_pass
-        commit_app = SmtPdaApp(ops=self.stub_ops, store=self.store, commit=True, notifier=self.notifier)
+        # 6. Commit mode with opt-in erp_iqc_sync=True delegates directly to ops.accept_qc_pass
+        commit_app = SmtPdaApp(ops=self.stub_ops, store=self.store, commit=True, notifier=self.notifier, erp_iqc_sync=True)
         c_res = commit_app.iqc_decide({
             "client_tx_id": "iqc-commit-1",
             "inspector": "沈曙光",
@@ -990,3 +990,220 @@ def test_notify_fail_closed_malformed_configs_match_and_post_erp_safety():
         assert d1["ok"] is True
         assert d1["result"]["dingtalk_notify"] == {"sent": False, "error": "boom-rej"}
         assert store.get_tx("tx-boom-rej") is not None
+
+
+def test_commit_mode_local_iqc_flow_skips_010719_and_enforces_gate():
+    import tempfile
+
+    class _CommitStubOps(StubOps):
+        def __init__(self):
+            self.qc_pass_calls = []
+            self.putaway_calls = []
+            self.queue_rows = [
+                {
+                    "accept_no": "2026005455",
+                    "record": 1,
+                    "item_no": "N1S2BAS16LTAQ",
+                    "item_name": "贴片开关二极管",
+                    "delivery_no": "DLV-LIVE-1",
+                    "status": "新单",
+                    "check_result": "n",
+                    "linked_1001_id": "",
+                    "stage": "pending_iqc",
+                },
+                {
+                    "accept_no": "2026005456",
+                    "record": 1,
+                    "item_no": "N1S2FR10700BQ",
+                    "item_name": "贴片二极管",
+                    "delivery_no": "DLV-LIVE-2",
+                    "status": "新单",
+                    "check_result": "n",
+                    "linked_1001_id": "",
+                    "stage": "pending_iqc",
+                },
+            ]
+
+        def accept_new(self, po_no, po_xh, qty, delivery_no, operator_bh, **kw):
+            return {
+                "ok": True,
+                "mode": "commit" if kw.get("commit") else "dry_run",
+                "accept_no": "2026005455",
+                "record": 1,
+                "item_no": "N1S2BAS16LTAQ",
+                "item_name": "贴片开关二极管",
+                "supplier_name": "长晶",
+                "stock_man": "翁杏娟",
+                "operator_name": "吴丽英",
+            }
+
+        def list_smt_queue(self, days=14, limit=200):
+            return [dict(r) for r in self.queue_rows]
+
+        def list_unaudited_1001_smt(self, days=14, limit=100):
+            return []
+
+        def accept_qc_pass(self, **kw):
+            self.qc_pass_calls.append(kw)
+            raise AssertionError("accept_qc_pass (010719) must NOT be called when erp_iqc_sync=False")
+
+        def accept_to_1001(self, **kw):
+            self.putaway_calls.append(kw)
+            if not kw.get("allow_local_iqc_pass"):
+                raise _pda_server.SmtOpsError("iqc_not_passed", "未经 IQC 放行禁止入库")
+            return {
+                "ok": True,
+                "mode": "commit" if kw.get("commit") else "dry_run",
+                "rkd_id": "s202605901",
+                "created_1001_id": "s202605901",
+            }
+
+    class _NoopNotifier:
+        def notify_receive(self, info):
+            return {"sent": True}
+        def notify_pass(self, info):
+            return {"sent": True}
+        def notify_reject(self, info):
+            return {"sent": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        ops = _CommitStubOps()
+        store = SmtStore(os.path.join(td, "live.sqlite3"))
+        app = SmtPdaApp(ops=ops, store=store, commit=True, session_file="wly.json", notifier=_NoopNotifier())
+
+        # 1. Live receive writes commit flow row
+        r_recv = app.receive({
+            "operator_bh": "wly",
+            "stock_no": "2026003100",
+            "stock_xh": 1,
+            "qty": 1000,
+            "delivery_no": "DLV-LIVE-1",
+            "client_tx_id": "tx-live-recv-1",
+        })
+        assert r_recv["ok"] is True
+
+        # 2. Putaway BEFORE IQC pass MUST fail with iqc_not_passed
+        r_early = app.putaway({
+            "operator_bh": "wly",
+            "accept_no": "2026005455",
+            "record": 1,
+            "location": "1-56-A2-1-05",
+        })
+        assert r_early["ok"] is False
+        assert r_early["code"] == "iqc_not_passed"
+
+        # 3. IQC pass skips ERP 010719, updates local commit flow, overlays queue -> ready_putaway
+        r_pass = app.iqc_decide({
+            "inspector": "汪燕玲",
+            "result": "pass",
+            "accept_no": "2026005455",
+            "record": 1,
+            "item_no": "N1S2BAS16LTAQ",
+            "qty": 1000,
+            "note": "外观电性合格",
+        })
+        assert r_pass["ok"] is True
+        assert ops.qc_pass_calls == []
+        q1 = app.queue()
+        assert [r["accept_no"] for r in q1["ready_putaway"]] == ["2026005455"]
+        assert q1["ready_putaway"][0]["check_man"] == "汪燕玲"
+        assert [r["accept_no"] for r in q1["pending_iqc"]] == ["2026005456"]
+
+        # 4. Putaway AFTER IQC pass succeeds with allow_local_iqc_pass=True
+        r_put = app.putaway({
+            "operator_bh": "wly",
+            "accept_no": "2026005455",
+            "record": 1,
+            "location": "1-56-A2-1-05",
+            "delivery_no": "DLV-LIVE-1",
+        })
+        assert r_put["ok"] is True
+        assert ops.putaway_calls[-1]["allow_local_iqc_pass"] is True
+        assert ops.putaway_calls[-1]["iqc_inspector"] == "汪燕玲"
+
+        # 5. Re-deciding IQC after putaway MUST be blocked
+        r_redecide = app.iqc_decide({
+            "inspector": "汪燕玲",
+            "result": "reject",
+            "accept_no": "2026005455",
+            "record": 1,
+            "item_no": "N1S2BAS16LTAQ",
+            "qty": 1000,
+        })
+        assert r_redecide["ok"] is False
+        assert r_redecide["code"] == "already_putaway"
+
+        # 6. IQC reject overlays queue -> qc_rejected and HARD-BLOCKS putaway
+        r_rej = app.iqc_decide({
+            "inspector": "沈曙光",
+            "result": "reject",
+            "accept_no": "2026005456",
+            "record": 1,
+            "item_no": "N1S2FR10700BQ",
+            "qty": 500,
+            "note": "氧化",
+        })
+        assert r_rej["ok"] is True
+        q2 = app.queue()
+        assert [r["accept_no"] for r in q2["qc_rejected"]] == ["2026005456"]
+        r_put_rej = app.putaway({
+            "operator_bh": "wly",
+            "accept_no": "2026005456",
+            "record": 1,
+            "location": "1-56-A2-1-05",
+        })
+        assert r_put_rej["ok"] is False
+        assert r_put_rej["code"] == "iqc_rejected"
+
+        # 7. Re-deciding rejected row to pass MUST require explicit override_reject=True
+        r_flip_blocked = app.iqc_decide({
+            "inspector": "汪燕玲",
+            "result": "pass",
+            "accept_no": "2026005456",
+            "record": 1,
+            "item_no": "N1S2FR10700BQ",
+            "qty": 500,
+        })
+        assert r_flip_blocked["ok"] is False
+        assert r_flip_blocked["code"] == "reject_override_required"
+
+        # 8. P0-2: >350 newer completed commit flows must NEVER evict an older qc_rejected row from queue()
+        for i in range(350):
+            acc_old = f"202609{i:04d}"
+            store.record_iqc_decision(
+                accept_no=acc_old, record=1, result="pass", inspector="汪燕玲",
+                item_no="N1S2BAS16LTAQ", erp_mode="commit",
+            )
+            store.mark_iqc_flow_completed(acc_old, record=1, erp_mode="commit", require_pass=True)
+        q3 = app.queue()
+        assert [r["accept_no"] for r in q3["qc_rejected"]] == ["2026005456"]
+        assert "2026005456" not in [r["accept_no"] for r in q3["pending_iqc"]]
+
+        # 9. P1-4: DRILL- putaway MUST NOT bypass IQC reject / unpassed gate
+        store.record_iqc_decision(
+            accept_no="DRILL-999", record=1, result="reject", inspector="汪燕玲",
+            item_no="N1S2FR10700BQ", erp_mode="dry_run",
+        )
+        r_drill_rej = app.putaway({
+            "operator_bh": "wly",
+            "accept_no": "DRILL-999",
+            "record": 1,
+            "location": "1-56-A2-1-05",
+            "commit": False,
+        })
+        assert r_drill_rej["ok"] is False
+        assert r_drill_rej["code"] == "iqc_rejected"
+
+        # 10. P1-5: Live iqc_decide checks ERP state when ops provides check_accept_line_editable
+        ops.check_accept_line_editable = lambda acc, rec: {"editable": False, "code": "already_finalized", "message": "ERP已入库"}
+        r_erp_final = app.iqc_decide({
+            "inspector": "汪燕玲",
+            "result": "pass",
+            "accept_no": "2026005456",
+            "record": 1,
+            "item_no": "N1S2FR10700BQ",
+            "qty": 500,
+            "override_reject": True,
+        })
+        assert r_erp_final["ok"] is False
+        assert r_erp_final["code"] == "already_finalized"

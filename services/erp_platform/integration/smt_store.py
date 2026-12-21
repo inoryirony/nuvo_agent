@@ -15,6 +15,7 @@ import io
 import json
 import os
 import sqlite3
+from collections.abc import Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -560,18 +561,78 @@ class SmtStore:
             ).fetchone()
             return dict(row)
 
-    def mark_iqc_flow_completed(self, accept_no: str, record: int = 1, erp_mode: str = "dry_run") -> dict[str, Any] | None:
+    def get_iqc_flow(self, accept_no: str, record: int = 1, erp_mode: str = "commit") -> dict[str, Any] | None:
+        acc = (accept_no or "").strip()
+        if not acc:
+            return None
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM smt_pda_iqc_flow WHERE accept_no = ? AND record = ? AND erp_mode = ?",
+                (acc, int(record or 1), (erp_mode or "commit").strip()),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_iqc_flows_by_keys(
+        self,
+        keys: Sequence[tuple[str, int]],
+        erp_mode: str = "commit",
+    ) -> dict[tuple[str, int], dict[str, Any]]:
+        clean_keys = sorted({((a or "").strip(), int(r or 1)) for a, r in keys if (a or "").strip()})
+        if not clean_keys:
+            return {}
+        mode = (erp_mode or "commit").strip()
+        out: dict[tuple[str, int], dict[str, Any]] = {}
+        # Chunk to stay well below SQLite max bind parameter limit
+        chunk_size = 200
+        with self._conn() as conn:
+            for i in range(0, len(clean_keys), chunk_size):
+                chunk = clean_keys[i : i + chunk_size]
+                clauses = " OR ".join("(accept_no = ? AND record = ?)" for _ in chunk)
+                params: list[Any] = [mode]
+                for acc, rec in chunk:
+                    params.extend([acc, rec])
+                rows = conn.execute(
+                    f"SELECT * FROM smt_pda_iqc_flow WHERE erp_mode = ? AND ({clauses})",
+                    params,
+                ).fetchall()
+                for row in rows:
+                    d = dict(row)
+                    out[(d["accept_no"], int(d["record"]))] = d
+        return out
+
+    def mark_iqc_flow_completed(
+        self,
+        accept_no: str,
+        record: int = 1,
+        erp_mode: str = "dry_run",
+        require_pass: bool = False,
+    ) -> dict[str, Any] | None:
         now = _now_iso()
+        acc = (accept_no or "").strip()
+        rec_i = int(record or 1)
+        mode = (erp_mode or "dry_run").strip()
+        extra = " AND qc_result = 'pass'" if require_pass else ""
         with self._conn() as conn:
             conn.execute(
-                "UPDATE smt_pda_iqc_flow SET stage = 'completed', updated_at = ? WHERE accept_no = ? AND record = ? AND erp_mode = ?",
-                (now, (accept_no or "").strip(), int(record or 1), (erp_mode or "dry_run").strip()),
+                f"UPDATE smt_pda_iqc_flow SET stage = 'completed', updated_at = ? "
+                f"WHERE accept_no = ? AND record = ? AND erp_mode = ?{extra}",
+                (now, acc, rec_i, mode),
             )
             row = conn.execute(
                 "SELECT * FROM smt_pda_iqc_flow WHERE accept_no = ? AND record = ? AND erp_mode = ?",
-                ((accept_no or "").strip(), int(record or 1), (erp_mode or "dry_run").strip()),
+                (acc, rec_i, mode),
             ).fetchone()
             return dict(row) if row else None
+
+    def resolve_exceptions_by_dedup_prefix(self, dedup_key: str, resolved_by: str, resolve_note: str = "") -> int:
+        now = _now_iso()
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE smt_exceptions SET status='resolved', resolved_at=?, resolved_by=?, resolve_note=? "
+                "WHERE status='open' AND dedup_key = ?",
+                (now, resolved_by.strip(), resolve_note.strip(), dedup_key.strip()),
+            )
+            return int(cur.rowcount or 0)
 
     def list_iqc_flow(
         self,
