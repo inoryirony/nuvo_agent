@@ -3,7 +3,7 @@
 
 Fetches an approved/in-progress OA payment request by `procInstId` using the host's
 `dws` CLI session, enforces fail-closed DM-only + processCode allowlist + participant
-access control, and renders the approved A4 portrait 7-row `费用请款单` PDF plus a
+access control, and renders the approved A4 portrait 7-row `用款申请单` PDF plus a
 150dpi PNG preview under an allowed print export directory.
 """
 
@@ -498,7 +498,7 @@ def render_voucher_html(data: dict[str, Any]) -> str:
 </style>
 </head>
 <body>
-  <h1>费用请款单</h1>
+  <h1>用款申请单</h1>
   <table class="main">
     <colgroup>
       <col style="width:15.5%" />
@@ -636,8 +636,8 @@ def handle_render(
     safe_uid = _safe_segment(caller_uid, "user")
     safe_biz = _safe_segment(data["business_id"], "voucher")
     out_dir = _export_root() / safe_uid
-    pdf_path = out_dir / f"费用请款单_{safe_biz}.pdf"
-    png_path = out_dir / f"费用请款单_{safe_biz}.png"
+    pdf_path = out_dir / f"用款申请单_{safe_biz}.pdf"
+    png_path = out_dir / f"用款申请单_{safe_biz}.png"
 
     renderer = pdf_renderer or _default_render_pdf_and_png
     pages = renderer(html_doc, pdf_path, png_path)
@@ -675,7 +675,7 @@ def describe_tools() -> dict[str, Any]:
                 "lock": LOCK_NAME,
                 "description": (
                     "只读拉取钉钉「用款申请」OA 审批单（通过 procInstId），"
-                    "校验私聊 + 模板白名单 + 审批参与者权限后，按公司标准 A4 竖版「费用请款单」格式"
+                    "校验私聊 + 模板白名单 + 审批参与者权限后，按公司标准 A4 竖版「用款申请单」格式"
                     "生成 PDF 与 150dpi 预览 PNG（账号/开户行未填留空，底栏印电子审批文字记录，无免责脚注）。"
                     "返回 pdf_path 与 preview_png_path，请先用 read 视觉验收后再调用 printers / print_file 打印。"
                 ),
