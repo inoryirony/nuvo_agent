@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only DingTalk OA payment voucher renderer (`oa_payment_voucher_render`).
+"""Read-only DingTalk OA voucher renderer (`oa_payment_voucher_render`).
 
-Fetches an approved/in-progress OA payment request by `procInstId` using the host's
-`dws` CLI session, enforces fail-closed DM-only + processCode allowlist + participant
-access control, and renders the approved A4 portrait 7-row `用款申请单` PDF plus a
-150dpi PNG preview under an allowed print export directory.
+Fetches an approved/in-progress OA payment request (`用款申请`) or reimbursement
+(`报销`) by `procInstId` using the host's `dws` CLI session, enforces fail-closed
+DM-only + processCode allowlist + participant access control, and renders an A4
+portrait `用款申请单` or `费用报销单` PDF plus a 150dpi PNG preview under an
+allowed print export directory. No handwritten signature images are embedded.
 """
 
 from __future__ import annotations
@@ -34,7 +35,9 @@ LOCK_NAME = "oa_voucher"
 
 DEFAULT_DWS_BIN = r"C:\Users\pc\Application Data\npm\dws.exe"
 DEFAULT_EDGE_BIN = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-DEFAULT_PROCESS_CODES = ("PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E",)
+PAYMENT_PROCESS_CODE = "PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E"
+REIMBURSEMENT_PROCESS_CODE = "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-U7P1SGII-M3"
+DEFAULT_PROCESS_CODES = (PAYMENT_PROCESS_CODE, REIMBURSEMENT_PROCESS_CODE)
 DEFAULT_ADMIN_PRINCIPALS = frozenset({"owner", "MALL", "MATZ"})
 DEFAULT_EXPORT_DIR = r"D:\work\sksoft-erp\exports\oa-vouchers"
 
@@ -338,7 +341,7 @@ def _extract_approval_slots(
     for op in ops:
         show_name = str(op.get("showName") or "").strip()
         entry = _fmt_entry(op)
-        if "部门主管" in show_name:
+        if "部门主管" in show_name or "直接主管" in show_name:
             slots[0].append(entry)
         elif "财务主管" in show_name or "会计主管" in show_name:
             slots[1].append(entry)
@@ -550,6 +553,280 @@ def render_voucher_html(data: dict[str, Any]) -> str:
 """
 
 
+def _parse_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str) and raw.strip().startswith("["):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _to_decimal(raw_val: Any) -> Decimal | None:
+    text = str(raw_val or "").strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        return Decimal(text).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None
+
+
+def extract_reimbursement_data(
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+) -> dict[str, Any]:
+    fields: dict[str, dict[str, Any]] = {}
+    for fv in detail.get("formValueVOS") or ():
+        if not isinstance(fv, dict):
+            continue
+        name = str(fv.get("name") or "").strip()
+        if name:
+            fields[name] = fv
+        fid = str(fv.get("id") or "").strip()
+        if fid and fid not in fields:
+            fields[fid] = fv
+
+    table_fv = fields.get("报销明细") or fields.get("TableField-MINGXI") or {}
+    rows: list[dict[str, str]] = []
+    running_total = Decimal("0.00")
+    has_numeric_row = False
+    for raw_row in _parse_json_list(table_fv.get("value")):
+        if not isinstance(raw_row, dict):
+            continue
+        content = ""
+        amt_raw: Any = ""
+        for cell in raw_row.get("rowValue") or ():
+            if not isinstance(cell, dict):
+                continue
+            label = str(cell.get("label") or "").strip()
+            key = str(cell.get("key") or "").strip()
+            val = cell.get("value")
+            if "金额" in label or key.startswith("MoneyField"):
+                amt_raw = val
+            elif "报销内容" in label or "内容" in label or key == "报销类别":
+                content = str(val or "").strip()
+        dec = _to_decimal(amt_raw)
+        if dec is not None:
+            running_total += dec
+            has_numeric_row = True
+            amt_str = f"{dec:,.2f}"
+        else:
+            amt_str = str(amt_raw or "").strip()
+        if content or amt_str:
+            rows.append({"content": content, "amount": amt_str})
+
+    ext = _parse_json_dict(table_fv.get("extValue"))
+    stat_list = ext.get("statValue") if isinstance(ext.get("statValue"), list) else []
+    stat0 = stat_list[0] if stat_list and isinstance(stat_list[0], dict) else {}
+    total_raw = stat0.get("num")
+    if total_raw is None or str(total_raw).strip() == "":
+        total_raw = str(running_total) if has_numeric_row else ""
+    total_num, total_upper = _format_amount(total_raw, stat0)
+
+    photo_count = len(_parse_json_list((fields.get("图片") or {}).get("value")))
+    attach_count = len(_parse_json_list((fields.get("附件") or {}).get("value")))
+
+    orig_uid = str(detail.get("originatorUserid") or detail.get("originatorUserId") or "").strip()
+    applicant = resolve_name(orig_uid) if orig_uid else ""
+    dept = str(detail.get("originatorDeptName") or "").strip()
+    if not dept:
+        dept = str((fields.get("报销部门") or fields.get("申请部门") or {}).get("value") or "").strip()
+
+    return {
+        "voucher_type": "reimbursement",
+        "title": "费用报销单",
+        "business_id": str(detail.get("businessId") or "").strip()
+        or str(detail.get("processInstanceId") or "").strip(),
+        "apply_date": _format_ts(detail.get("createTime"), date_only=True),
+        "dept": dept,
+        "applicant": applicant,
+        "items": rows,
+        "amount_num": total_num,
+        "amount_upper": total_upper,
+        "photo_count": photo_count,
+        "attach_count": attach_count,
+        "status": str(detail.get("status") or "").strip(),
+        "process_result": str(detail.get("processInstanceResult") or "").strip(),
+        "slots": _extract_approval_slots(detail, resolve_name),
+    }
+
+
+def render_reimbursement_html(data: dict[str, Any]) -> str:
+    esc = html.escape
+    labels = ("直接主管", "财务主管", "总经理")
+    sign_cells: list[str] = []
+    for label, slot in zip(labels, data["slots"]):
+        if slot.get("status") or slot.get("name"):
+            meta_html = (
+                f'<span class="meta">{esc(slot["meta"])}</span>' if slot.get("meta") else ""
+            )
+            inner = (
+                f'<div class="agree">{esc(slot["status"])}'
+                f'<span class="name">{esc(slot["name"])}</span>'
+                f"{meta_html}</div>"
+            )
+        else:
+            inner = ""
+        sign_cells.append(f'<td class="slbl">{esc(label)}</td><td class="sval">{inner}</td>')
+
+    item_rows: list[str] = []
+    items = list(data.get("items") or ())
+    min_rows = max(4, len(items))
+    for idx in range(min_rows):
+        if idx < len(items):
+            it = items[idx]
+            item_rows.append(
+                f'<tr>'
+                f'<td class="idx">{idx + 1}</td>'
+                f'<td colspan="2" class="desc">{esc(it["content"])}</td>'
+                f'<td class="amt">{esc(it["amount"])}</td>'
+                f'</tr>'
+            )
+        else:
+            item_rows.append(
+                '<tr><td class="idx">&nbsp;</td><td colspan="2" class="desc">&nbsp;</td><td class="amt">&nbsp;</td></tr>'
+            )
+
+    attach_parts: list[str] = []
+    if data.get("photo_count"):
+        attach_parts.append(f"图片 {int(data['photo_count'])} 张")
+    if data.get("attach_count"):
+        attach_parts.append(f"附件 {int(data['attach_count'])} 份")
+    attach_text = "，".join(attach_parts) if attach_parts else "无"
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  @page {{ size: A4 portrait; margin: 12mm 8mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 0;
+    font-family: "SimSun", "STSong", "Songti SC", "Microsoft YaHei", serif;
+    color: #000;
+    background: #fff;
+  }}
+  h1 {{
+    text-align: center;
+    font-size: 25pt;
+    font-weight: 700;
+    letter-spacing: 3px;
+    margin: 4mm 0 4.5mm 0;
+  }}
+  table.main {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 11pt;
+  }}
+  table.main td, table.main th {{
+    border: 1px solid #111;
+    padding: 2.8mm 3mm;
+    vertical-align: middle;
+    word-break: break-all;
+    line-height: 1.38;
+  }}
+  table.main th {{
+    font-weight: 700;
+    background: #f7f7f7;
+    text-align: center;
+  }}
+  td.lbl {{ width: 15.5%; white-space: nowrap; }}
+  td.val {{ width: 34.5%; }}
+  td.idx {{ width: 9%; text-align: center; }}
+  td.desc {{ text-align: left; }}
+  td.amt {{ width: 22%; text-align: right; white-space: nowrap; }}
+  td.sign-wrap {{
+    padding: 0 !important;
+    border: none !important;
+  }}
+  table.sign {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 10.5pt;
+    margin-top: -1px;
+  }}
+  table.sign td {{
+    border: 1px solid #111;
+    padding: 2.5mm 2.2mm;
+    height: 19mm;
+    vertical-align: middle;
+    line-height: 1.32;
+  }}
+  td.slbl {{ width: 11.5%; white-space: nowrap; }}
+  td.sval {{ width: 21.833%; }}
+  .agree .name {{ font-weight: 600; margin-left: 4px; }}
+  .agree .meta {{ display: block; font-size: 8.2pt; color: #444; margin-top: 1.2mm; }}
+</style>
+</head>
+<body>
+  <h1>费用报销单</h1>
+  <table class="main">
+    <colgroup>
+      <col style="width:15.5%" />
+      <col style="width:34.5%" />
+      <col style="width:15.5%" />
+      <col style="width:34.5%" />
+    </colgroup>
+    <tr>
+      <td class="lbl">审批编号</td>
+      <td class="val">{esc(data["business_id"])}</td>
+      <td class="lbl">申请时间</td>
+      <td class="val">{esc(data["apply_date"])}</td>
+    </tr>
+    <tr>
+      <td class="lbl">报销部门</td>
+      <td class="val">{esc(data["dept"])}</td>
+      <td class="lbl">报销人</td>
+      <td class="val">{esc(data["applicant"])}</td>
+    </tr>
+    <tr>
+      <th style="width:15.5%">序号</th>
+      <th colspan="2">报销内容</th>
+      <th style="width:34.5%">金额（元）</th>
+    </tr>
+    {"".join(item_rows)}
+    <tr>
+      <td class="lbl">合计（大写）</td>
+      <td colspan="2">{esc(data["amount_upper"])}</td>
+      <td class="amt">¥ {esc(data["amount_num"])}</td>
+    </tr>
+    <tr>
+      <td class="lbl">原始凭证</td>
+      <td colspan="3">{esc(attach_text)}</td>
+    </tr>
+    <tr>
+      <td colspan="4" class="sign-wrap">
+        <table class="sign">
+          <tr>{"".join(sign_cells)}</tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+"""
+
+
 def _default_render_pdf_and_png(html_doc: str, pdf_path: Path, png_path: Path) -> int:
     edge = _edge_bin()
     if not Path(edge).exists():
@@ -630,26 +907,32 @@ def handle_render(
         )
 
     resolve_name = _make_name_resolver(runner)
-    data = extract_voucher_data(detail, resolve_name)
-    html_doc = render_voucher_html(data)
-
-    safe_uid = _safe_segment(caller_uid, "user")
-    safe_biz = _safe_segment(data["business_id"], "voucher")
-    out_dir = _export_root() / safe_uid
-    pdf_path = out_dir / f"用款申请单_{safe_biz}.pdf"
-    png_path = out_dir / f"用款申请单_{safe_biz}.png"
-
-    renderer = pdf_renderer or _default_render_pdf_and_png
-    pages = renderer(html_doc, pdf_path, png_path)
-
-    return {
-        "ok": True,
-        "business_id": data["business_id"],
-        "proc_inst_id": proc_inst_id,
-        "pdf_path": str(pdf_path),
-        "preview_png_path": str(png_path),
-        "pages": pages,
-        "summary": {
+    if process_code == REIMBURSEMENT_PROCESS_CODE:
+        data = extract_reimbursement_data(detail, resolve_name)
+        html_doc = render_reimbursement_html(data)
+        doc_title = "费用报销单"
+        summary: dict[str, Any] = {
+            "voucher_type": "reimbursement",
+            "title": doc_title,
+            "apply_date": data["apply_date"],
+            "dept": data["dept"],
+            "applicant": data["applicant"],
+            "items": data["items"],
+            "amount_num": data["amount_num"],
+            "amount_upper": data["amount_upper"],
+            "photo_count": data["photo_count"],
+            "attach_count": data["attach_count"],
+            "status": data["status"],
+            "process_result": data["process_result"],
+            "approvals": data["slots"],
+        }
+    else:
+        data = extract_voucher_data(detail, resolve_name)
+        html_doc = render_voucher_html(data)
+        doc_title = "用款申请单"
+        summary = {
+            "voucher_type": "payment",
+            "title": doc_title,
             "apply_date": data["apply_date"],
             "dept": data["dept"],
             "applicant": data["applicant"],
@@ -662,7 +945,25 @@ def handle_render(
             "status": data["status"],
             "process_result": data["process_result"],
             "approvals": data["slots"],
-        },
+        }
+
+    safe_uid = _safe_segment(caller_uid, "user")
+    safe_biz = _safe_segment(data["business_id"], "voucher")
+    out_dir = _export_root() / safe_uid
+    pdf_path = out_dir / f"{doc_title}_{safe_biz}.pdf"
+    png_path = out_dir / f"{doc_title}_{safe_biz}.png"
+
+    renderer = pdf_renderer or _default_render_pdf_and_png
+    pages = renderer(html_doc, pdf_path, png_path)
+
+    return {
+        "ok": True,
+        "business_id": data["business_id"],
+        "proc_inst_id": proc_inst_id,
+        "pdf_path": str(pdf_path),
+        "preview_png_path": str(png_path),
+        "pages": pages,
+        "summary": summary,
     }
 
 
@@ -674,9 +975,10 @@ def describe_tools() -> dict[str, Any]:
                 "action": TOOL_NAME,
                 "lock": LOCK_NAME,
                 "description": (
-                    "只读拉取钉钉「用款申请」OA 审批单（通过 procInstId），"
-                    "校验私聊 + 模板白名单 + 审批参与者权限后，按公司标准 A4 竖版「用款申请单」格式"
-                    "生成 PDF 与 150dpi 预览 PNG（账号/开户行未填留空，底栏印电子审批文字记录，无免责脚注）。"
+                    "只读拉取钉钉「用款申请」或「报销」OA 审批单（通过 procInstId），"
+                    "校验私聊 + 模板白名单 + 审批参与者权限后，自动按模板对应 A4 竖版格式生成"
+                    "「用款申请单」或「费用报销单」PDF 与 150dpi 预览 PNG"
+                    "（底栏印电子审批文字记录，不含手写签名图与免责脚注）。"
                     "返回 pdf_path 与 preview_png_path，请先用 read 视觉验收后再调用 printers / print_file 打印。"
                 ),
                 "inputSchema": {

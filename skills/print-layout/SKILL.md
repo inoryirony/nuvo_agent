@@ -70,10 +70,10 @@ for idx in pages_to_check:
 - **本机打印机**：
   - 打印前以 `printers` 工具实时列表为准。默认稳定在线机为 `HPC01803AAD1FF(HP Laser MFP 131 133 135-138)`（二楼办公室 HP 黑白激光）；彩打可选 `NPIAD71CF (HP Color LaserJet MFP M180n)`（在线时）。IQC 彩机 `IQC EPSON L310` 与质量部黑白机 `QA HP P1007` 均已挂载就绪，按人员默认路由自动选择；切勿臆测未出现在 `printers` 列表中的机器名。
 
-## 9. 转发钉钉「用款申请」审批卡片自动套打
+## 9. 转发钉钉「用款申请」/「报销」审批卡片自动套打
 
 - 收到 `[审批卡片 procInstId=<id>]`（用户直接从钉钉审批转发卡片，未导出 PDF）时：
   1. 先调用 `mcp__oa_voucher__oa_payment_voucher_render(proc_inst_id="<id>")`；
-  2. 工具会强制校验私聊 + 模板白名单 + 审批参与者权限，并按公司标准 A4 竖版「费用请款单」生成 `pdf_path` 与 `preview_png_path`（账号/开户行未填自动留空，底栏印实时反查的电子审批文字记录，无免责脚注）；
+  2. 工具会强制校验私聊 + 模板白名单 + 审批参与者权限，并按审批模板自动路由生成 A4 竖版「用款申请单」或「费用报销单」`pdf_path` 与 `preview_png_path`（底栏印实时反查的电子审批文字记录，不含电子手写签名图与免责脚注）；
   3. 用 `read` 查看 `preview_png_path` 视觉验收无误后，调 `printers` 查设备再用 `print_file(path=pdf_path, print_settings="fit")` 提交打印。
 - 若用户直接上传现成 `.pdf`（例如需保留手写签名原图），**仍然一律原样打印，严禁重画或套模板重排**。

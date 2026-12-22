@@ -190,3 +190,78 @@ def test_invalid_proc_inst_id_rejected(tmp_path: Path, monkeypatch: pytest.Monke
             {"chat_type": "single", "contact_id": "dws:1635134918788739"},
         )
     assert exc.value.code == "INVALID_PROC_INST_ID"
+
+
+def _reimbursement_detail() -> dict:
+    return {
+        "processCode": oa_voucher.REIMBURSEMENT_PROCESS_CODE,
+        "businessId": "202612211628000436058",
+        "processInstanceId": "_bswpSEXRiq0PW2h2DsMYw07561797841723",
+        "originatorUserid": "014816034226327945",
+        "createTime": 1797841723000,
+        "status": "COMPLETED",
+        "formValueVOS": [
+            {
+                "componentType": "TableField",
+                "id": "TableField-MINGXI",
+                "name": "报销明细",
+                "value": json.dumps(
+                    [
+                        {
+                            "rowValue": [
+                                {"label": "报销内容", "value": "京东会员年费<script>x</script>", "key": "报销类别"},
+                                {"label": "金额（元）", "value": "299.0", "key": "MoneyField_NHDKFHV624G0"},
+                            ]
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                "extValue": json.dumps(
+                    {"statValue": [{"id": "MoneyField_NHDKFHV624G0", "label": "总金额（元）", "upper": "贰佰玖拾玖元整", "num": "299"}]},
+                    ensure_ascii=False,
+                ),
+            },
+            {
+                "componentType": "DDPhotoField",
+                "id": "图片",
+                "name": "图片",
+                "value": '["https://static.dingtalk.com/media/sample.jpg"]',
+            },
+        ],
+        "operationRecords": [
+            {"type": "START_PROCESS_INSTANCE", "result": "NONE", "userId": "014816034226327945", "showName": "提交申请", "date": 1797841723338},
+            {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "0451084512747444", "showName": "直接主管", "date": 1797841908352, "remark": ""},
+            {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "1635134918788739", "showName": "财务主管", "date": 1797842068049, "remark": "确认"},
+            {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "021928301638672783", "showName": "总经理", "date": 1797843217508, "remark": ""},
+        ],
+        "tasks": [],
+    }
+
+
+def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    captured: dict[str, str] = {}
+
+    def _fake_pdf(html_doc: str, pdf_path: Path, png_path: Path) -> int:
+        captured["html"] = html_doc
+        return 1
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        dws_runner=_fake_runner_for(_reimbursement_detail()),
+        pdf_renderer=_fake_pdf,
+    )
+    assert res["ok"] is True
+    assert res["summary"]["voucher_type"] == "reimbursement"
+    assert res["summary"]["title"] == "费用报销单"
+    assert res["pdf_path"].endswith("费用报销单_202612211628000436058.pdf")
+    assert res["summary"]["amount_num"] == "299.00"
+    assert res["summary"]["amount_upper"] == "贰佰玖拾玖元整"
+    assert res["summary"]["photo_count"] == 1
+    assert [s["name"] for s in res["summary"]["approvals"]] == ["0451084512747444", "徐皓", "马凌良"]
+    assert "<h1>费用报销单</h1>" in captured["html"]
+    assert "图片 1 张" in captured["html"]
+    assert "<script>" not in captured["html"]
+    assert "&lt;script&gt;x&lt;/script&gt;" in captured["html"]
+    assert "<img " not in captured["html"]
