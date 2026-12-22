@@ -1439,6 +1439,7 @@ class SmtPdaApp:
         inspector_id: str,
         item_no: str,
         supplier_name: str,
+        client_no: str = "",
         delivery_no: str,
         po_no: str,
         qty: float,
@@ -1449,13 +1450,13 @@ class SmtPdaApp:
         qms_script = os.environ.get("QMS_IQC_WRITE_SCRIPT", r"D:\work\kustom-qms\qms_iqc_write.py")
         pilot_file = os.environ.get("QMS_IQC_PILOT_FILE", r"D:\work\kustom-qms\qms-iqc-pilot.json")
         if not os.path.exists(qms_script) or not os.path.exists(pilot_file):
-            return {"synced": False, "reason": "qms_script_missing"}
+            return {"synced": False, "reason": "qms_script_missing", "message": "宿主机缺少 QMS 同步脚本或试点名单"}
         try:
             with open(pilot_file, encoding="utf-8-sig") as fh:
                 pilot_cfg = json.load(fh)
             inspectors = pilot_cfg.get("pilot_inspectors") or {}
         except Exception as exc:
-            return {"synced": False, "reason": f"pilot_config_error: {exc}"}
+            return {"synced": False, "reason": f"pilot_config_error: {exc}", "message": f"试点名单配置读取失败：{exc}"}
         ins_code_low = str(inspector_id or "").strip().lower()
         ding_uid = ""
         for uid, info in inspectors.items():
@@ -1463,28 +1464,72 @@ class SmtPdaApp:
                 ding_uid = str(uid).strip()
                 break
         if not ding_uid:
-            return {"synced": False, "reason": "inspector_not_in_pilot"}
+            return {"synced": False, "reason": "inspector_not_in_pilot", "message": "当前检验员未在 QMS 试点名单内"}
         int_qty = max(1, int(round(float(qty or 0))))
         sku = str(item_no or "").strip()
         if not sku:
-            return {"synced": False, "reason": "missing_item_no"}
+            return {"synced": False, "reason": "missing_item_no", "message": "缺少物料编码"}
+        sup_code = str(client_no or "").strip()
         py_exe = sys.executable or "python"
         try:
             lk_cmd = [py_exe, qms_script, "lookup", "--sku", sku, "--qty", str(int_qty)]
-            if supplier_name:
+            if sup_code:
+                lk_cmd.extend(["--supplier-code", sup_code])
+            elif supplier_name:
                 lk_cmd.extend(["--supplier", str(supplier_name).strip()])
             lk = subprocess.run(lk_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=False)
             if lk.returncode != 0:
-                return {"synced": False, "reason": f"lookup_failed_rc_{lk.returncode}"}
+                return {"synced": False, "reason": f"lookup_failed_rc_{lk.returncode}", "message": f"QMS 查询异常 (rc={lk.returncode})"}
             lk_data = json.loads(lk.stdout or "{}")
+            res_status = str(lk_data.get("resolution_status") or "").strip()
+            if res_status == "missing_supplier_code":
+                return {
+                    "synced": False,
+                    "reason": "missing_supplier_code",
+                    "erp_supplier_code": sup_code,
+                    "message": f"QMS 供应商表未维护 ERP 编码 {sup_code}（{supplier_name or '未知'}），请先补档或加入编码映射表",
+                }
+            if res_status == "missing_item_record":
+                return {
+                    "synced": False,
+                    "reason": "missing_item_record",
+                    "erp_supplier_code": sup_code,
+                    "message": f"QMS 商品表未建档案：{sku}（供应商编码 {sup_code}）",
+                }
+            if res_status == "share_unreachable":
+                return {
+                    "synced": False,
+                    "reason": "share_unreachable",
+                    "message": r"\\Zlgl 检验模板共享目录暂时不可达，请检查网络或共享凭据",
+                }
+            if res_status == "missing_template":
+                return {
+                    "synced": False,
+                    "reason": "no_template",
+                    "message": f"物料 {sku} 在 QMS 中无对应检验模板（且分类为空或无分类模板），请先在质量客户端维护模板",
+                }
+            if res_status == "ambiguous_item_record":
+                return {
+                    "synced": False,
+                    "reason": "multiple_templates",
+                    "message": f"物料 {sku}（编码 {sup_code}）命中多条 QMS 商品档案，为防写错已拒绝自动写入",
+                }
+
             candidates = [
                 it for it in (lk_data.get("items") or [])
                 if isinstance(it, dict) and not it.get("disabled") and it.get("template_found") is True
             ]
             if len(candidates) != 1:
+                reason = "no_template" if not candidates else "multiple_templates"
+                msg = (
+                    f"物料 {sku} 未找到唯一可用的 QMS 检验模板"
+                    if not candidates
+                    else f"物料 {sku} 命中多条 QMS 模板，为防写错已拒绝自动写入"
+                )
                 return {
                     "synced": False,
-                    "reason": "no_template" if not candidates else "multiple_templates",
+                    "reason": reason,
+                    "message": msg,
                     "candidate_count": len(candidates),
                 }
             item_id = int(candidates[0]["item_id"])
@@ -1503,16 +1548,24 @@ class SmtPdaApp:
             ]
             cr = subprocess.run(cr_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
             if cr.returncode != 0:
-                return {"synced": False, "reason": f"create_failed_rc_{cr.returncode}", "stderr": (cr.stderr or cr.stdout)[:240]}
+                err_txt = (cr.stderr or cr.stdout)[:240]
+                return {"synced": False, "reason": f"create_failed_rc_{cr.returncode}", "message": f"QMS 草稿写入失败：{err_txt}", "stderr": err_txt}
             cr_data = json.loads(cr.stdout or "{}")
+            ok_flag = bool(cr_data.get("ok"))
             return {
-                "synced": bool(cr_data.get("ok")),
+                "synced": ok_flag,
+                "reason": "" if ok_flag else str(cr_data.get("error") or "create_rejected"),
+                "message": (
+                    f"已生成 QMS 未审核草稿 {cr_data.get('record_key') or cr_data.get('seq_no') or item_id}"
+                    if ok_flag
+                    else str(cr_data.get("error") or "QMS 拒绝写入")
+                ),
                 "item_id": item_id,
                 "result": res_cn,
                 "qms_response": cr_data,
             }
         except Exception as exc:
-            return {"synced": False, "reason": f"sync_exception: {exc}"}
+            return {"synced": False, "reason": f"sync_exception: {exc}", "message": f"QMS 同步异常：{exc}"}
 
     def receive(self, body: dict[str, Any]) -> dict[str, Any]:
         tx_id = str(body.get("client_tx_id", "")).strip()
@@ -1566,6 +1619,7 @@ class SmtPdaApp:
             item_name_val = str(res.get("item_name") or body.get("item_name") or "")
             item_spec_val = str(res.get("item_spec") or body.get("item_spec") or "")
             supplier_val = str(res.get("supplier_name") or body.get("supplier_name") or "")
+            client_no_val = str(res.get("client_no") or (res.get("smt_payload") or {}).get("client_no") or body.get("client_no") or "").strip()
             flow_rec = self.store.upsert_iqc_flow_receive(
                 accept_no=flow_acc,
                 record=int(res.get("record") or 1),
@@ -1573,6 +1627,7 @@ class SmtPdaApp:
                 item_name=item_name_val,
                 item_spec=item_spec_val,
                 supplier_name=supplier_val,
+                client_no=client_no_val,
                 stock_no=stock_no,
                 stock_xh=stock_xh,
                 delivery_no=delivery_no,
@@ -1657,6 +1712,138 @@ class SmtPdaApp:
             err = exc.to_dict()
             self.store.record_audit(
                 "receive",
+                operator_bh,
+                "error",
+                body,
+                False,
+                err,
+                client_tx_id=tx_id if exc.code in ("DUPLICATE", "duplicate_delivery_scan") else None,
+            )
+            return err
+
+    def receive_batch(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Receive multiple PO lines of the same supplier & delivery note under ONE accept_no."""
+        tx_id = str(body.get("client_tx_id", "")).strip()
+        if tx_id:
+            prev = self.store.get_tx(tx_id)
+            if prev:
+                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+
+        operator_bh = str(body.get("operator_bh", "")).strip()
+        delivery_no = str(body.get("delivery_no", "")).strip()
+        items = body.get("items") or []
+        note = str(body.get("note", "")).strip()
+        allow_over = bool(body.get("allow_over", False))
+        do_commit = self.commit and bool(body.get("commit", True))
+
+        try:
+            res = self.ops.accept_batch(
+                items=items,
+                delivery_no=delivery_no,
+                operator_bh=operator_bh,
+                remark=str(body.get("remark") or ""),
+                allow_over=allow_over,
+                note=note or f"PDA批量收货:{delivery_no}",
+                commit=do_commit,
+                session_file=self._resolve_session_file(operator_bh),
+            )
+            mode = res.get("mode", "dry_run")
+            flow_acc = res.get("accept_no", "")
+            if mode != "commit":
+                flow_acc = self.store.next_drill_accept_no()
+                res["drill_accept_no"] = flow_acc
+            client_no_val = str(res.get("client_no") or "").strip()
+            line_results: list[dict[str, Any]] = []
+            notify_enabled = bool(body.get("notify_dingtalk", True))
+            notify_fn = getattr(self.notifier, "notify_receive", None)
+            sh_notify_fn = getattr(self.notifier, "notify_shortage_arrival", None)
+            for rec in (res.get("records") or []):
+                rec_no = int(rec.get("record") or 1)
+                item_no_val = str(rec.get("item_no") or "")
+                item_name_val = str(rec.get("item_name") or "")
+                item_spec_val = str(rec.get("item_spec") or "")
+                supplier_val = str(rec.get("supplier_name") or res.get("supplier_name") or "")
+                qty_val = float(rec.get("qty") or 0)
+                stock_no = str(rec.get("stock_no") or "")
+                stock_xh = int(rec.get("stock_xh") or 0)
+                flow_rec = self.store.upsert_iqc_flow_receive(
+                    accept_no=flow_acc,
+                    record=rec_no,
+                    item_no=item_no_val,
+                    item_name=item_name_val,
+                    item_spec=item_spec_val,
+                    client_no=client_no_val,
+                    supplier_name=supplier_val,
+                    stock_no=stock_no,
+                    stock_xh=stock_xh,
+                    delivery_no=delivery_no,
+                    qty=qty_val,
+                    location="",
+                    erp_mode=mode,
+                    received_by=operator_bh,
+                )
+                buyer = self._resolve_buyer({}, res=rec, flow_rec=flow_rec)
+                recv_notify = None
+                if callable(notify_fn) and notify_enabled:
+                    try:
+                        recv_notify = notify_fn({
+                            "mode": mode,
+                            "operator": operator_bh,
+                            "accept_no": flow_acc,
+                            "record": rec_no,
+                            "stock_no": stock_no,
+                            "stock_xh": stock_xh,
+                            "buyer": buyer,
+                            "item_no": item_no_val,
+                            "item_name": item_name_val,
+                            "item_spec": item_spec_val,
+                            "supplier_name": supplier_val,
+                            "delivery_no": delivery_no,
+                            "qty": qty_val,
+                        })
+                    except Exception as exc:
+                        recv_notify = {"sent": False, "error": str(exc)}
+                shortage_notify = None
+                sh_info = None
+                if mode == "commit" and item_no_val and callable(sh_notify_fn) and notify_enabled:
+                    sh_info = self.check_item_shortage(item_no_val)
+                    if sh_info.get("shortage"):
+                        try:
+                            shortage_notify = sh_notify_fn({
+                                "mode": mode,
+                                "item_no": item_no_val,
+                                "item_name": item_name_val,
+                                "item_spec": item_spec_val,
+                                "qty": qty_val,
+                                "shortage_gap": sh_info.get("total_gap", 0.0),
+                                "shortage_rows": sh_info.get("row_cnt", 0),
+                                "sample_order": sh_info.get("sample_order", ""),
+                                "delivery_no": delivery_no,
+                                "accept_no": flow_acc,
+                                "record": rec_no,
+                                "supplier_name": supplier_val,
+                                "buyer": buyer,
+                            })
+                        except Exception as exc:
+                            shortage_notify = {"sent": False, "error": str(exc)}
+                line_results.append({
+                    "record": rec_no,
+                    "stock_no": stock_no,
+                    "stock_xh": stock_xh,
+                    "item_no": item_no_val,
+                    "qty": qty_val,
+                    "remaining_after": rec.get("remaining_after"),
+                    "dingtalk_notify": recv_notify,
+                    "shortage_check": sh_info,
+                    "shortage_notify": shortage_notify,
+                })
+            res["line_results"] = line_results
+            self.store.record_audit("receive_batch", operator_bh, mode, body, True, res, client_tx_id=tx_id)
+            return {"ok": True, "result": res}
+        except SmtOpsError as exc:
+            err = exc.to_dict()
+            self.store.record_audit(
+                "receive_batch",
                 operator_bh,
                 "error",
                 body,
@@ -2016,6 +2203,12 @@ class SmtPdaApp:
                     resolved_by=ins["name"],
                     resolve_note=note or "IQC复判放行",
                 )
+            eff_client_no = str(body.get("client_no") or (erp_res.get("client_no") if erp_res else "") or "").strip()
+            if not eff_client_no and eff_accept_no and not eff_accept_no.startswith("DRILL-"):
+                prev_fl = self.store.get_iqc_flow(eff_accept_no, record=record, erp_mode=eff_mode)
+                eff_client_no = str((prev_fl or {}).get("client_no") or "").strip()
+                if not eff_client_no and hasattr(self.ops, "resolve_accept_client_no"):
+                    eff_client_no = str(self.ops.resolve_accept_client_no(eff_accept_no, record=record) or "").strip()
             flow_rec = self.store.record_iqc_decision(
                 accept_no=eff_accept_no,
                 record=record,
@@ -2024,6 +2217,7 @@ class SmtPdaApp:
                 item_no=item_no or (erp_res.get("item_no", "") if erp_res else ""),
                 item_name=item_name,
                 item_spec=item_spec,
+                client_no=eff_client_no,
                 supplier_name=supplier_name,
                 stock_no=stock_no,
                 stock_xh=stock_xh,
@@ -2115,12 +2309,15 @@ class SmtPdaApp:
                     inspector_id=ins["id"],
                     item_no=flow_rec["item_no"],
                     supplier_name=eff_supplier,
+                    client_no=str(flow_rec.get("client_no") or eff_client_no or "").strip(),
                     delivery_no=eff_delivery_no,
                     po_no=str(flow_rec.get("stock_no") or stock_no),
                     qty=eff_qty,
                     result=result,
                     note=note,
                 )
+                if hasattr(self.store, "update_iqc_flow_qms_sync"):
+                    self.store.update_iqc_flow_qms_sync(eff_accept_no, record, eff_mode, qms_sync)
 
             out: dict[str, Any] = {
                 "ok": True,
@@ -2420,6 +2617,9 @@ def make_handler(app: SmtPdaApp):
                     return self._send_json(res, status=200 if res.get("ok") else 404)
                 if u.path == "/api/receive":
                     res = app.receive(body)
+                    return self._send_json(res, status=200 if res.get("ok") else 400)
+                if u.path == "/api/receive-batch":
+                    res = app.receive_batch(body)
                     return self._send_json(res, status=200 if res.get("ok") else 400)
                 if u.path == "/api/putaway":
                     res = app.putaway(body)

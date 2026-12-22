@@ -1561,3 +1561,269 @@ def test_check_item_shortage_and_qms_sync_guardrails() -> None:
                 )
                 assert r_multi["synced"] is False and r_multi["reason"] == "multiple_templates"
 
+
+def test_sync_iqc_to_qms_primary_key_and_fail_closed_messages(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+    store = SmtStore(tmp_path / "pda.db")
+    qms_script = tmp_path / "qms_iqc_write.py"
+    qms_script.write_text("# stub\n", encoding="utf-8")
+    pilot_file = tmp_path / "qms-iqc-pilot.json"
+    pilot_file.write_text(
+        json.dumps({"pilot_inspectors": {"123127182627604583": {"qms_code": "wyl", "qms_name": "汪燕玲"}}}),
+        encoding="utf-8",
+    )
+    app = _pda_server.SmtPdaApp(
+        ops=MagicMock(),
+        store=store,
+        notifier=MagicMock(),
+        commit=True,
+    )
+    env = {"QMS_IQC_WRITE_SCRIPT": str(qms_script), "QMS_IQC_PILOT_FILE": str(pilot_file)}
+    with patch.dict(os.environ, env, clear=False):
+        # Primary key lookup passes --supplier-code and omits fuzzy --supplier
+        lk_ok = MagicMock(
+            returncode=0,
+            stdout=json.dumps({
+                "ok": True,
+                "resolution_status": "ok",
+                "items": [{"item_id": 66727, "disabled": False, "template_found": True}],
+            }),
+            stderr="",
+        )
+        cr_ok = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "record_key": "261222001_N11"}),
+            stderr="",
+        )
+        with patch("subprocess.run", side_effect=[lk_ok, cr_ok]) as mock_run:
+            res = app.sync_iqc_to_qms(
+                inspector_id="wyl",
+                item_no="N11CM78M15CAQ",
+                supplier_name="云汉芯城（上海）电子科技有限公司*",
+                client_no="22373",
+                delivery_no="DN-PK",
+                po_no="PO-PK",
+                qty=200,
+                result="pass",
+                note="",
+            )
+            assert res["synced"] is True
+            assert "261222001_N11" in res["message"]
+            lk_cmd = mock_run.call_args_list[0][0][0]
+            assert "--supplier-code" in lk_cmd and "22373" in lk_cmd
+            assert "--supplier" not in lk_cmd
+
+        # Fail-closed status mapping
+        for status, exp_reason in (
+            ("missing_supplier_code", "missing_supplier_code"),
+            ("missing_item_record", "missing_item_record"),
+            ("share_unreachable", "share_unreachable"),
+            ("missing_template", "no_template"),
+            ("ambiguous_item_record", "multiple_templates"),
+        ):
+            fake = MagicMock(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "resolution_status": status, "items": []}),
+                stderr="",
+            )
+            with patch("subprocess.run", return_value=fake):
+                r = app.sync_iqc_to_qms(
+                    inspector_id="wyl",
+                    item_no="X1",
+                    supplier_name="S1",
+                    client_no="99999",
+                    delivery_no="DN",
+                    po_no="PO",
+                    qty=10,
+                    result="pass",
+                    note="",
+                )
+                assert r["synced"] is False and r["reason"] == exp_reason and r.get("message")
+
+    # Store persistence for client_no & qms_sync_json
+    store.upsert_iqc_flow_receive(
+        accept_no="2026000101",
+        record=1,
+        item_no="N11CM78M15CAQ",
+        client_no="22373",
+        supplier_name="云汉芯城（上海）电子科技有限公司*",
+        stock_no="PO1",
+        stock_xh=1,
+        delivery_no="DN1",
+        qty=200,
+        erp_mode="commit",
+        received_by="zly",
+    )
+    store.update_iqc_flow_qms_sync("2026000101", 1, "commit", {"synced": True, "message": "ok"})
+    got = store.get_iqc_flow("2026000101", record=1, erp_mode="commit")
+    assert got is not None and got["client_no"] == "22373"
+    assert json.loads(got["qms_sync_json"])["synced"] is True
+
+
+def test_accept_batch_and_receive_batch_under_one_accept_no(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+    import pytest
+    from services.erp_platform.integration.sksoft import smt_ops as _smt_ops
+
+    def fake_query_batch(jobs: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for j in jobs:
+            jid = j["id"]
+            if jid == "perm":
+                out[jid] = {"allowed": True, "noacct": False}
+            elif jid == "seq":
+                out[jid] = {"cols": ["next_seq"], "rows": [[55]]}
+            elif jid.startswith("po_"):
+                idx = int(jid.split("_")[1])
+                cno = "22373" if idx <= 2 else "99999"
+                out[jid] = {
+                    "cols": [
+                        "stock_no", "stock_xh", "po_status", "line_status",
+                        "client_no", "supplier_name", "stock_man", "money_code",
+                        "item_no", "item_name", "item_spec", "unit", "price",
+                        "po_qty", "delivered_qty",
+                    ],
+                    "rows": [[
+                        f"PO{idx}", idx, "已确认", "进行中",
+                        cno, "云汉芯城", "柯尚水", "RMB",
+                        f"ITEM-{idx}", f"物料{idx}", "0603", "PCS", 1.5,
+                        500, 0,
+                    ]],
+                }
+            elif jid.startswith("pend_"):
+                out[jid] = {"cols": ["pend_qty"], "rows": [[0]]}
+            elif jid.startswith("dup_"):
+                out[jid] = {"cols": ["accept_no", "record", "status"], "rows": []}
+        return out
+
+    fake_client = MagicMock()
+    fake_client.query_batch.side_effect = fake_query_batch
+    captured_sql: list[str] = []
+
+    def fake_commit(sql: str, db: str, note: str, sf: str) -> dict[str, Any]:
+        captured_sql.append(sql)
+        return {"stdout": "NUVO_SMT_ACCEPT~2026000055~END"}
+
+    ops = _smt_ops.SmtErpOps(client=fake_client, db="newnuvo", warehouse="01", commit_runner=fake_commit)
+
+    # Reject mixed suppliers
+    with pytest.raises(_smt_ops.SmtOpsError) as ei_mix:
+        ops.accept_batch(
+            items=[
+                {"stock_no": "PO1", "stock_xh": 1, "qty": 10},
+                {"stock_no": "PO2", "stock_xh": 2, "qty": 20},
+                {"stock_no": "PO3", "stock_xh": 3, "qty": 30},
+            ],
+            delivery_no="DN-MIX",
+            operator_bh="zly",
+            commit=False,
+        )
+    assert ei_mix.value.code == "mixed_suppliers_blocked"
+
+    # Reject duplicate PO line
+    with pytest.raises(_smt_ops.SmtOpsError) as ei_dup:
+        ops.accept_batch(
+            items=[
+                {"stock_no": "PO1", "stock_xh": 1, "qty": 10},
+                {"stock_no": "PO1", "stock_xh": 1, "qty": 20},
+            ],
+            delivery_no="DN-DUP",
+            operator_bh="zly",
+            commit=False,
+        )
+    assert ei_dup.value.code == "duplicate_po_line"
+
+    # Valid batch commits 2 lines under ONE accept_no with record=1 and record=2
+    store = SmtStore(tmp_path / "batch.db")
+    app = _pda_server.SmtPdaApp(
+        ops=ops,
+        store=store,
+        notifier=MagicMock(),
+        commit=True,
+    )
+    resp = app.receive_batch({
+        "operator_bh": "zly",
+        "delivery_no": "DN-BATCH-1",
+        "items": [
+            {"stock_no": "PO1", "stock_xh": 1, "qty": 100},
+            {"stock_no": "PO2", "stock_xh": 2, "qty": 200},
+        ],
+        "notify_dingtalk": False,
+    })
+    assert resp["ok"] is True
+    r = resp["result"]
+    assert r["accept_no"] == "2026000055"
+    assert r["line_count"] == 2
+    assert r["client_no"] == "22373"
+    assert captured_sql and captured_sql[0].count("INSERT INTO cg_accept_account") == 2
+    f1 = store.get_iqc_flow("2026000055", record=1, erp_mode="commit")
+    f2 = store.get_iqc_flow("2026000055", record=2, erp_mode="commit")
+    assert f1 is not None and f2 is not None
+    assert f1["client_no"] == "22373" and f2["client_no"] == "22373"
+    assert f1["item_no"] == "ITEM-1" and f2["item_no"] == "ITEM-2"
+
+
+def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> None:
+    import importlib.util
+    from unittest.mock import patch
+    import pytest
+    qms_path = Path(__file__).resolve().parent / "qms_iqc_write.py"
+    if not qms_path.exists():
+        qms_path = Path(r"D:\work\kustom-qms\qms_iqc_write.py")
+    if not qms_path.exists():
+        pytest.skip("qms_iqc_write.py not co-located")
+    spec = importlib.util.spec_from_file_location("qms_iqc_write_mod", qms_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    map_file = tmp_path / "map.json"
+    map_file.write_text(json.dumps({
+        "erp_to_qms": {
+            "22617": "8001",
+            "00300": {"qms_code": "11177", "qms_name": "浙江纳睿科技有限公司"},
+        }
+    }), encoding="utf-8")
+
+    # 1. Code mapping + disambiguated dict entry
+    import io, contextlib, argparse
+    with patch.object(mod, "run_qms_readonly_sql", side_effect=[
+        [{"sup_code": "11177", "sup_name": "浙江纳睿科技有限公司"}, {"sup_code": "11177", "sup_name": "浙江科技有限公司（RoSH）"}],
+        [{"item_id": 777, "sku": "SKU-X", "item_name": "X", "spec": "", "supplier": "浙江纳睿科技有限公司", "sup_code": "", "category": "集成电路", "disabled": 0}],
+    ]), patch.object(mod, "_probe_template_shares", return_value=(True, True)), \
+       patch.object(mod, "find_template", return_value=("sku", tmp_path / "SKU-X.txt", ["1"] * 155)):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mod.cmd_lookup(argparse.Namespace(
+                sku="SKU-X", qty=100, supplier="", supplier_code="00300", supplier_code_map=str(map_file)
+            ))
+        assert rc == 0
+        out = json.loads(buf.getvalue())
+        assert out["resolution_status"] == "ok" and out["map_used"] is True and out["items"][0]["item_id"] == 777
+
+    # 2. Share unreachable fails explicitly
+    with patch.object(mod, "run_qms_readonly_sql", side_effect=[
+        [{"sup_code": "22373", "sup_name": "云汉芯城电子科技有限公司"}],
+        [{"item_id": 66727, "sku": "N11CM78M15CAQ", "item_name": "IC", "spec": "", "supplier": "云汉芯城电子科技有限公司", "sup_code": "", "category": "集成电路", "disabled": 0}],
+    ]), patch.object(mod, "_probe_template_shares", return_value=(False, False)):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mod.cmd_lookup(argparse.Namespace(
+                sku="N11CM78M15CAQ", qty=200, supplier="", supplier_code="22373", supplier_code_map=str(map_file)
+            ))
+        assert rc == 0
+        out = json.loads(buf.getvalue())
+        assert out["resolution_status"] == "share_unreachable"
+
+    # 3. Missing supplier code returns missing_supplier_code without fuzzy fallback
+    with patch.object(mod, "run_qms_readonly_sql", return_value=[]):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mod.cmd_lookup(argparse.Namespace(
+                sku="N11CM78M15CAQ", qty=200, supplier="", supplier_code="22612", supplier_code_map=str(map_file)
+            ))
+        assert rc == 0
+        out = json.loads(buf.getvalue())
+        assert out["resolution_status"] == "missing_supplier_code" and out["count"] == 0
+
+

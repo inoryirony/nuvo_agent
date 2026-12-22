@@ -136,10 +136,28 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
       </div>
       <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px">
         <label style="font-size:13px;display:flex;align-items:center;gap:6px"><input type="checkbox" id="chkShortOver"> 同时登记超/短装异常</label>
-        <button class="btn btn-ok btn-block" onclick="submitReceive()">确认收货入待检</button>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <button class="btn btn-primary" onclick="addToBatch()">＋ 加入本单暂存</button>
+          <button class="btn btn-ok" onclick="submitReceive()">单条直接收货</button>
+        </div>
       </div>
       <div id="recvResult" class="hidden" style="margin-top:10px"></div>
     </div>
+
+    <!-- Batch staging card (same delivery note -> ONE accept_no) -->
+    <div id="batchCard" class="card hidden">
+      <div class="row">
+        <div class="title" style="margin:0">📦 本单暂存清单（合并生成同一流水号）</div>
+        <span id="batchCnt" class="pill pill-ok">0 行</span>
+      </div>
+      <div id="batchMeta" class="muted" style="margin-top:4px"></div>
+      <div id="batchList" style="margin-top:8px"></div>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button class="btn btn-ghost btn-sm" onclick="clearBatch()">清空暂存</button>
+        <button class="btn btn-ok" style="flex:1" onclick="submitBatch()">合并提交（生成同一流水号）</button>
+      </div>
+    </div>
+    <div id="batchResult" class="card hidden"></div>
 
     <!-- Unknown barcode -> Scan-to-learn -->
     <div id="recvLearn" class="card hidden">
@@ -276,6 +294,10 @@ const S = {
   pickChecked: new Set(),
   camStream: null,
   camTimer: null,
+  batch: [],
+  batchDeliv: '',
+  batchClientNo: '',
+  batchSupplier: '',
 };
 
 function beep(type='ok'){
@@ -606,6 +628,104 @@ async function submitReceive(){
     }
   }catch(e){
     enqueueOffline('receive', payload);
+  }
+}
+
+function renderBatch(){
+  const card = document.getElementById('batchCard');
+  if(!card) return;
+  if(!S.batch.length){
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  document.getElementById('batchCnt').textContent = S.batch.length + ' 行';
+  document.getElementById('batchMeta').textContent = `送货单：${S.batchDeliv} · 供应商：${S.batchSupplier || S.batchClientNo}`;
+  document.getElementById('batchList').innerHTML = S.batch.map((it, i) => `
+    <div class="list-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <div>
+        <strong class="code-mono">${esc(it.item_no)}</strong>
+        <div class="muted">PO ${esc(it.stock_no)}#${it.stock_xh} · 实收 <b>${it.qty}</b></div>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="removeBatchItem(${i})">移除</button>
+    </div>`).join('');
+}
+
+function addToBatch(){
+  const pos = (S.matched && S.matched.open_pos) || [];
+  const po = pos[S.selectedPoIdx];
+  if(!po) return toast('请选择在途采购单', 'warn');
+  const qty = parseFloat(document.getElementById('recvQty').value || '0');
+  const deliv = document.getElementById('recvDeliv').value.trim();
+  if(!(qty > 0)) return toast('请输入有效实收数量', 'warn');
+  if(!deliv) return toast('请先输入送货单号', 'warn');
+  const cno = String(po.client_no || '').trim();
+  if(S.batch.length){
+    if(S.batchDeliv && S.batchDeliv !== deliv){
+      return toast(`送货单不一致（当前暂存：${S.batchDeliv}），请先提交或清空`, 'err');
+    }
+    if(S.batchClientNo && cno && S.batchClientNo !== cno){
+      return toast(`供应商不一致（当前暂存：${S.batchSupplier}），同一流水号不能混供应商`, 'err');
+    }
+    if(S.batch.some(x => x.stock_no === po.stock_no && x.stock_xh === po.stock_xh)){
+      return toast(`采购单行 ${po.stock_no}#${po.stock_xh} 已在暂存清单中`, 'warn');
+    }
+  } else {
+    S.batchDeliv = deliv;
+    S.batchClientNo = cno;
+    S.batchSupplier = po.supplier_name || cno;
+  }
+  S.batch.push({
+    stock_no: po.stock_no,
+    stock_xh: po.stock_xh,
+    item_no: (S.matched && S.matched.item && S.matched.item.item_no) || po.item_no || '',
+    qty,
+  });
+  document.getElementById('batchResult').classList.add('hidden');
+  renderBatch();
+  toast(`已暂存第 ${S.batch.length} 行（可继续扫下一盘）`, 'ok');
+  document.getElementById('recvScan').value = '';
+  document.getElementById('recvScan').focus();
+}
+
+function removeBatchItem(i){
+  S.batch.splice(i, 1);
+  if(!S.batch.length){ S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = ''; }
+  renderBatch();
+}
+
+function clearBatch(){
+  S.batch = []; S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = '';
+  document.getElementById('batchResult').classList.add('hidden');
+  renderBatch();
+}
+
+async function submitBatch(){
+  if(!S.batch.length) return toast('暂存清单为空', 'warn');
+  const payload = {
+    client_tx_id: genTxId(),
+    operator_bh: S.op,
+    delivery_no: S.batchDeliv,
+    items: S.batch.map(x => ({ stock_no: x.stock_no, stock_xh: x.stock_xh, qty: x.qty })),
+  };
+  try{
+    const res = await api('/api/receive-batch', 'POST', payload);
+    const box = document.getElementById('batchResult');
+    box.classList.remove('hidden');
+    if(res.ok){
+      const r = res.result;
+      const accNo = r.accept_no || r.drill_accept_no || r.preview_accept_no || '';
+      box.innerHTML = `<div class="pill pill-ok">${r.mode==='commit'?'已合并写入ERP':'DRY-RUN 预览通过'} · 流水号 ${esc(accNo)}（共 ${r.line_count} 行 #1~#${r.line_count}）</div>`;
+      toast(`合并收货成功：${accNo}（${r.line_count} 行）`, 'ok');
+      S.batch = []; S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = '';
+      renderBatch();
+      document.getElementById('recvScan').focus();
+    } else {
+      box.innerHTML = `<div class="pill pill-err">${esc(res.code||'拦截')}：${esc(res.message||res.error)}</div>`;
+      toast(res.message || res.error || '合并提交被拦截', 'err');
+    }
+  }catch(e){
+    toast('网络异常，暂存清单已保留，请重试', 'err');
   }
 }
 

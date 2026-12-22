@@ -1303,6 +1303,7 @@ class SmtErpOps:
             "stock_man": _clean(po["stock_man"]),
             "item_no": item_no,
             "item_name": _clean(po["item_name"]),
+            "client_no": _clean(po["client_no"]),
             "supplier_name": _clean(po["supplier_name"]),
             "delivery_no": deliv_c,
             "qty": qty_f,
@@ -1343,6 +1344,300 @@ class SmtErpOps:
             "item_no": item_no,
             "qty": qty_f,
             "delivery_no": deliv_c,
+            "accept_no": result["accept_no"],
+            "preview_accept_no": preview_accept_no,
+            "note": _clean(note),
+        })
+        return result
+
+    def resolve_accept_client_no(self, accept_no: str, record: int = 1) -> str:
+        """Read-only lookup of cg_accept_account.client_no for legacy flow rows missing client_no."""
+        acc_c = _clean(accept_no)
+        rec_i = int(record or 1)
+        if not acc_c:
+            return ""
+        try:
+            rows = self.client.query_dicts(
+                f"SELECT TOP 1 RTRIM(ISNULL(client_no,'')) AS client_no "
+                f"FROM cg_accept_account WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {rec_i}",
+                max_rows=1,
+            )
+            return _clean(rows[0].get("client_no")) if rows else ""
+        except Exception:
+            return ""
+
+    def accept_batch(
+        self,
+        items: Sequence[dict[str, Any]],
+        delivery_no: str,
+        operator_bh: str,
+        accept_date: str | None = None,
+        remark: str = "",
+        allow_over: bool = False,
+        commit: bool = False,
+        note: str = "",
+        session_file: str = "",
+    ) -> dict[str, Any]:
+        """Receive 1..50 PO lines from the same supplier and delivery note under ONE accept_no."""
+        deliv_c = _clean(delivery_no)
+        op_c = _clean(operator_bh)
+        if not deliv_c:
+            raise SmtOpsError("missing_delivery_no", "供应商送货单号不能为空")
+        if not op_c:
+            raise SmtOpsError("missing_operator", "个人操作员账号不能为空")
+        raw_items = list(items or [])
+        if not raw_items or len(raw_items) > 50:
+            raise SmtOpsError("invalid_batch", f"批量收货明细行数须为 1~50 条，当前: {len(raw_items)}")
+
+        dt_str = _clean(accept_date) or _dt.date.today().isoformat()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
+            raise SmtOpsError("invalid_date", f"日期格式必须为 YYYY-MM-DD: {dt_str}")
+        yr = dt_str[:4]
+
+        parsed_lines: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, int]] = set()
+        for idx, entry in enumerate(raw_items, 1):
+            po_c = _clean(entry.get("stock_no") or entry.get("po_no"))
+            xh_i = int(entry.get("stock_xh") or entry.get("po_xh") or 0)
+            qty_f = round(float(entry.get("qty") or 0), 4)
+            if not po_c or xh_i <= 0:
+                raise SmtOpsError("invalid_po", f"第 {idx} 行采购单号或行号无效")
+            if qty_f <= 0:
+                raise SmtOpsError("invalid_qty", f"第 {idx} 行收货数量必须大于 0，当前: {qty_f}")
+            key = (po_c, xh_i)
+            if key in seen_keys:
+                raise SmtOpsError("duplicate_po_line", f"暂存单存在重复采购单行：{po_c}#{xh_i}")
+            seen_keys.add(key)
+            parsed_lines.append({"idx": idx, "po_no": po_c, "po_xh": xh_i, "qty": qty_f, "remark": _clean(entry.get("remark") or "")})
+
+        jobs: list[dict[str, Any]] = [
+            {"id": "perm", "perm": {"bh": op_c, "cdbh": ["010718"]}},
+            {
+                "id": "seq",
+                "max_rows": 5,
+                "sql": f"""
+                    SELECT ISNULL(MAX(CAST(SUBSTRING(accept_no, 5, 6) AS INT)), 0) + 1 AS next_seq
+                    FROM cg_accept_account
+                    WHERE SUBSTRING(accept_no, 1, 4) = {sql_lit(yr, 4)}
+                      AND LEN(RTRIM(accept_no)) = 10
+                      AND ISNUMERIC(SUBSTRING(accept_no, 5, 6)) = 1
+                """,
+            },
+        ]
+        for ln in parsed_lines:
+            i, po_c, xh_i = ln["idx"], ln["po_no"], ln["po_xh"]
+            jobs.append({
+                "id": f"po_{i}",
+                "max_rows": 2,
+                "sql": f"""
+                    SELECT RTRIM(m.stock_no) AS stock_no, d.record AS stock_xh,
+                           RTRIM(ISNULL(m.status,'')) AS po_status, RTRIM(ISNULL(d.status,'')) AS line_status,
+                           RTRIM(ISNULL(m.client_no,'')) AS client_no, RTRIM(ISNULL(s.client_name,'')) AS supplier_name,
+                           RTRIM(ISNULL(m.stock_man,'')) AS stock_man, RTRIM(ISNULL(m.money_code,'')) AS money_code,
+                           RTRIM(d.item_no) AS item_no, RTRIM(ISNULL(i.item_name,'')) AS item_name,
+                           RTRIM(ISNULL(i.xhgg,'')) AS item_spec,
+                           RTRIM(ISNULL(d.unit, ISNULL(i.unit,''))) AS unit,
+                           COALESCE(NULLIF(d.price_tax, 0), NULLIF(d.price, 0), 0) AS price,
+                           ISNULL(d.amount, 0) AS po_qty,
+                           ISNULL(d.delivery_amount, 0) AS delivered_qty
+                    FROM cg_stock_master m
+                    JOIN cg_stock_detail d ON m.stock_no = d.stock_no
+                    JOIN jc_itemdata i ON d.item_no = i.item_no
+                    LEFT JOIN cg_supply_info s ON m.client_no = s.client_no
+                    WHERE RTRIM(m.stock_no) = {sql_lit(po_c, 10)} AND d.record = {xh_i}
+                """,
+            })
+            jobs.append({
+                "id": f"pend_{i}",
+                "max_rows": 2,
+                "sql": f"""
+                    SELECT ISNULL(SUM(ISNULL(should_amount, 0)), 0) AS pend_qty
+                    FROM cg_accept_account
+                    WHERE RTRIM(stock_no) = {sql_lit(po_c, 10)} AND stock_xh = {xh_i}
+                      AND RTRIM(ISNULL(status,'')) IN ('新单', '可入库', '检验')
+                """,
+            })
+            jobs.append({
+                "id": f"dup_{i}",
+                "max_rows": 3,
+                "sql": f"""
+                    SELECT TOP 3 RTRIM(accept_no) AS accept_no, record, RTRIM(ISNULL(status,'')) AS status
+                    FROM cg_accept_account
+                    WHERE RTRIM(stock_no) = {sql_lit(po_c, 10)} AND stock_xh = {xh_i}
+                      AND RTRIM(ISNULL(custom2,'')) = {sql_lit(deliv_c, 30)}
+                """,
+            })
+
+        res = self.client.query_batch(jobs)
+        if res["perm"].get("noacct") or not res["perm"].get("allowed"):
+            raise SmtOpsError(
+                "permission_denied",
+                f"账号 {op_c} 无 010718(采购收货) 权限",
+                {"operator": op_c, "cdbh": "010718"},
+            )
+
+        clients: set[str] = set()
+        supplier_name = ""
+        records: list[dict[str, Any]] = []
+        payload_lines: list[dict[str, Any]] = []
+        insert_stmts: list[str] = []
+        default_rmk = _truncate_gbk(remark or ("PDA批量收货:" + op_c), 60)
+
+        for ln in parsed_lines:
+            i, po_c, xh_i, qty_f = ln["idx"], ln["po_no"], ln["po_xh"], ln["qty"]
+            po_job = res[f"po_{i}"]
+            if not po_job.get("rows"):
+                raise SmtOpsError("po_line_not_found", f"未找到采购单行 {po_c}#{xh_i}")
+            po = dict(zip(po_job["cols"], po_job["rows"][0], strict=False))
+            if _clean(po["po_status"]) != "已确认":
+                raise SmtOpsError(
+                    "po_not_confirmed",
+                    f"采购单 {po_c} 当前状态为「{_clean(po['po_status'])}」，须为「已确认」方可收货",
+                )
+            if _clean(po["line_status"]) in ("已完成", "已取消", "中止", "关闭"):
+                raise SmtOpsError("po_line_closed", f"采购单行 {po_c}#{xh_i} 状态为「{_clean(po['line_status'])}」，不可收货")
+            if res[f"dup_{i}"].get("rows"):
+                dup = dict(zip(res[f"dup_{i}"]["cols"], res[f"dup_{i}"]["rows"][0], strict=False))
+                raise SmtOpsError(
+                    "duplicate_delivery_scan",
+                    f"送货单 {deliv_c} 对应的 PO {po_c}#{xh_i} 已存在收货记录 {dup['accept_no']}#{dup['record']} ({dup['status']})",
+                    {"existing": dup},
+                )
+            cno = _clean(po["client_no"])
+            clients.add(cno)
+            if len(clients) > 1:
+                raise SmtOpsError(
+                    "mixed_suppliers_blocked",
+                    "同一张收货流水单只能合并同一供应商的物料，请拆分为不同送货单分别提交",
+                    {"clients": sorted(clients)},
+                )
+            if not supplier_name:
+                supplier_name = _clean(po["supplier_name"])
+
+            po_qty = _to_float(po["po_qty"])
+            delivered = _to_float(po["delivered_qty"])
+            pend_qty = _to_float(res[f"pend_{i}"]["rows"][0][0]) if res[f"pend_{i}"].get("rows") else 0.0
+            remaining = round(po_qty - delivered - pend_qty, 4)
+            if qty_f > remaining and not allow_over:
+                raise SmtOpsError(
+                    "over_delivery_blocked",
+                    f"第 {i} 行 {po_c}#{xh_i} 本次实收 {qty_f} 超过 PO 剩余可收数 {remaining}",
+                    {"po_no": po_c, "po_xh": xh_i, "remaining_qty": remaining, "qty": qty_f},
+                )
+            price = _to_float(po["price"])
+            money = round(price * qty_f, 2)
+            item_no = _clean(po["item_no"])
+            ln_rmk = _truncate_gbk(ln["remark"] or default_rmk, 60)
+            payload_lines.append({
+                "record": i,
+                "po_no": po_c,
+                "po_xh": xh_i,
+                "qty": qty_f,
+                "client_no": cno,
+                "item_no": item_no,
+                "unit": _clean(po["unit"]),
+                "price": price,
+                "money": money,
+                "money_code": _clean(po["money_code"]) or "RMB",
+                "stock_man": _clean(po["stock_man"]),
+                "remark": ln_rmk,
+            })
+            insert_stmts.append(
+                "INSERT INTO cg_accept_account ("
+                "accept_no, record, client_no, stock_no, stock_xh, accept_date, item_no, unit, price, money_code, "
+                "should_amount, fact_amount, refuse_amount, amount, money, "
+                "check_info, check_man, check_date, check_result, store_no, store_man, stock_man, invoice_bz, status, remark, custom2"
+                ") VALUES ("
+                f"@accept_no, {i}, {sql_lit(cno, 20)}, {sql_lit(po_c, 10)}, {xh_i}, {sql_lit(dt_str, 10)}, "
+                f"{sql_lit(item_no, 40)}, {sql_lit(po['unit'], 10)}, {sql_num(price, 6)}, {sql_lit(po['money_code'], 10)}, "
+                f"{sql_num(qty_f, 4)}, {sql_num(qty_f, 4)}, 0, {sql_num(qty_f, 4)}, {sql_num(money, 2)}, "
+                f"'', '', NULL, 'n', {sql_lit(self.warehouse, 10)}, '', {sql_lit(po['stock_man'], 10)}, 'n', '新单', "
+                f"{sql_lit(ln_rmk, 60)}, {sql_lit(deliv_c, 30)}"
+                ")"
+            )
+            records.append({
+                "record": i,
+                "po_no": po_c,
+                "po_xh": xh_i,
+                "stock_no": po_c,
+                "stock_xh": xh_i,
+                "stock_man": _clean(po["stock_man"]),
+                "item_no": item_no,
+                "item_name": _clean(po["item_name"]),
+                "item_spec": _clean(po.get("item_spec") or ""),
+                "client_no": cno,
+                "supplier_name": _clean(po["supplier_name"]),
+                "qty": qty_f,
+                "price": price,
+                "money": money,
+                "remaining_after": round(remaining - qty_f, 4),
+            })
+
+        client_no = next(iter(clients))
+        next_seq = _to_int(res["seq"]["rows"][0][0], 1) if res["seq"].get("rows") else 1
+        preview_accept_no = f"{yr}{next_seq:06d}"
+
+        sql_stmts = [
+            "DECLARE @accept_no CHAR(10)",
+            f"SELECT @accept_no = {sql_lit(yr, 4)} + RIGHT('000000' + CAST(ISNULL(MAX(CAST(SUBSTRING(accept_no,5,6) AS INT)),0) + 1 AS VARCHAR(6)), 6) "
+            f"FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+            f"WHERE SUBSTRING(accept_no,1,4) = {sql_lit(yr, 4)} AND LEN(RTRIM(accept_no)) = 10 AND ISNUMERIC(SUBSTRING(accept_no,5,6)) = 1",
+            *insert_stmts,
+            "SELECT RTRIM(@accept_no) AS created_accept_no",
+        ]
+        sql_batch = "\n".join(sql_stmts)
+        smt_payload = {
+            "delivery_no": _truncate_gbk(deliv_c, 30),
+            "accept_date": dt_str,
+            "warehouse": self.warehouse,
+            "client_no": client_no,
+            "remark": default_rmk,
+            "allow_over": bool(allow_over),
+            "lines": payload_lines,
+        }
+        result: dict[str, Any] = {
+            "ok": True,
+            "action": "accept_batch",
+            "mode": "commit" if commit else "dry_run",
+            "accept_no": preview_accept_no,
+            "preview_accept_no": preview_accept_no,
+            "client_no": client_no,
+            "supplier_name": supplier_name,
+            "delivery_no": deliv_c,
+            "line_count": len(records),
+            "records": records,
+            "operator_bh": op_c,
+            "sql_preview": sql_batch,
+            "smt_command": "smt-accept-batch",
+            "smt_payload": smt_payload,
+        }
+        if commit:
+            if self._custom_commit_runner is not None:
+                exec_res = self._custom_commit_runner(sql_batch, self.db, note, session_file)
+            else:
+                exec_res = self.smt_runner("smt-accept-batch", smt_payload, self.db, note, session_file)
+            result["commit_result"] = exec_res
+            created_acc = _extract_created_id(
+                exec_res.get("stdout", ""),
+                "created_accept_no",
+                r"20\d{8}",
+                sentinel_prefix="NUVO_SMT_ACCEPT",
+            )
+            if not created_acc:
+                raise SmtOpsError(
+                    "created_id_parse_failed",
+                    "ERP 批量收货提交后未能从回显中解析出真实收货单号，请核对 ERP 后再操作",
+                    {"preview_accept_no": preview_accept_no, "stdout": (exec_res.get("stdout") or "")[:400]},
+                )
+            result["accept_no"] = created_acc
+        _append_write_log({
+            "ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "action": "accept_batch",
+            "mode": result["mode"],
+            "operator_bh": op_c,
+            "delivery_no": deliv_c,
+            "client_no": client_no,
+            "line_count": len(records),
             "accept_no": result["accept_no"],
             "preview_accept_no": preview_accept_no,
             "note": _clean(note),

@@ -142,6 +142,7 @@ class SmtStore:
                     item_no TEXT NOT NULL,
                     item_name TEXT NOT NULL DEFAULT '',
                     item_spec TEXT NOT NULL DEFAULT '',
+                    client_no TEXT NOT NULL DEFAULT '',
                     supplier_name TEXT NOT NULL DEFAULT '',
                     delivery_no TEXT NOT NULL DEFAULT '',
                     qty REAL NOT NULL DEFAULT 0,
@@ -155,6 +156,7 @@ class SmtStore:
                     qc_note TEXT NOT NULL DEFAULT '',
                     qc_at TEXT NOT NULL DEFAULT '',
                     disposition TEXT NOT NULL DEFAULT '',
+                    qms_sync_json TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL,
                     UNIQUE(accept_no, record, erp_mode)
                 );
@@ -162,6 +164,14 @@ class SmtStore:
                 CREATE INDEX IF NOT EXISTS idx_iqc_flow_item ON smt_pda_iqc_flow(item_no, delivery_no);
                 """
             )
+            # Idempotent column migration for existing SQLite databases
+            existing_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(smt_pda_iqc_flow)").fetchall()
+            }
+            if "client_no" not in existing_cols:
+                conn.execute("ALTER TABLE smt_pda_iqc_flow ADD COLUMN client_no TEXT NOT NULL DEFAULT ''")
+            if "qms_sync_json" not in existing_cols:
+                conn.execute("ALTER TABLE smt_pda_iqc_flow ADD COLUMN qms_sync_json TEXT NOT NULL DEFAULT ''")
 
     # ---- barcode_map (scan-to-learn)
     def find_barcode(self, raw_or_part: str) -> dict[str, Any] | None:
@@ -450,6 +460,7 @@ class SmtStore:
         item_name: str = "",
         item_spec: str = "",
         supplier_name: str = "",
+        client_no: str = "",
         stock_no: str = "",
         stock_xh: int = 0,
         delivery_no: str = "",
@@ -467,15 +478,16 @@ class SmtStore:
                 """
                 INSERT INTO smt_pda_iqc_flow (
                     accept_no, record, stock_no, stock_xh, item_no, item_name, item_spec,
-                    supplier_name, delivery_no, qty, location, stage, erp_mode,
+                    client_no, supplier_name, delivery_no, qty, location, stage, erp_mode,
                     received_by, received_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_iqc', ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_iqc', ?, ?, ?, ?)
                 ON CONFLICT(accept_no, record, erp_mode) DO UPDATE SET
                     stock_no = COALESCE(NULLIF(excluded.stock_no, ''), smt_pda_iqc_flow.stock_no),
                     stock_xh = CASE WHEN excluded.stock_xh > 0 THEN excluded.stock_xh ELSE smt_pda_iqc_flow.stock_xh END,
                     item_no = excluded.item_no,
                     item_name = COALESCE(NULLIF(excluded.item_name, ''), smt_pda_iqc_flow.item_name),
                     item_spec = COALESCE(NULLIF(excluded.item_spec, ''), smt_pda_iqc_flow.item_spec),
+                    client_no = COALESCE(NULLIF(excluded.client_no, ''), smt_pda_iqc_flow.client_no),
                     supplier_name = COALESCE(NULLIF(excluded.supplier_name, ''), smt_pda_iqc_flow.supplier_name),
                     delivery_no = COALESCE(NULLIF(excluded.delivery_no, ''), smt_pda_iqc_flow.delivery_no),
                     qty = CASE WHEN excluded.qty > 0 THEN excluded.qty ELSE smt_pda_iqc_flow.qty END,
@@ -485,7 +497,7 @@ class SmtStore:
                 (
                     acc, rec_i, (stock_no or "").strip(), int(stock_xh or 0),
                     (item_no or "").strip(), (item_name or "").strip(), (item_spec or "").strip(),
-                    (supplier_name or "").strip(), (delivery_no or "").strip(),
+                    (client_no or "").strip(), (supplier_name or "").strip(), (delivery_no or "").strip(),
                     float(qty or 0.0), (location or "").strip(), mode,
                     (received_by or "").strip(), now, now,
                 ),
@@ -506,6 +518,7 @@ class SmtStore:
         item_name: str = "",
         item_spec: str = "",
         supplier_name: str = "",
+        client_no: str = "",
         stock_no: str = "",
         stock_xh: int = 0,
         delivery_no: str = "",
@@ -526,13 +539,14 @@ class SmtStore:
                 """
                 INSERT INTO smt_pda_iqc_flow (
                     accept_no, record, stock_no, stock_xh, item_no, item_name, item_spec,
-                    supplier_name, delivery_no, qty, location, stage, erp_mode,
+                    client_no, supplier_name, delivery_no, qty, location, stage, erp_mode,
                     qc_result, qc_inspector, qc_note, qc_at, disposition, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(accept_no, record, erp_mode) DO UPDATE SET
                     item_no = COALESCE(NULLIF(excluded.item_no, ''), smt_pda_iqc_flow.item_no),
                     item_name = COALESCE(NULLIF(excluded.item_name, ''), smt_pda_iqc_flow.item_name),
                     item_spec = COALESCE(NULLIF(excluded.item_spec, ''), smt_pda_iqc_flow.item_spec),
+                    client_no = COALESCE(NULLIF(excluded.client_no, ''), smt_pda_iqc_flow.client_no),
                     supplier_name = COALESCE(NULLIF(excluded.supplier_name, ''), smt_pda_iqc_flow.supplier_name),
                     stock_no = COALESCE(NULLIF(excluded.stock_no, ''), smt_pda_iqc_flow.stock_no),
                     stock_xh = CASE WHEN excluded.stock_xh > 0 THEN excluded.stock_xh ELSE smt_pda_iqc_flow.stock_xh END,
@@ -550,7 +564,7 @@ class SmtStore:
                 (
                     acc, rec_i, (stock_no or "").strip(), int(stock_xh or 0),
                     (item_no or "").strip(), (item_name or "").strip(), (item_spec or "").strip(),
-                    (supplier_name or "").strip(), (delivery_no or "").strip(),
+                    (client_no or "").strip(), (supplier_name or "").strip(), (delivery_no or "").strip(),
                     float(qty or 0.0), (location or "").strip(), stage, mode,
                     res_c, (inspector or "").strip(), (note or "").strip(), now, disposition, now,
                 ),
@@ -560,6 +574,27 @@ class SmtStore:
                 (acc, rec_i, mode),
             ).fetchone()
             return dict(row)
+
+    def update_iqc_flow_qms_sync(
+        self,
+        accept_no: str,
+        record: int,
+        erp_mode: str,
+        qms_sync: dict[str, Any],
+    ) -> None:
+        now = _now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE smt_pda_iqc_flow SET qms_sync_json = ?, updated_at = ? "
+                "WHERE accept_no = ? AND record = ? AND erp_mode = ?",
+                (
+                    json.dumps(qms_sync or {}, ensure_ascii=False),
+                    now,
+                    (accept_no or "").strip(),
+                    int(record or 1),
+                    (erp_mode or "dry_run").strip(),
+                ),
+            )
 
     def get_iqc_flow(self, accept_no: str, record: int = 1, erp_mode: str = "commit") -> dict[str, Any] | None:
         acc = (accept_no or "").strip()

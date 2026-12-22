@@ -362,17 +362,27 @@ async function submitDecision(result){
     box.classList.remove('hidden');
     if(res.ok){
       const d = res.result;
+      const qs = d.qms_sync;
+      let qmsLine = '';
+      if(qs){
+        if(qs.synced){
+          const rk = (qs.qms_response && (qs.qms_response.record_key || qs.qms_response.seq_no)) || qs.item_id || '';
+          qmsLine = `<br><span style="color:var(--ok);font-weight:700">✓ QMS 同步：已生成未审核草稿 ${esc(rk)}</span>`;
+        } else {
+          qmsLine = `<br><span style="color:var(--warn);font-weight:700">⚠ QMS 未同步：${esc(qs.message || qs.reason || '原因未知')}</span>`;
+        }
+      }
       if(result === 'pass'){
         box.className = 'result-box result-ok';
-        box.innerHTML = `<b>✅ 已判定合格（检验员：${esc(d.inspector)}）</b><br>已推送返还至仓库 PDA「可上架」队列 · 单号 <span class="code-mono">${esc(d.accept_no)}</span>`;
-        toast('已判定合格并推回仓库上架', 'ok');
+        box.innerHTML = `<b>✅ 已判定合格（检验员：${esc(d.inspector)}）</b><br>已推送返还至仓库 PDA「可上架」队列 · 单号 <span class="code-mono">${esc(d.accept_no)}</span>${qmsLine}`;
+        toast(qs && !qs.synced ? '已判合格（注意：QMS未同步）' : '已判定合格并推回仓库上架', qs && !qs.synced ? 'warn' : 'ok');
       } else {
         const nt = d.dingtalk_notify || {};
         const ntMsg = nt.sent
           ? `已发送钉钉通知（共 ${nt.recipient_count} 人：${S.notifySummary || '仓库/采购/质量部及管理层'}）`
           : `钉钉通知状态：${esc(nt.reason || nt.error || '未启用')}`;
         box.className = 'result-box result-rej';
-        box.innerHTML = `<b>⚠️ 已判定不合格（检验员：${esc(d.inspector)}）</b><br>已推送至仓库 PDA「不合格」队列（待人工确认回用或退货）<br>${ntMsg}`;
+        box.innerHTML = `<b>⚠️ 已判定不合格（检验员：${esc(d.inspector)}）</b><br>已推送至仓库 PDA「不合格」队列（待人工确认回用或退货）<br>${ntMsg}${qmsLine}`;
         toast('已判定不合格，已推回仓库并推送钉钉通知', 'warn');
       }
       await loadQueue();
