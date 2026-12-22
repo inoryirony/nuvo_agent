@@ -392,6 +392,12 @@ function onOperatorChange(){
   const hasRec = p['010718'], hasPut = p['011001'];
   if(hasRec && hasPut){ b.textContent='收货+上架权限 ✓'; b.className='pill pill-ok'; }
   else { b.textContent=`ERP权限待开(010718:${hasRec?'✓':'✗'} 011001:${hasPut?'✓':'✗'})`; b.className='pill pill-warn'; }
+  const tabRecv = document.getElementById('tab-receive');
+  if(tabRecv && !tabRecv.classList.contains('hidden')){
+    const sel = document.getElementById('opSelect');
+    if(sel) sel.blur();
+    setTimeout(()=>{ const inp = document.getElementById('recvScan'); if(inp) inp.focus(); }, 60);
+  }
 }
 
 function switchTab(name, btn){
