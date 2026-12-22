@@ -669,53 +669,50 @@ def extract_reimbursement_data(
 
 def render_reimbursement_html(data: dict[str, Any]) -> str:
     esc = html.escape
-    labels = ("直接主管", "财务主管", "总经理")
+    slots = list(data.get("slots") or ())
+    while len(slots) < 3:
+        slots.append({})
+    # Match sample PDF order: 主管签字 (slot 0) / 总经理签字 (slot 2) / 财务签字 (slot 1)
+    sign_order = (
+        ("主管签字", slots[0]),
+        ("总经理签字", slots[2]),
+        ("财务签字", slots[1]),
+    )
     sign_cells: list[str] = []
-    for label, slot in zip(labels, data["slots"]):
-        if slot.get("status") or slot.get("name"):
-            meta_html = (
-                f'<span class="meta">{esc(slot["meta"])}</span>' if slot.get("meta") else ""
-            )
-            inner = (
-                f'<div class="agree">{esc(slot["status"])}'
-                f'<span class="name">{esc(slot["name"])}</span>'
-                f"{meta_html}</div>"
-            )
+    for label, slot in sign_order:
+        name = str(slot.get("name") or "").strip()
+        status = str(slot.get("status") or "").strip()
+        if name and status:
+            sig_text = f"{name}（{status}）"
         else:
-            inner = ""
-        sign_cells.append(f'<td class="slbl">{esc(label)}</td><td class="sval">{inner}</td>')
+            sig_text = name or status
+        sig_html = f'<span class="sigval">{esc(sig_text)}</span>' if sig_text else ""
+        sign_cells.append(f'<div class="sigitem"><span class="siglbl">{esc(label)}</span>{sig_html}</div>')
 
     item_rows: list[str] = []
     items = list(data.get("items") or ())
-    min_rows = max(4, len(items))
+    min_rows = max(3, len(items))
     for idx in range(min_rows):
         if idx < len(items):
             it = items[idx]
             item_rows.append(
                 f'<tr>'
                 f'<td class="idx">{idx + 1}</td>'
-                f'<td colspan="2" class="desc">{esc(it["content"])}</td>'
+                f'<td class="desc">{esc(it["content"])}</td>'
                 f'<td class="amt">{esc(it["amount"])}</td>'
                 f'</tr>'
             )
         else:
             item_rows.append(
-                '<tr><td class="idx">&nbsp;</td><td colspan="2" class="desc">&nbsp;</td><td class="amt">&nbsp;</td></tr>'
+                '<tr><td class="idx">&nbsp;</td><td class="desc">&nbsp;</td><td class="amt">&nbsp;</td></tr>'
             )
-
-    attach_parts: list[str] = []
-    if data.get("photo_count"):
-        attach_parts.append(f"图片 {int(data['photo_count'])} 张")
-    if data.get("attach_count"):
-        attach_parts.append(f"附件 {int(data['attach_count'])} 份")
-    attach_text = "，".join(attach_parts) if attach_parts else "无"
 
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <style>
-  @page {{ size: A4 portrait; margin: 12mm 8mm; }}
+  @page {{ size: A4 portrait; margin: 16mm 18mm; }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
@@ -726,102 +723,123 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
   }}
   h1 {{
     text-align: center;
-    font-size: 25pt;
+    font-family: "Microsoft YaHei", "SimHei", "PingFang SC", sans-serif;
+    font-size: 20pt;
     font-weight: 700;
-    letter-spacing: 3px;
-    margin: 4mm 0 4.5mm 0;
+    letter-spacing: 2px;
+    margin: 2mm 0 5.5mm 0;
   }}
-  table.main {{
+  .meta-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 10.5pt;
+    margin: 0 2mm 2.5mm 2mm;
+    gap: 6mm;
+  }}
+  .meta-item {{
+    white-space: nowrap;
+  }}
+  .meta-lbl {{
+    margin-right: 2.5mm;
+  }}
+  table.grid {{
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
-    font-size: 11pt;
+    font-size: 10.5pt;
   }}
-  table.main td, table.main th {{
+  table.grid td, table.grid th {{
     border: 1px solid #111;
-    padding: 2.8mm 3mm;
+    padding: 2.4mm 2.6mm;
+    height: 9.2mm;
     vertical-align: middle;
     word-break: break-all;
-    line-height: 1.38;
+    line-height: 1.35;
   }}
-  table.main th {{
-    font-weight: 700;
-    background: #f7f7f7;
+  table.grid th {{
+    font-weight: 400;
     text-align: center;
   }}
-  td.lbl {{ width: 15.5%; white-space: nowrap; }}
-  td.val {{ width: 34.5%; }}
-  td.idx {{ width: 9%; text-align: center; }}
-  td.desc {{ text-align: left; }}
-  td.amt {{ width: 22%; text-align: right; white-space: nowrap; }}
-  td.sign-wrap {{
-    padding: 0 !important;
-    border: none !important;
-  }}
-  table.sign {{
+  td.idx {{ text-align: center; }}
+  td.desc {{ text-align: left; padding-left: 3mm; }}
+  td.amt {{ text-align: center; white-space: nowrap; }}
+  table.summary {{
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
     font-size: 10.5pt;
     margin-top: -1px;
   }}
-  table.sign td {{
+  table.summary td {{
     border: 1px solid #111;
-    padding: 2.5mm 2.2mm;
-    height: 19mm;
+    padding: 2.4mm 2.6mm;
+    height: 9.2mm;
     vertical-align: middle;
-    line-height: 1.32;
+    word-break: break-all;
+    line-height: 1.35;
   }}
-  td.slbl {{ width: 11.5%; white-space: nowrap; }}
-  td.sval {{ width: 21.833%; }}
-  .agree .name {{ font-weight: 600; margin-left: 4px; }}
-  .agree .meta {{ display: block; font-size: 8.2pt; color: #444; margin-top: 1.2mm; }}
+  td.sum-lbl {{ text-align: center; }}
+  td.sum-val {{ text-align: center; white-space: nowrap; }}
+  td.sum-upper {{ text-align: left; padding-left: 3mm; }}
+  .sign-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 10.5pt;
+    margin: 4mm 2mm 0 2mm;
+    gap: 4mm;
+  }}
+  .sigitem {{
+    flex: 1 1 0;
+    white-space: nowrap;
+  }}
+  .siglbl {{
+    margin-right: 2.5mm;
+  }}
+  .sigval {{
+    font-size: 9.5pt;
+    color: #222;
+  }}
 </style>
 </head>
 <body>
   <h1>费用报销单</h1>
-  <table class="main">
+  <div class="meta-row">
+    <div class="meta-item"><span class="meta-lbl">申请部门</span><span>{esc(data["dept"])}</span></div>
+    <div class="meta-item"><span class="meta-lbl">报销人</span><span>{esc(data["applicant"])}</span></div>
+    <div class="meta-item"><span class="meta-lbl">申请时间</span><span>{esc(data["apply_date"])}</span></div>
+  </div>
+  <table class="grid">
     <colgroup>
-      <col style="width:15.5%" />
-      <col style="width:34.5%" />
-      <col style="width:15.5%" />
-      <col style="width:34.5%" />
+      <col style="width:10.5%" />
+      <col style="width:61.5%" />
+      <col style="width:28%" />
     </colgroup>
     <tr>
-      <td class="lbl">审批编号</td>
-      <td class="val">{esc(data["business_id"])}</td>
-      <td class="lbl">申请时间</td>
-      <td class="val">{esc(data["apply_date"])}</td>
-    </tr>
-    <tr>
-      <td class="lbl">报销部门</td>
-      <td class="val">{esc(data["dept"])}</td>
-      <td class="lbl">报销人</td>
-      <td class="val">{esc(data["applicant"])}</td>
-    </tr>
-    <tr>
-      <th style="width:15.5%">序号</th>
-      <th colspan="2">报销内容</th>
-      <th style="width:34.5%">金额（元）</th>
+      <th>序号</th>
+      <th>报销内容</th>
+      <th>金额（元）</th>
     </tr>
     {"".join(item_rows)}
+  </table>
+  <table class="summary">
+    <colgroup>
+      <col style="width:10.5%" />
+      <col style="width:28.5%" />
+      <col style="width:21%" />
+      <col style="width:40%" />
+    </colgroup>
     <tr>
-      <td class="lbl">合计（大写）</td>
-      <td colspan="2">{esc(data["amount_upper"])}</td>
-      <td class="amt">¥ {esc(data["amount_num"])}</td>
-    </tr>
-    <tr>
-      <td class="lbl">原始凭证</td>
-      <td colspan="3">{esc(attach_text)}</td>
-    </tr>
-    <tr>
-      <td colspan="4" class="sign-wrap">
-        <table class="sign">
-          <tr>{"".join(sign_cells)}</tr>
-        </table>
-      </td>
+      <td class="sum-lbl">汇总</td>
+      <td class="sum-val">{esc(data["amount_num"])}</td>
+      <td class="sum-lbl">汇总（大写）</td>
+      <td class="sum-upper">{esc(data["amount_upper"])}</td>
     </tr>
   </table>
+  <div class="sign-row">
+    {"".join(sign_cells)}
+  </div>
 </body>
 </html>
 """

@@ -261,7 +261,15 @@ def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: py
     assert res["summary"]["photo_count"] == 1
     assert [s["name"] for s in res["summary"]["approvals"]] == ["0451084512747444", "徐皓", "马凌良"]
     assert "<h1>费用报销单</h1>" in captured["html"]
-    assert "图片 1 张" in captured["html"]
+    assert "审批编号" not in captured["html"]
+    assert "原始凭证" not in captured["html"]
+    assert "汇总（大写）" in captured["html"]
+    assert "¥ " not in captured["html"]
+    assert (
+        captured["html"].index("主管签字")
+        < captured["html"].index("总经理签字")
+        < captured["html"].index("财务签字")
+    )
     assert "<script>" not in captured["html"]
     assert "&lt;script&gt;x&lt;/script&gt;" in captured["html"]
     assert "<img " not in captured["html"]
