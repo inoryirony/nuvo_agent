@@ -1338,3 +1338,226 @@ def test_parse_barcode_di_prefix_fallbacks_and_scan_parse():
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+def test_default_label_share_uses_cangku_caigou() -> None:
+    assert _pda_server.DEFAULT_LABEL_SHARE == r"\\CANGKU-CAIGOU\Godex_G530"
+
+
+def test_notify_exception_dual_group_and_fallback_owner() -> None:
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        targets = Path(tmp) / "iqc-notify-targets.json"
+        targets.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "exception_groups": [
+                        "cidnI+PWmcmrkDMsNu7K+vp+g==",
+                        "cid5J6+gtpPLkKAUX8JnvkxGg==",
+                    ],
+                    "exception_fallback_buyer": "柯尚水",
+                    "buyer_directory": {
+                        "翁杏娟": {"name": "翁杏娟", "userId": "076151555432272433"},
+                        "柯尚水": {"name": "柯尚水", "userId": "014816034226327945"},
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        notifier = _pda_server.DingTalkIqcNotifier(targets_file=str(targets))
+        sent_calls: list[tuple[list[str], str, str]] = []
+
+        def _fake_send(cids: list[str], title: str, text: str, *, extra=None):
+            sent_calls.append((list(cids), title, text))
+            out = {"sent": True, "group_count": len(cids)}
+            if extra:
+                out.update(extra)
+            return out
+
+        with patch.object(notifier, "_send_group_markdown", side_effect=_fake_send):
+            # dry_run muted by default
+            r_dry = notifier.notify_exception({"mode": "dry_run", "ex_type": "no_po", "item_no": "X1"})
+            assert r_dry["sent"] is False and r_dry["reason"] == "dry_run_muted"
+            assert sent_calls == []
+
+            # matched buyer
+            r_ok = notifier.notify_exception(
+                {"mode": "commit", "ex_type": "short_over", "item_no": "N1A", "buyer": "翁杏娟"}
+            )
+            assert r_ok["sent"] is True and r_ok["used_fallback"] is False and r_ok["at_name"] == "翁杏娟"
+            assert sent_calls[-1][0] == [
+                "cidnI+PWmcmrkDMsNu7K+vp+g==",
+                "cid5J6+gtpPLkKAUX8JnvkxGg==",
+            ]
+            assert "@翁杏娟" in sent_calls[-1][2]
+
+            # missing/unknown buyer falls back to 柯尚水
+            r_fb = notifier.notify_exception(
+                {"mode": "commit", "ex_type": "no_po", "item_no": "N1B", "buyer": ""}
+            )
+            assert r_fb["sent"] is True and r_fb["used_fallback"] is True and r_fb["at_name"] == "柯尚水"
+            assert "@柯尚水" in sent_calls[-1][2]
+
+
+def test_notify_shortage_arrival_only_fires_when_short_in_commit() -> None:
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        targets = Path(tmp) / "iqc-notify-targets.json"
+        targets.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "shortage_arrival_groups": ["cid5J6+gtpPLkKAUX8JnvkxGg=="],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        notifier = _pda_server.DingTalkIqcNotifier(targets_file=str(targets))
+        sent_calls: list[tuple[list[str], str, str]] = []
+
+        def _fake_send(cids: list[str], title: str, text: str, *, extra=None):
+            sent_calls.append((list(cids), title, text))
+            out = {"sent": True, "group_count": len(cids)}
+            if extra:
+                out.update(extra)
+            return out
+
+        with patch.object(notifier, "_send_group_markdown", side_effect=_fake_send):
+            assert notifier.notify_shortage_arrival(
+                {"mode": "dry_run", "item_no": "N1A", "shortage_gap": 100}
+            )["reason"] == "dry_run_muted"
+            assert notifier.notify_shortage_arrival(
+                {"mode": "commit", "item_no": "N1A", "shortage_gap": 0}
+            )["reason"] == "not_shortage"
+            assert sent_calls == []
+
+            r = notifier.notify_shortage_arrival(
+                {
+                    "mode": "commit",
+                    "item_no": "N1A",
+                    "qty": 50,
+                    "shortage_gap": 120,
+                    "shortage_rows": 3,
+                    "sample_order": "DD202612",
+                }
+            )
+            assert r["sent"] is True and r["group_count"] == 1
+            assert sent_calls[0][0] == ["cid5J6+gtpPLkKAUX8JnvkxGg=="]
+            assert "120" in sent_calls[0][2]
+
+
+def test_check_item_shortage_and_qms_sync_guardrails() -> None:
+    from unittest.mock import MagicMock, patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SmtStore(str(Path(tmp) / "smt.db"))
+        ops = MagicMock()
+        ops.client.query_dicts.return_value = [
+            {"row_cnt": 2, "total_gap": 350.0, "sample_order": "PO-SHORT-1"}
+        ]
+        app = SmtPdaApp(ops=ops, store=store, commit=False)
+
+        sh = app.check_item_shortage("N1S3DTC114EAQ")
+        assert sh["shortage"] is True
+        assert sh["row_cnt"] == 2
+        assert sh["total_gap"] == 350.0
+        assert sh["sample_order"] == "PO-SHORT-1"
+        assert "N1S3DTC114EAQ" in ops.client.query_dicts.call_args[0][0]
+
+        # SQL-injection-like input rejected before hitting ERP
+        bad = app.check_item_shortage("A' OR 1=1 --")
+        assert bad["shortage"] is False and bad["reason"] == "invalid_item_no"
+
+        # QMS sync guardrails: fake pilot file & script
+        qms_script = Path(tmp) / "qms_iqc_write.py"
+        qms_script.write_text("# stub", encoding="utf-8")
+        pilot_file = Path(tmp) / "qms-iqc-pilot.json"
+        pilot_file.write_text(
+            json.dumps(
+                {
+                    "pilot_inspectors": {
+                        "123127182627604583": {"qms_code": "wyl", "ding_name": "汪燕玲"}
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "QMS_IQC_WRITE_SCRIPT": str(qms_script),
+            "QMS_IQC_PILOT_FILE": str(pilot_file),
+        }
+        with patch.dict(os.environ, env, clear=False):
+            # Non-pilot inspector skipped
+            r_np = app.sync_iqc_to_qms(
+                inspector_id="zly",
+                item_no="N1A",
+                supplier_name="SUP",
+                delivery_no="DN1",
+                po_no="PO1",
+                qty=100,
+                result="pass",
+                note="",
+            )
+            assert r_np["synced"] is False and r_np["reason"] == "inspector_not_in_pilot"
+
+            # Unique valid template triggers create with --commit and NEVER sets 审核=1
+            fake_lookup = MagicMock(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "items": [{"item_id": 42, "disabled": False, "template_found": True}]}),
+                stderr="",
+            )
+            fake_create = MagicMock(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "check_id": "261222999.1"}),
+                stderr="",
+            )
+            with patch("subprocess.run", side_effect=[fake_lookup, fake_create]) as mock_run:
+                r_ok = app.sync_iqc_to_qms(
+                    inspector_id="wyl",
+                    item_no="N1A",
+                    supplier_name="SUP",
+                    delivery_no="DN1",
+                    po_no="PO1",
+                    qty=100,
+                    result="reject",
+                    note="外观划伤",
+                )
+                assert r_ok["synced"] is True and r_ok["item_id"] == 42 and r_ok["result"] == "不合格"
+                cr_cmd = mock_run.call_args_list[1][0][0]
+                assert "create" in cr_cmd and "--commit" in cr_cmd
+                assert "123127182627604583" in cr_cmd
+                assert "外观划伤" in cr_cmd
+
+            # Multiple templates blocked cleanly (fail-open)
+            fake_multi = MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "items": [
+                            {"item_id": 1, "disabled": False, "template_found": True},
+                            {"item_id": 2, "disabled": False, "template_found": True},
+                        ],
+                    }
+                ),
+                stderr="",
+            )
+            with patch("subprocess.run", return_value=fake_multi):
+                r_multi = app.sync_iqc_to_qms(
+                    inspector_id="wyl",
+                    item_no="N1A",
+                    supplier_name="SUP",
+                    delivery_no="DN1",
+                    po_no="PO1",
+                    qty=100,
+                    result="pass",
+                    note="",
+                )
+                assert r_multi["synced"] is False and r_multi["reason"] == "multiple_templates"
+

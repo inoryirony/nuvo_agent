@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -193,7 +194,7 @@ def parse_barcode_tokens(raw: str) -> dict[str, Any]:
 
 
 
-DEFAULT_LABEL_SHARE = r"\\192.168.1.35\Godex_G530"
+DEFAULT_LABEL_SHARE = r"\\CANGKU-CAIGOU\Godex_G530"
 DEFAULT_LABEL_PRINTER_NAME = "Warehouse Godex G530"
 
 
@@ -712,6 +713,7 @@ class DingTalkIqcNotifier:
 
     TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
     BATCH_DM_URL = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
+    GROUP_SEND_URL = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
 
     def __init__(
         self,
@@ -990,6 +992,187 @@ class DingTalkIqcNotifier:
             extra_fields={"material_group": group, "material_label": label},
         )
 
+    def _send_group_markdown(
+        self,
+        group_cids: list[str],
+        title: str,
+        text: str,
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cids = [str(c).strip() for c in group_cids if str(c).strip()]
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for c in cids:
+            if c not in seen:
+                seen.add(c)
+                deduped.append(c)
+        if not deduped:
+            out: dict[str, Any] = {"sent": False, "reason": "no_groups"}
+            if extra:
+                out.update(extra)
+            return out
+        cid, csec = self._load_creds()
+        if not cid or not csec:
+            out = {"sent": False, "reason": "missing_credentials", "group_count": len(deduped)}
+            if extra:
+                out.update(extra)
+            return out
+        try:
+            tok = self._get_token(cid, csec)
+            sent_groups: list[dict[str, Any]] = []
+            errors: list[dict[str, str]] = []
+            for open_cid in deduped:
+                body = {
+                    "robotCode": cid,
+                    "openConversationId": open_cid,
+                    "msgKey": "sampleMarkdown",
+                    "msgParam": json.dumps({"title": title, "text": text}, ensure_ascii=False),
+                }
+                req = urllib.request.Request(
+                    self.GROUP_SEND_URL,
+                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-acs-dingtalk-access-token": tok,
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                        resp_data = json.loads(resp.read().decode("utf-8"))
+                    sent_groups.append({
+                        "openConversationId": open_cid,
+                        "processQueryKey": resp_data.get("processQueryKey", ""),
+                    })
+                except Exception as exc:
+                    errors.append({"openConversationId": open_cid, "error": str(exc)})
+            out = {
+                "sent": bool(sent_groups),
+                "group_count": len(sent_groups),
+                "groups": sent_groups,
+            }
+            if errors:
+                out["errors"] = errors
+            if extra:
+                out.update(extra)
+            return out
+        except Exception as exc:
+            out = {"sent": False, "error": str(exc), "group_count": len(deduped)}
+            if extra:
+                out.update(extra)
+            return out
+
+    def notify_exception(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Push warehouse exception to configured groups (dual-group rule) with fallback @owner."""
+        try:
+            cfg = self.load_targets()
+            if not cfg.get("enabled"):
+                out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+                if cfg.get("load_error"):
+                    out["load_error"] = cfg["load_error"]
+                return out
+            mode = str(info.get("mode") or "commit").strip().lower()
+            if mode != "commit" and not bool(cfg.get("notify_exception_on_dry_run", False)):
+                return {"sent": False, "reason": "dry_run_muted"}
+            groups = cfg.get("exception_groups") or []
+            if not isinstance(groups, list) or not groups:
+                return {"sent": False, "reason": "no_exception_groups"}
+            raw_buyer = str(info.get("buyer") or "").strip()
+            fallback_name = str(cfg.get("exception_fallback_buyer") or "柯尚水").strip()
+            buyer_entry = _lookup_buyer(cfg, raw_buyer) if raw_buyer else None
+            if buyer_entry:
+                at_name = str(buyer_entry.get("name") or raw_buyer).strip()
+                used_fallback = False
+            else:
+                fb_entry = _lookup_buyer(cfg, fallback_name)
+                at_name = str((fb_entry or {}).get("name") or fallback_name).strip()
+                used_fallback = True
+            ex_type = str(info.get("ex_type") or "exception").strip()
+            ex_label = {
+                "no_po": "无单到货",
+                "short_over": "短装/超交",
+                "damage": "破损/外观异常",
+                "barcode_err": "条码异常",
+                "qc_reject": "IQC不合格",
+            }.get(ex_type, ex_type)
+            item_no = str(info.get("item_no") or "").strip()
+            title = f"仓库异常登记（{ex_label}）：{item_no or ex_type}"
+            lines = [
+                f"### ⚠️ 仓库异常登记（{ex_label}）",
+                f"- **提醒跟进**：@{at_name}" + ("（未匹配到采购员，按规则兜底）" if used_fallback else ""),
+            ]
+            if item_no:
+                lines.append(f"- **物料编码**：`{item_no}`")
+            if info.get("item_name"):
+                lines.append(f"- **品名**：{info.get('item_name')}")
+            if info.get("po_no"):
+                lines.append(f"- **采购单号**：`{info.get('po_no')}`")
+            if info.get("delivery_no"):
+                lines.append(f"- **送货单号**：`{info.get('delivery_no')}`")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            exp_q = info.get("expected_qty")
+            act_q = info.get("actual_qty")
+            if exp_q or act_q:
+                lines.append(f"- **数量对比**：应收 {exp_q or 0} / 实收 {act_q or 0}")
+            if info.get("detail"):
+                lines.append(f"- **异常说明**：{info.get('detail')}")
+            if info.get("operator_bh"):
+                lines.append(f"- **登记人**：{info.get('operator_bh')}")
+            return self._send_group_markdown(
+                [str(g) for g in groups],
+                title,
+                "\n".join(lines),
+                extra={"at_name": at_name, "used_fallback": used_fallback},
+            )
+        except Exception as exc:
+            return {"sent": False, "error": str(exc)}
+
+    def notify_shortage_arrival(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Push arrival notice ONLY when ERP shortage still has open gap (shortage group only, never DM)."""
+        try:
+            cfg = self.load_targets()
+            if not cfg.get("enabled"):
+                return {"sent": False, "reason": "disabled"}
+            if str(info.get("mode") or "") != "commit":
+                return {"sent": False, "reason": "dry_run_muted"}
+            gap = float(info.get("shortage_gap") or 0.0)
+            if gap <= 0:
+                return {"sent": False, "reason": "not_shortage"}
+            groups = cfg.get("shortage_arrival_groups") or []
+            if not isinstance(groups, list) or not groups:
+                return {"sent": False, "reason": "no_shortage_arrival_groups"}
+            item_no = str(info.get("item_no") or "").strip()
+            title = f"缺料到货提醒：{item_no}"
+            lines = [
+                "### 📦 缺料物料到货提醒",
+                f"- **物料编码**：`{item_no}`",
+            ]
+            if info.get("item_name"):
+                spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
+                lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
+            lines.append(f"- **本次到货**：{info.get('qty') or 0}")
+            lines.append(f"- **ERP 当前缺料量**：{gap:g}（共 {int(info.get('shortage_rows') or 0)} 行未齐套）")
+            if info.get("sample_order"):
+                lines.append(f"- **关联计划单**：`{info.get('sample_order')}`")
+            if info.get("delivery_no"):
+                lines.append(f"- **送货单号**：`{info.get('delivery_no')}`")
+            if info.get("accept_no"):
+                lines.append(f"- **收货单号**：`{info.get('accept_no')}#{info.get('record') or 1}`")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            if info.get("buyer"):
+                lines.append(f"- **采购员**：{info.get('buyer')}")
+            return self._send_group_markdown(
+                [str(g) for g in groups],
+                title,
+                "\n".join(lines),
+                extra={"shortage_gap": gap},
+            )
+        except Exception as exc:
+            return {"sent": False, "error": str(exc)}
+
 
 class SmtPdaApp:
     """Testable application logic decoupled from HTTP transport."""
@@ -1219,6 +1402,118 @@ class SmtPdaApp:
         except Exception:
             return ""
 
+    def check_item_shortage(self, item_no: str) -> dict[str, Any]:
+        """Read-only ERP shortage check via kc_mrp (010610 canonical formula). Fail-open."""
+        code = str(item_no or "").strip()
+        if not code or not re.fullmatch(r"[A-Za-z0-9._-]+", code):
+            return {"shortage": False, "reason": "invalid_item_no"}
+        client = getattr(self.ops, "client", None)
+        query_fn = getattr(client, "query_dicts", None)
+        if not callable(query_fn):
+            return {"shortage": False, "reason": "no_erp_client"}
+        lit = "'" + code.replace("'", "''") + "'"
+        sql = (
+            "SELECT COUNT(*) AS row_cnt, "
+            "ISNULL(SUM(ISNULL(m.xqsl,0) - ISNULL(m.sfsl,0)), 0) AS total_gap, "
+            "MIN(m.order_no) AS sample_order "
+            "FROM kc_mrp m "
+            f"WHERE ISNULL(m.xqsl,0) > ISNULL(m.sfsl,0) AND m.item_no = {lit}"
+        )
+        try:
+            rows = query_fn(sql, max_rows=5)
+            row = rows[0] if rows else {}
+            row_cnt = int(float(row.get("row_cnt") or 0))
+            total_gap = float(row.get("total_gap") or 0.0)
+            return {
+                "shortage": row_cnt > 0 and total_gap > 0,
+                "row_cnt": row_cnt,
+                "total_gap": total_gap,
+                "sample_order": str(row.get("sample_order") or "").strip(),
+            }
+        except Exception as exc:
+            return {"shortage": False, "reason": f"query_error: {exc}"}
+
+    def sync_iqc_to_qms(
+        self,
+        *,
+        inspector_id: str,
+        item_no: str,
+        supplier_name: str,
+        delivery_no: str,
+        po_no: str,
+        qty: float,
+        result: str,
+        note: str,
+    ) -> dict[str, Any]:
+        """Fail-open sync of committed PDA IQC decision to legacy QMS draft (审核=0) + TXT."""
+        qms_script = os.environ.get("QMS_IQC_WRITE_SCRIPT", r"D:\work\kustom-qms\qms_iqc_write.py")
+        pilot_file = os.environ.get("QMS_IQC_PILOT_FILE", r"D:\work\kustom-qms\qms-iqc-pilot.json")
+        if not os.path.exists(qms_script) or not os.path.exists(pilot_file):
+            return {"synced": False, "reason": "qms_script_missing"}
+        try:
+            with open(pilot_file, encoding="utf-8-sig") as fh:
+                pilot_cfg = json.load(fh)
+            inspectors = pilot_cfg.get("pilot_inspectors") or {}
+        except Exception as exc:
+            return {"synced": False, "reason": f"pilot_config_error: {exc}"}
+        ins_code_low = str(inspector_id or "").strip().lower()
+        ding_uid = ""
+        for uid, info in inspectors.items():
+            if isinstance(info, dict) and str(info.get("qms_code") or "").strip().lower() == ins_code_low:
+                ding_uid = str(uid).strip()
+                break
+        if not ding_uid:
+            return {"synced": False, "reason": "inspector_not_in_pilot"}
+        int_qty = max(1, int(round(float(qty or 0))))
+        sku = str(item_no or "").strip()
+        if not sku:
+            return {"synced": False, "reason": "missing_item_no"}
+        py_exe = sys.executable or "python"
+        try:
+            lk_cmd = [py_exe, qms_script, "lookup", "--sku", sku, "--qty", str(int_qty)]
+            if supplier_name:
+                lk_cmd.extend(["--supplier", str(supplier_name).strip()])
+            lk = subprocess.run(lk_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=False)
+            if lk.returncode != 0:
+                return {"synced": False, "reason": f"lookup_failed_rc_{lk.returncode}"}
+            lk_data = json.loads(lk.stdout or "{}")
+            candidates = [
+                it for it in (lk_data.get("items") or [])
+                if isinstance(it, dict) and not it.get("disabled") and it.get("template_found") is True
+            ]
+            if len(candidates) != 1:
+                return {
+                    "synced": False,
+                    "reason": "no_template" if not candidates else "multiple_templates",
+                    "candidate_count": len(candidates),
+                }
+            item_id = int(candidates[0]["item_id"])
+            res_cn = "合格" if result == "pass" else "不合格"
+            cr_cmd = [
+                py_exe, qms_script, "create",
+                "--inspector-ding-id", ding_uid,
+                "--item-id", str(item_id),
+                "--delivery-no", str(delivery_no or "PDA-SYNC").strip(),
+                "--po-no", str(po_no or "0000").strip() or "0000",
+                "--qty", str(int_qty),
+                "--result", res_cn,
+                "--defect-desc", str(note or "").strip() if result != "pass" else "",
+                "--commit",
+                "--note", "PDA检验自动同步草稿（审核=0）",
+            ]
+            cr = subprocess.run(cr_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+            if cr.returncode != 0:
+                return {"synced": False, "reason": f"create_failed_rc_{cr.returncode}", "stderr": (cr.stderr or cr.stdout)[:240]}
+            cr_data = json.loads(cr.stdout or "{}")
+            return {
+                "synced": bool(cr_data.get("ok")),
+                "item_id": item_id,
+                "result": res_cn,
+                "qms_response": cr_data,
+            }
+        except Exception as exc:
+            return {"synced": False, "reason": f"sync_exception: {exc}"}
+
     def receive(self, body: dict[str, Any]) -> dict[str, Any]:
         tx_id = str(body.get("client_tx_id", "")).strip()
         if tx_id:
@@ -1247,8 +1542,9 @@ class SmtPdaApp:
                 session_file=self._resolve_session_file(operator_bh),
             )
             # Optional auto-log short/over exception if requested
+            auto_ex_rec = None
             if body.get("log_short_over") and body.get("expected_qty"):
-                self.store.create_exception(
+                auto_ex_rec = self.store.create_exception(
                     ex_type="short_over",
                     item_no=res.get("item_no", ""),
                     item_name=res.get("item_name", ""),
@@ -1310,6 +1606,51 @@ class SmtPdaApp:
                 except Exception as exc:
                     recv_notify = {"sent": False, "error": str(exc)}
             res["dingtalk_notify"] = recv_notify
+            if auto_ex_rec and mode == "commit":
+                ex_notify_fn = getattr(self.notifier, "notify_exception", None)
+                if callable(ex_notify_fn) and bool(body.get("notify_dingtalk", True)):
+                    try:
+                        res["exception_notify"] = ex_notify_fn({
+                            "mode": mode,
+                            "ex_type": "short_over",
+                            "item_no": item_no_val,
+                            "item_name": item_name_val,
+                            "po_no": stock_no,
+                            "delivery_no": delivery_no,
+                            "supplier_name": supplier_val,
+                            "buyer": buyer,
+                            "expected_qty": float(body.get("expected_qty") or 0),
+                            "actual_qty": qty,
+                            "detail": auto_ex_rec.get("detail", ""),
+                            "operator_bh": operator_bh,
+                        })
+                    except Exception as exc:
+                        res["exception_notify"] = {"sent": False, "error": str(exc)}
+            shortage_notify: dict[str, Any] | None = None
+            sh_notify_fn = getattr(self.notifier, "notify_shortage_arrival", None)
+            if mode == "commit" and item_no_val and callable(sh_notify_fn) and bool(body.get("notify_dingtalk", True)):
+                sh_info = self.check_item_shortage(item_no_val)
+                res["shortage_check"] = sh_info
+                if sh_info.get("shortage"):
+                    try:
+                        shortage_notify = sh_notify_fn({
+                            "mode": mode,
+                            "item_no": item_no_val,
+                            "item_name": item_name_val,
+                            "item_spec": item_spec_val,
+                            "qty": qty,
+                            "shortage_gap": sh_info.get("total_gap", 0.0),
+                            "shortage_rows": sh_info.get("row_cnt", 0),
+                            "sample_order": sh_info.get("sample_order", ""),
+                            "delivery_no": delivery_no,
+                            "accept_no": flow_acc,
+                            "record": int(res.get("record") or 1),
+                            "supplier_name": supplier_val,
+                            "buyer": buyer,
+                        })
+                    except Exception as exc:
+                        shortage_notify = {"sent": False, "error": str(exc)}
+            res["shortage_notify"] = shortage_notify
             self.store.record_audit("receive", operator_bh, mode, body, True, res, client_tx_id=tx_id)
             return {"ok": True, "result": res}
         except SmtOpsError as exc:
@@ -1768,6 +2109,19 @@ class SmtPdaApp:
                 except Exception as exc:
                     dingtalk_notify = {"sent": False, "error": str(exc)}
 
+            qms_sync: dict[str, Any] | None = None
+            if eff_mode == "commit" and bool(body.get("sync_qms", True)):
+                qms_sync = self.sync_iqc_to_qms(
+                    inspector_id=ins["id"],
+                    item_no=flow_rec["item_no"],
+                    supplier_name=eff_supplier,
+                    delivery_no=eff_delivery_no,
+                    po_no=str(flow_rec.get("stock_no") or stock_no),
+                    qty=eff_qty,
+                    result=result,
+                    note=note,
+                )
+
             out: dict[str, Any] = {
                 "ok": True,
                 "mode": eff_mode,
@@ -1784,6 +2138,7 @@ class SmtPdaApp:
                 "exception": ex_rec,
                 "erp_result": erp_res,
                 "dingtalk_notify": dingtalk_notify,
+                "qms_sync": qms_sync,
             }
             self.store.record_audit("iqc_decide", ins["name"], eff_mode, body, True, out, client_tx_id=tx_id)
             return {"ok": True, "result": out}
@@ -2083,7 +2438,28 @@ def make_handler(app: SmtPdaApp):
                         expected_qty=float(body.get("expected_qty") or 0),
                         actual_qty=float(body.get("actual_qty") or 0),
                     )
-                    return self._send_json({"ok": True, "exception": ex})
+                    ex_notify: dict[str, Any] | None = None
+                    ex_notify_fn = getattr(app.notifier, "notify_exception", None)
+                    if callable(ex_notify_fn) and bool(body.get("notify_dingtalk", True)):
+                        try:
+                            buyer = app._resolve_buyer(body, res=ex)
+                            ex_notify = ex_notify_fn({
+                                "mode": "commit" if app.commit else "dry_run",
+                                "ex_type": str(body.get("ex_type", "")),
+                                "detail": str(body.get("detail", "")),
+                                "operator_bh": str(body.get("operator_bh", "")),
+                                "item_no": str(body.get("item_no", "")),
+                                "item_name": str(body.get("item_name", "")),
+                                "po_no": str(body.get("po_no", "")),
+                                "delivery_no": str(body.get("delivery_no", "")),
+                                "supplier_name": str(body.get("supplier_name", "")),
+                                "buyer": buyer,
+                                "expected_qty": float(body.get("expected_qty") or 0),
+                                "actual_qty": float(body.get("actual_qty") or 0),
+                            })
+                        except Exception as exc:
+                            ex_notify = {"sent": False, "error": str(exc)}
+                    return self._send_json({"ok": True, "exception": ex, "exception_notify": ex_notify})
                 if u.path.startswith("/api/exceptions/") and u.path.endswith("/resolve"):
                     ex_id = int(u.path.split("/")[3])
                     ex = app.store.resolve_exception(
