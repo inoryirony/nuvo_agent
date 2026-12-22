@@ -607,6 +607,31 @@ class SmtStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_iqc_flow_by_id(self, flow_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM smt_pda_iqc_flow WHERE id = ?",
+                (int(flow_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def count_pending_qms_sync(self, erp_mode: str = "commit") -> int:
+        mode = (erp_mode or "commit").strip()
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT qms_sync_json FROM smt_pda_iqc_flow WHERE erp_mode = ? AND qms_sync_json LIKE '%\"pending\"%'",
+                (mode,),
+            ).fetchall()
+        cnt = 0
+        for r in rows:
+            try:
+                data = json.loads(r["qms_sync_json"] or "{}")
+            except Exception:
+                continue
+            if isinstance(data, dict) and data.get("status") == "pending":
+                cnt += 1
+        return cnt
+
     def get_iqc_flows_by_keys(
         self,
         keys: Sequence[tuple[str, int]],

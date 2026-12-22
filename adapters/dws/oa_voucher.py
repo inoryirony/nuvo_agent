@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -40,6 +42,8 @@ REIMBURSEMENT_PROCESS_CODE = "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-U7P1SGII-M3"
 DEFAULT_PROCESS_CODES = (PAYMENT_PROCESS_CODE, REIMBURSEMENT_PROCESS_CODE)
 DEFAULT_ADMIN_PRINCIPALS = frozenset({"owner", "MALL", "MATZ"})
 DEFAULT_EXPORT_DIR = r"D:\work\sksoft-erp\exports\oa-vouchers"
+DEFAULT_USER_CACHE_FILE = r"D:\work\erp-state\oa-user-name-cache.json"
+USER_CACHE_TTL_SECONDS = 86400.0
 
 _PROC_INST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -73,6 +77,65 @@ def _admin_principals() -> frozenset[str]:
 def _export_root() -> Path:
     raw = (os.environ.get("NUVO_OA_VOUCHER_EXPORT_DIR") or DEFAULT_EXPORT_DIR).strip()
     return Path(raw or DEFAULT_EXPORT_DIR)
+
+
+def _user_cache_file() -> Path:
+    raw = (os.environ.get("NUVO_OA_USER_CACHE_FILE") or DEFAULT_USER_CACHE_FILE).strip()
+    return Path(raw or DEFAULT_USER_CACHE_FILE)
+
+
+def _load_user_name_cache(path: Path, now: float) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    valid: dict[str, dict[str, Any]] = {}
+    for uid, entry in raw.items():
+        if not isinstance(uid, str) or not uid.strip() or not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        ts = entry.get("ts")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or isinstance(ts, bool)
+            or not isinstance(ts, (int, float))
+            or not math.isfinite(ts)
+        ):
+            continue
+        age = now - float(ts)
+        if 0.0 <= age < USER_CACHE_TTL_SECONDS:
+            valid[uid.strip()] = {"name": name.strip(), "ts": float(ts)}
+    return valid
+
+
+def _save_user_name_cache(path: Path, entries: dict[str, dict[str, Any]], now: float) -> None:
+    fresh = {
+        uid: rec
+        for uid, rec in entries.items()
+        if 0.0 <= (now - float(rec["ts"])) < USER_CACHE_TTL_SECONDS
+    }
+    tmp_path: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_str = tempfile.mkstemp(
+            prefix=".oa_user_cache_",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_str)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(fresh, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _safe_segment(raw: str, fallback: str = "item") -> str:
@@ -145,16 +208,25 @@ def _fetch_oa_detail(proc_inst_id: str, *, runner: DwsRunner) -> dict[str, Any]:
     return result
 
 
-def _make_name_resolver(runner: DwsRunner) -> Callable[[str], str]:
-    cache: dict[str, str] = {}
+def _make_name_resolver(
+    runner: DwsRunner,
+    *,
+    cache_path: Path | None = None,
+    now_fn: Callable[[], float] | None = None,
+) -> Callable[[str], str]:
+    clock = now_fn or time.time
+    target_path = cache_path if cache_path is not None else _user_cache_file()
+    disk_cache = _load_user_name_cache(target_path, clock())
+    mem_cache: dict[str, str] = {uid: rec["name"] for uid, rec in disk_cache.items()}
 
     def _resolve(uid: str) -> str:
         key = str(uid or "").strip()
         if not key:
             return ""
-        if key in cache:
-            return cache[key]
+        if key in mem_cache:
+            return mem_cache[key]
         name = key
+        resolved = False
         try:
             payload = _run_dws_json(
                 ["contact", "user", "get", "--user-id", key],
@@ -168,9 +240,14 @@ def _make_name_resolver(runner: DwsRunner) -> Callable[[str], str]:
                     cand = str(emp.get("orgUserName") or "").strip()
                     if cand:
                         name = cand
+                        resolved = True
         except AdapterError:
             name = key
-        cache[key] = name
+        mem_cache[key] = name
+        if resolved:
+            now = clock()
+            disk_cache[key] = {"name": name, "ts": now}
+            _save_user_name_cache(target_path, disk_cache, now)
         return name
 
     return _resolve
@@ -294,7 +371,7 @@ def _format_amount(raw_val: Any, ext_raw: Any) -> tuple[str, str]:
 def _extract_approval_slots(
     detail: dict[str, Any],
     resolve_name: Callable[[str], str],
-) -> list[dict[str, str]]:
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     raw_ops = [
         op
         for op in (detail.get("operationRecords") or ())
@@ -337,7 +414,7 @@ def _extract_approval_slots(
         return {"status": status_label, "name": name, "meta": meta}
 
     slots: list[list[dict[str, str]]] = [[], [], []]
-    unplaced: list[dict[str, str]] = []
+    extra_approvals: list[dict[str, str]] = []
     for op in ops:
         show_name = str(op.get("showName") or "").strip()
         entry = _fmt_entry(op)
@@ -345,24 +422,10 @@ def _extract_approval_slots(
             slots[0].append(entry)
         elif "财务主管" in show_name or "会计主管" in show_name:
             slots[1].append(entry)
-        elif "总经理" in show_name:
+        elif "总经理" in show_name and "副总经理" not in show_name:
             slots[2].append(entry)
         else:
-            unplaced.append(entry)
-
-    if unplaced:
-        empty_idxs = [i for i, bucket in enumerate(slots) if not bucket]
-        if len(unplaced) <= len(empty_idxs):
-            for idx, entry in zip(empty_idxs, unplaced):
-                slots[idx].append(entry)
-        elif len(empty_idxs) == 3:
-            slots[0].append(unplaced[0])
-            slots[1].extend(unplaced[1:-1])
-            slots[2].append(unplaced[-1])
-        else:
-            for entry in unplaced:
-                target = empty_idxs[0] if empty_idxs else 1
-                slots[target].append(entry)
+            extra_approvals.append({"role": show_name, **entry})
 
     rendered: list[dict[str, str]] = []
     for bucket in slots:
@@ -378,7 +441,7 @@ def _extract_approval_slots(
                     "meta": bucket[-1]["meta"],
                 }
             )
-    return rendered
+    return rendered, extra_approvals
 
 
 def extract_voucher_data(
@@ -403,6 +466,19 @@ def extract_voucher_data(
 
     orig_uid = str(detail.get("originatorUserid") or detail.get("originatorUserId") or "").strip()
     applicant = resolve_name(orig_uid) if orig_uid else ""
+    payee = _val("收款单位")
+    purpose = _val("用款用途")
+    slots, extra_approvals = _extract_approval_slots(detail, resolve_name)
+
+    warnings: list[str] = []
+    if not applicant:
+        warnings.append("缺少申请人信息")
+    if not payee:
+        warnings.append("缺少收款单位")
+    if _to_decimal(amt_fv.get("value")) is None:
+        warnings.append("缺少或无法解析付款金额")
+    if not purpose:
+        warnings.append("缺少用款用途")
 
     return {
         "business_id": str(detail.get("businessId") or "").strip()
@@ -410,15 +486,17 @@ def extract_voucher_data(
         "apply_date": apply_date,
         "dept": str(detail.get("originatorDeptName") or "").strip(),
         "applicant": applicant,
-        "payee": _val("收款单位"),
+        "payee": payee,
         "account": _val("账号"),
         "bank": _val("开户银行"),
         "amount_num": amount_num,
         "amount_upper": amount_upper,
-        "purpose": _val("用款用途"),
+        "purpose": purpose,
         "status": str(detail.get("status") or "").strip(),
         "process_result": str(detail.get("processInstanceResult") or "").strip(),
-        "slots": _extract_approval_slots(detail, resolve_name),
+        "slots": slots,
+        "extra_approvals": extra_approvals,
+        "warnings": warnings,
     }
 
 
@@ -439,6 +517,26 @@ def render_voucher_html(data: dict[str, Any]) -> str:
         else:
             inner = ""
         sign_cells.append(f'<td class="slbl">{esc(label)}</td><td class="sval">{inner}</td>')
+
+    extra_rows_html = ""
+    extra_approvals = list(data.get("extra_approvals") or ())
+    if extra_approvals:
+        extra_items: list[str] = []
+        for entry in extra_approvals:
+            role = str(entry.get("role") or "").strip()
+            role_html = f'<span class="role">{esc(role)}：</span>' if role else ""
+            status = str(entry.get("status") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            meta = str(entry.get("meta") or "").strip()
+            meta_html = f'<span class="meta">{esc(meta)}</span>' if meta else ""
+            extra_items.append(
+                f'<span class="extra-approval">{role_html}{esc(status)}'
+                f'<span class="name">{esc(name)}</span>{meta_html}</span>'
+            )
+        extra_rows_html = (
+            '<tr><td class="slbl slbl-extra">其他审批</td>'
+            f'<td colspan="5" class="sval-extra"><div class="extra-approvals">{"".join(extra_items)}</div></td></tr>'
+        )
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -498,6 +596,17 @@ def render_voucher_html(data: dict[str, Any]) -> str:
   td.sval {{ width: 21.833%; }}
   .agree .name {{ font-weight: 600; margin-left: 4px; }}
   .agree .meta {{ display: block; font-size: 8.2pt; color: #444; margin-top: 1.2mm; }}
+  td.slbl-extra {{ height: auto; min-height: 11mm; }}
+  td.sval-extra {{ width: auto; height: auto; min-height: 11mm; padding: 2.2mm 2.6mm; }}
+  .extra-approvals {{ display: flex; flex-wrap: wrap; gap: 1.5mm 5mm; }}
+  .extra-approval .role {{ color: #333; }}
+  .extra-approval .name {{ font-weight: 600; margin-left: 4px; }}
+  .extra-approval .meta {{ font-size: 8.2pt; color: #444; margin-left: 4px; }}
+  @media print {{
+    thead {{ display: table-header-group; }}
+    tr {{ break-inside: avoid; page-break-inside: avoid; }}
+    table.sign {{ break-inside: avoid; page-break-inside: avoid; }}
+  }}
 </style>
 </head>
 <body>
@@ -544,6 +653,7 @@ def render_voucher_html(data: dict[str, Any]) -> str:
       <td colspan="4" class="sign-wrap">
         <table class="sign">
           <tr>{"".join(sign_cells)}</tr>
+          {extra_rows_html}
         </table>
       </td>
     </tr>
@@ -647,6 +757,15 @@ def extract_reimbursement_data(
     dept = str(detail.get("originatorDeptName") or "").strip()
     if not dept:
         dept = str((fields.get("报销部门") or fields.get("申请部门") or {}).get("value") or "").strip()
+    slots, extra_approvals = _extract_approval_slots(detail, resolve_name)
+
+    warnings: list[str] = []
+    if not applicant:
+        warnings.append("缺少报销人信息")
+    if not rows:
+        warnings.append("缺少或无法解析报销明细")
+    if _to_decimal(total_raw) is None:
+        warnings.append("缺少或无法解析报销总金额")
 
     return {
         "voucher_type": "reimbursement",
@@ -663,7 +782,9 @@ def extract_reimbursement_data(
         "attach_count": attach_count,
         "status": str(detail.get("status") or "").strip(),
         "process_result": str(detail.get("processInstanceResult") or "").strip(),
-        "slots": _extract_approval_slots(detail, resolve_name),
+        "slots": slots,
+        "extra_approvals": extra_approvals,
+        "warnings": warnings,
     }
 
 
@@ -688,6 +809,27 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
             sig_text = name or status
         sig_html = f'<span class="sigval">{esc(sig_text)}</span>' if sig_text else ""
         sign_cells.append(f'<div class="sigitem"><span class="siglbl">{esc(label)}</span>{sig_html}</div>')
+
+    extra_sign_html = ""
+    extra_approvals = list(data.get("extra_approvals") or ())
+    if extra_approvals:
+        extra_items: list[str] = []
+        for entry in extra_approvals:
+            role = str(entry.get("role") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            status = str(entry.get("status") or "").strip()
+            if name and status:
+                body = f"{name}（{status}）"
+            else:
+                body = name or status
+            text = f"{role}：{body}" if (role and body) else (role or body)
+            if text:
+                extra_items.append(f'<span class="extra-sigitem sigval">{esc(text)}</span>')
+        if extra_items:
+            extra_sign_html = (
+                '<div class="extra-sign-row"><span class="siglbl">其他审批</span>'
+                f'<div class="extra-sign-list">{"".join(extra_items)}</div></div>'
+            )
 
     item_rows: list[str] = []
     items = list(data.get("items") or ())
@@ -801,6 +943,27 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
     font-size: 9.5pt;
     color: #222;
   }}
+  .extra-sign-row {{
+    display: flex;
+    align-items: baseline;
+    font-size: 10pt;
+    margin: 2.5mm 2mm 0 2mm;
+    gap: 2mm;
+  }}
+  .extra-sign-list {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.5mm 5mm;
+    flex: 1 1 auto;
+  }}
+  .extra-sigitem {{
+    white-space: nowrap;
+  }}
+  @media print {{
+    thead {{ display: table-header-group; }}
+    tr {{ break-inside: avoid; page-break-inside: avoid; }}
+    table.summary, .sign-row, .extra-sign-row {{ break-inside: avoid; page-break-inside: avoid; }}
+  }}
 </style>
 </head>
 <body>
@@ -816,12 +979,16 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
       <col style="width:61.5%" />
       <col style="width:28%" />
     </colgroup>
-    <tr>
-      <th>序号</th>
-      <th>报销内容</th>
-      <th>金额（元）</th>
-    </tr>
-    {"".join(item_rows)}
+    <thead>
+      <tr>
+        <th>序号</th>
+        <th>报销内容</th>
+        <th>金额（元）</th>
+      </tr>
+    </thead>
+    <tbody>
+      {"".join(item_rows)}
+    </tbody>
   </table>
   <table class="summary">
     <colgroup>
@@ -840,6 +1007,7 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
   <div class="sign-row">
     {"".join(sign_cells)}
   </div>
+  {extra_sign_html}
 </body>
 </html>
 """
@@ -943,6 +1111,7 @@ def handle_render(
             "status": data["status"],
             "process_result": data["process_result"],
             "approvals": data["slots"],
+            "extra_approvals": data["extra_approvals"],
         }
     else:
         data = extract_voucher_data(detail, resolve_name)
@@ -963,6 +1132,7 @@ def handle_render(
             "status": data["status"],
             "process_result": data["process_result"],
             "approvals": data["slots"],
+            "extra_approvals": data["extra_approvals"],
         }
 
     safe_uid = _safe_segment(caller_uid, "user")
@@ -981,6 +1151,7 @@ def handle_render(
         "pdf_path": str(pdf_path),
         "preview_png_path": str(png_path),
         "pages": pages,
+        "warnings": list(data.get("warnings") or ()),
         "summary": summary,
     }
 

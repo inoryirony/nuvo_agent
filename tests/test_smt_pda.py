@@ -1527,12 +1527,18 @@ def test_check_item_shortage_and_qms_sync_guardrails() -> None:
                     qty=100,
                     result="reject",
                     note="外观划伤",
+                    accept_no="2026000001",
+                    record=2,
                 )
-                assert r_ok["synced"] is True and r_ok["item_id"] == 42 and r_ok["result"] == "不合格"
+                assert r_ok["synced"] is True and r_ok["status"] == "synced" and r_ok["item_id"] == 42 and r_ok["result"] == "不合格"
                 cr_cmd = mock_run.call_args_list[1][0][0]
                 assert "create" in cr_cmd and "--commit" in cr_cmd
                 assert "123127182627604583" in cr_cmd
-                assert "外观划伤" in cr_cmd
+                dn_idx = cr_cmd.index("--delivery-no") + 1
+                assert cr_cmd[dn_idx] == "2026000001"
+                nt_idx = cr_cmd.index("--note") + 1
+                assert "原送货单:DN1 · ERP:2026000001#2" in cr_cmd[nt_idx]
+                assert "外观划伤" in cr_cmd[nt_idx]
 
             # Multiple templates blocked cleanly (fail-open)
             fake_multi = MagicMock(
@@ -1553,7 +1559,7 @@ def test_check_item_shortage_and_qms_sync_guardrails() -> None:
                     inspector_id="wyl",
                     item_no="N1A",
                     supplier_name="SUP",
-                    delivery_no="DN1",
+                    delivery_no="12345",
                     po_no="PO1",
                     qty=100,
                     result="pass",
@@ -1606,16 +1612,22 @@ def test_sync_iqc_to_qms_primary_key_and_fail_closed_messages(tmp_path: Path) ->
                 qty=200,
                 result="pass",
                 note="",
+                accept_no="2026000101",
+                record=1,
             )
             assert res["synced"] is True
             assert "261222001_N11" in res["message"]
             lk_cmd = mock_run.call_args_list[0][0][0]
             assert "--supplier-code" in lk_cmd and "22373" in lk_cmd
             assert "--supplier" not in lk_cmd
+            cr_cmd = mock_run.call_args_list[1][0][0]
+            assert cr_cmd[cr_cmd.index("--delivery-no") + 1] == "2026000101"
+            assert "原送货单:DN-PK · ERP:2026000101#1" in cr_cmd[cr_cmd.index("--note") + 1]
 
         # Fail-closed status mapping
         for status, exp_reason in (
             ("missing_supplier_code", "missing_supplier_code"),
+            ("ambiguous_supplier_code", "ambiguous_supplier_code"),
             ("missing_item_record", "missing_item_record"),
             ("share_unreachable", "share_unreachable"),
             ("missing_template", "no_template"),
@@ -1623,7 +1635,7 @@ def test_sync_iqc_to_qms_primary_key_and_fail_closed_messages(tmp_path: Path) ->
         ):
             fake = MagicMock(
                 returncode=0,
-                stdout=json.dumps({"ok": True, "resolution_status": status, "items": []}),
+                stdout=json.dumps({"ok": True, "resolution_status": status, "candidates": ["甲公司", "乙公司"], "items": []}),
                 stderr="",
             )
             with patch("subprocess.run", return_value=fake):
@@ -1637,6 +1649,7 @@ def test_sync_iqc_to_qms_primary_key_and_fail_closed_messages(tmp_path: Path) ->
                     qty=10,
                     result="pass",
                     note="",
+                    accept_no="2026000101",
                 )
                 assert r["synced"] is False and r["reason"] == exp_reason and r.get("message")
 
@@ -1720,47 +1733,100 @@ def test_accept_batch_and_receive_batch_under_one_accept_no(tmp_path: Path) -> N
         )
     assert ei_mix.value.code == "mixed_suppliers_blocked"
 
-    # Reject duplicate PO line
-    with pytest.raises(_smt_ops.SmtOpsError) as ei_dup:
+    # Multi-reel same PO line merges quantities before remaining check & ERP SQL build (#2C)
+    merged_dry = ops.accept_batch(
+        items=[
+            {"stock_no": "PO1", "stock_xh": 1, "qty": 10},
+            {"stock_no": "PO1", "stock_xh": 1, "qty": 20},
+        ],
+        delivery_no="DN-DUP",
+        operator_bh="zly",
+        commit=False,
+    )
+    assert merged_dry["line_count"] == 1
+    assert merged_dry["reel_count"] == 2
+    assert merged_dry["input_count"] == 2
+    assert merged_dry["records"][0]["qty"] == 30.0
+    assert merged_dry["records"][0]["reel_count"] == 2
+    assert merged_dry["sql_preview"].count("INSERT INTO cg_accept_account") == 1
+
+    # Merged quantity exceeding remaining PO qty is blocked
+    with pytest.raises(_smt_ops.SmtOpsError) as ei_over:
         ops.accept_batch(
             items=[
-                {"stock_no": "PO1", "stock_xh": 1, "qty": 10},
-                {"stock_no": "PO1", "stock_xh": 1, "qty": 20},
+                {"stock_no": "PO1", "stock_xh": 1, "qty": 300},
+                {"stock_no": "PO1", "stock_xh": 1, "qty": 250},
             ],
-            delivery_no="DN-DUP",
+            delivery_no="DN-OVER",
             operator_bh="zly",
             commit=False,
         )
-    assert ei_dup.value.code == "duplicate_po_line"
+    assert ei_over.value.code == "over_delivery_blocked"
 
-    # Valid batch commits 2 lines under ONE accept_no with record=1 and record=2
+    # Valid batch commits 2 merged lines (PO1 has 2 reels) under ONE accept_no with record=1 and record=2
     store = SmtStore(tmp_path / "batch.db")
+    notify_done = threading.Event()
+    notify_calls: list[dict[str, Any]] = []
+    shortage_calls: list[dict[str, Any]] = []
+
+    class _SlowNotifier:
+        def notify_receive(self, payload: dict[str, Any]) -> dict[str, Any]:
+            notify_calls.append(payload)
+            return {"sent": True}
+
+        def notify_shortage_arrival(self, payload: dict[str, Any]) -> dict[str, Any]:
+            shortage_calls.append(payload)
+            notify_done.set()
+            return {"sent": True}
+
+    fake_client.query_dicts.return_value = [{"row_cnt": 1, "total_gap": 100.0, "sample_order": "MO-1"}]
     app = _pda_server.SmtPdaApp(
         ops=ops,
         store=store,
-        notifier=MagicMock(),
+        notifier=_SlowNotifier(),
         commit=True,
     )
     resp = app.receive_batch({
+        "client_tx_id": "tx-batch-merge-1",
         "operator_bh": "zly",
         "delivery_no": "DN-BATCH-1",
         "items": [
-            {"stock_no": "PO1", "stock_xh": 1, "qty": 100},
+            {"stock_no": "PO1", "stock_xh": 1, "qty": 40},
+            {"stock_no": "PO1", "stock_xh": 1, "qty": 60},
             {"stock_no": "PO2", "stock_xh": 2, "qty": 200},
         ],
-        "notify_dingtalk": False,
+        "notify_dingtalk": True,
     })
     assert resp["ok"] is True
     r = resp["result"]
     assert r["accept_no"] == "2026000055"
     assert r["line_count"] == 2
+    assert r["reel_count"] == 3
     assert r["client_no"] == "22373"
+    assert r["notify_queued"] is True
+    assert r["line_results"][0]["qty"] == 100.0 and r["line_results"][0]["reel_count"] == 2
+    assert r["line_results"][0]["dingtalk_notify"] == {"queued": True}
     assert captured_sql and captured_sql[0].count("INSERT INTO cg_accept_account") == 2
+    assert notify_done.wait(timeout=3.0)
+    assert len(notify_calls) == 2 and len(shortage_calls) == 2
     f1 = store.get_iqc_flow("2026000055", record=1, erp_mode="commit")
     f2 = store.get_iqc_flow("2026000055", record=2, erp_mode="commit")
     assert f1 is not None and f2 is not None
     assert f1["client_no"] == "22373" and f2["client_no"] == "22373"
     assert f1["item_no"] == "ITEM-1" and f2["item_no"] == "ITEM-2"
+
+    # Idempotent replay returns cached result without calling ERP commit or notify again
+    captured_sql.clear()
+    replay = app.receive_batch({
+        "client_tx_id": "tx-batch-merge-1",
+        "operator_bh": "zly",
+        "delivery_no": "DN-BATCH-1",
+        "items": [{"stock_no": "PO1", "stock_xh": 1, "qty": 100}],
+    })
+    assert replay["ok"] is True and replay.get("idempotent_replay") is True
+    assert replay["result"]["accept_no"] == "2026000055"
+    assert captured_sql == []
+    assert len(notify_calls) == 2
 
 
 def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> None:
@@ -1785,11 +1851,11 @@ def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> 
         }
     }), encoding="utf-8")
 
-    # 1. Code mapping + disambiguated dict entry
+    # 1. Code mapping + disambiguated dict entry (using real SQL column aliases `code`/`name`)
     import io, contextlib, argparse
     with patch.object(mod, "run_qms_readonly_sql", side_effect=[
-        [{"sup_code": "11177", "sup_name": "浙江纳睿科技有限公司"}, {"sup_code": "11177", "sup_name": "浙江科技有限公司（RoSH）"}],
-        [{"item_id": 777, "sku": "SKU-X", "item_name": "X", "spec": "", "supplier": "浙江纳睿科技有限公司", "sup_code": "", "category": "集成电路", "disabled": 0}],
+        [{"id": 1, "code": "11177", "name": "浙江纳睿科技有限公司"}],
+        [{"item_id": 777, "sku": "SKU-X", "item_name": "X", "spec": "", "supplier": "浙江纳睿科技有限公司", "supplier_code": "11177", "category": "集成电路", "disabled": 0}],
     ]), patch.object(mod, "_probe_template_shares", return_value=(True, True)), \
        patch.object(mod, "find_template", return_value=("sku", tmp_path / "SKU-X.txt", ["1"] * 155)):
         buf = io.StringIO()
@@ -1801,10 +1867,26 @@ def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> 
         out = json.loads(buf.getvalue())
         assert out["resolution_status"] == "ok" and out["map_used"] is True and out["items"][0]["item_id"] == 777
 
+    # 1b. Unpinned ambiguous supplier code (e.g. 11177 matching >1 distinct names) MUST fail-closed (#1B)
+    with patch.object(mod, "run_qms_readonly_sql", side_effect=[
+        [{"id": 1, "code": "11177", "name": "浙江纳睿科技有限公司"}, {"id": 2, "code": "11177", "name": "浙江科技有限公司（RoSH）"}],
+    ]) as mock_sql:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mod.cmd_lookup(argparse.Namespace(
+                sku="SKU-X", qty=100, supplier="", supplier_code="11177", supplier_code_map=str(map_file)
+            ))
+        assert rc == 0
+        out = json.loads(buf.getvalue())
+        assert out["resolution_status"] == "ambiguous_supplier_code"
+        assert out["candidates"] == ["浙江纳睿科技有限公司", "浙江科技有限公司（RoSH）"]
+        assert out["count"] == 0 and out["items"] == []
+        assert mock_sql.call_count == 1  # Never queries 商品表 with OR IN (...)
+
     # 2. Share unreachable fails explicitly
     with patch.object(mod, "run_qms_readonly_sql", side_effect=[
-        [{"sup_code": "22373", "sup_name": "云汉芯城电子科技有限公司"}],
-        [{"item_id": 66727, "sku": "N11CM78M15CAQ", "item_name": "IC", "spec": "", "supplier": "云汉芯城电子科技有限公司", "sup_code": "", "category": "集成电路", "disabled": 0}],
+        [{"id": 3, "code": "22373", "name": "云汉芯城电子科技有限公司"}],
+        [{"item_id": 66727, "sku": "N11CM78M15CAQ", "item_name": "IC", "spec": "", "supplier": "云汉芯城电子科技有限公司", "supplier_code": "22373", "category": "集成电路", "disabled": 0}],
     ]), patch.object(mod, "_probe_template_shares", return_value=(False, False)):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -1825,5 +1907,182 @@ def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> 
         assert rc == 0
         out = json.loads(buf.getvalue())
         assert out["resolution_status"] == "missing_supplier_code" and out["count"] == 0
+
+
+def test_sync_iqc_delivery_no_fallback_and_int32_guard(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock, patch
+    store = SmtStore(tmp_path / "dn.db")
+    qms_script = tmp_path / "qms_iqc_write.py"
+    qms_script.write_text("# stub\n", encoding="utf-8")
+    pilot_file = tmp_path / "qms-iqc-pilot.json"
+    pilot_file.write_text(
+        json.dumps({"pilot_inspectors": {"123127182627604583": {"qms_code": "wyl", "qms_name": "汪燕玲"}}}),
+        encoding="utf-8",
+    )
+    app = _pda_server.SmtPdaApp(ops=MagicMock(), store=store, notifier=MagicMock(), commit=True)
+    env = {"QMS_IQC_WRITE_SCRIPT": str(qms_script), "QMS_IQC_PILOT_FILE": str(pilot_file)}
+    lk_ok = MagicMock(
+        returncode=0,
+        stdout=json.dumps({"ok": True, "resolution_status": "ok", "items": [{"item_id": 55, "disabled": False, "template_found": True}]}),
+        stderr="",
+    )
+    cr_ok = MagicMock(returncode=0, stdout=json.dumps({"ok": True, "record_key": "261222055_X"}), stderr="")
+    with patch.dict(os.environ, env, clear=False):
+        # 1. Valid int32 delivery_no is preserved verbatim and note records raw + ERP accept_no#record
+        with patch("subprocess.run", side_effect=[lk_ok, cr_ok]) as mock_run:
+            r1 = app.sync_iqc_to_qms(
+                inspector_id="wyl", item_no="X1", supplier_name="S", client_no="22373",
+                delivery_no="90876", po_no="PO1", qty=10, result="pass", note="ok",
+                accept_no="2026000099", record=3,
+            )
+            assert r1["synced"] is True and r1["qms_delivery_no"] == "90876"
+            cr_cmd = mock_run.call_args_list[1][0][0]
+            assert cr_cmd[cr_cmd.index("--delivery-no") + 1] == "90876"
+            assert "原送货单:90876 · ERP:2026000099#3" in cr_cmd[cr_cmd.index("--note") + 1]
+
+        # 2. Overflow (>int32) delivery_no falls back to valid int32 accept_no
+        with patch("subprocess.run", side_effect=[lk_ok, cr_ok]) as mock_run:
+            r2 = app.sync_iqc_to_qms(
+                inspector_id="wyl", item_no="X1", supplier_name="S", client_no="22373",
+                delivery_no="9999999999999", po_no="PO1", qty=10, result="pass", note="",
+                accept_no="2026000100", record=1,
+            )
+            assert r2["synced"] is True and r2["qms_delivery_no"] == "2026000100"
+            cr_cmd = mock_run.call_args_list[1][0][0]
+            assert cr_cmd[cr_cmd.index("--delivery-no") + 1] == "2026000100"
+            assert "原送货单:9999999999999 · ERP:2026000100#1" in cr_cmd[cr_cmd.index("--note") + 1]
+
+        # 3. Both non-int32 / empty fail cleanly with invalid_delivery_no (never PDA-SYNC)
+        with patch("subprocess.run") as mock_run:
+            r3 = app.sync_iqc_to_qms(
+                inspector_id="wyl", item_no="X1", supplier_name="S", client_no="22373",
+                delivery_no="DN-ABC", po_no="PO1", qty=10, result="pass", note="",
+                accept_no="NOT-A-NUM", record=1,
+            )
+            assert r3["synced"] is False and r3["status"] == "failed" and r3["reason"] == "invalid_delivery_no"
+            assert mock_run.call_count == 0
+
+
+def test_async_iqc_qms_sync_retry_endpoint_and_health(tmp_path: Path) -> None:
+    import time, urllib.error, urllib.request
+    from unittest.mock import MagicMock, patch
+    store = SmtStore(tmp_path / "async.db")
+    ops = MagicMock()
+    ops.ping.return_value = {"ok": True, "ms": 1}
+    ops.check_accept_line_editable.return_value = {"exists": True, "editable": True, "status": "新单"}
+    ops.list_accept_queue.return_value = []
+    ops.list_unaudited_1001.return_value = []
+    notifier = MagicMock()
+    notifier.notify_pass.return_value = {"sent": True}
+    notifier.notify_reject.return_value = {"sent": True}
+    app = _pda_server.SmtPdaApp(ops=ops, store=store, notifier=notifier, commit=True)
+
+    store.upsert_iqc_flow_receive(
+        accept_no="2026000777",
+        record=1,
+        item_no="ITEM-QMS",
+        client_no="22373",
+        supplier_name="云汉芯城",
+        stock_no="PO777",
+        stock_xh=1,
+        delivery_no="DN-777",
+        qty=50,
+        erp_mode="commit",
+        received_by="zly",
+    )
+
+    gate = threading.Event()
+    calls: list[int] = []
+
+    def fake_sync(**kwargs: Any) -> dict[str, Any]:
+        calls.append(1)
+        gate.wait(timeout=3.0)
+        if len(calls) == 1:
+            return {"synced": False, "status": "failed", "reason": "share_unreachable", "message": "共享不可达"}
+        return {"synced": True, "status": "synced", "reason": "", "message": "已生成草稿 261222777_X", "qms_response": {"record_key": "261222777_X"}}
+
+    with patch.object(app, "sync_iqc_to_qms", side_effect=fake_sync):
+        t0 = time.monotonic()
+        dec = app.iqc_decide({
+            "inspector": "wyl",
+            "result": "pass",
+            "accept_no": "2026000777",
+            "record": 1,
+            "item_no": "ITEM-QMS",
+            "qty": 50,
+        })
+        elapsed = time.monotonic() - t0
+        assert dec["ok"] is True
+        assert elapsed < 1.0
+        assert dec["result"]["qms_sync"]["status"] == "pending"
+
+        # While pending, /api/health reports pending count == 1 and retry-qms refuses with 409
+        tech_dir = tmp_path / "tech"
+        cat_dir = tmp_path / "cat"
+        tech_dir.mkdir()
+        cat_dir.mkdir()
+        with patch.dict(os.environ, {"QMS_TECH_TPL_DIR": str(tech_dir), "QMS_CAT_TPL_DIR": str(cat_dir)}, clear=False):
+            app._qms_share_cache = None
+            h1 = app.health()
+            assert h1["qms_shares_ok"] is True
+            assert h1["qms_sync_pending_count"] == 1
+
+        code_p, body_p = app.retry_iqc_qms({"accept_no": "2026000777", "record": 1})
+        assert code_p == 409 and body_p["code"] == "sync_pending"
+
+        # Release first sync -> transitions to failed
+        gate.set()
+        for _ in range(50):
+            row = store.get_iqc_flow("2026000777", 1, "commit")
+            if row and json.loads(row["qms_sync_json"] or "{}").get("status") == "failed":
+                break
+            time.sleep(0.05)
+        q = app.queue()
+        assert any(r["accept_no"] == "2026000777" and r["qms_sync"]["status"] == "failed" for r in q["iqc_recent"])
+
+        # HTTP POST /api/iqc/retry-qms succeeds, transitions to synced, second retry returns 409 already_synced
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/iqc/retry-qms",
+                data=json.dumps({"accept_no": "2026000777", "record": 1}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as r:
+                d_ret = json.loads(r.read().decode("utf-8"))
+            assert d_ret["ok"] is True and d_ret["qms_sync"]["status"] == "pending"
+
+            for _ in range(50):
+                row = store.get_iqc_flow("2026000777", 1, "commit")
+                if row and json.loads(row["qms_sync_json"] or "{}").get("status") == "synced":
+                    break
+                time.sleep(0.05)
+            row = store.get_iqc_flow("2026000777", 1, "commit")
+            assert row is not None and json.loads(row["qms_sync_json"])["synced"] is True
+
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/iqc/retry-qms",
+                data=json.dumps({"id": row["id"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req2)
+                raise AssertionError("expected HTTP 409")
+            except urllib.error.HTTPError as he:
+                assert he.code == 409
+                err_body = json.loads(he.read().decode("utf-8"))
+                assert err_body["code"] == "already_synced"
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health") as hr:
+                hd = json.loads(hr.read().decode("utf-8"))
+            assert hd["qms_shares_ok"] is True and hd["qms_sync_pending_count"] == 0
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 

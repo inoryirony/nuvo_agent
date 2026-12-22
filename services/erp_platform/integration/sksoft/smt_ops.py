@@ -1386,8 +1386,8 @@ class SmtErpOps:
         if not op_c:
             raise SmtOpsError("missing_operator", "个人操作员账号不能为空")
         raw_items = list(items or [])
-        if not raw_items or len(raw_items) > 50:
-            raise SmtOpsError("invalid_batch", f"批量收货明细行数须为 1~50 条，当前: {len(raw_items)}")
+        if not raw_items or len(raw_items) > 200:
+            raise SmtOpsError("invalid_batch", f"批量收货扫描盘数须为 1~200 盘，当前: {len(raw_items)}")
 
         dt_str = _clean(accept_date) or _dt.date.today().isoformat()
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt_str):
@@ -1395,20 +1395,43 @@ class SmtErpOps:
         yr = dt_str[:4]
 
         parsed_lines: list[dict[str, Any]] = []
-        seen_keys: set[tuple[str, int]] = set()
+        merged_by_key: dict[tuple[str, int], dict[str, Any]] = {}
         for idx, entry in enumerate(raw_items, 1):
             po_c = _clean(entry.get("stock_no") or entry.get("po_no"))
             xh_i = int(entry.get("stock_xh") or entry.get("po_xh") or 0)
             qty_f = round(float(entry.get("qty") or 0), 4)
+            try:
+                reel_i = max(1, int(entry.get("reels") or entry.get("reel_count") or 1))
+            except (TypeError, ValueError):
+                reel_i = 1
+            rmk_c = _clean(entry.get("remark") or "")
             if not po_c or xh_i <= 0:
                 raise SmtOpsError("invalid_po", f"第 {idx} 行采购单号或行号无效")
             if qty_f <= 0:
                 raise SmtOpsError("invalid_qty", f"第 {idx} 行收货数量必须大于 0，当前: {qty_f}")
             key = (po_c, xh_i)
-            if key in seen_keys:
-                raise SmtOpsError("duplicate_po_line", f"暂存单存在重复采购单行：{po_c}#{xh_i}")
-            seen_keys.add(key)
-            parsed_lines.append({"idx": idx, "po_no": po_c, "po_xh": xh_i, "qty": qty_f, "remark": _clean(entry.get("remark") or "")})
+            if key in merged_by_key:
+                existing = merged_by_key[key]
+                existing["qty"] = round(existing["qty"] + qty_f, 4)
+                existing["reel_count"] += reel_i
+                if rmk_c and rmk_c not in existing["remarks"]:
+                    existing["remarks"].append(rmk_c)
+            else:
+                ln = {
+                    "idx": len(parsed_lines) + 1,
+                    "po_no": po_c,
+                    "po_xh": xh_i,
+                    "qty": qty_f,
+                    "reel_count": reel_i,
+                    "remarks": [rmk_c] if rmk_c else [],
+                }
+                merged_by_key[key] = ln
+                parsed_lines.append(ln)
+        if len(parsed_lines) > 50:
+            raise SmtOpsError("invalid_batch", f"批量收货合并后采购单行数须为 1~50 行，当前: {len(parsed_lines)}")
+        for ln in parsed_lines:
+            ln["remark"] = "；".join(ln["remarks"])
+        total_reels = sum(ln["reel_count"] for ln in parsed_lines)
 
         jobs: list[dict[str, Any]] = [
             {"id": "perm", "perm": {"bh": op_c, "cdbh": ["010718"]}},
@@ -1568,6 +1591,7 @@ class SmtErpOps:
                 "client_no": cno,
                 "supplier_name": _clean(po["supplier_name"]),
                 "qty": qty_f,
+                "reel_count": ln["reel_count"],
                 "price": price,
                 "money": money,
                 "remaining_after": round(remaining - qty_f, 4),
@@ -1605,6 +1629,8 @@ class SmtErpOps:
             "supplier_name": supplier_name,
             "delivery_no": deliv_c,
             "line_count": len(records),
+            "reel_count": total_reels,
+            "input_count": len(raw_items),
             "records": records,
             "operator_bh": op_c,
             "sql_preview": sql_batch,
@@ -1638,6 +1664,7 @@ class SmtErpOps:
             "delivery_no": deliv_c,
             "client_no": client_no,
             "line_count": len(records),
+            "reel_count": total_reels,
             "accept_no": result["accept_no"],
             "preview_accept_no": preview_accept_no,
             "note": _clean(note),

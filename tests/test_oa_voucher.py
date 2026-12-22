@@ -23,7 +23,13 @@ NAMES = {
     "1635134918788739": "徐皓",
     "021928301638672783": "马凌良",
     "176625000629264569": "王月叶",
+    "998877665544332211": "林人事",
 }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_user_name_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NUVO_OA_USER_CACHE_FILE", str(tmp_path / "oa-user-name-cache.json"))
 
 
 def _fake_runner_for(detail: dict) -> oa_voucher.DwsRunner:
@@ -147,11 +153,14 @@ def test_ye_guitao_blank_bank_fields_and_named_roles(tmp_path: Path, monkeypatch
     )
     assert res["ok"] is True
     assert res["pages"] == 1
+    assert res["warnings"] == []
     assert res["summary"]["account"] == ""
     assert res["summary"]["bank"] == ""
     assert res["summary"]["amount_num"] == "1,990.00"
     assert res["summary"]["amount_upper"] == "壹仟玖佰玖拾元整"
     assert [s["name"] for s in res["summary"]["approvals"]] == ["柯尚水", "徐皓", "马凌良"]
+    assert res["summary"]["extra_approvals"] == []
+    assert "其他审批" not in captured["html"]
     assert "免责" not in captured["html"]
     assert "本单由罗孚" not in captured["html"]
     assert "确认" in captured["html"]
@@ -174,10 +183,13 @@ def test_wang_yueye_generic_approver_dedup_fallback_upper_and_html_escape(
         pdf_renderer=_fake_pdf,
     )
     assert res["ok"] is True
+    assert res["warnings"] == []
     assert res["summary"]["account"] == "3301041060009558440"
     assert res["summary"]["amount_num"] == "220,000.00"
     assert res["summary"]["amount_upper"] == "贰拾贰万元整"
-    assert [s["name"] for s in res["summary"]["approvals"]] == ["徐皓", "马凌良", ""]
+    assert [s["name"] for s in res["summary"]["approvals"]] == ["", "", ""]
+    assert [s["name"] for s in res["summary"]["extra_approvals"]] == ["徐皓", "马凌良"]
+    assert "其他审批" in captured["html"]
     assert "<script>" not in captured["html"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in captured["html"]
 
@@ -253,6 +265,7 @@ def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: py
         pdf_renderer=_fake_pdf,
     )
     assert res["ok"] is True
+    assert res["warnings"] == []
     assert res["summary"]["voucher_type"] == "reimbursement"
     assert res["summary"]["title"] == "费用报销单"
     assert res["pdf_path"].endswith("费用报销单_202612211628000436058.pdf")
@@ -260,6 +273,8 @@ def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: py
     assert res["summary"]["amount_upper"] == "贰佰玖拾玖元整"
     assert res["summary"]["photo_count"] == 1
     assert [s["name"] for s in res["summary"]["approvals"]] == ["0451084512747444", "徐皓", "马凌良"]
+    assert res["summary"]["extra_approvals"] == []
+    assert "其他审批" not in captured["html"]
     assert "<h1>费用报销单</h1>" in captured["html"]
     assert "审批编号" not in captured["html"]
     assert "原始凭证" not in captured["html"]
@@ -273,3 +288,204 @@ def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: py
     assert "<script>" not in captured["html"]
     assert "&lt;script&gt;x&lt;/script&gt;" in captured["html"]
     assert "<img " not in captured["html"]
+
+
+def test_two_step_named_and_unmapped_approval_no_misplacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    detail = _ye_detail()
+    detail["operationRecords"] = [
+        {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "014816034226327945", "showName": "部门主管", "date": 1797833729958, "remark": ""},
+        {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "998877665544332211", "showName": "人事", "date": 1797833900000, "remark": "已核"},
+    ]
+    captured: dict[str, str] = {}
+
+    def _fake_pdf(html_doc: str, pdf_path: Path, png_path: Path) -> int:
+        captured["html"] = html_doc
+        return 1
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+        {"chat_type": "single", "contact_id": "dws:014816034226327945", "principal": "KS"},
+        dws_runner=_fake_runner_for(detail),
+        pdf_renderer=_fake_pdf,
+    )
+    assert [s["name"] for s in res["summary"]["approvals"]] == ["柯尚水", "", ""]
+    assert res["summary"]["extra_approvals"] == [
+        {
+            "role": "人事",
+            "status": "已同意",
+            "name": "林人事",
+            "meta": res["summary"]["extra_approvals"][0]["meta"],
+        }
+    ]
+    assert "其他审批" in captured["html"]
+    assert "人事：" in captured["html"]
+    assert "林人事" in captured["html"]
+
+
+def test_four_step_approval_puts_extra_in_other_row_not_finance_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    detail = _reimbursement_detail()
+    detail["operationRecords"].append(
+        {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "998877665544332211", "showName": "人事复核", "date": 1797844000000, "remark": ""},
+    )
+    detail["operationRecords"].append(
+        {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "176625000629264569", "showName": "副总经理", "date": 1797844100000, "remark": ""},
+    )
+    captured: dict[str, str] = {}
+
+    def _fake_pdf(html_doc: str, pdf_path: Path, png_path: Path) -> int:
+        captured["html"] = html_doc
+        return 1
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        dws_runner=_fake_runner_for(detail),
+        pdf_renderer=_fake_pdf,
+    )
+    assert [s["name"] for s in res["summary"]["approvals"]] == ["0451084512747444", "徐皓", "马凌良"]
+    assert [(x["role"], x["name"]) for x in res["summary"]["extra_approvals"]] == [
+        ("人事复核", "林人事"),
+        ("副总经理", "王月叶"),
+    ]
+    assert "其他审批" in captured["html"]
+    assert "人事复核：林人事（已同意）" in captured["html"]
+    assert "副总经理：王月叶（已同意）" in captured["html"]
+
+
+def test_missing_critical_fields_emit_warnings_for_both_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+
+    def _fake_pdf(html_doc: str, pdf_path: Path, png_path: Path) -> int:
+        return 1
+
+    pay_missing = _ye_detail()
+    pay_missing["originatorUserid"] = ""
+    pay_missing["formValueVOS"] = [
+        {"name": "申请日期", "value": "2026-12-21"},
+        {"name": "付款金额（元）", "value": "not-a-number"},
+    ]
+    pay_res = oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        dws_runner=_fake_runner_for(pay_missing),
+        pdf_renderer=_fake_pdf,
+    )
+    assert pay_res["ok"] is True
+    assert any("申请人" in w for w in pay_res["warnings"])
+    assert any("收款单位" in w for w in pay_res["warnings"])
+    assert any("付款金额" in w for w in pay_res["warnings"])
+    assert any("用款用途" in w for w in pay_res["warnings"])
+
+    reimb_missing = _reimbursement_detail()
+    reimb_missing["originatorUserid"] = ""
+    reimb_missing["formValueVOS"] = [
+        {"name": "报销明细", "id": "TableField-MINGXI", "value": "[broken-json", "extValue": "{}"},
+    ]
+    reimb_res = oa_voucher.handle_render(
+        {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        dws_runner=_fake_runner_for(reimb_missing),
+        pdf_renderer=_fake_pdf,
+    )
+    assert reimb_res["ok"] is True
+    assert any("报销人" in w for w in reimb_res["warnings"])
+    assert any("报销明细" in w for w in reimb_res["warnings"])
+    assert any("报销总金额" in w for w in reimb_res["warnings"])
+
+
+def test_print_pagination_css_and_thead_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    pages_html: dict[str, str] = {}
+
+    for key, detail, pid in (
+        ("payment", _ye_detail(), "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"),
+        ("reimbursement", _reimbursement_detail(), "_bswpSEXRiq0PW2h2DsMYw07561797841723"),
+    ):
+        def _cap(html_doc: str, pdf_path: Path, png_path: Path, k: str = key) -> int:
+            pages_html[k] = html_doc
+            return 1
+
+        oa_voucher.handle_render(
+            {"proc_inst_id": pid},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            dws_runner=_fake_runner_for(detail),
+            pdf_renderer=_cap,
+        )
+
+    for html_doc in pages_html.values():
+        assert "@media print" in html_doc
+        assert "thead { display: table-header-group; }" in html_doc
+        assert "break-inside: avoid;" in html_doc
+        assert "page-break-inside: avoid;" in html_doc
+    assert "<thead>" in pages_html["reimbursement"]
+    assert "<tbody>" in pages_html["reimbursement"]
+
+
+def test_user_name_cache_ttl_hit_stale_and_corrupt(tmp_path: Path) -> None:
+    cache_path = tmp_path / "cache" / "oa-user-name-cache.json"
+    calls: list[str] = []
+    now = [1_800_000_000.0]
+
+    def _runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
+        uid = cmd[cmd.index("--user-id") + 1]
+        calls.append(uid)
+        return (
+            0,
+            json.dumps(
+                {"success": True, "result": [{"orgEmployeeModel": {"orgUserName": NAMES.get(uid, uid)}}]},
+                ensure_ascii=False,
+            ),
+            "",
+        )
+
+    # 1. Cold miss writes cache file atomically
+    r1 = oa_voucher._make_name_resolver(_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    assert r1("1635134918788739") == "徐皓"
+    assert calls == ["1635134918788739"]
+    assert cache_path.exists()
+
+    # 2. Warm hit within 24h avoids subprocess call
+    now[0] += 3600.0
+    r2 = oa_voucher._make_name_resolver(_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    assert r2("1635134918788739") == "徐皓"
+    assert calls == ["1635134918788739"]
+
+    # 3. Expired entry (>24h) refreshes from dws
+    now[0] += 86400.0
+    r3 = oa_voucher._make_name_resolver(_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    assert r3("1635134918788739") == "徐皓"
+    assert calls == ["1635134918788739", "1635134918788739"]
+
+    # 4. Corrupt cache falls back safely and heals on next lookup
+    cache_path.write_text("{not valid json", encoding="utf-8")
+    r4 = oa_voucher._make_name_resolver(_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    assert r4("021928301638672783") == "马凌良"
+    assert calls[-1] == "021928301638672783"
+    saved = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert saved["021928301638672783"]["name"] == "马凌良"
+
+    # 5. Failed dws lookup does not poison disk cache
+    def _failing_runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
+        return 1, "", "boom"
+
+    r5 = oa_voucher._make_name_resolver(_failing_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    assert r5("555555") == "555555"
+    saved_after_fail = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "555555" not in saved_after_fail
+
+    # 6. Non-dict JSON root and unreadable cache path safely fall back
+    cache_path.write_text('["not", "a", "dict"]', encoding="utf-8")
+    r6 = oa_voucher._make_name_resolver(_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    assert r6("123545315221803044") == "叶贵桃"
+    dir_as_file = tmp_path / "dir_cache"
+    dir_as_file.mkdir()
+    r7 = oa_voucher._make_name_resolver(_runner, cache_path=dir_as_file, now_fn=lambda: now[0])
+    assert r7("123545315221803044") == "叶贵桃"

@@ -298,7 +298,59 @@ const S = {
   batchDeliv: '',
   batchClientNo: '',
   batchSupplier: '',
+  batchTxId: '',
 };
+
+function batchStorageKey(op){
+  return 'nuvo_pda_batch_v1:' + String(op || S.op || 'default');
+}
+
+function saveBatch(){
+  try{
+    const key = batchStorageKey(S.op);
+    if(!S.batch || !S.batch.length){
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, JSON.stringify({
+      batch: S.batch,
+      batchDeliv: S.batchDeliv || '',
+      batchClientNo: S.batchClientNo || '',
+      batchSupplier: S.batchSupplier || '',
+      batchTxId: S.batchTxId || '',
+    }));
+  }catch(e){}
+}
+
+function restoreBatch(op){
+  S.batch = [];
+  S.batchDeliv = '';
+  S.batchClientNo = '';
+  S.batchSupplier = '';
+  S.batchTxId = '';
+  try{
+    const raw = localStorage.getItem(batchStorageKey(op || S.op));
+    if(raw){
+      const d = JSON.parse(raw);
+      if(d && Array.isArray(d.batch) && d.batch.length){
+        S.batch = d.batch.map(x => ({
+          stock_no: x.stock_no,
+          stock_xh: x.stock_xh,
+          item_no: x.item_no || '',
+          qty: Number(x.qty || 0),
+          reels: Math.max(1, Number(x.reels || 1)),
+        })).filter(x => x.stock_no && x.stock_xh && x.qty > 0);
+        if(S.batch.length){
+          S.batchDeliv = String(d.batchDeliv || '');
+          S.batchClientNo = String(d.batchClientNo || '');
+          S.batchSupplier = String(d.batchSupplier || '');
+          S.batchTxId = String(d.batchTxId || '');
+        }
+      }
+    }
+  }catch(e){}
+  if(typeof renderBatch === 'function') renderBatch();
+}
 
 function beep(type='ok'){
   try{
@@ -388,6 +440,7 @@ async function init(){
     document.getElementById('erpDot').className = 'dot dot-err';
     toast('后端连接失败，离线缓存可用', 'err');
   }
+  restoreBatch(S.op);
   document.getElementById('recvScan').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); doScanParse(); } });
   document.getElementById('pickVerifyInput').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); verifyPickScan(); } });
   document.getElementById('recvScan').focus();
@@ -407,6 +460,7 @@ async function init(){
 function onOperatorChange(){
   S.op = document.getElementById('opSelect').value;
   localStorage.setItem('smt_op', S.op);
+  restoreBatch(S.op);
   const info = S.operators.find(x => x.yhbh===S.op);
   const b = document.getElementById('opPermBadge');
   if(!info){ b.textContent='未知'; return; }
@@ -639,16 +693,23 @@ function renderBatch(){
     return;
   }
   card.classList.remove('hidden');
-  document.getElementById('batchCnt').textContent = S.batch.length + ' 行';
+  const totalReels = S.batch.reduce((acc, x) => acc + Math.max(1, Number(x.reels || 1)), 0);
+  document.getElementById('batchCnt').textContent = totalReels > S.batch.length
+    ? `${S.batch.length} 行 · ${totalReels} 盘`
+    : `${S.batch.length} 行`;
   document.getElementById('batchMeta').textContent = `送货单：${S.batchDeliv} · 供应商：${S.batchSupplier || S.batchClientNo}`;
-  document.getElementById('batchList').innerHTML = S.batch.map((it, i) => `
+  document.getElementById('batchList').innerHTML = S.batch.map((it, i) => {
+    const reels = Math.max(1, Number(it.reels || 1));
+    const reelTag = reels > 1 ? ` · <b>${reels}盘</b>` : '';
+    return `
     <div class="list-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
       <div>
         <strong class="code-mono">${esc(it.item_no)}</strong>
-        <div class="muted">PO ${esc(it.stock_no)}#${it.stock_xh} · 实收 <b>${it.qty}</b></div>
+        <div class="muted">PO ${esc(it.stock_no)}#${it.stock_xh}${reelTag} · 实收 <b>${it.qty}</b></div>
       </div>
       <button class="btn btn-ghost btn-sm" onclick="removeBatchItem(${i})">移除</button>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 function addToBatch(){
@@ -660,6 +721,7 @@ function addToBatch(){
   if(!(qty > 0)) return toast('请输入有效实收数量', 'warn');
   if(!deliv) return toast('请先输入送货单号', 'warn');
   const cno = String(po.client_no || '').trim();
+  let mergedMsg = '';
   if(S.batch.length){
     if(S.batchDeliv && S.batchDeliv !== deliv){
       return toast(`送货单不一致（当前暂存：${S.batchDeliv}），请先提交或清空`, 'err');
@@ -667,23 +729,37 @@ function addToBatch(){
     if(S.batchClientNo && cno && S.batchClientNo !== cno){
       return toast(`供应商不一致（当前暂存：${S.batchSupplier}），同一流水号不能混供应商`, 'err');
     }
-    if(S.batch.some(x => x.stock_no === po.stock_no && x.stock_xh === po.stock_xh)){
-      return toast(`采购单行 ${po.stock_no}#${po.stock_xh} 已在暂存清单中`, 'warn');
+    const exist = S.batch.find(x => x.stock_no === po.stock_no && x.stock_xh === po.stock_xh);
+    if(exist){
+      exist.qty = Math.round((Number(exist.qty || 0) + qty) * 10000) / 10000;
+      exist.reels = Math.max(1, Number(exist.reels || 1)) + 1;
+      mergedMsg = `已合并至 ${po.stock_no}#${po.stock_xh}（共 ${exist.reels} 盘，合计 ${exist.qty}）`;
+    } else {
+      S.batch.push({
+        stock_no: po.stock_no,
+        stock_xh: po.stock_xh,
+        item_no: (S.matched && S.matched.item && S.matched.item.item_no) || po.item_no || '',
+        qty: Math.round(qty * 10000) / 10000,
+        reels: 1,
+      });
     }
   } else {
     S.batchDeliv = deliv;
     S.batchClientNo = cno;
     S.batchSupplier = po.supplier_name || cno;
+    S.batch.push({
+      stock_no: po.stock_no,
+      stock_xh: po.stock_xh,
+      item_no: (S.matched && S.matched.item && S.matched.item.item_no) || po.item_no || '',
+      qty: Math.round(qty * 10000) / 10000,
+      reels: 1,
+    });
   }
-  S.batch.push({
-    stock_no: po.stock_no,
-    stock_xh: po.stock_xh,
-    item_no: (S.matched && S.matched.item && S.matched.item.item_no) || po.item_no || '',
-    qty,
-  });
+  S.batchTxId = '';
+  saveBatch();
   document.getElementById('batchResult').classList.add('hidden');
   renderBatch();
-  toast(`已暂存第 ${S.batch.length} 行（可继续扫下一盘）`, 'ok');
+  toast(mergedMsg || `已暂存第 ${S.batch.length} 行（可继续扫下一盘）`, 'ok');
   document.getElementById('recvScan').value = '';
   document.getElementById('recvScan').focus();
 }
@@ -691,22 +767,29 @@ function addToBatch(){
 function removeBatchItem(i){
   S.batch.splice(i, 1);
   if(!S.batch.length){ S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = ''; }
+  S.batchTxId = '';
+  saveBatch();
   renderBatch();
 }
 
 function clearBatch(){
-  S.batch = []; S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = '';
+  S.batch = []; S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = ''; S.batchTxId = '';
+  saveBatch();
   document.getElementById('batchResult').classList.add('hidden');
   renderBatch();
 }
 
 async function submitBatch(){
   if(!S.batch.length) return toast('暂存清单为空', 'warn');
+  if(!S.batchTxId){
+    S.batchTxId = genTxId();
+    saveBatch();
+  }
   const payload = {
-    client_tx_id: genTxId(),
+    client_tx_id: S.batchTxId,
     operator_bh: S.op,
     delivery_no: S.batchDeliv,
-    items: S.batch.map(x => ({ stock_no: x.stock_no, stock_xh: x.stock_xh, qty: x.qty })),
+    items: S.batch.map(x => ({ stock_no: x.stock_no, stock_xh: x.stock_xh, qty: x.qty, reels: Math.max(1, Number(x.reels || 1)) })),
   };
   try{
     const res = await api('/api/receive-batch', 'POST', payload);
@@ -715,9 +798,12 @@ async function submitBatch(){
     if(res.ok){
       const r = res.result;
       const accNo = r.accept_no || r.drill_accept_no || r.preview_accept_no || '';
-      box.innerHTML = `<div class="pill pill-ok">${r.mode==='commit'?'已合并写入ERP':'DRY-RUN 预览通过'} · 流水号 ${esc(accNo)}（共 ${r.line_count} 行 #1~#${r.line_count}）</div>`;
-      toast(`合并收货成功：${accNo}（${r.line_count} 行）`, 'ok');
-      S.batch = []; S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = '';
+      const reelInfo = (r.reel_count && r.reel_count > r.line_count) ? ` / ${r.reel_count} 盘` : '';
+      const replayTag = res.idempotent_replay ? '（幂等重试命中）' : '';
+      box.innerHTML = `<div class="pill pill-ok">${r.mode==='commit'?'已合并写入ERP':'DRY-RUN 预览通过'} · 流水号 ${esc(accNo)}（共 ${r.line_count} 行${reelInfo} #1~#${r.line_count}）${replayTag}</div>`;
+      toast(`合并收货成功：${accNo}（${r.line_count} 行${reelInfo}）`, 'ok');
+      S.batch = []; S.batchDeliv = ''; S.batchClientNo = ''; S.batchSupplier = ''; S.batchTxId = '';
+      saveBatch();
       renderBatch();
       document.getElementById('recvScan').focus();
     } else {
@@ -725,7 +811,7 @@ async function submitBatch(){
       toast(res.message || res.error || '合并提交被拦截', 'err');
     }
   }catch(e){
-    toast('网络异常，暂存清单已保留，请重试', 'err');
+    toast('网络异常，暂存清单与幂等号已保留，请重试', 'err');
   }
 }
 

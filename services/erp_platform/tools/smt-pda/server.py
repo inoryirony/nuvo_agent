@@ -1194,6 +1194,84 @@ class SmtPdaApp:
         self.erp_iqc_sync = bool(erp_iqc_sync)
         self._flow_locks_guard = threading.Lock()
         self._flow_locks: dict[tuple[str, int], threading.Lock] = {}
+        self._qms_share_lock = threading.Lock()
+        self._qms_share_cache: tuple[float, dict[str, Any]] | None = None
+
+    @staticmethod
+    def _parse_pos_int32(raw: Any) -> int | None:
+        s = str(raw if raw is not None else "").strip()
+        if not s or not re.fullmatch(r"\d+", s):
+            return None
+        val = int(s)
+        if 1 <= val <= 2147483647:
+            return val
+        return None
+
+    @staticmethod
+    def _parse_qms_sync(raw: Any) -> dict[str, Any] | None:
+        if isinstance(raw, dict):
+            return dict(raw)
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        try:
+            data = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if "status" not in data:
+            if data.get("synced") is True:
+                data["status"] = "synced"
+            elif data.get("reason") == "inspector_not_in_pilot":
+                data["status"] = "skipped"
+            elif data:
+                data["status"] = "failed"
+        return data
+
+    @classmethod
+    def _attach_qms_sync(cls, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for r in rows:
+            if isinstance(r, dict) and "qms_sync_json" in r and "qms_sync" not in r:
+                r["qms_sync"] = cls._parse_qms_sync(r.get("qms_sync_json"))
+        return rows
+
+    @staticmethod
+    def _probe_dir_with_timeout(path: str, timeout_s: float = 3.0) -> bool:
+        out = [False]
+        done = threading.Event()
+
+        def _probe() -> None:
+            try:
+                out[0] = bool(os.path.isdir(path))
+            except OSError:
+                out[0] = False
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_probe, daemon=True, name="qms-share-probe")
+        th.start()
+        done.wait(timeout=timeout_s)
+        return out[0]
+
+    def _check_qms_shares_cached(self, ttl_s: float = 60.0) -> dict[str, Any]:
+        now_m = time.monotonic()
+        with self._qms_share_lock:
+            if self._qms_share_cache is not None and (now_m - self._qms_share_cache[0]) < ttl_s:
+                return dict(self._qms_share_cache[1])
+        tech_dir = os.environ.get("QMS_TECH_TPL_DIR", r"\\Zlgl\技术资料\检验模板")
+        cat_dir = os.environ.get("QMS_CAT_TPL_DIR", r"\\ZLGL\N-质量管理\数据列表")
+        tech_ok = self._probe_dir_with_timeout(tech_dir, timeout_s=3.0)
+        cat_ok = self._probe_dir_with_timeout(cat_dir, timeout_s=3.0)
+        info = {
+            "ok": bool(tech_ok and cat_ok),
+            "tech": bool(tech_ok),
+            "category": bool(cat_ok),
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        with self._qms_share_lock:
+            self._qms_share_cache = (time.monotonic(), info)
+        return dict(info)
 
     def _resolve_session_file(self, operator_bh: str) -> str:
         """Resolve per-operator ERP session file so xt_rz records the actual PDA operator."""
@@ -1224,11 +1302,21 @@ class SmtPdaApp:
 
     def health(self) -> dict[str, Any]:
         ping = self.ops.ping()
+        shares = self._check_qms_shares_cached(ttl_s=60.0)
+        pending_cnt = 0
+        if hasattr(self.store, "count_pending_qms_sync"):
+            try:
+                pending_cnt = int(self.store.count_pending_qms_sync(erp_mode="commit" if self.commit else "dry_run"))
+            except Exception:
+                pending_cnt = 0
         return {
             "ok": True,
             "mode": "commit" if self.commit else "dry_run",
             "erp_ping": ping,
             "exception_types": EXCEPTION_TYPES,
+            "qms_shares_ok": bool(shares.get("ok")),
+            "qms_shares": shares,
+            "qms_sync_pending_count": pending_cnt,
         }
 
     def operators(self) -> dict[str, Any]:
@@ -1445,18 +1533,20 @@ class SmtPdaApp:
         qty: float,
         result: str,
         note: str,
+        accept_no: str = "",
+        record: int = 1,
     ) -> dict[str, Any]:
         """Fail-open sync of committed PDA IQC decision to legacy QMS draft (审核=0) + TXT."""
         qms_script = os.environ.get("QMS_IQC_WRITE_SCRIPT", r"D:\work\kustom-qms\qms_iqc_write.py")
         pilot_file = os.environ.get("QMS_IQC_PILOT_FILE", r"D:\work\kustom-qms\qms-iqc-pilot.json")
         if not os.path.exists(qms_script) or not os.path.exists(pilot_file):
-            return {"synced": False, "reason": "qms_script_missing", "message": "宿主机缺少 QMS 同步脚本或试点名单"}
+            return {"synced": False, "status": "failed", "reason": "qms_script_missing", "message": "宿主机缺少 QMS 同步脚本或试点名单"}
         try:
             with open(pilot_file, encoding="utf-8-sig") as fh:
                 pilot_cfg = json.load(fh)
             inspectors = pilot_cfg.get("pilot_inspectors") or {}
         except Exception as exc:
-            return {"synced": False, "reason": f"pilot_config_error: {exc}", "message": f"试点名单配置读取失败：{exc}"}
+            return {"synced": False, "status": "failed", "reason": f"pilot_config_error: {exc}", "message": f"试点名单配置读取失败：{exc}"}
         ins_code_low = str(inspector_id or "").strip().lower()
         ding_uid = ""
         for uid, info in inspectors.items():
@@ -1464,11 +1554,30 @@ class SmtPdaApp:
                 ding_uid = str(uid).strip()
                 break
         if not ding_uid:
-            return {"synced": False, "reason": "inspector_not_in_pilot", "message": "当前检验员未在 QMS 试点名单内"}
+            return {"synced": False, "status": "skipped", "reason": "inspector_not_in_pilot", "message": "当前检验员未在 QMS 试点名单内"}
         int_qty = max(1, int(round(float(qty or 0))))
         sku = str(item_no or "").strip()
         if not sku:
-            return {"synced": False, "reason": "missing_item_no", "message": "缺少物料编码"}
+            return {"synced": False, "status": "failed", "reason": "missing_item_no", "message": "缺少物料编码"}
+        raw_delivery = str(delivery_no or "").strip()
+        raw_accept = str(accept_no or "").strip()
+        rec_no = int(record or 1)
+        deliv_int = self._parse_pos_int32(raw_delivery)
+        if deliv_int is None:
+            deliv_int = self._parse_pos_int32(raw_accept)
+        if deliv_int is None:
+            return {
+                "synced": False,
+                "status": "failed",
+                "reason": "invalid_delivery_no",
+                "raw_delivery_no": raw_delivery,
+                "accept_no": raw_accept,
+                "message": f"送货单号（{raw_delivery or '空'}）及 ERP 收货单号（{raw_accept or '空'}）均非有效正整数(int32)，已拒绝写入 QMS",
+            }
+        qms_delivery_no = str(deliv_int)
+        audit_note = f"原送货单:{raw_delivery or '-'} · ERP:{raw_accept or '-'}#{rec_no}"
+        if str(note or "").strip():
+            audit_note = f"{audit_note} · {str(note).strip()}"
         sup_code = str(client_no or "").strip()
         py_exe = sys.executable or "python"
         try:
@@ -1479,19 +1588,31 @@ class SmtPdaApp:
                 lk_cmd.extend(["--supplier", str(supplier_name).strip()])
             lk = subprocess.run(lk_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=False)
             if lk.returncode != 0:
-                return {"synced": False, "reason": f"lookup_failed_rc_{lk.returncode}", "message": f"QMS 查询异常 (rc={lk.returncode})"}
+                return {"synced": False, "status": "failed", "reason": f"lookup_failed_rc_{lk.returncode}", "message": f"QMS 查询异常 (rc={lk.returncode})"}
             lk_data = json.loads(lk.stdout or "{}")
             res_status = str(lk_data.get("resolution_status") or "").strip()
             if res_status == "missing_supplier_code":
                 return {
                     "synced": False,
+                    "status": "failed",
                     "reason": "missing_supplier_code",
                     "erp_supplier_code": sup_code,
                     "message": f"QMS 供应商表未维护 ERP 编码 {sup_code}（{supplier_name or '未知'}），请先补档或加入编码映射表",
                 }
+            if res_status == "ambiguous_supplier_code":
+                cands = [str(x) for x in (lk_data.get("candidates") or lk_data.get("qms_supplier_names") or []) if str(x).strip()]
+                return {
+                    "synced": False,
+                    "status": "failed",
+                    "reason": "ambiguous_supplier_code",
+                    "erp_supplier_code": sup_code,
+                    "candidates": cands,
+                    "message": f"QMS 供应商编码 {sup_code} 对应多个名称（{'、'.join(cands) or '未知'}），请先在映射表中指定 qms_name",
+                }
             if res_status == "missing_item_record":
                 return {
                     "synced": False,
+                    "status": "failed",
                     "reason": "missing_item_record",
                     "erp_supplier_code": sup_code,
                     "message": f"QMS 商品表未建档案：{sku}（供应商编码 {sup_code}）",
@@ -1499,18 +1620,21 @@ class SmtPdaApp:
             if res_status == "share_unreachable":
                 return {
                     "synced": False,
+                    "status": "failed",
                     "reason": "share_unreachable",
                     "message": r"\\Zlgl 检验模板共享目录暂时不可达，请检查网络或共享凭据",
                 }
             if res_status == "missing_template":
                 return {
                     "synced": False,
+                    "status": "failed",
                     "reason": "no_template",
                     "message": f"物料 {sku} 在 QMS 中无对应检验模板（且分类为空或无分类模板），请先在质量客户端维护模板",
                 }
             if res_status == "ambiguous_item_record":
                 return {
                     "synced": False,
+                    "status": "failed",
                     "reason": "multiple_templates",
                     "message": f"物料 {sku}（编码 {sup_code}）命中多条 QMS 商品档案，为防写错已拒绝自动写入",
                 }
@@ -1528,6 +1652,7 @@ class SmtPdaApp:
                 )
                 return {
                     "synced": False,
+                    "status": "failed",
                     "reason": reason,
                     "message": msg,
                     "candidate_count": len(candidates),
@@ -1538,22 +1663,23 @@ class SmtPdaApp:
                 py_exe, qms_script, "create",
                 "--inspector-ding-id", ding_uid,
                 "--item-id", str(item_id),
-                "--delivery-no", str(delivery_no or "PDA-SYNC").strip(),
+                "--delivery-no", qms_delivery_no,
                 "--po-no", str(po_no or "0000").strip() or "0000",
                 "--qty", str(int_qty),
                 "--result", res_cn,
                 "--defect-desc", str(note or "").strip() if result != "pass" else "",
                 "--commit",
-                "--note", "PDA检验自动同步草稿（审核=0）",
+                "--note", audit_note,
             ]
             cr = subprocess.run(cr_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
             if cr.returncode != 0:
                 err_txt = (cr.stderr or cr.stdout)[:240]
-                return {"synced": False, "reason": f"create_failed_rc_{cr.returncode}", "message": f"QMS 草稿写入失败：{err_txt}", "stderr": err_txt}
+                return {"synced": False, "status": "failed", "reason": f"create_failed_rc_{cr.returncode}", "message": f"QMS 草稿写入失败：{err_txt}", "stderr": err_txt}
             cr_data = json.loads(cr.stdout or "{}")
             ok_flag = bool(cr_data.get("ok"))
             return {
                 "synced": ok_flag,
+                "status": "synced" if ok_flag else "failed",
                 "reason": "" if ok_flag else str(cr_data.get("error") or "create_rejected"),
                 "message": (
                     f"已生成 QMS 未审核草稿 {cr_data.get('record_key') or cr_data.get('seq_no') or item_id}"
@@ -1562,10 +1688,162 @@ class SmtPdaApp:
                 ),
                 "item_id": item_id,
                 "result": res_cn,
+                "qms_delivery_no": qms_delivery_no,
                 "qms_response": cr_data,
             }
         except Exception as exc:
-            return {"synced": False, "reason": f"sync_exception: {exc}", "message": f"QMS 同步异常：{exc}"}
+            return {"synced": False, "status": "failed", "reason": f"sync_exception: {exc}", "message": f"QMS 同步异常：{exc}"}
+
+    def _start_qms_sync_async(
+        self,
+        *,
+        accept_no: str,
+        record: int,
+        erp_mode: str,
+        inspector_id: str,
+        item_no: str,
+        supplier_name: str,
+        client_no: str,
+        delivery_no: str,
+        po_no: str,
+        qty: float,
+        result: str,
+        note: str,
+    ) -> dict[str, Any]:
+        """Persist `pending` state and run QMS draft sync in a background daemon thread.
+        Caller must hold `self._lock_for(accept_no, record)`.
+        """
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        pending_state: dict[str, Any] = {
+            "status": "pending",
+            "synced": False,
+            "reason": "pending",
+            "message": "正在后台同步 QMS 草稿…",
+            "inspector_id": str(inspector_id or "").strip(),
+            "started_at": started_at,
+        }
+        if hasattr(self.store, "update_iqc_flow_qms_sync"):
+            self.store.update_iqc_flow_qms_sync(accept_no, record, erp_mode, pending_state)
+
+        def _worker() -> None:
+            try:
+                res = self.sync_iqc_to_qms(
+                    inspector_id=inspector_id,
+                    item_no=item_no,
+                    supplier_name=supplier_name,
+                    client_no=client_no,
+                    delivery_no=delivery_no,
+                    po_no=po_no,
+                    qty=qty,
+                    result=result,
+                    note=note,
+                    accept_no=accept_no,
+                    record=record,
+                )
+                out = dict(res or {})
+                if out.get("synced") is True:
+                    out["status"] = "synced"
+                elif out.get("status") not in ("skipped", "failed"):
+                    out["status"] = "skipped" if out.get("reason") == "inspector_not_in_pilot" else "failed"
+            except Exception as exc:
+                out = {
+                    "synced": False,
+                    "status": "failed",
+                    "reason": f"sync_exception: {exc}",
+                    "message": f"QMS 后台同步异常：{exc}",
+                }
+            out.setdefault("inspector_id", str(inspector_id or "").strip())
+            out["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if hasattr(self.store, "update_iqc_flow_qms_sync"):
+                try:
+                    self.store.update_iqc_flow_qms_sync(accept_no, record, erp_mode, out)
+                except Exception:
+                    pass
+
+        th = threading.Thread(
+            target=_worker,
+            daemon=True,
+            name=f"qms-sync-{accept_no}-{record}",
+        )
+        th.start()
+        return pending_state
+
+    def retry_iqc_qms(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Idempotently retry QMS draft sync for an already-judged commit IQC row."""
+        flow_id = body.get("id")
+        if flow_id is not None and str(flow_id).strip() != "":
+            try:
+                row = self.store.get_iqc_flow_by_id(int(flow_id)) if hasattr(self.store, "get_iqc_flow_by_id") else None
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "code": "invalid_id", "message": "无效的记录 id"}
+            if not row:
+                return 404, {"ok": False, "code": "not_found", "message": "未找到对应的检验记录"}
+            accept_no = str(row.get("accept_no") or "").strip()
+            record = int(row.get("record") or 1)
+            erp_mode = str(row.get("erp_mode") or "commit").strip()
+        else:
+            accept_no = str(body.get("accept_no") or "").strip()
+            try:
+                record = int(body.get("record") or 1)
+            except (TypeError, ValueError):
+                return 400, {"ok": False, "code": "invalid_record", "message": "无效的行号 record"}
+            if not accept_no:
+                return 400, {"ok": False, "code": "missing_target", "message": "请提供 accept_no/record 或 id"}
+            erp_mode = str(body.get("erp_mode") or ("commit" if self.commit else "dry_run")).strip()
+
+        with self._lock_for(accept_no, record):
+            row = self.store.get_iqc_flow(accept_no, record=record, erp_mode=erp_mode)
+            if not row:
+                return 404, {"ok": False, "code": "not_found", "message": f"未找到检验记录 {accept_no}#{record}"}
+            if row.get("erp_mode") != "commit":
+                return 400, {"ok": False, "code": "dry_run_row", "message": "演练记录不写入 QMS"}
+            qc_res = str(row.get("qc_result") or "").strip().lower()
+            if qc_res not in ("pass", "reject"):
+                return 400, {"ok": False, "code": "not_judged", "message": "该记录尚未完成 IQC 判定"}
+            cur = self._parse_qms_sync(row.get("qms_sync_json"))
+            if cur and (cur.get("synced") is True or cur.get("status") == "synced"):
+                return 409, {
+                    "ok": False,
+                    "code": "already_synced",
+                    "message": "该记录已生成 QMS 草稿，已拒绝重复写入",
+                    "qms_sync": cur,
+                }
+            if cur and cur.get("status") == "pending":
+                return 409, {
+                    "ok": False,
+                    "code": "sync_pending",
+                    "message": "该记录正在后台同步 QMS，请稍候刷新",
+                    "qms_sync": cur,
+                }
+            raw_ins = str(
+                body.get("inspector_id")
+                or body.get("inspector")
+                or (cur.get("inspector_id") if cur else "")
+                or row.get("qc_inspector")
+                or ""
+            ).strip()
+            ins = IQC_INSPECTOR_BY_KEY.get(raw_ins) or IQC_INSPECTOR_BY_KEY.get(raw_ins.lower())
+            inspector_id = ins["id"] if ins else raw_ins
+            pending = self._start_qms_sync_async(
+                accept_no=accept_no,
+                record=record,
+                erp_mode=erp_mode,
+                inspector_id=inspector_id,
+                item_no=str(row.get("item_no") or ""),
+                supplier_name=str(row.get("supplier_name") or ""),
+                client_no=str(row.get("client_no") or ""),
+                delivery_no=str(row.get("delivery_no") or ""),
+                po_no=str(row.get("stock_no") or ""),
+                qty=float(row.get("qty") or 0),
+                result=qc_res,
+                note=str(row.get("qc_note") or ""),
+            )
+            return 200, {
+                "ok": True,
+                "accept_no": accept_no,
+                "record": record,
+                "qms_sync": pending,
+            }
 
     def receive(self, body: dict[str, Any]) -> dict[str, Any]:
         tx_id = str(body.get("client_tx_id", "")).strip()
@@ -1757,6 +2035,7 @@ class SmtPdaApp:
             notify_enabled = bool(body.get("notify_dingtalk", True))
             notify_fn = getattr(self.notifier, "notify_receive", None)
             sh_notify_fn = getattr(self.notifier, "notify_shortage_arrival", None)
+            notify_jobs: list[dict[str, Any]] = []
             for rec in (res.get("records") or []):
                 rec_no = int(rec.get("record") or 1)
                 item_no_val = str(rec.get("item_no") or "")
@@ -1764,6 +2043,7 @@ class SmtPdaApp:
                 item_spec_val = str(rec.get("item_spec") or "")
                 supplier_val = str(rec.get("supplier_name") or res.get("supplier_name") or "")
                 qty_val = float(rec.get("qty") or 0)
+                reel_cnt_val = int(rec.get("reel_count") or 1)
                 stock_no = str(rec.get("stock_no") or "")
                 stock_xh = int(rec.get("stock_xh") or 0)
                 flow_rec = self.store.upsert_iqc_flow_receive(
@@ -1783,62 +2063,91 @@ class SmtPdaApp:
                     received_by=operator_bh,
                 )
                 buyer = self._resolve_buyer({}, res=rec, flow_rec=flow_rec)
-                recv_notify = None
-                if callable(notify_fn) and notify_enabled:
-                    try:
-                        recv_notify = notify_fn({
-                            "mode": mode,
-                            "operator": operator_bh,
-                            "accept_no": flow_acc,
-                            "record": rec_no,
-                            "stock_no": stock_no,
-                            "stock_xh": stock_xh,
-                            "buyer": buyer,
-                            "item_no": item_no_val,
-                            "item_name": item_name_val,
-                            "item_spec": item_spec_val,
-                            "supplier_name": supplier_val,
-                            "delivery_no": delivery_no,
-                            "qty": qty_val,
-                        })
-                    except Exception as exc:
-                        recv_notify = {"sent": False, "error": str(exc)}
-                shortage_notify = None
-                sh_info = None
-                if mode == "commit" and item_no_val and callable(sh_notify_fn) and notify_enabled:
-                    sh_info = self.check_item_shortage(item_no_val)
-                    if sh_info.get("shortage"):
-                        try:
-                            shortage_notify = sh_notify_fn({
-                                "mode": mode,
-                                "item_no": item_no_val,
-                                "item_name": item_name_val,
-                                "item_spec": item_spec_val,
-                                "qty": qty_val,
-                                "shortage_gap": sh_info.get("total_gap", 0.0),
-                                "shortage_rows": sh_info.get("row_cnt", 0),
-                                "sample_order": sh_info.get("sample_order", ""),
-                                "delivery_no": delivery_no,
-                                "accept_no": flow_acc,
-                                "record": rec_no,
-                                "supplier_name": supplier_val,
-                                "buyer": buyer,
-                            })
-                        except Exception as exc:
-                            shortage_notify = {"sent": False, "error": str(exc)}
+                do_recv_notify = bool(callable(notify_fn) and notify_enabled)
+                do_sh_check = bool(mode == "commit" and item_no_val and callable(sh_notify_fn) and notify_enabled)
+                if do_recv_notify or do_sh_check:
+                    notify_jobs.append({
+                        "do_recv_notify": do_recv_notify,
+                        "do_sh_check": do_sh_check,
+                        "mode": mode,
+                        "operator": operator_bh,
+                        "accept_no": flow_acc,
+                        "record": rec_no,
+                        "stock_no": stock_no,
+                        "stock_xh": stock_xh,
+                        "buyer": buyer,
+                        "item_no": item_no_val,
+                        "item_name": item_name_val,
+                        "item_spec": item_spec_val,
+                        "supplier_name": supplier_val,
+                        "delivery_no": delivery_no,
+                        "qty": qty_val,
+                    })
                 line_results.append({
                     "record": rec_no,
                     "stock_no": stock_no,
                     "stock_xh": stock_xh,
                     "item_no": item_no_val,
                     "qty": qty_val,
+                    "reel_count": reel_cnt_val,
                     "remaining_after": rec.get("remaining_after"),
-                    "dingtalk_notify": recv_notify,
-                    "shortage_check": sh_info,
-                    "shortage_notify": shortage_notify,
+                    "dingtalk_notify": {"queued": True} if do_recv_notify else None,
+                    "shortage_check": {"queued": True} if do_sh_check else None,
+                    "shortage_notify": {"queued": True} if do_sh_check else None,
                 })
             res["line_results"] = line_results
+            res["notify_queued"] = bool(notify_jobs)
             self.store.record_audit("receive_batch", operator_bh, mode, body, True, res, client_tx_id=tx_id)
+            if notify_jobs:
+                def _bg_notify(jobs: list[dict[str, Any]]) -> None:
+                    for jb in jobs:
+                        if jb["do_recv_notify"] and callable(notify_fn):
+                            try:
+                                notify_fn({
+                                    "mode": jb["mode"],
+                                    "operator": jb["operator"],
+                                    "accept_no": jb["accept_no"],
+                                    "record": jb["record"],
+                                    "stock_no": jb["stock_no"],
+                                    "stock_xh": jb["stock_xh"],
+                                    "buyer": jb["buyer"],
+                                    "item_no": jb["item_no"],
+                                    "item_name": jb["item_name"],
+                                    "item_spec": jb["item_spec"],
+                                    "supplier_name": jb["supplier_name"],
+                                    "delivery_no": jb["delivery_no"],
+                                    "qty": jb["qty"],
+                                })
+                            except Exception:
+                                pass
+                        if jb["do_sh_check"] and callable(sh_notify_fn):
+                            try:
+                                sh_info = self.check_item_shortage(jb["item_no"])
+                                if sh_info.get("shortage"):
+                                    sh_notify_fn({
+                                        "mode": jb["mode"],
+                                        "item_no": jb["item_no"],
+                                        "item_name": jb["item_name"],
+                                        "item_spec": jb["item_spec"],
+                                        "qty": jb["qty"],
+                                        "shortage_gap": sh_info.get("total_gap", 0.0),
+                                        "shortage_rows": sh_info.get("row_cnt", 0),
+                                        "sample_order": sh_info.get("sample_order", ""),
+                                        "delivery_no": jb["delivery_no"],
+                                        "accept_no": jb["accept_no"],
+                                        "record": jb["record"],
+                                        "supplier_name": jb["supplier_name"],
+                                        "buyer": jb["buyer"],
+                                    })
+                            except Exception:
+                                pass
+
+                threading.Thread(
+                    target=_bg_notify,
+                    args=(notify_jobs,),
+                    daemon=True,
+                    name=f"batch-notify-{flow_acc}",
+                ).start()
             return {"ok": True, "result": res}
         except SmtOpsError as exc:
             err = exc.to_dict()
@@ -2029,6 +2338,11 @@ class SmtPdaApp:
             judged_only=True,
             limit=80,
         )
+        self._attach_qms_sync(iqc_recent)
+        self._attach_qms_sync(completed_recent)
+        self._attach_qms_sync(ready_putaway)
+        self._attach_qms_sync(qc_rejected)
+        self._attach_qms_sync(pending_iqc)
         return {
             "ok": True,
             "mode": "commit" if self.commit else "dry_run",
@@ -2305,7 +2619,10 @@ class SmtPdaApp:
 
             qms_sync: dict[str, Any] | None = None
             if eff_mode == "commit" and bool(body.get("sync_qms", True)):
-                qms_sync = self.sync_iqc_to_qms(
+                qms_sync = self._start_qms_sync_async(
+                    accept_no=eff_accept_no,
+                    record=record,
+                    erp_mode=eff_mode,
                     inspector_id=ins["id"],
                     item_no=flow_rec["item_no"],
                     supplier_name=eff_supplier,
@@ -2316,8 +2633,9 @@ class SmtPdaApp:
                     result=result,
                     note=note,
                 )
-                if hasattr(self.store, "update_iqc_flow_qms_sync"):
-                    self.store.update_iqc_flow_qms_sync(eff_accept_no, record, eff_mode, qms_sync)
+                if isinstance(flow_rec, dict):
+                    flow_rec["qms_sync_json"] = json.dumps(qms_sync, ensure_ascii=False)
+                    flow_rec["qms_sync"] = qms_sync
 
             out: dict[str, Any] = {
                 "ok": True,
@@ -2675,6 +2993,9 @@ def make_handler(app: SmtPdaApp):
                 if u.path == "/api/iqc/decide":
                     res = app.iqc_decide(body)
                     return self._send_json(res, status=200 if res.get("ok") else 400)
+                if u.path == "/api/iqc/retry-qms":
+                    status_code, res = app.retry_iqc_qms(body)
+                    return self._send_json(res, status=status_code)
                 if u.path == "/api/label/print":
                     res = app.print_label(body)
                     return self._send_json(res, status=200 if res.get("ok") else 400)
