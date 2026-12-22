@@ -145,6 +145,13 @@ def _optional_db(raw: Any) -> str | None:
     return val
 
 
+def _allowed_write_dbs() -> frozenset[str] | None:
+    raw = str(os.environ.get("NUVO_ERP_MRP_COMPILE_WRITE_DBS") or "").strip()
+    if not raw:
+        return None
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
 def _require_db(raw: Any) -> str:
     db = _optional_db(raw)
     if db is None:
@@ -799,6 +806,7 @@ def handle_mrp_compile_list(
 
     _reject_unknown_args(args, _LIST_ALLOWED_ARGS)
     db_opt = _optional_db(args.get("db"))
+    allowed_write_dbs = _allowed_write_dbs()
     raw_status = args.get("status")
     if raw_status is None:
         status_key = "pending"
@@ -870,7 +878,10 @@ def handle_mrp_compile_list(
                 db_errors[db] = sanitized.message
                 continue
 
-            perms_by_db[db] = {"mrp_compile": has_perm}
+            perm_entry: dict[str, bool] = {"mrp_compile": has_perm}
+            if allowed_write_dbs is not None:
+                perm_entry["write_allowed"] = db in allowed_write_dbs
+            perms_by_db[db] = perm_entry
             db_ready = 0
             db_compiled = 0
             db_no_bom = 0
@@ -1088,6 +1099,15 @@ def handle_mrp_compile(
 
     _reject_unknown_args(args, _COMPILE_ALLOWED_ARGS)
     db = _require_db(args.get("db"))
+
+    allowed_write_dbs = _allowed_write_dbs()
+    if allowed_write_dbs is not None and db not in allowed_write_dbs:
+        allowed_label = "、".join(sorted(allowed_write_dbs)) or "无"
+        raise AdapterError(
+            "DB_WRITE_RESTRICTED",
+            f"账套 {db} 当前未开放 {MENU_CDBH}（物料需求计划编制）受控写入，当前仅允许：{allowed_label}。",
+            details={"database": db, "allowed_write_dbs": sorted(allowed_write_dbs)},
+        )
 
     q_fn = query_fn or erp_query
     e_fn = exec_fn or erp_exec

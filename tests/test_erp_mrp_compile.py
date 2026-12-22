@@ -1117,3 +1117,91 @@ def test_desktop_parity_ceiling_one_sl_and_nonroot_x(env_setup: Path) -> None:
     mrx = {ln.item_no: ln for ln in prx.lines}
     assert mrx["ROOT_X"].custom2 == "是"
     assert "ROOT_X_KID" in mrx and mrx["ROOT_X_KID"].xqsl == Decimal("6")
+
+
+def test_write_db_allowlist_restricts_compile_and_reports_in_list(
+    env_setup: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _FakeErpBackend()
+    caller_dry = _caller(run_id="run-allowlist-1")
+    caller_commit = _caller(run_id="run-allowlist-2")
+
+    # Unset env preserves legacy behavior (no write_allowed key, both DBs allowed).
+    monkeypatch.delenv("NUVO_ERP_MRP_COMPILE_WRITE_DBS", raising=False)
+    listed_open = mod.handle_mrp_compile_list({}, caller_dry, query_fn=backend.query)
+    assert listed_open["caller_permissions"] == {
+        "newnuvo": {"mrp_compile": True},
+        "hangka": {"mrp_compile": True},
+    }
+    new_plan = backend.dbs["newnuvo"].plans[0]
+    new_items = [{"order_no": new_plan.order_no, "item_no": new_plan.item_no}]
+    hk_plan = backend.dbs["hangka"].plans[0]
+    hk_items = [{"order_no": hk_plan.order_no, "item_no": hk_plan.item_no}]
+
+    pv_new_open = mod.handle_mrp_compile(
+        {"db": "newnuvo", "items": new_items, "commit": False},
+        caller_dry,
+        ensure_session_fn=backend.ensure_session,
+        query_fn=backend.query,
+        exec_fn=backend.exec,
+        now_ts=1_700_000_000,
+    )
+    assert pv_new_open["preview_token"].startswith("pmrp.")
+
+    # Restricted env allows hangka dry-run + commit and blocks newnuvo before preview.
+    monkeypatch.setenv("NUVO_ERP_MRP_COMPILE_WRITE_DBS", " hangka , ")
+    listed_hk = mod.handle_mrp_compile_list({}, caller_dry, query_fn=backend.query)
+    assert listed_hk["caller_permissions"] == {
+        "newnuvo": {"mrp_compile": True, "write_allowed": False},
+        "hangka": {"mrp_compile": True, "write_allowed": True},
+    }
+    with pytest.raises(AdapterError) as exc_info:
+        mod.handle_mrp_compile(
+            {"db": "newnuvo", "items": new_items, "commit": False},
+            caller_dry,
+            ensure_session_fn=backend.ensure_session,
+            query_fn=backend.query,
+            exec_fn=backend.exec,
+            now_ts=1_700_000_010,
+        )
+    assert exc_info.value.code == "DB_WRITE_RESTRICTED"
+    assert "hangka" in exc_info.value.message
+    assert "NUVO_" not in exc_info.value.message
+
+    pv_hk = mod.handle_mrp_compile(
+        {"db": "hangka", "items": hk_items, "commit": False},
+        caller_dry,
+        ensure_session_fn=backend.ensure_session,
+        query_fn=backend.query,
+        exec_fn=backend.exec,
+        now_ts=1_700_000_020,
+    )
+    done_hk = mod.handle_mrp_compile(
+        {
+            "db": "hangka",
+            "items": hk_items,
+            "commit": True,
+            "preview_token": pv_hk["preview_token"],
+            "note": "翁杏娟确认编制杭咖测试计划",
+        },
+        caller_commit,
+        ensure_session_fn=backend.ensure_session,
+        query_fn=backend.query,
+        exec_fn=backend.exec,
+        now_ts=1_700_000_030,
+    )
+    assert done_hk["ok"] is True
+    assert done_hk["mode"] == "commit"
+
+    # Whitespace-separated empty comma list fails closed.
+    monkeypatch.setenv("NUVO_ERP_MRP_COMPILE_WRITE_DBS", ",")
+    with pytest.raises(AdapterError) as exc_closed:
+        mod.handle_mrp_compile(
+            {"db": "hangka", "items": hk_items, "commit": False},
+            caller_dry,
+            ensure_session_fn=backend.ensure_session,
+            query_fn=backend.query,
+            exec_fn=backend.exec,
+            now_ts=1_700_000_040,
+        )
+    assert exc_closed.value.code == "DB_WRITE_RESTRICTED"
