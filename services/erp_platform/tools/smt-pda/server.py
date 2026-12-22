@@ -32,10 +32,93 @@ from integration.smt_store import EXCEPTION_TYPES, SmtStore  # noqa: E402
 STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+_DI_EXPLICIT_RE = re.compile(
+    r"^(?:\((?:1P|30P|31P|P)\)|(?:P/N|PN|MPN|PART(?:\s*NO\.?)?|ITEM|1P|30P|31P|P)\s*[:=#])\s*([A-Za-z0-9][A-Za-z0-9._/\-+#]{3,})$",
+    re.IGNORECASE,
+)
+_DI_COMPACT_MULTI_RE = re.compile(
+    r"^(?:1P|30P|31P)([A-Za-z0-9][A-Za-z0-9._/\-+#]{3,})$",
+    re.IGNORECASE,
+)
+# Single-letter 'P' Data Identifier (TDK/Murata/Nichicon 1D reels) stays uppercase-only
+# to avoid stripping normal English words like 'Power'/'Plate'.
+_DI_COMPACT_P_RE = re.compile(r"^P([A-Z0-9][A-Za-z0-9._/\-+#]{4,})$")
+
+
+def _dedupe_tokens(tokens: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        v = (tok or "").strip()
+        if not v:
+            continue
+        key = v.upper()
+        if key not in seen:
+            seen.add(key)
+            out.append(v)
+    return out
+
+
+def _strip_di_fallbacks(tokens: list[str], *, allow_single_p: bool = True) -> list[str]:
+    """Derive single-pass ANSI MH10.8.2/EIAJ/JEDEC DI-stripped fallback candidates
+    (excluding anything already present in `tokens`). Never called recursively."""
+    primary_seen = {(t or "").strip().upper() for t in tokens if (t or "").strip()}
+    out: list[str] = []
+    seen = set(primary_seen)
+
+    def _add(val: str) -> None:
+        v = (val or "").strip()
+        if not v:
+            return
+        key = v.upper()
+        if key not in seen:
+            seen.add(key)
+            out.append(v)
+
+    for tok in tokens:
+        t = (tok or "").strip()
+        if not t:
+            continue
+        m = _DI_EXPLICIT_RE.match(t)
+        if m:
+            _add(m.group(1))
+            continue
+        m = _DI_COMPACT_MULTI_RE.match(t)
+        if m:
+            _add(m.group(1))
+            continue
+        if allow_single_p:
+            m = _DI_COMPACT_P_RE.match(t)
+            if m:
+                _add(m.group(1))
+    return out
+
+
+def _matches_word_boundary(cand: str, hit: dict[str, Any]) -> bool:
+    """Require word-boundary match for DI-stripped fuzzy ERP hits so e.g. stripped
+    'MBT2222A' cannot silently match 'ON MMBT2222A' while 'MMZ2012R150AT000' matches
+    'TDK MMZ2012R150AT000'."""
+    if hit.get("match_source") in ("erp_item_no", "erp_bar_code", "erp_supplier_part", "item_no"):
+        return True
+    pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(cand)}(?![A-Za-z0-9])", re.IGNORECASE)
+    for field in ("item_spec", "xhgg", "item_no", "bar_code"):
+        val = str(hit.get(field) or "")
+        if val and pat.search(val):
+            return True
+    return False
+
+
 def parse_barcode_tokens(raw: str) -> dict[str, Any]:
     """Extract structured hints from common SMT reel barcodes (LCSC/ICKey/MPN|QTY|LOT/JSON/1D)."""
     text = (raw or "").strip()
-    hints: dict[str, Any] = {"raw": text, "candidates": [], "qty": None, "lot": "", "supplier_part": ""}
+    hints: dict[str, Any] = {
+        "raw": text,
+        "candidates": [],
+        "fallback_candidates": [],
+        "qty": None,
+        "lot": "",
+        "supplier_part": "",
+    }
     if not text:
         return hints
 
@@ -56,6 +139,9 @@ def parse_barcode_tokens(raw: str) -> dict[str, Any]:
                 for k in ("lot", "LOT", "dc", "DC", "batch"):
                     if obj.get(k):
                         hints["lot"] = str(obj[k]).strip()
+                hints["candidates"] = _dedupe_tokens(hints["candidates"])
+                # Key already identified the field; avoid stripping single-letter 'P' from real MPNs.
+                hints["fallback_candidates"] = _strip_di_fallbacks(hints["candidates"], allow_single_p=False)
                 if hints["candidates"]:
                     hints["supplier_part"] = hints["candidates"][0]
                 return hints
@@ -78,6 +164,8 @@ def parse_barcode_tokens(raw: str) -> dict[str, Any]:
         for k in ("LOT", "DC", "D", "BATCH", "DATE"):
             if kv.get(k):
                 hints["lot"] = kv[k]
+        hints["candidates"] = _dedupe_tokens(hints["candidates"])
+        hints["fallback_candidates"] = _strip_di_fallbacks(hints["candidates"], allow_single_p=False)
         if hints["candidates"]:
             hints["supplier_part"] = hints["candidates"][0]
         return hints
@@ -87,7 +175,8 @@ def parse_barcode_tokens(raw: str) -> dict[str, Any]:
         if sep in text:
             parts = [p.strip() for p in text.split(sep) if p.strip()]
             if len(parts) >= 2:
-                hints["candidates"].append(parts[0])
+                hints["candidates"] = _dedupe_tokens([parts[0]])
+                hints["fallback_candidates"] = _strip_di_fallbacks(hints["candidates"], allow_single_p=True)
                 hints["supplier_part"] = parts[0]
                 for p in parts[1:]:
                     if hints["qty"] is None and re.fullmatch(r"\d+(?:\.\d+)?", p) and len(p) <= 7:
@@ -96,8 +185,9 @@ def parse_barcode_tokens(raw: str) -> dict[str, Any]:
                         hints["lot"] = p
                 return hints
 
-    # 4) Plain 1D barcode / internal code / MPN
-    hints["candidates"].append(text)
+    # 4) Plain 1D barcode / internal code / MPN (with single-pass ANSI MH10.8.2/EIAJ DI fallbacks)
+    hints["candidates"] = _dedupe_tokens([text])
+    hints["fallback_candidates"] = _strip_di_fallbacks(hints["candidates"], allow_single_p=True)
     hints["supplier_part"] = text
     return hints
 
@@ -971,8 +1061,12 @@ class SmtPdaApp:
         item: dict[str, Any] | None = None
         learned: dict[str, Any] | None = None
 
-        # Step 1: check scan-to-learn barcode_map (exact raw or supplier_part)
-        for cand in [raw] + parsed["candidates"]:
+        primary_cands = _dedupe_tokens(list(parsed["candidates"]) or [raw])
+        primary_bm_cands = _dedupe_tokens([raw] + primary_cands)
+        fallback_cands = list(parsed.get("fallback_candidates") or [])
+
+        # Step 1: exact primary candidates in scan-to-learn barcode_map
+        for cand in primary_bm_cands:
             bm = self.store.find_barcode(cand)
             if bm:
                 learned = bm
@@ -984,17 +1078,53 @@ class SmtPdaApp:
                     item = {"item_no": bm["item_no"], "item_name": bm["item_name"], "xhgg": "", "unit": "", "location": ""}
                 break
 
-        # Step 2: check ERP jc_itemdata / cg_supply_item_info
+        # Step 2: exact primary candidates in ERP (allow trying all primary fields in multi-field QR)
         erp_candidates: list[dict[str, Any]] = []
+        seen_item_nos: set[str] = set()
         if not item:
-            for cand in parsed["candidates"] or [raw]:
+            for cand in primary_cands:
                 hits = self.ops.lookup_item_by_code(cand)
                 if len(hits) == 1:
                     item = hits[0]
                     matched_source = hits[0].get("match_source", "erp")
                     break
                 if hits:
-                    erp_candidates.extend(hits)
+                    for h in hits:
+                        ino = str(h.get("item_no") or "")
+                        if ino and ino not in seen_item_nos:
+                            seen_item_nos.add(ino)
+                            erp_candidates.append(h)
+
+        # Step 3: single-pass DI-stripped fallbacks ONLY when primary candidates found nothing
+        if not item and not erp_candidates and fallback_cands:
+            for cand in fallback_cands:
+                bm = self.store.find_barcode(cand)
+                if bm:
+                    learned = bm
+                    matched_source = "barcode_map_di_stripped"
+                    hits = self.ops.lookup_item_by_code(bm["item_no"])
+                    if hits:
+                        item = hits[0]
+                    else:
+                        item = {"item_no": bm["item_no"], "item_name": bm["item_name"], "xhgg": "", "unit": "", "location": ""}
+                    break
+
+        if not item and not erp_candidates and fallback_cands:
+            for cand in fallback_cands:
+                raw_hits = self.ops.lookup_item_by_code(cand)
+                hits = [h for h in raw_hits if _matches_word_boundary(cand, h)]
+                if len(hits) == 1:
+                    item = hits[0]
+                    base_src = hits[0].get("match_source", "erp")
+                    matched_source = f"{base_src}_di_stripped"
+                    break
+                if hits:
+                    for h in hits:
+                        ino = str(h.get("item_no") or "")
+                        if ino and ino not in seen_item_nos:
+                            seen_item_nos.add(ino)
+                            erp_candidates.append(h)
+                    break
 
         if item:
             open_pos = self.ops.list_open_smt_pos(item_no=item["item_no"], limit=30)
@@ -1013,7 +1143,16 @@ class SmtPdaApp:
             }
 
         # Unknown barcode -> return candidate ERP items + recent open POs for 1-tap scan-to-learn
-        recent_pos = self.ops.list_open_smt_pos(keyword=parsed["supplier_part"][:12], limit=20)
+        # Probe at most first primary + first fallback keyword to keep sync latency tight.
+        po_probe_cands = _dedupe_tokens(
+            ([primary_cands[0]] if primary_cands else [])
+            + ([fallback_cands[0]] if fallback_cands else [])
+        )
+        recent_pos: list[dict[str, Any]] = []
+        for cand in po_probe_cands:
+            recent_pos = self.ops.list_open_smt_pos(keyword=cand[:12], limit=20)
+            if recent_pos:
+                break
         if not recent_pos:
             recent_pos = self.ops.list_open_smt_pos(limit=30)
         return {
@@ -1861,12 +2000,28 @@ def make_handler(app: SmtPdaApp):
                 if u.path == "/api/operators":
                     return self._send_json(app.operators())
                 if u.path == "/api/pos/open":
-                    kw = (qs.get("q") or [""])[0]
-                    item_no = (qs.get("item_no") or [""])[0]
-                    return self._send_json({"ok": True, "rows": app.ops.list_open_smt_pos(item_no=item_no, keyword=kw, limit=80)})
+                    kw = (qs.get("q") or [""])[0].strip()
+                    item_no = (qs.get("item_no") or [""])[0].strip()
+                    rows = app.ops.list_open_smt_pos(item_no=item_no, keyword=kw, limit=80)
+                    if not rows and kw and not item_no:
+                        for cand in _strip_di_fallbacks([kw], allow_single_p=True):
+                            raw_rows = app.ops.list_open_smt_pos(item_no="", keyword=cand, limit=80)
+                            rows = [r for r in raw_rows if _matches_word_boundary(cand, r)]
+                            if rows:
+                                break
+                    return self._send_json({"ok": True, "rows": rows})
                 if u.path == "/api/items/search":
                     kw = (qs.get("q") or [""])[0].strip()
-                    return self._send_json({"ok": True, "rows": app.ops.lookup_item_by_code(kw) if kw else []})
+                    rows: list[dict[str, Any]] = []
+                    if kw:
+                        rows = app.ops.lookup_item_by_code(kw)
+                        if not rows:
+                            for cand in _strip_di_fallbacks([kw], allow_single_p=True):
+                                raw_rows = app.ops.lookup_item_by_code(cand)
+                                rows = [r for r in raw_rows if _matches_word_boundary(cand, r)]
+                                if rows:
+                                    break
+                    return self._send_json({"ok": True, "rows": rows})
                 if u.path == "/api/queue":
                     days = int((qs.get("days") or ["14"])[0])
                     return self._send_json(app.queue(days=days))

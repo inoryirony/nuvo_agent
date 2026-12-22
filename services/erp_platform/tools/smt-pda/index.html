@@ -422,11 +422,28 @@ async function doScanParse(){
       document.getElementById('mItemNo').textContent = res.item.item_no;
       document.getElementById('mItemName').textContent = `${res.item.item_name||''} ${res.item.item_spec||''}`;
       document.getElementById('mLoc').textContent = res.item.location || '待建货位';
-      const srcMap = {barcode_map:'已学习条码', item_no:'我司料号', erp_code:'我司料号', bar_code:'ERP条码', erp_barcode:'ERP条码', client_wlbh:'供方对照表', xhgg:'规格匹配', erp_spec_fuzzy:'型号匹配'};
+      const srcMap = {
+        barcode_map:'已学习条码',
+        barcode_map_di_stripped:'已学习条码(去前缀)',
+        item_no:'我司料号',
+        erp_item_no:'我司料号',
+        erp_item_no_di_stripped:'我司料号(去前缀)',
+        erp_code:'我司料号',
+        bar_code:'ERP条码',
+        erp_bar_code:'ERP条码',
+        erp_bar_code_di_stripped:'ERP条码(去前缀)',
+        erp_barcode:'ERP条码',
+        client_wlbh:'供方对照表',
+        erp_supplier_part:'供方对照表',
+        erp_supplier_part_di_stripped:'供方对照表(去前缀)',
+        xhgg:'规格匹配',
+        erp_spec_fuzzy:'型号匹配',
+        erp_spec_fuzzy_di_stripped:'型号匹配(去前缀)',
+      };
       document.getElementById('mMatchBadge').textContent = srcMap[res.matched_source] || res.matched_source;
       const ubBtn = document.getElementById('btnUnbindBarcode');
       if(ubBtn){
-        if(res.matched_source === 'barcode_map' && res.learned && res.learned.id) ubBtn.classList.remove('hidden');
+        if((res.matched_source === 'barcode_map' || res.matched_source === 'barcode_map_di_stripped') && res.learned && res.learned.id) ubBtn.classList.remove('hidden');
         else ubBtn.classList.add('hidden');
       }
       const pBtn = document.getElementById('btnPrintMatched');

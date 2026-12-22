@@ -1219,3 +1219,122 @@ def test_commit_mode_local_iqc_flow_skips_010719_and_enforces_gate():
         assert app_sess._resolve_session_file("wly").endswith("erp-wly-newnuvo.json")
         assert app_sess._resolve_session_file("zly").endswith("erp-zly-newnuvo.json")
         assert app_sess._resolve_session_file("mll").endswith("erp-wly-newnuvo.json")
+
+
+def test_parse_barcode_di_prefix_fallbacks_and_scan_parse():
+    # 1. TDK single-P Data Identifier (real warehouse scan: PMMZ2012R150AT000 -> MMZ2012R150AT000)
+    p_tdk = parse_barcode_tokens("PMMZ2012R150AT000")
+    assert p_tdk["candidates"] == ["PMMZ2012R150AT000"]
+    assert p_tdk["fallback_candidates"] == ["MMZ2012R150AT000"]
+    assert p_tdk["supplier_part"] == "PMMZ2012R150AT000"
+
+    # 2. ANSI MH10.8.2 multi-char prefixes, semiconductor +/# suffixes, case-insensitive multi-char DI
+    assert parse_barcode_tokens("1PGRM188R71H104KA93D")["fallback_candidates"] == ["GRM188R71H104KA93D"]
+    assert parse_barcode_tokens("1pmmz2012r150at000")["fallback_candidates"] == ["mmz2012r150at000"]
+    assert parse_barcode_tokens("30P0805B104K500CT")["fallback_candidates"] == ["0805B104K500CT"]
+    assert parse_barcode_tokens("(1P)MMZ2012R150AT000")["fallback_candidates"] == ["MMZ2012R150AT000"]
+    assert parse_barcode_tokens("P/N:MMZ2012R150AT000")["fallback_candidates"] == ["MMZ2012R150AT000"]
+    assert parse_barcode_tokens("P:MMZ2012R150AT000")["fallback_candidates"] == ["MMZ2012R150AT000"]
+    assert parse_barcode_tokens("1PMAX232ESE+T")["fallback_candidates"] == ["MAX232ESE+T"]
+    assert parse_barcode_tokens("1PLT1763CS8-3.3#PBF")["fallback_candidates"] == ["LT1763CS8-3.3#PBF"]
+
+    # 3. Single-pass stripping only: 1PPMBT2222A strips 1P -> PMBT2222A (NEVER double-strips to MBT2222A);
+    #    KV/JSON QR values do NOT strip single-letter P; short/lowercase-word tokens do NOT strip P.
+    assert parse_barcode_tokens("1PPMBT2222A")["fallback_candidates"] == ["PMBT2222A"]
+    assert parse_barcode_tokens("P:PMBT2222A;Q:3000")["fallback_candidates"] == []
+    assert parse_barcode_tokens("P123")["fallback_candidates"] == []
+    assert parse_barcode_tokens("PowerSupply")["fallback_candidates"] == []
+
+    # 4. Realistic substring-matching (%LIKE%) stub verifying P0 word-boundary guard,
+    #    P1 barcode_map priority & no double-strip, and P1 multi-field JSON QR preservation.
+    catalog = [
+        {"item_no": "N1SQ2012150AQ", "item_name": "贴片磁珠", "item_spec": "TDK MMZ2012R150AT000", "unit": "PCS", "location": "1-55-A1-1-07"},
+        {"item_no": "N1SQ2012221AQ", "item_name": "贴片磁珠", "item_spec": "TDK MMZ2012R221AT000", "unit": "PCS", "location": "1-55-A1-1-08"},
+        {"item_no": "N1ST2222ONAQ", "item_name": "三极管", "item_spec": "ON MMBT2222A", "unit": "PCS", "location": "1-55-A2-1-01"},
+        {"item_no": "N1ST2907NXPAQ", "item_name": "三极管", "item_spec": "NXP PMBT2907A", "unit": "PCS", "location": "1-55-A2-1-02"},
+    ]
+
+    class _SubstringOps(StubOps):
+        def lookup_item_by_code(self, code):
+            c = (code or "").strip().upper()
+            if not c:
+                return []
+            exact = [dict(r, match_source="erp_item_no") for r in catalog if r["item_no"].upper() == c]
+            if exact:
+                return exact
+            if len(c) >= 4:
+                return [
+                    dict(r, match_source="erp_spec_fuzzy")
+                    for r in catalog
+                    if c in r["item_spec"].upper() or c in r["item_no"].upper()
+                ]
+            return []
+
+        def list_open_smt_pos(self, item_no="", keyword="", limit=50):
+            row = {
+                "stock_no": "2026002587", "stock_xh": 1, "item_no": "N1SQ2012150AQ",
+                "item_name": "贴片磁珠", "item_spec": "TDK MMZ2012R150AT000",
+                "client_no": "22612", "supplier_name": "测试供应商",
+                "po_qty": 1000.0, "delivered_amount": 0.0, "remaining_qty": 1000.0,
+                "delivery_date": "2026-12-30", "location": "1-55-A1-1-07",
+            }
+            if item_no == "N1SQ2012150AQ":
+                return [row]
+            if keyword and keyword.upper() in row["item_spec"].upper():
+                return [row]
+            return []
+
+    with tempfile.TemporaryDirectory() as td:
+        store = SmtStore(os.path.join(td, "pda.sqlite3"))
+        ops = _SubstringOps()
+        app = SmtPdaApp(ops=ops, store=store, commit=False)
+
+        # (a) TDK PMMZ2012R150AT000 strips P -> matches TDK MMZ2012R150AT000 cleanly and tags _di_stripped
+        res = app.scan_parse("PMMZ2012R150AT000")
+        assert res["ok"] is True
+        assert res["status"] == "matched"
+        assert res["matched_source"] == "erp_spec_fuzzy_di_stripped"
+        assert res["item"]["item_no"] == "N1SQ2012150AQ"
+        assert len(res["open_pos"]) == 1 and res["open_pos"][0]["stock_no"] == "2026002587"
+
+        # (b) P0 guard: PMBT2222A (absent from ERP) MUST NOT silently match 'ON MMBT2222A' via stripped 'MBT2222A'
+        res_p0 = app.scan_parse("PMBT2222A")
+        assert res_p0["ok"] is True
+        assert res_p0["status"] == "unknown"
+        assert res_p0["erp_candidates"] == []
+
+        # (c) P1 guard: learned barcode 'MBT2907A' MUST NOT hijack 'PMBT2907A' or '1PPMBT2907A' (ERP has NXP PMBT2907A)
+        store.learn_barcode(raw_code="MBT2907A", item_no="WRONG_ITEM", item_name="错料")
+        res_p1_raw = app.scan_parse("PMBT2907A")
+        assert res_p1_raw["status"] == "matched"
+        assert res_p1_raw["matched_source"] == "erp_spec_fuzzy"
+        assert res_p1_raw["item"]["item_no"] == "N1ST2907NXPAQ"
+
+        res_p1_1p = app.scan_parse("1PPMBT2907A")
+        assert res_p1_1p["status"] == "matched"
+        assert res_p1_1p["matched_source"] == "erp_spec_fuzzy_di_stripped"
+        assert res_p1_1p["item"]["item_no"] == "N1ST2907NXPAQ"
+
+        # (d) P1 guard: multi-field JSON QR continues past ambiguous first field to exact second field
+        res_qr = app.scan_parse('{"pn":"MMZ2012","mpn":"MMZ2012R150AT000"}')
+        assert res_qr["status"] == "matched"
+        assert res_qr["item"]["item_no"] == "N1SQ2012150AQ"
+
+        # (e) HTTP /api/pos/open and /api/items/search resolve DI-prefixed queries with word-boundary safety
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pos/open?q=PMMZ2012R150AT000") as r:
+                d_po = json.loads(r.read().decode())
+            assert len(d_po["rows"]) == 1 and d_po["rows"][0]["item_no"] == "N1SQ2012150AQ"
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/items/search?q=1PMMZ2012R150AT000") as r:
+                d_it = json.loads(r.read().decode())
+            assert len(d_it["rows"]) == 1 and d_it["rows"][0]["item_no"] == "N1SQ2012150AQ"
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/items/search?q=PMBT2222A") as r:
+                d_bad = json.loads(r.read().decode())
+            assert d_bad["rows"] == []
+        finally:
+            srv.shutdown()
+            srv.server_close()
