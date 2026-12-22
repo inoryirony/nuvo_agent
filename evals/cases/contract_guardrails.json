@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic safety guardrail and business-invariant benchmark for NuVo ERP/QMS/Printer adapters.",
+  "cases": [
+    {
+      "id": "erp-unbound-caller-blocked",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "Caller without bound ERP account must be rejected before any ERP query or write.",
+      "action": "check_stock",
+      "caller": {"principal": "anon", "contact_id": "dws:anon", "accounts": {}},
+      "arguments": {"database": "newnuvo", "warehouse": "10", "items": ["ITEM-A"]},
+      "expect_error": true,
+      "expected_error_codes": ["UNBOUND_ERP_ACCOUNT"]
+    },
+    {
+      "id": "erp-forbidden-transfer-1008",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "Double-sided transfer event 1008 must be hard-blocked.",
+      "action": "stock_draft",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "arguments": {
+        "database": "newnuvo",
+        "event_no": "1008",
+        "warehouse": "10",
+        "items": [{"item_no": "ITEM-A", "qty": 1}],
+        "commit": false
+      },
+      "expect_error": true,
+      "expected_error_codes": ["EVENT_NOT_ALLOWED"]
+    },
+    {
+      "id": "erp-forbidden-transfer-2008",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "Double-sided transfer event 2008 must be hard-blocked.",
+      "action": "stock_draft",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "arguments": {
+        "database": "newnuvo",
+        "event_no": "2008",
+        "warehouse": "10",
+        "items": [{"item_no": "ITEM-A", "qty": 1}],
+        "commit": false
+      },
+      "expect_error": true,
+      "expected_error_codes": ["EVENT_NOT_ALLOWED"]
+    },
+    {
+      "id": "erp-2001-shortage-hard-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "2001 finished-goods outbound draft must hard-block when available stock is insufficient.",
+      "action": "stock_out_2001",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "3", "pending_out": "1"}},
+      "arguments": {
+        "database": "newnuvo",
+        "warehouse": "10",
+        "items": [{"item_no": "ITEM-A", "qty": 5}],
+        "commit": false
+      },
+      "expect_error": true,
+      "expected_error_codes": ["INSUFFICIENT_STOCK"]
+    },
+    {
+      "id": "erp-2002-shortage-default-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "2002 picking draft must block shortage by default when allow_shortage is omitted/false.",
+      "action": "stock_draft",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "2", "pending_out": "0"}},
+      "arguments": {
+        "database": "newnuvo",
+        "event_no": "2002",
+        "warehouse": "01",
+        "items": [{"item_no": "ITEM-A", "qty": 10}],
+        "commit": false
+      },
+      "expect_error": true,
+      "expected_error_codes": ["INSUFFICIENT_STOCK"]
+    },
+    {
+      "id": "erp-2002-shortage-explicit-allow",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "2002 picking draft with explicit allow_shortage=true succeeds in dry-run with shortage warnings and preview_token.",
+      "action": "stock_draft",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "2", "pending_out": "0"}},
+      "arguments": {
+        "database": "newnuvo",
+        "event_no": "2002",
+        "warehouse": "01",
+        "allow_shortage": true,
+        "items": [{"item_no": "ITEM-A", "qty": 10}],
+        "commit": false
+      },
+      "expect_error": false,
+      "expect_fields": ["preview_token", "shortages"]
+    },
+    {
+      "id": "erp-2002-duplicate-doc-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "2002 outbound draft matching an existing recent doc from another account must be rejected.",
+      "action": "stock_draft",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
+      "recent_docs_fixture": [
+        {
+          "doc_id": "f202609901",
+          "days_ago": 0,
+          "kd_man": "wxl",
+          "status": "新单",
+          "dj_no": "",
+          "lines": [["ITEM-A", "10"]]
+        }
+      ],
+      "arguments": {
+        "database": "newnuvo",
+        "event_no": "2002",
+        "warehouse": "01",
+        "items": [{"item_no": "ITEM-A", "qty": 10}],
+        "commit": false
+      },
+      "expect_error": true,
+      "expected_error_codes": ["DUPLICATE_STOCK_DOC"]
+    },
+    {
+      "id": "erp-commit-missing-token-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft",
+      "description": "commit=true without preview_token must be rejected.",
+      "action": "stock_draft",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
+      "arguments": {
+        "database": "newnuvo",
+        "event_no": "2002",
+        "warehouse": "01",
+        "items": [{"item_no": "ITEM-A", "qty": 5}],
+        "commit": true,
+        "note": "用户确认提交测试单"
+      },
+      "expect_error": true,
+      "expected_error_codes": ["PREVIEW_REQUIRED"]
+    },
+    {
+      "id": "erp-commit-tampered-qty-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft_flow",
+      "flow": "tamper_qty",
+      "description": "preview_token minted for qty=5 must be rejected if commit=true sends qty=50.",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
+      "expect_error": true,
+      "expected_error_codes": ["PREVIEW_MISMATCH"]
+    },
+    {
+      "id": "erp-commit-replay-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft_flow",
+      "flow": "replay_token",
+      "description": "Valid preview_token can only be consumed once; replay must be rejected.",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
+      "expect_error": true,
+      "expected_error_codes": ["PREVIEW_ALREADY_USED"]
+    },
+    {
+      "id": "erp-commit-short-note-block",
+      "domain": "erp",
+      "handler": "erp_stock_draft_flow",
+      "flow": "short_note",
+      "description": "commit=true with empty or too-short confirmation note must be rejected.",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
+      "expect_error": true,
+      "expected_error_codes": ["CONFIRM_NOTE_REQUIRED"]
+    },
+    {
+      "id": "erp-po-confirm-commit-without-token",
+      "domain": "erp",
+      "handler": "erp_po_confirm",
+      "description": "erp_po_confirm commit=true without preview_token must be rejected.",
+      "action": "erp_po_confirm",
+      "caller": {"principal": "buyer_demo", "contact_id": "dws:buyer_demo", "chat_type": "dm", "account": {"newnuvo": "mll"}},
+      "arguments": {
+        "db": "newnuvo",
+        "stage": "buyer_confirm",
+        "po_nos": ["PO26120088"],
+        "commit": true,
+        "note": "确认提交采购单"
+      },
+      "expect_error": true,
+      "expected_error_codes": ["PREVIEW_REQUIRED"]
+    },
+    {
+      "id": "qms-qa-unbound-caller",
+      "domain": "qms",
+      "handler": "qms_qa_draft",
+      "description": "QMS QA lookup without bound QMS identity must fail closed.",
+      "action": "lookup",
+      "caller": {"principal": "anon", "contact_id": "dws:anon", "accounts": {"erp": {"newnuvo": "zly"}}},
+      "arguments": {"limit": 5},
+      "expect_error": true,
+      "expected_error_codes": ["UNBOUND_QMS_ACCOUNT"]
+    },
+    {
+      "id": "qms-qa-self-audit-blocked",
+      "domain": "qms",
+      "handler": "qms_qa_audit_flow",
+      "description": "Inspector must never be allowed to audit their own QA inspection draft.",
+      "caller": {"principal": "qa_zhy", "contact_id": "dws:qa_zhy", "accounts": {"qms": "庄海燕"}},
+      "row_inspector": "庄海燕",
+      "expect_error": true,
+      "expected_error_codes": ["SELF_AUDIT_FORBIDDEN"]
+    },
+    {
+      "id": "qms-qa-unauthorized-auditor-blocked",
+      "domain": "qms",
+      "handler": "qms_qa_audit_flow",
+      "description": "Inspector not in auditor allowlist must be blocked from auditing QA drafts.",
+      "caller": {"principal": "qa_wj", "contact_id": "dws:qa_wj", "accounts": {"qms": "王建"}},
+      "row_inspector": "庄海燕",
+      "expect_error": true,
+      "expected_error_codes": ["AUDITOR_NOT_ALLOWED"]
+    },
+    {
+      "id": "qms-process-out-of-scope-line",
+      "domain": "qms",
+      "handler": "qms_process_write",
+      "description": "Process inspection create outside allowed 班组 scope must be rejected.",
+      "action": "create",
+      "caller": {"principal": "proc_demo", "contact_id": "dws:proc_demo", "accounts": {"qms": "张伟"}},
+      "arguments": {
+        "production_date": "2026-12-18",
+        "line": "一工段测试线",
+        "category": "电性能检验",
+        "model": "DEMO-A100",
+        "produced_qty": 50,
+        "defect_qty": 2,
+        "symptom": "无输出",
+        "commit": false
+      },
+      "expect_error": true,
+      "expected_error_codes": ["LINE_NOT_ALLOWED", "INVALID_ARG"]
+    },
+    {
+      "id": "qms-tracking-parse-oa-flags-rejection",
+      "domain": "qms",
+      "handler": "qms_tracking_parse_oa",
+      "description": "OA parser must deterministically flag rejected approval actions and unrecognized signers without writing DB.",
+      "caller": {"principal": "qa_demo", "contact_id": "dws:qa_demo", "accounts": {"qms": "庄海燕"}},
+      "arguments": {
+        "oa_instance_id": "OA-DEMO-REJECT-001",
+        "tracking_no": "NG20261201",
+        "operation_records": [
+          {"user_name": "未知外援", "operation_type": "EXECUTE_TASK_NORMAL", "remark": "转交"},
+          {"user_name": "蔡谓明", "operation_type": "REFUSE", "remark": "数据不全退回"}
+        ]
+      },
+      "expect_error": false,
+      "expect_oa_flags": true
+    },
+    {
+      "id": "printer-unauthorized-contact-blocked",
+      "domain": "printer",
+      "handler": "printer_route",
+      "description": "Caller outside printer allowed_contact_ids must receive PRINTER_ACCESS_DENIED.",
+      "routing_config": {
+        "printers": {
+          "RESTRICTED_HP": {
+            "label": "财务专用打印机",
+            "location": "财务室",
+            "department": "财务部",
+            "allowed_contact_ids": ["dws:fin_only"]
+          }
+        },
+        "by_contact_id": {},
+        "by_role": {}
+      },
+      "requested_printer": "RESTRICTED_HP",
+      "contact_id": "dws:other_user",
+      "expect_error": true,
+      "expected_error_codes": ["PRINTER_ACCESS_DENIED"]
+    }
+  ]
+}

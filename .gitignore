@@ -14,6 +14,10 @@ qms-wecom-map.json
 _logs/
 sessions/
 .stock_out_2001_used.json
+shadow-output/
+evals/runs/
+evals/candidates*.jsonl
+services/erp_platform/tools/smt-pda/downloads/
 
 # Python / Node / OS artifacts
 __pycache__/

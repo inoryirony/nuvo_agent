@@ -28,6 +28,7 @@
 | QMS 过程检验录入与维修归因回写（`dbo.[过程失效]`） | `adapters/qms/qms_process_write.py` / `adapters/qms/qms_process_exec.ps1` / `prompts/qms-process-write.md` |
 | QMS 原材料质量跟踪单下半段回写与 OA 审批映射 | `adapters/qms/qms_tracking_write.py` / `adapters/qms/qms_tracking_exec.ps1` / `prompts/qms-tracking-oa.md` |
 | 云打印按部门/人员自动路由与明确回执 | `adapters/printer/printer_route.py` / `config/printer-routing.example.json` |
+| 通用只读问数纪律与现场口语词汇表 | `prompts/erp-query-discipline.md` |
 | 适配器离线单测 | `tests/test_*.py` |
 
 ## 开发工具链与提交前门禁

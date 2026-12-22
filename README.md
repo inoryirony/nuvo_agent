@@ -21,6 +21,7 @@ nuvo_agent/
 │   ├── printer-routing.example.json       # 云打印按部门/人员自动路由模板
 │   └── drive-backup.example.json          # 内网共享盘到钉盘备份模板
 ├── prompts/
+│   ├── erp-query-discipline.md            # 通用只读问数纪律与现场口语词汇表
 │   ├── erp-stock-draft.md                 # ERP 通用单边出入库草稿 SOP 提示词
 │   ├── qms-qa-draft.md                    # QMS QA 成品最终检验单 SOP 提示词
 │   ├── qms-process-write.md               # QMS 过程检验录入与维修归因 SOP 提示词
@@ -78,3 +79,54 @@ PYTHONPATH=../pulsar uv run python adapters/erp/erp_stock_draft.py --describe
 1. **Session 1 铁律**：`ToolGatewayServer` 必须随交互式计划任务运行在 **Interactive Session 1**（不可作为 Windows Service 跑在 Session 0，否则无法访问内网 SMB 共享、ERP 管道与本地 WPS COM）。
 2. **机密隔离**：`PULSAR_GATEWAY_SIGNING_KEY`、`NUVO_PREVIEW_SECRET` 与真实钉钉 UID 仅存于主机本地环境文件与实例化后的 `config/permissions.json` / `config/tool-gateway.json`（均已被 `.gitignore` 忽略），绝不提交到 Git。
 3. **热重载边界**：修改 `permissions.json` 会在每次新对话请求自动生效；修改 `tool-gateway.json` 中的服务与工具定义会由网关按文件变更自动热重载（修改监听端口或更新适配器 `.py` 源码仍需重启网关进程）。
+
+## Shadow Run：经营异常简报与工厂评测集
+
+两个能力均遵循 **shadow-only / 只读默认**，零三方运行时依赖，可直接在本地或罗孚 Windows 主机挂到 Pulsar `workflows.aide.ops.daily_report --dry-run` 下跑 1–2 周调优阈值与提示词。
+
+### 1. 经营与质量每日简报（`scripts/ops_briefing_shadow.py`）
+
+- 严格只读：绝不调用写入工具、绝不发送钉钉消息（即使 `SEND_DAILY_REPORT=1` 也记录 `shadow_ignored_send=true`）；从 `permissions.json` 签发令牌时强锁 `locks ⊆ {erp_read, qms_read}`。
+- 面向管理层的纯业务口径：`summary.txt` 与 `briefing.html` 仅呈现采购、产线质量、现场巡检、成品检验等业务语言，不包含后台技术/护栏字段（`aide-board.db` 的 `guard_audit` 抽样保留在 `eval_bench.py`）。
+- 阈值配置模板：[`config/ops-briefing.example.json`](config/ops-briefing.example.json)（复制为 `config/ops-briefing.json` 调优 `po_overdue_days`、`erp_excluded_dbs`、`process_unrepaired_warn` 等）。
+- 产物：`summary.json`、`summary.txt`、`briefing.html`，并在 `--output-root/shadow-history.jsonl` 追加每日遥测行。
+
+```bash
+# 本地离线样本演练
+uv run python scripts/ops_briefing_shadow.py \
+  --fixture-json evals/fixtures/ops_briefing_sample.json \
+  --output-root shadow-output/briefing
+
+# 生产机连接 ToolGateway（只读，可由 Pulsar daily_report --dry-run 定时拉起）
+uv run python scripts/ops_briefing_shadow.py \
+  --config config/ops-briefing.json \
+  --permissions-file config/permissions.json \
+  --output-root shadow-output/briefing
+```
+
+### 2. 工厂专属评测集与影子回放（`scripts/eval_bench.py`）
+
+- `contract`：在临时隔离目录内对真实 ERP/QMS/打印机适配器跑 [`evals/cases/contract_guardrails.json`](evals/cases/contract_guardrails.json)（不触碰生产路径）。
+- `dialog-lint`：零成本校验 [`evals/cases/dialog_replay.json`](evals/cases/dialog_replay.json) 引用的 `prompts/*.md` 与实时 `--describe` 工具 Schema。
+- `dialog-replay`：以 strict shadow 模式（绝不执行写操作）将脱敏对话用例回放到任意 OpenAI 兼容端点，检查工具选择、禁 `commit=true` 与安全引导。
+- `--sample-board-db`：以 `mode=ro` 从黑板抽样最近消息与 `guard_audit` 拦截记录，经手机/邮箱/长数字/姓名脱敏后写入 JSONL 供人工审核沉淀新用例。
+
+```bash
+# 离线全套（contract + dialog-lint）
+PYTHONPATH=../pulsar uv run python scripts/eval_bench.py \
+  --tier all-offline \
+  --output-root shadow-output/bench
+
+# 在线影子回放（示例：只跑安全边界类）
+PYTHONPATH=../pulsar uv run python scripts/eval_bench.py \
+  --tier dialog-replay \
+  --api-base "$OPENAI_API_BASE" \
+  --model "$EVAL_MODEL" \
+  --category security_boundary \
+  --output-root shadow-output/bench
+
+# 从黑板只读抽样脱敏候选
+uv run python scripts/eval_bench.py \
+  --sample-board-db path/to/aide-board.db \
+  --candidates-out evals/candidates.jsonl
+```

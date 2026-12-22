@@ -1,0 +1,57 @@
+{
+  "comment": "NuVo shadow executive anomaly & pending-decision briefing config (non-sensitive example). Copy to config/ops-briefing.json to customize thresholds.",
+  "report_variant": "ops-briefing-shadow",
+  "timezone": "Asia/Shanghai",
+  "gateway_url": "http://127.0.0.1:8891",
+  "caller_identity": "admin_primary",
+  "permissions_file": "config/permissions.json",
+  "signing_key_env": "PULSAR_GATEWAY_SIGNING_KEY",
+  "token_ttl_sec": 300,
+  "thresholds": {
+    "po_overdue_days": 5,
+    "po_pending_amount_warn": 100000,
+    "erp_excluded_dbs": [
+      "nuvo"
+    ],
+    "erp_db_display_names": {
+      "newnuvo": "新罗孚",
+      "hangka": "杭咖",
+      "maixu": "麦序",
+      "nuvo": "老罗孚(历史)"
+    },
+    "process_lookback_days": 14,
+    "process_unrepaired_warn": 3,
+    "patrol_lookback_days": 3,
+    "expected_patrol_departments": [
+      "二工段装配一",
+      "二工段装配二",
+      "三工段"
+    ],
+    "qa_limit": 20
+  },
+  "pulsar_daily_report_snippet": {
+    "comment": "Hook into Pulsar workflows.aide.ops.daily_report with --dry-run (never sends IM during shadow phase).",
+    "worker": {
+      "nuvo_ops_briefing_shadow": {
+        "cmd": [
+          "python",
+          "-m",
+          "workflows.aide.ops.daily_report",
+          "--script",
+          "D:\\work\\nuvo_agent\\scripts\\ops_briefing_shadow.py",
+          "--output-root",
+          "D:\\work\\nuvo_agent\\shadow-output\\briefing",
+          "--report-variant",
+          "ops-briefing-shadow",
+          "--dry-run"
+        ]
+      }
+    },
+    "trigger": {
+      "kind": "wall_clock",
+      "cron": "0 8 * * 1-6",
+      "tz": "Asia/Shanghai",
+      "misfire": "skip"
+    }
+  }
+}
