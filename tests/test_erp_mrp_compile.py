@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -243,7 +243,7 @@ class _FakeErpBackend:
                     "client_no": it.supply_no if m_src == "X" else "",
                     "custom2": "是" if m_src == "X" else "",
                     "r_amount": plan.scsl.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
-                    "xqsl": plan.scsl.quantize(Decimal("1"), rounding=ROUND_HALF_UP),
+                    "xqsl": plan.scsl.quantize(Decimal("1"), rounding=ROUND_CEILING),
                 }
             ]
             lvl = 1
@@ -271,10 +271,11 @@ class _FakeErpBackend:
                                         else ("否" if c_src == "X" else "")
                                     ),
                                     "r_amount": c_amt,
-                                    "xqsl": c_amt.quantize(Decimal("1"), rounding=ROUND_HALF_UP),
+                                    "xqsl": c_amt.quantize(Decimal("1"), rounding=ROUND_CEILING),
                                 }
                             )
-                            nxt.append((ch.item_no, c_amt))
+                            if c_src != "X":
+                                nxt.append((ch.item_no, c_amt))
                 if not nxt:
                     break
                 lvl += 1
@@ -372,18 +373,18 @@ def test_compile_full_two_phase_lifecycle_and_native_parity(env_setup: Path) -> 
     # lvl1: 02CSD12U22AQ (M, scsl=100, xqsl=100, rkbj='y')
     # lvl2: 01CSD12LB1BQ (M, one_sl=1, xqsl=100, rkbj='n')
     # lvl3: N0SCSD2LB1AQ (X, one_sl=2, xqsl=200, client_no='20093', custom2='否')
-    # lvl3: N790CSD1X211Q (W, one_sl=2.3, fpl=0.01 -> 100*2.3*1.01=232.3 -> xqsl=232)
+    # lvl3: N790CSD1X211Q (W, amount=2.3 -> one_sl=2, fpl=0.01 -> 100*2.3*1.01=232.3 -> xqsl=233 CEILING)
     p0 = dry["plans"][0]
     assert p0["mrp_row_count"] == 4
     assert p0["max_level"] == 3
     assert p0["source_counts"] == {"M": 2, "W": 1, "X": 1}
-    assert p0["total_xqsl"] == "632"
+    assert p0["total_xqsl"] == "633"
     lines_by_item = {ln["item_no"]: ln for ln in p0["bom_lines"]}
     assert lines_by_item["01CSD12LB1BQ"]["rkbj"] == "n"
     assert lines_by_item["N0SCSD2LB1AQ"]["client_no"] == "20093"
     assert lines_by_item["N0SCSD2LB1AQ"]["custom2"] == "否"
-    assert lines_by_item["N790CSD1X211Q"]["one_sl"] == "2.3"
-    assert lines_by_item["N790CSD1X211Q"]["xqsl"] == "232"
+    assert lines_by_item["N790CSD1X211Q"]["one_sl"] == "2"
+    assert lines_by_item["N790CSD1X211Q"]["xqsl"] == "233"
 
     # Verify root-X custom2 parity for PO.211483-外协:
     p1 = dry["plans"][1]
@@ -1044,9 +1045,75 @@ def test_p1_erp_ps1_mrp_compile_static_safety_invariants() -> None:
     assert "[int]$ksOk[0] -ge 1" in block
     assert "CREATE TABLE" not in block
     assert "24000" in block
+    assert "CEILING(r_amount)" in block
+    assert "ROUND(r_amount, 0)" not in block
+    assert "ROUND(CAST(ISNULL(b.amount,0) AS decimal(18,4)), 0)" in block
+    assert "UPPER(LTRIM(RTRIM(ISNULL(t.item_source,'''')))) <> ''X''" in block
+    assert "CAST(CONVERT(varchar(10), GETDATE(), 120) AS datetime)" in block
 
     adapter_src = (repo / "adapters" / "erp" / "erp_mrp_compile.py").read_text(encoding="utf-8")
     assert "i.item_spec" not in adapter_src
     assert "a.item_spec" not in adapter_src
     assert "i.xhgg" in adapter_src
     assert "a.xhgg" in adapter_src
+
+
+def test_desktop_parity_ceiling_one_sl_and_nonroot_x(env_setup: Path) -> None:
+    """Regression test: CEILING xqsl, rounded-int one_sl, non-root X stop, root X expand."""
+    backend = _FakeErpBackend()
+    db = backend.dbs["newnuvo"]
+    db.items["FG_PARITY"] = _FakeItem("FG_PARITY", "成品", "SP", "M", "n", "01")
+    db.items["PART_CEIL"] = _FakeItem("PART_CEIL", "损耗件", "SP", "W", "", "01")
+    db.items["PART_033"] = _FakeItem("PART_033", "0.33件", "SP", "W", "", "01")
+    db.items["PART_050"] = _FakeItem("PART_050", "0.5件", "SP", "W", "", "01")
+    db.items["PART_150"] = _FakeItem("PART_150", "1.5件", "SP", "W", "", "01")
+    db.items["PART_025"] = _FakeItem("PART_025", "0.25件", "SP", "W", "", "01")
+    db.items["PART_008"] = _FakeItem("PART_008", "0.083333件", "SP", "W", "", "01")
+    db.items["PART_INT"] = _FakeItem("PART_INT", "整数件", "SP", "W", "", "01")
+    db.items["SUB_X"] = _FakeItem("SUB_X", "外协子组件", "SP", "X", "", "03", supply_no="22777")
+    db.items["SUB_X_KID"] = _FakeItem("SUB_X_KID", "外协下级料", "SP", "W", "", "04")
+    db.items["ROOT_X"] = _FakeItem("ROOT_X", "外协根节点", "SP", "X", "", "03", supply_no="22888")
+    db.items["ROOT_X_KID"] = _FakeItem("ROOT_X_KID", "根外协下级料", "SP", "W", "", "04")
+    db.bom.extend([
+        _FakeBomEdge("FG_PARITY", "PART_CEIL", Decimal("1"), Decimal("0.003")),
+        _FakeBomEdge("FG_PARITY", "PART_033", Decimal("0.33"), Decimal("0")),
+        _FakeBomEdge("FG_PARITY", "PART_050", Decimal("0.5"), Decimal("0")),
+        _FakeBomEdge("FG_PARITY", "PART_150", Decimal("1.5"), Decimal("0")),
+        _FakeBomEdge("FG_PARITY", "PART_025", Decimal("0.25"), Decimal("0")),
+        _FakeBomEdge("FG_PARITY", "PART_008", Decimal("0.083333"), Decimal("0")),
+        _FakeBomEdge("FG_PARITY", "PART_INT", Decimal("1"), Decimal("0")),
+        _FakeBomEdge("FG_PARITY", "SUB_X", Decimal("1"), Decimal("0")),
+        _FakeBomEdge("SUB_X", "SUB_X_KID", Decimal("1"), Decimal("0")),
+        _FakeBomEdge("ROOT_X", "ROOT_X_KID", Decimal("2"), Decimal("0")),
+    ])
+    db.plans.extend([
+        _FakePlan("PO.PARITY-5", "FG_PARITY", Decimal("5"), "2027-01-15"),
+        _FakePlan("PO.PARITY-10", "FG_PARITY", Decimal("10"), "2027-01-15"),
+        _FakePlan("PO.PARITY-200", "FG_PARITY", Decimal("200"), "2027-01-15"),
+        _FakePlan("PO.PARITY-1", "FG_PARITY", Decimal("1"), "2027-01-15"),
+        _FakePlan("PO.ROOTX-3", "ROOT_X", Decimal("3"), "2027-01-15"),
+    ])
+    p5 = mod._explode_plan_bom(None, "newnuvo", mod._query_plans(None, "newnuvo", pairs=(mod.TargetPair("PO.PARITY-5", "FG_PARITY"),), query_fn=backend.query)[0], {}, query_fn=backend.query)
+    m5 = {ln.item_no: ln for ln in p5.lines}
+    assert m5["PART_CEIL"].xqsl == Decimal("6")      # 5 * 1 * 1.003 = 5.015 -> CEILING 6
+    assert m5["PART_CEIL"].one_sl == Decimal("1")
+    assert m5["PART_050"].one_sl == Decimal("1")     # 0.5 -> ROUND_HALF_UP 1
+    assert m5["PART_150"].one_sl == Decimal("2")     # 1.5 -> ROUND_HALF_UP 2
+    assert m5["PART_025"].one_sl == Decimal("0")     # 0.25 -> 0
+    assert "SUB_X" in m5 and m5["SUB_X"].client_no == "22777" and m5["SUB_X"].custom2 == "否"
+    assert "SUB_X_KID" not in m5                    # non-root X must NOT expand
+    p10 = mod._explode_plan_bom(None, "newnuvo", mod._query_plans(None, "newnuvo", pairs=(mod.TargetPair("PO.PARITY-10", "FG_PARITY"),), query_fn=backend.query)[0], {}, query_fn=backend.query)
+    m10 = {ln.item_no: ln for ln in p10.lines}
+    assert m10["PART_033"].xqsl == Decimal("4")      # 10 * 0.33 = 3.3 -> CEILING 4
+    assert m10["PART_033"].one_sl == Decimal("0")
+    p200 = mod._explode_plan_bom(None, "newnuvo", mod._query_plans(None, "newnuvo", pairs=(mod.TargetPair("PO.PARITY-200", "FG_PARITY"),), query_fn=backend.query)[0], {}, query_fn=backend.query)
+    m200 = {ln.item_no: ln for ln in p200.lines}
+    assert m200["PART_025"].xqsl == Decimal("50")    # exact amount used for xqsl
+    assert m200["PART_INT"].xqsl == Decimal("200")   # exact integer NOT bumped to 201
+    p1 = mod._explode_plan_bom(None, "newnuvo", mod._query_plans(None, "newnuvo", pairs=(mod.TargetPair("PO.PARITY-1", "FG_PARITY"),), query_fn=backend.query)[0], {}, query_fn=backend.query)
+    m1 = {ln.item_no: ln for ln in p1.lines}
+    assert m1["PART_008"].xqsl == Decimal("1")       # 1 * 0.083333 -> CEILING 1
+    prx = mod._explode_plan_bom(None, "newnuvo", mod._query_plans(None, "newnuvo", pairs=(mod.TargetPair("PO.ROOTX-3", "ROOT_X"),), query_fn=backend.query)[0], {}, query_fn=backend.query)
+    mrx = {ln.item_no: ln for ln in prx.lines}
+    assert mrx["ROOT_X"].custom2 == "是"
+    assert "ROOT_X_KID" in mrx and mrx["ROOT_X_KID"].xqsl == Decimal("6")

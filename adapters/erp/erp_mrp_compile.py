@@ -23,7 +23,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -569,7 +569,7 @@ def _explode_plan_bom(
     """Replicate native SKSoft PB 010604 multi-level BOM explosion in read-only Python."""
     m_src = plan.item_source.upper()
     root_r_amount = plan.scsl.quantize(_FOUR_DP, rounding=ROUND_HALF_UP)
-    root_xqsl = root_r_amount.quantize(_ZERO_DP, rounding=ROUND_HALF_UP)
+    root_xqsl = root_r_amount.quantize(_ZERO_DP, rounding=ROUND_CEILING)
     root_rkbj = "n" if plan.custom2 == "n" else "y"
     root_client = plan.supply_no if m_src == "X" else ""
     root_custom2 = "是" if m_src == "X" else ""
@@ -595,7 +595,7 @@ def _explode_plan_bom(
     all_lines: list[ExplodedLine] = [root_line]
     zero_rounded: list[str] = []
     if root_r_amount > 0 and root_xqsl == 0:
-        zero_rounded.append(f"第1层 {plan.item_no}: 理论量 {_fmt_dec(root_r_amount)} 四舍五入为 0")
+        zero_rounded.append(f"第1层 {plan.item_no}: 理论量 {_fmt_dec(root_r_amount)} 向上取整为 0")
     frontier: list[tuple[str, Decimal, frozenset[str]]] = [
         (plan.item_no, root_r_amount, frozenset({plan.item_no.upper()}))
     ]
@@ -647,11 +647,11 @@ def _explode_plan_bom(
                 child_r_amount = (
                     parent_r_amount * edge.amount * (Decimal("1") + edge.fpl)
                 ).quantize(_FOUR_DP, rounding=ROUND_HALF_UP)
-                child_one_sl = edge.amount.quantize(_FOUR_DP, rounding=ROUND_HALF_UP)
-                child_xqsl = child_r_amount.quantize(_ZERO_DP, rounding=ROUND_HALF_UP)
+                child_one_sl = edge.amount.quantize(_ZERO_DP, rounding=ROUND_HALF_UP)
+                child_xqsl = child_r_amount.quantize(_ZERO_DP, rounding=ROUND_CEILING)
                 if child_r_amount > 0 and child_xqsl == 0:
                     zero_rounded.append(
-                        f"第{lvl + 1}层 {edge.item_no}（父件 {edge.f_item_no}）: 理论量 {_fmt_dec(child_r_amount)} 四舍五入为 0"
+                        f"第{lvl + 1}层 {edge.item_no}（父件 {edge.f_item_no}）: 理论量 {_fmt_dec(child_r_amount)} 向上取整为 0"
                     )
                 child_src = edge.item_source.upper()
                 child_rkbj = "n" if edge.custom2 == "n" else "y"
@@ -690,7 +690,9 @@ def _explode_plan_bom(
                             "max_rows": MAX_EXPLODED_ROWS,
                         },
                     )
-                next_frontier.append((edge.item_no, child_r_amount, ancestors | {child_key}))
+                # Desktop 010604 default: root X explodes its L2 children, non-root X stops expanding.
+                if child_src != "X":
+                    next_frontier.append((edge.item_no, child_r_amount, ancestors | {child_key}))
 
         if not next_frontier:
             break
