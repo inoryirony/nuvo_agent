@@ -244,12 +244,14 @@ def check_perm(db, account, d):
         raise RuntimeError((res[1].get("error") if len(res) >= 2 else None) or "权限总数查询失败")
     granted = res[0]["rows"][0][0] if res[0]["rows"] else 0
     total = res[1]["rows"][0][0] if res[1]["rows"] else 0
-    if granted:
+    # NUVOSQL legacy desktop QMS convention: 27/28 non-admin users have 0 rows in
+    # sys002 (only 1 user has explicit rows). Treat 0 rows as unrestricted for
+    # read-only queries to match desktop client parity, while keeping strict
+    # per-menu enforcement for accounts with explicit sys002 rows (e.g. KUSTOMSQL).
+    # New bindings of 0-row accounts remain gated in qms-bridge.ps1 Test-HighPerm.
+    if granted or not total:
         return who
     who_ = "%s（%s）" % (who["yhxm"], who["ksmc"]) if who["yhxm"] else account
-    if not total:
-        raise Deny("你的质量系统账号%s还没有配置任何菜单权限记录（fail-closed 默认拒绝）。请质量管理员在质量系统的权限设置里明确开通「%s」后再查。"
-                   % (who_, d["menu_name"] or d["name"]))
     raise Deny("你的质量系统账号%s里没有开通「%s」，所以这项暂时不能查。我去请质量管理员在质量系统的权限设置里给你勾上「%s」，开通后就能查了。"
                % (who_, d["menu_name"] or d["name"], d["menu_name"] or d["name"]))
 

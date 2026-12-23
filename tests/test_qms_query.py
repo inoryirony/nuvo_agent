@@ -287,12 +287,17 @@ def test_standalone_script_and_package_import_safety():
     assert "iqc_records" in proc.stdout
 
 
-def test_sys002_zero_rows_fail_closed_and_smb_probe(monkeypatch):
-    # 0 permission rows in sys002 must NOT default-open without approval
-    monkeypatch.setattr(M, "run_sql", lambda queries, max_rows=50: [{"ok": True, "rows": [[0]]}, {"ok": True, "rows": [[0]]}])
+def test_sys002_perm_parity_and_smb_probe(monkeypatch):
+    # Legacy desktop QMS convention: 0 rows in sys002 (used by 27/28 NUVOSQL users)
+    # stays readable for parity, while explicit rows with granted=0 still deny.
     monkeypatch.setattr(M, "fetch", lambda sql, max_rows=5: (["YXQ", "NAME", "yhxm", "ksmc", "QX"], [[1, "tester", "测试", "品管", 0]]))
-    with pytest.raises(M.Deny):
-        M.check_perm("nuvo", "tester", {"menu": "10", "menu_name": "来料检验", "name": "iqc_records"})
+    monkeypatch.setattr(M, "run_sql", lambda queries, max_rows=50: [{"ok": True, "rows": [[0]]}, {"ok": True, "rows": [[0]]}])
+    who = M.check_perm("nuvo", "tester", {"menu": "R_312", "menu_name": "来料质量查询", "name": "iqc_records"})
+    assert who["account"] == "tester"
+
+    monkeypatch.setattr(M, "run_sql", lambda queries, max_rows=50: [{"ok": True, "rows": [[0]]}, {"ok": True, "rows": [[194]]}])
+    with pytest.raises(M.Deny, match="没有开通"):
+        M.check_perm("kustom", "tester", {"menu": "R_312", "menu_name": "来料质量查询", "name": "iqc_records"})
 
     # SMB share OSError must be distinguished from missing file
     real_stat = M.os.stat
