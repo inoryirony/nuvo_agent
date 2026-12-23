@@ -42,6 +42,7 @@ ADAPTER_MODULES: tuple[str, ...] = (
     "adapters.qms.qms_query_adapter",
     "adapters.qms.qms_iqc_adapter",
     "adapters.docs.oa_voucher",
+    "adapters.docs.access_self_service",
     "adapters.docs.delivery_note_ledger",
     "adapters.docs.printer_service",
     "adapters.docs.lan_share_adapter",

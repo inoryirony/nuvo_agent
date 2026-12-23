@@ -159,6 +159,7 @@ def _patched_attrs(obj: Any, attrs: Mapping[str, Any]) -> Generator[None, None, 
 def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
     """Collect real ``--describe`` schemas directly from all 5-domain NuVo adapter modules."""
     from adapters.docs import (
+        access_self_service,
         delivery_note_ledger,
         lan_share_adapter,
         oa_voucher,
@@ -187,6 +188,7 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         qms_query_adapter,
         qms_iqc_adapter,
         oa_voucher,
+        access_self_service,
         delivery_note_ledger,
         printer_service,
         lan_share_adapter,
@@ -240,6 +242,7 @@ def _build_recent_docs(raw_list: list[Any] | None) -> dict[str, Any]:
 def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[str, Any]:
     from adapters._two_phase import AdapterError
     from adapters.docs import (
+        access_self_service,
         delivery_note_ledger,
         lan_share_adapter,
         oa_voucher,
@@ -513,6 +516,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                 "qms_iqc_adapter": qms_iqc_adapter,
                 "qms_patrol_write": qms_patrol_write,
                 "oa_voucher": oa_voucher,
+                "access_self_service": access_self_service,
                 "delivery_note_ledger": delivery_note_ledger,
                 "printer_service": printer_service,
                 "lan_share_adapter": lan_share_adapter,

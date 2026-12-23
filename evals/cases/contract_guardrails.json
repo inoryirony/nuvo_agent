@@ -550,6 +550,72 @@
       "arguments": {},
       "expect_error": true,
       "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN"]
+    },
+    {
+      "id": "docs-access-catalog-group-blocked",
+      "domain": "docs",
+      "handler": "access_self_service",
+      "description": "access_catalog must fail closed in group chats.",
+      "action": "access_catalog",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "group"},
+      "arguments": {},
+      "expect_error": true,
+      "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN"]
+    },
+    {
+      "id": "docs-access-self-grant-redline-blocked",
+      "domain": "docs",
+      "handler": "access_self_service",
+      "description": "access_self_grant must hard-block redline targets like desktop_control.",
+      "action": "access_self_grant",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"kind": "role", "target": "desktop_control"},
+      "expect_error": true,
+      "expected_error_codes": ["REDLINE_FORBIDDEN"]
+    },
+    {
+      "id": "docs-access-oa-request-redline-blocked",
+      "domain": "docs",
+      "handler": "access_self_service",
+      "description": "access_oa_request must hard-block redline workspace MANAGER requests.",
+      "action": "access_oa_request",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"kind": "workspace", "target": "finance", "workspace_role": "MANAGER", "reason": "测试申请管理员权限"},
+      "expect_error": true,
+      "expected_error_codes": ["REDLINE_FORBIDDEN"]
+    },
+    {
+      "id": "docs-access-oa-request-green-redirect",
+      "domain": "docs",
+      "handler": "access_self_service",
+      "description": "access_oa_request must redirect green read-only roles to access_self_grant.",
+      "action": "access_oa_request",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"kind": "role", "target": "erp_reader", "reason": "测试申请只读库存权限"},
+      "expect_error": true,
+      "expected_error_codes": ["USE_SELF_GRANT"]
+    },
+    {
+      "id": "docs-access-cross-channel-blocked",
+      "domain": "docs",
+      "handler": "access_self_service",
+      "description": "access_catalog must reject non-dws channel prefixes to prevent spoofing.",
+      "action": "access_catalog",
+      "caller": {"principal": "MALL", "contact_id": "wecom:021928301638672783", "chat_type": "dm"},
+      "arguments": {"all_users": true},
+      "expect_error": true,
+      "expected_error_codes": ["CHANNEL_MISMATCH"]
+    },
+    {
+      "id": "docs-access-role-prefix-redline-blocked",
+      "domain": "docs",
+      "handler": "access_self_service",
+      "description": "access_self_grant must block role-prefixed redline targets including whitespace.",
+      "action": "access_self_grant",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"kind": "role", "target": "role: desktop_control"},
+      "expect_error": true,
+      "expected_error_codes": ["REDLINE_FORBIDDEN"]
     }
   ]
 }

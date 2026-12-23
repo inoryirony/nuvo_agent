@@ -147,6 +147,27 @@
       },
       "timeout_sec": 120
     },
+    "access_self_service": {
+      "kind": "exec",
+      "lock": "access_self_service",
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/docs/access_self_service.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "NUVO_ACCESS_STATE_DIR": "D:/work/erp-state/access-self-service",
+        "NUVO_PERMISSIONS_FILE": "D:/work/erp-pilot/permissions.json",
+        "NUVO_PRINTER_ROUTING_CONFIG": "D:/work/erp-pilot/printer-routing.json",
+        "NUVO_ICKEY_WECOM_MAP": "D:/work/ickey/ickey-wecom-map.json",
+        "NUVO_CHAT_GROUPS_CONFIG": "D:/work/erp-pilot/chat-groups.json",
+        "NUVO_LAN_SHARES_CONFIG": "D:/work/lan-share/lan-shares.json",
+        "NUVO_WORKSPACES_CONFIG": "D:/work/lan-share/workspaces.json",
+        "NUVO_QMS_IQC_PILOT_FILE": "D:/work/kustom-qms/qms-iqc-pilot.json",
+        "NUVO_OA_APPROVAL_PROCESS_CODE": "PROC-D18FF26E-DF47-4116-B652-7CBABB747227",
+        "DWS_CLIENT_ID": "env:DWS_CLIENT_ID",
+        "DWS_CLIENT_SECRET": "env:DWS_CLIENT_SECRET"
+      },
+      "timeout_sec": 60
+    },
     "delivery_ledger": {
       "kind": "exec",
       "lock": "delivery_ledger",
