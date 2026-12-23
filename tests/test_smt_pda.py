@@ -2796,7 +2796,10 @@ def test_print_label_direct_binary_write_and_flow_lock_cleanup(tmp_path: Path) -
         assert out_bin.is_file() and b"N1S2BAS16LTAQ" in out_bin.read_bytes()
 
         # Control chars in printer share rejected immediately
-        with patch.dict(os.environ, {"SMT_PDA_LABEL_SHARE": "bad\npath"}, clear=False):
+        with (
+            patch.dict(os.environ, {"SMT_PDA_LABEL_SHARE": "bad\npath"}, clear=False),
+            patch.object(_pda_server, "_send_raw_via_winspool", return_value=(False, "disabled in test")),
+        ):
             bad_res = app.print_label({"item_no": "N1S2BAS16LTAQ", "qty": 100})
         assert bad_res["ok"] is False
     finally:

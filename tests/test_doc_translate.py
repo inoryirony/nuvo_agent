@@ -1471,6 +1471,7 @@ def test_run_soffice_convert_timeout_kills_process_tree(
     # Explicit POSIX branch of _kill_process_tree: killpg(pid, SIGKILL)
     killed.clear()
     monkeypatch.setattr(doc_translate.os, "name", "posix")
+    monkeypatch.setattr(doc_translate.signal, "SIGKILL", 9, raising=False)
     monkeypatch.setattr(
         doc_translate.os,
         "killpg",
@@ -1478,7 +1479,7 @@ def test_run_soffice_convert_timeout_kills_process_tree(
         raising=False,
     )
     doc_translate._kill_process_tree(54321)
-    assert ("killpg", (54321, doc_translate.signal.SIGKILL)) in killed
+    assert ("killpg", (54321, 9)) in killed
 
     # Explicit Windows branch of _kill_process_tree: taskkill /PID <pid> /T /F
     killed.clear()
