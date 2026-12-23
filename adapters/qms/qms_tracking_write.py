@@ -1432,16 +1432,15 @@ def _edge_exe_path() -> str:
     return r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
 
-def _format_section_heading(num: str, sec_key: str, signers_map: dict[str, tuple[str, ...]], suffix: str = "") -> str:
-    spec = SECTION_SPECS[sec_key]
-    names = signers_map.get(sec_key, spec.default_signers)
-    parts: list[str] = []
-    if names:
-        parts.append("/".join(names))
-    if suffix:
-        parts.append(suffix)
-    bracket = f"（{'，'.join(parts)}）" if parts else ""
-    return html.escape(f"{num}、{spec.label}{bracket}")
+_ARCHIVE_SECTION_LABELS: dict[str, str] = {
+    "qa_verify": "质管部（QA）",
+}
+
+
+def _format_section_heading(num: str, sec_key: str, suffix: str = "") -> str:
+    label = _ARCHIVE_SECTION_LABELS.get(sec_key) or SECTION_SPECS[sec_key].label
+    bracket = f"（{suffix}）" if suffix else ""
+    return html.escape(f"{num}、{label}{bracket}")
 
 
 def render_tracking_archive_html(
@@ -1491,14 +1490,14 @@ def render_tracking_archive_html(
             "不可替代纸质手签用于正式 ISO 归档。"
         )
 
-    h1 = _format_section_heading("一", "warehouse_issue", smap)
-    h2 = _format_section_heading("二", "workshop_track", smap)
-    h3 = _format_section_heading("三", "outsource_track", smap, "可选")
-    h4 = _format_section_heading("四", "iqc_review", smap)
-    h5 = _format_section_heading("五", "qa_verify", smap)
-    h6 = _format_section_heading("六", "tech_review", smap)
-    h7 = _format_section_heading("七", "quality_director_approval", smap)
-    h8 = _format_section_heading("八", "applicant_opinion", smap, "可选")
+    h1 = _format_section_heading("一", "warehouse_issue")
+    h2 = _format_section_heading("二", "workshop_track")
+    h3 = _format_section_heading("三", "outsource_track", "可选")
+    h4 = _format_section_heading("四", "iqc_review")
+    h5 = _format_section_heading("五", "qa_verify")
+    h6 = _format_section_heading("六", "tech_review")
+    h7 = _format_section_heading("七", "quality_director_approval")
+    h8 = _format_section_heading("八", "applicant_opinion", "可选")
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1513,7 +1512,7 @@ def render_tracking_archive_html(
   .sub-meta {{ font-size: 10px; color: #333; }}
   .draft-banner {{ border: 1.5px solid #b91c1c; background: #fef2f2; color: #991b1b; padding: 5px 8px; margin-bottom: 6px; font-weight: 700; text-align: center; }}
   table {{ width: 100%; border-collapse: collapse; table-layout: fixed; margin-bottom: 6px; }}
-  th, td {{ border: 1px solid #333; padding: 4px 6px; vertical-align: top; word-break: break-all; line-height: 1.4; }}
+  th, td {{ border: 1px solid #333; padding: 4px 6px; vertical-align: top; overflow-wrap: anywhere; line-height: 1.4; }}
   th {{ background: #f2f4f7; font-weight: 700; text-align: left; width: 13%; }}
   .sec-hd {{ background: #e6ebf2; font-weight: 700; font-size: 11.5px; text-align: left; }}
   .footer {{ border: 1px dashed #666; background: #fafafa; padding: 6px 8px; font-size: 10px; color: #222; line-height: 1.5; }}
@@ -1601,8 +1600,8 @@ def render_tracking_archive_html(
       <th>试用结果</th><td>{_val("试用结果")}</td>
     </tr>
     <tr>
-      <th>质管部意见</th><td colspan="3">{_val("质管部意见")}</td>
-      <th>质管部 / 日期</th><td>{_val("质管部")} / {_val("质管日期")}</td>
+      <th>整机检验确认</th><td colspan="3">{_val("质管部意见")}</td>
+      <th>QA 检验员 / 日期</th><td style="white-space: nowrap;">{_val("质管部")} / {_val("质管日期")}</td>
     </tr>
 
     <tr><td class="sec-hd" colspan="6">{h6}</td></tr>

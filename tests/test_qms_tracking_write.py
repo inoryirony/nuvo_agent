@@ -669,6 +669,14 @@ def test_final_signoff_emits_hint_without_printing_and_lookup_renders_formal_pdf
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_out
     assert "<script>" not in html_out
     assert "NK-QR-16-03" in html_out
+    assert "五、质管部（QA）" in html_out
+    assert "整机检验确认" in html_out
+    assert "QA 检验员 / 日期" in html_out
+    for bad_heading in ("一、仓库（赵利燕）", "二、制造部（韩建波）", "四、IQC（沈曙光）", "五、QA（庄海燕）", "六、技术部审核（杨洪）", "七、质量总监批准（蔡谓明）"):
+        assert bad_heading not in html_out
+    assert "一、仓库" in html_out
+    assert "三、外包（可选）" in html_out
+    assert "八、申请部门（可选）" in html_out
     assert "替代纸质手签" in html_out
     assert "模式：电子会签存档" in html_out
     assert "（未打印）" not in html_out
