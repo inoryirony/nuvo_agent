@@ -201,6 +201,92 @@ def parse_barcode_tokens(raw: str) -> dict[str, Any]:
 
 DEFAULT_LABEL_SHARE = r"\\CANGKU-CAIGOU\Godex_G530"
 DEFAULT_LABEL_PRINTER_NAME = "Warehouse Godex G530"
+_UNC_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_UNC_AUTH_RETRY_WINERRORS = frozenset({5, 53, 86, 1219, 1326})
+
+
+def _extract_unc_host(share: str) -> str:
+    """Return host name from \\\\HOST\\Share, or empty string for non-UNC / device paths."""
+    if not share.startswith("\\\\") or share.startswith(("\\\\.\\", "\\\\?\\")):
+        return ""
+    parts = share[2:].split("\\")
+    if len(parts) < 2 or not parts[1]:
+        return ""
+    host = parts[0].strip()
+    if not host or not _UNC_HOST_RE.match(host):
+        return ""
+    return host
+
+
+def _ensure_unc_guest_session(host: str) -> tuple[bool, str]:
+    """Ensure a Guest IPC$ SMB session exists for a Windows XP / workgroup shared printer."""
+    if sys.platform != "win32":
+        return False, "not_windows"
+    if not host or not _UNC_HOST_RE.match(host):
+        return False, "invalid_host"
+    ipc = f"\\\\{host}\\IPC$"
+    try:
+        res = subprocess.run(
+            ["net", "use", ipc, "", "/user:Guest"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=6,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True, "guest_connected"
+        msg = f"{res.stdout or ''} {res.stderr or ''}".strip()
+        if "1219" in msg:
+            subprocess.run(
+                ["net", "use", ipc, "/delete", "/y"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=6,
+                check=False,
+            )
+            retry = subprocess.run(
+                ["net", "use", ipc, "", "/user:Guest"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=6,
+                check=False,
+            )
+            if retry.returncode == 0:
+                return True, "guest_reconnected"
+            retry_msg = f"{retry.stdout or ''} {retry.stderr or ''}".strip()
+            return False, f"net_use_rc={retry.returncode}: {retry_msg[:200]}"
+        return False, f"net_use_rc={res.returncode}: {msg[:200]}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def _send_raw_via_unc_share(share: str, data: bytes) -> tuple[bool, str]:
+    """Write raw EZPL bytes directly to a UNC printer share, establishing Guest IPC$ auth on error 5/etc."""
+    if any(ch in share for ch in ("\x00", "\r", "\n")):
+        return False, "非法打印机路径"
+    try:
+        with open(share, "wb") as pf:
+            pf.write(data)
+            pf.flush()
+        return True, "direct_unc_write"
+    except OSError as exc:
+        host = _extract_unc_host(share)
+        winerr = getattr(exc, "winerror", None)
+        if host and (isinstance(exc, PermissionError) or winerr in _UNC_AUTH_RETRY_WINERRORS):
+            auth_ok, auth_msg = _ensure_unc_guest_session(host)
+            if not auth_ok:
+                return False, f"{exc} (guest_auth_failed: {auth_msg})"
+            try:
+                with open(share, "wb") as pf:
+                    pf.write(data)
+                    pf.flush()
+                return True, "direct_unc_write_after_guest_auth"
+            except OSError as retry_exc:
+                return False, f"{retry_exc} (guest_auth: {auth_msg})"
+        return False, str(exc)
 
 
 def _send_raw_via_winspool(printer_name: str, data: bytes, doc_name: str = "NuVo SMT Label") -> tuple[bool, str]:
@@ -3462,7 +3548,31 @@ class SmtPdaApp:
                 "bytes": len(ezpl_bytes),
             }
 
-        printer_name = os.environ.get("SMT_PDA_PRINTER_NAME", DEFAULT_LABEL_PRINTER_NAME).strip()
+        print_mode = os.environ.get("SMT_PDA_PRINT_MODE", "").strip().lower()
+        printer_name_env = os.environ.get("SMT_PDA_PRINTER_NAME")
+        printer_name = (printer_name_env if printer_name_env is not None else DEFAULT_LABEL_PRINTER_NAME).strip()
+        has_custom_printer_name = bool(
+            printer_name_env and printer_name_env.strip() and printer_name_env.strip() != DEFAULT_LABEL_PRINTER_NAME
+        )
+        use_unc_first = print_mode == "unc" or (
+            print_mode != "winspool" and share.startswith("\\\\") and not has_custom_printer_name
+        )
+
+        if use_unc_first:
+            unc_ok, unc_detail = _send_raw_via_unc_share(share, ezpl_bytes)
+            if unc_ok:
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "printer": share,
+                    "transport": unc_detail,
+                    "qr_payload": qr_payload,
+                    "copies": copies,
+                    "label_size_mm": DEFAULT_LABEL_SIZE_MM,
+                    "bytes": len(ezpl_bytes),
+                }
+            return {"ok": False, "printer": share, "error": f"打印失败: {unc_detail}"}
+
         spool_ok, spool_msg = _send_raw_via_winspool(printer_name, ezpl_bytes, doc_name=f"SMT-{item_no}")
         if spool_ok:
             return {
@@ -3479,6 +3589,20 @@ class SmtPdaApp:
 
         if any(ch in share for ch in ("\x00", "\r", "\n")):
             return {"ok": False, "printer": share, "error": "非法打印机路径"}
+        if share.startswith("\\\\"):
+            unc_ok, unc_detail = _send_raw_via_unc_share(share, ezpl_bytes)
+            if unc_ok:
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "printer": share,
+                    "transport": unc_detail,
+                    "qr_payload": qr_payload,
+                    "copies": copies,
+                    "label_size_mm": DEFAULT_LABEL_SIZE_MM,
+                    "bytes": len(ezpl_bytes),
+                }
+            return {"ok": False, "printer": share, "error": f"打印失败: {unc_detail} (spooler: {spool_msg})"}
         try:
             with open(share, "wb") as pf:
                 pf.write(ezpl_bytes)

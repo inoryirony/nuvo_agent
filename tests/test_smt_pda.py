@@ -2806,6 +2806,79 @@ def test_print_label_direct_binary_write_and_flow_lock_cleanup(tmp_path: Path) -
         app.close()
 
 
+def test_print_label_unc_direct_guest_auth_and_no_spooler_fallback(tmp_path: Path) -> None:
+    import io
+    from unittest.mock import patch
+
+    class _FakeWriter(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    store = SmtStore(tmp_path / "unc.db")
+    app = SmtPdaApp(ops=StubOps(), store=store, commit=False)
+    try:
+        unc = r"\\CANGKU-CAIGOU\Godex_G530"
+        base_env = {"SMT_PDA_LABEL_SHARE": unc, "SMT_PDA_PRINT_MODE": "", "SMT_PDA_PRINTER_NAME": ""}
+
+        # 1. UNC direct write succeeds on first try without Guest auth or winspool
+        buf1 = _FakeWriter()
+        with (
+            patch.dict(os.environ, base_env, clear=False),
+            patch("builtins.open", return_value=buf1),
+            patch.object(_pda_server, "_ensure_unc_guest_session") as mock_auth,
+            patch.object(_pda_server, "_send_raw_via_winspool") as mock_spool,
+        ):
+            res1 = app.print_label({"item_no": "N710A98M000AQ", "copies": 1})
+        assert res1["ok"] is True and res1["printer"] == unc
+        assert res1["transport"] == "direct_unc_write"
+        assert b"N710A98M000AQ" in buf1.getvalue()
+        assert mock_auth.call_count == 0
+        assert mock_spool.call_count == 0
+
+        # 2. First open raises PermissionError (winerror=5) -> auto Guest IPC$ auth -> retry succeeds
+        buf2 = _FakeWriter()
+        err5 = PermissionError(13, "Access is denied")
+        err5.winerror = 5  # type: ignore[attr-defined]
+        with (
+            patch.dict(os.environ, base_env, clear=False),
+            patch("builtins.open", side_effect=[err5, buf2]),
+            patch.object(_pda_server, "_ensure_unc_guest_session", return_value=(True, "guest_connected")) as mock_auth,
+            patch.object(_pda_server, "_send_raw_via_winspool") as mock_spool,
+        ):
+            res2 = app.print_label({"item_no": "N710A98M000AQ", "copies": 1})
+        assert res2["ok"] is True and res2["transport"] == "direct_unc_write_after_guest_auth"
+        assert mock_auth.call_args.args == ("CANGKU-CAIGOU",)
+        assert mock_spool.call_count == 0
+
+        # 3. UNC unreachable even after auth -> honest ok=False, NEVER silently falls back to winspool
+        err53 = OSError(53, "Network path not found")
+        err53.winerror = 53  # type: ignore[attr-defined]
+        with (
+            patch.dict(os.environ, base_env, clear=False),
+            patch("builtins.open", side_effect=[err53, err53]),
+            patch.object(_pda_server, "_ensure_unc_guest_session", return_value=(False, "net_use_rc=2: unreachable")),
+            patch.object(_pda_server, "_send_raw_via_winspool") as mock_spool,
+        ):
+            res3 = app.print_label({"item_no": "N710A98M000AQ", "copies": 1})
+        assert res3["ok"] is False and res3["printer"] == unc
+        assert "guest_auth_failed" in res3["error"]
+        assert mock_spool.call_count == 0
+
+        # 4. Explicit SMT_PDA_PRINT_MODE=winspool routes through winspool
+        with (
+            patch.dict(os.environ, {**base_env, "SMT_PDA_PRINT_MODE": "winspool"}, clear=False),
+            patch.object(_pda_server, "_send_raw_via_winspool", return_value=(True, "spooler_job=42")) as mock_spool,
+        ):
+            res4 = app.print_label({"item_no": "N710A98M000AQ", "copies": 1})
+        assert res4["ok"] is True and res4["transport"] == "winspool_raw"
+        assert mock_spool.call_count == 1
+    finally:
+        app.close()
+
+
 
 
 
