@@ -104,7 +104,7 @@ function Write-TextAtomic([string]$path, [string]$content, [switch]$Protect){
     [System.IO.File]::WriteAllText($tmp, $content, (New-Object System.Text.UTF8Encoding $false))
     if($Protect){ Protect-File $tmp }
     if(Test-Path -LiteralPath $path){
-      [System.IO.File]::Replace($tmp, $path, $null)
+      [System.IO.File]::Replace($tmp, $path, [NullString]::Value)
     } else {
       [System.IO.File]::Move($tmp, $path)
     }

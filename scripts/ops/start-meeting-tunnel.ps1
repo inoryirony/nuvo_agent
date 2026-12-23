@@ -58,7 +58,7 @@ function Write-AtomicUtf8([string]$TargetPath, [string]$Content) {
     try {
         [System.IO.File]::WriteAllText($tmpPath, $Content, $enc)
         if (Test-Path -LiteralPath $TargetPath) {
-            [System.IO.File]::Replace($tmpPath, $TargetPath, $null, $true)
+            [System.IO.File]::Replace($tmpPath, $TargetPath, [NullString]::Value, $true)
         } else {
             [System.IO.File]::Move($tmpPath, $TargetPath)
         }

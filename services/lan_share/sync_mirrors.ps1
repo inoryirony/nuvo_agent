@@ -219,7 +219,7 @@ try {
             try {
                 [System.IO.File]::WriteAllText($tmpFile, $jsonOut, [System.Text.UTF8Encoding]::new($false))
                 if (Test-Path -LiteralPath $StatusPath) {
-                    [System.IO.File]::Replace($tmpFile, $StatusPath, $null)
+                    [System.IO.File]::Replace($tmpFile, $StatusPath, [NullString]::Value)
                 } else {
                     [System.IO.File]::Move($tmpFile, $StatusPath)
                 }

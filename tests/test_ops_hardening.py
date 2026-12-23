@@ -405,3 +405,16 @@ def test_sql_agents_and_ps1_invariants() -> None:
     assert "Global\\PulsarMeetingTunnel" in tunnel_ps1
     assert "AbandonedMutexException" in tunnel_ps1
     assert "File]::Replace" in tunnel_ps1
+    assert "[NullString]::Value" in tunnel_ps1
+
+
+def test_no_file_replace_with_bare_null_in_powershell():
+    """PS 5.1 coerces $null to empty string in [System.IO.File]::Replace, throwing legal-form errors."""
+    repo_root = OPS_DIR.parents[1]
+    offenders: list[str] = []
+    for path in list(repo_root.rglob("*.ps1")) + [OPS_DIR / "check_prod_drift.py"]:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        for idx, line in enumerate(text.splitlines(), 1):
+            if "File]::Replace(" in line and "$null" in line:
+                offenders.append(f"{path.relative_to(repo_root)}:{idx}: {line.strip()}")
+    assert not offenders, f"Found bare $null in File::Replace: {offenders}"

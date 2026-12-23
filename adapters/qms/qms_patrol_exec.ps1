@@ -267,7 +267,7 @@ function Restore-PatrolXlsBytes {
         [System.IO.File]::WriteAllBytes($restoreTmp, $OriginalBytes)
         if (Test-Path -LiteralPath $TargetPath) {
             try {
-                [System.IO.File]::Replace($restoreTmp, $TargetPath, $null, $true)
+                [System.IO.File]::Replace($restoreTmp, $TargetPath, [NullString]::Value, $true)
             } catch {
                 Move-Item -LiteralPath $restoreTmp -Destination $TargetPath -Force
             }
@@ -580,7 +580,7 @@ if ($action -eq "update_models") {
             $uncTmp = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir ($linkName + ".tmp." + [guid]::NewGuid().ToString("N"))) -Label "link_tmp"
             [System.IO.File]::WriteAllBytes($uncTmp, $newBytes)
             try {
-                [System.IO.File]::Replace($uncTmp, $xlsPath, $null, $true)
+                [System.IO.File]::Replace($uncTmp, $xlsPath, [NullString]::Value, $true)
             } catch {
                 Move-Item -LiteralPath $uncTmp -Destination $xlsPath -Force -ErrorAction Stop
             }

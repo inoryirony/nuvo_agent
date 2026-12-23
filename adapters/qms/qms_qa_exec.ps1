@@ -153,7 +153,7 @@ function Replace-TxtFileAtomic {
         throw "Written .tmp file is empty: $TmpPath"
     }
     try {
-        [System.IO.File]::Replace($TmpPath, $TargetPath, $null)
+        [System.IO.File]::Replace($TmpPath, $TargetPath, [NullString]::Value)
     } catch {
         Move-Item -LiteralPath $TmpPath -Destination $TargetPath -Force
     }
@@ -174,7 +174,7 @@ function Restore-TxtFileBytes {
         $restoreTmp = Join-Path $dir ($leaf + "." + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".restore.tmp")
         [System.IO.File]::WriteAllBytes($restoreTmp, $OrigBytes)
         try {
-            [System.IO.File]::Replace($restoreTmp, $TargetPath, $null)
+            [System.IO.File]::Replace($restoreTmp, $TargetPath, [NullString]::Value)
         } catch {
             Move-Item -LiteralPath $restoreTmp -Destination $TargetPath -Force
         }

@@ -282,7 +282,7 @@ class SshWindowsTarget:
             "  if (Test-Path -LiteralPath $dst -PathType Leaf) {\n"
             "    $bak = $dst + '.bak-' + $tag\n"
             "    Copy-Item -LiteralPath $dst -Destination $bak -Force\n"
-            "    [System.IO.File]::Replace($tmp, $dst, $null, $true)\n"
+            "    [System.IO.File]::Replace($tmp, $dst, [NullString]::Value, $true)\n"
             "  } else {\n"
             "    [System.IO.File]::Move($tmp, $dst)\n"
             "  }\n"
