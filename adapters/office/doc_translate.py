@@ -1,5 +1,5 @@
 """Generic Pulsar ToolGatewayServer exec service for layout-preserving document
-normalization and translation (`tools.doc_translate`).
+normalization and translation (`adapters.office.doc_translate`).
 
 Pure Python stdlib (Python 3.11+): no required third-party dependencies.
 
@@ -17,9 +17,9 @@ stdin JSON invocation matching `ToolGatewayServer._invoke_exec_tool`):
    page-count parity checks.
 
 CLI usage:
-    python -m tools.doc_translate --describe
-    python -m tools.doc_translate --invoke < request.json
-    python -m tools.doc_translate < request.json
+    python -m adapters.office.doc_translate --describe
+    python -m adapters.office.doc_translate --invoke < request.json
+    python -m adapters.office.doc_translate < request.json
 """
 
 from __future__ import annotations
@@ -50,20 +50,16 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as _xml_escape
 
-try:
-    from tools._compat import (
-        NoRedirectHandler,
-        is_reparse_or_symlink as _shared_is_reparse_or_symlink,
-        reconfigure_utf8_stdio,
-        replace_file_atomic,
-    )
-except ImportError:  # Direct script execution: `python tools/doc_translate.py`
-    from _compat import (  # type: ignore[import-not-found,no-redef]  # ty: ignore[unresolved-import]
-        NoRedirectHandler,
-        is_reparse_or_symlink as _shared_is_reparse_or_symlink,
-        reconfigure_utf8_stdio,
-        replace_file_atomic,
-    )
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from adapters._tool_compat import (  # noqa: E402
+    NoRedirectHandler,
+    is_reparse_or_symlink as _shared_is_reparse_or_symlink,
+    reconfigure_utf8_stdio,
+    replace_file_atomic,
+)
 
 # OOXML standard namespaces
 XML_NS = "http://www.w3.org/XML/1998/namespace"
@@ -831,8 +827,16 @@ def _run_soffice_convert(
                     pass
             return None, f"LibreOffice conversion timed out after {timeout_sec}s"
 
-        stderr_txt = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-        stdout_txt = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
+        stderr_txt = (
+            stderr_bytes.decode("utf-8", errors="replace")
+            if isinstance(stderr_bytes, (bytes, bytearray))
+            else str(stderr_bytes or "")
+        ).strip()
+        stdout_txt = (
+            stdout_bytes.decode("utf-8", errors="replace")
+            if isinstance(stdout_bytes, (bytes, bytearray))
+            else str(stdout_bytes or "")
+        ).strip()
         if proc.returncode != 0:
             err_detail = stderr_txt or stdout_txt or f"exit code {proc.returncode}"
             return None, f"LibreOffice conversion failed (rc={proc.returncode}): {err_detail[:400]}"

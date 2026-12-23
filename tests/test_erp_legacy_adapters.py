@@ -1,0 +1,1144 @@
+"""Unit, security-boundary, and erp_service wiring tests for the 5 legacy ERP adapters."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adapters import _export_deliver
+from adapters._two_phase import AdapterError
+from adapters.erp import (
+    erp_perm,
+    erp_po,
+    erp_purchase_inbound,
+    erp_query,
+    erp_service,
+    erp_stock_pick,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    erp_query._FEATURE_CACHE.clear()
+    erp_perm._FEATURE_CACHE.clear()
+    erp_po._CFG_CACHE.clear()
+    erp_stock_pick._CFG_CACHE.clear()
+    erp_purchase_inbound._CFG_CACHE.clear()
+    for key in (
+        "DWS_AGENT_CONFIG",
+        "DWS_ERP_WECOM_MAP",
+        "DWS_ERP_QUERY_SCRIPT",
+        "DWS_PERM_FLOW_SCRIPT",
+        "DWS_ERP_EXPORT_DIR",
+        "DWS_ERP_PIPE_PATH",
+        "DWS_TASK_CONTEXT",
+        "DWS_TASK_CONTEXT_FILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _setup_erp_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    features: dict[str, bool] | None = None,
+    po_allow: list[str] | None = None,
+    pick_allow: list[str] | None = None,
+    inbound_allow: list[str] | None = None,
+    admin_ids: list[str] | None = None,
+    protected_ops: list[str] | None = None,
+    wecom_map: dict[str, Any] | None = None,
+    create_wecom_map: bool = True,
+) -> dict[str, Path]:
+    root = tmp_path / "sksoft-erp"
+    sessions = root / "sessions"
+    exports = root / "exports"
+    erpquery = root / "erpquery"
+    prompt_dir = root / "prompt"
+    for d in (sessions, exports, erpquery, prompt_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    bridge = root / "erp-bridge.ps1"
+    erp_cli = root / "erp.ps1"
+    q_script = erpquery / "erp_query.py"
+    p_script = erpquery / "perm_flow.py"
+    for f in (bridge, erp_cli, q_script, p_script):
+        f.write_text("# stub\n", encoding="utf-8")
+
+    cfg = {
+        "features": {
+            "query": True,
+            "export": True,
+            "perm_apply": True,
+            "perm_decide": True,
+            "write": True,
+            "group_write": False,
+            **(features or {}),
+        },
+        "po_write_allowlist": {"dingtalk_ids": po_allow or [], "wecom_ids": []},
+        "stock_pick_allowlist": {"dingtalk_ids": pick_allow or [], "wecom_ids": []},
+        "purchase_inbound_allowlist": {"dingtalk_ids": inbound_allow or [], "wecom_ids": []},
+        "admin": {"dingtalk_ids": admin_ids or [], "wecom_ids": []},
+        "paths": {
+            "root": str(root),
+            "bridge": str(bridge),
+            "erp_cli": str(erp_cli),
+            "sessions_dir": str(sessions),
+        },
+    }
+    if protected_ops is not None:
+        cfg["protected_ops"] = protected_ops
+
+    cfg_path = prompt_dir / "erp-agent-config.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("DWS_AGENT_CONFIG", str(cfg_path))
+    monkeypatch.setenv("DWS_ERP_QUERY_SCRIPT", str(q_script))
+    monkeypatch.setenv("DWS_PERM_FLOW_SCRIPT", str(p_script))
+    monkeypatch.setenv("DWS_ERP_EXPORT_DIR", str(exports))
+
+    map_path = root / "erp-wecom-map.json"
+    if create_wecom_map:
+        payload = wecom_map if wecom_map is not None else {"by_wecom_id": {}}
+        map_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(map_path))
+    else:
+        monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(tmp_path / "missing-map.json"))
+
+    return {
+        "root": root,
+        "sessions": sessions,
+        "exports": exports,
+        "bridge": bridge,
+        "erp_cli": erp_cli,
+        "q_script": q_script,
+        "p_script": p_script,
+        "cfg": cfg_path,
+        "map": map_path,
+    }
+
+
+def _make_session(paths: dict[str, Path], bh: str, db: str = "newnuvo") -> Path:
+    sf = paths["sessions"] / f"erp-{bh}-{db}.json"
+    sf.write_text("{}", encoding="utf-8")
+    return sf
+
+
+def test_erp_service_registers_all_five_legacy_tools_and_locks() -> None:
+    tools = {t["name"]: t for t in erp_service.describe_tools()["tools"]}
+    assert tools["erp_query"]["lock"] == "erp"
+    assert tools["erp_perm"]["lock"] == "erp"
+    assert tools["erp_po"]["lock"] == "erp_write"
+    assert tools["erp_po"]["dry_run_when"] == {"commit": False}
+    assert tools["erp_stock_pick"]["lock"] == "erp_write"
+    assert tools["erp_stock_pick"]["dry_run_when"] == {"commit": False}
+    assert tools["erp_purchase_inbound"]["lock"] == "erp_write"
+    assert tools["erp_purchase_inbound"]["dry_run_when"] == {"commit": False}
+    # Existing tools and legacy alias remain intact.
+    for existing in (
+        "check_stock",
+        "stock_out_2001",
+        "stock_draft",
+        "erp_plan_draft",
+        "erp_po_confirm_list",
+        "erp_po_confirm",
+        "erp_mrp_compile_list",
+        "erp_mrp_compile",
+        "erp_cg_plan_draft",
+    ):
+        assert existing in tools
+    assert "draft" in erp_service.TOOL_ROUTER
+
+
+def test_erp_service_cli_describe_smoke() -> None:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"/Users/tianzema/work/pulsar:{REPO_ROOT}"
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "adapters" / "erp" / "erp_service.py"), "--describe"],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    names = {t["name"] for t in data["tools"]}
+    assert {"erp_query", "erp_perm", "erp_po", "erp_stock_pick", "erp_purchase_inbound"}.issubset(names)
+
+
+# --------------------------------------------------------------------------- erp_query
+
+
+def test_erp_query_list_and_prefixed_service_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_erp_env(tmp_path, monkeypatch)
+    seen: list[tuple[list[str], dict[str, str], float]] = []
+
+    def fake_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        seen.append((cmd, env, timeout_s))
+        return 0, "| key | 名称 |\n|---|---|\n| stock | 库存 |", ""
+
+    monkeypatch.setenv("DWS_TASK_CONTEXT_FILE", "/should/be/stripped.json")
+    res = erp_query.handle_request({"arguments": {"query": "list"}, "caller": {}}, runner=fake_runner)
+    assert res["ok"] is True
+    assert res["exit_code"] == 0
+    assert seen[0][0][-1] == "list"
+    assert "--wecom-id" not in seen[0][0]
+    assert "DWS_TASK_CONTEXT_FILE" not in seen[0][1]
+    assert "DWS_TASK_CONTEXT" not in seen[0][1]
+
+    # Service prefix routing hits erp_query handler (fails cleanly on missing script when env unset).
+    monkeypatch.delenv("DWS_ERP_QUERY_SCRIPT")
+    with pytest.raises(AdapterError) as exc:
+        erp_service.handle_request({"tool": "mcp__erp__erp_query", "arguments": {"query": "list"}})
+    assert exc.value.code == "SCRIPT_MISSING"
+
+
+def test_erp_query_identity_wecom_map_and_gateway_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        wecom_map={"by_wecom_id": {"u1": {"bh": "zly"}, "u_ask": {"bh": "ask"}, "dws:u2": {"bh": "wxj"}}},
+    )
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_runner(cmd: list[str], env: dict[str, str], _t: float) -> tuple[int, str, str]:
+        calls.append((cmd, env))
+        return 0, "查询：库存　行数：1", ""
+
+    # Bare id matched from dws:<id> caller
+    erp_query.handle_request(
+        {"arguments": {"query": "stock", "item": "A1"}, "caller": {"contact_id": "dws:u1", "chat_type": "dm"}},
+        runner=fake_runner,
+    )
+    assert "--wecom-id" in calls[-1][0] and "u1" in calls[-1][0]
+    ctx = json.loads(calls[-1][1]["DWS_TASK_CONTEXT"])
+    assert ctx["contact_id"] == "u1"
+
+    # Prefixed dws:<id> matched exactly
+    erp_query.handle_request(
+        {"arguments": {"query": "stock", "item": "A1"}, "caller": {"contact_id": "dws:u2", "chat_type": "dm"}},
+        runner=fake_runner,
+    )
+    assert calls[-1][0][calls[-1][0].index("--wecom-id") + 1] == "dws:u2"
+
+    # Pending bh=ask fails closed even when gateway accounts exist
+    with pytest.raises(AdapterError) as exc_ask:
+        erp_query.handle_request(
+            {
+                "arguments": {"query": "stock"},
+                "caller": {"contact_id": "dws:u_ask", "accounts": {"erp": {"newnuvo": "op1"}}},
+            },
+            runner=fake_runner,
+        )
+    assert exc_ask.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Missing wecom-map falls back to caller.accounts.erp using --bh (no DWS_TASK_CONTEXT)
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(tmp_path / "does-not-exist.json"))
+    erp_query.handle_request(
+        {
+            "arguments": {"query": "stock", "db": "hangka"},
+            "caller": {"contact_id": "dws:u_gw", "accounts": {"erp": {"hangka": "gwop"}}},
+        },
+        runner=fake_runner,
+    )
+    assert calls[-1][0][calls[-1][0].index("--bh") + 1] == "gwop"
+    assert "--wecom-id" not in calls[-1][0]
+    assert "DWS_TASK_CONTEXT" not in calls[-1][1]
+
+    # Neither map nor gateway account -> UNBOUND_ERP_ACCOUNT
+    with pytest.raises(AdapterError) as exc_none:
+        erp_query.handle_request({"arguments": {"query": "stock"}, "caller": {"contact_id": "dws:ghost"}}, runner=fake_runner)
+    assert exc_none.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Cross-channel collision check: wecom:u2 must not match dws:u2
+    _setup_erp_env(tmp_path, monkeypatch, wecom_map={"by_wecom_id": {"dws:u2": {"bh": "wxj"}}})
+    with pytest.raises(AdapterError) as exc_ch:
+        erp_query.handle_request(
+            {"arguments": {"query": "stock"}, "caller": {"contact_id": "wecom:u2"}},
+            runner=fake_runner,
+        )
+    assert exc_ch.value.code == "UNBOUND_ERP_ACCOUNT"
+
+
+def test_erp_query_export_traversal_deliver_and_feature_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(tmp_path, monkeypatch, wecom_map={"by_wecom_id": {"u1": {"bh": "zly"}}})
+    caller = {"contact_id": "dws:u1", "chat_type": "dm", "conversation_id": "cid-1"}
+
+    # Disallow identity spoofing & flag injection
+    with pytest.raises(AdapterError) as exc_unk:
+        erp_query.handle_request({"arguments": {"query": "stock", "wecom_id": "admin"}, "caller": caller})
+    assert exc_unk.value.code == "UNKNOWN_ARG"
+    with pytest.raises(AdapterError) as exc_flag:
+        erp_query.handle_request({"arguments": {"query": "stock", "item": "--db"}, "caller": caller})
+    assert exc_flag.value.code == "INVALID_ARG"
+
+    # Path traversal defenses
+    for bad_name in ("../escape.xlsx", "/etc/passwd.xlsx", r"C:evil.xlsx", "sub/a.xlsx", "CON.xlsx", "x.exe", "bad..a.csv"):
+        with pytest.raises(AdapterError) as exc_path:
+            erp_query.handle_request({"arguments": {"query": "stock_sum", "export": bad_name}, "caller": caller})
+        assert exc_path.value.code == "INVALID_EXPORT_PATH"
+
+    # Symlink escape blocked
+    sym_dir = paths["exports"] / "zly"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside.xlsx"
+    outside.write_bytes(b"secret")
+    link = sym_dir / "link.xlsx"
+    link.symlink_to(outside)
+    with pytest.raises(AdapterError) as exc_sym:
+        erp_query.handle_request({"arguments": {"query": "stock_sum", "export": "link.xlsx"}, "caller": caller})
+    assert exc_sym.value.code == "INVALID_EXPORT_PATH"
+
+    # deliver=False saves file without calling deliver_fn
+    deliver_calls: list[tuple[Path, dict[str, Any], str]] = []
+
+    def fake_deliver(file_path: Path, c: dict[str, Any], *, label: str = "") -> dict[str, Any]:
+        deliver_calls.append((file_path, c, label))
+        return {"mode": "pushed", "message": "已私信推送文件。"}
+
+    def write_export_runner(cmd: list[str], _env: dict[str, str], _t: float) -> tuple[int, str, str]:
+        out_file = Path(cmd[cmd.index("--out") + 1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"xlsx-data")
+        return 0, f"已导出 12 行到 {out_file}", ""
+
+    r_hold = erp_query.handle_request(
+        {"arguments": {"query": "stock_sum", "export": "库存.xlsx", "deliver": False}, "caller": caller},
+        runner=write_export_runner,
+        deliver_fn=fake_deliver,
+    )
+    assert r_hold["exported"] is True and r_hold["delivered"] is False
+    assert not deliver_calls
+    assert "deliver=false" in r_hold["text"]
+
+    # deliver=True invokes deliver_fn and hides full local path
+    r_push = erp_query.handle_request(
+        {"arguments": {"query": "stock_sum", "export": "库存2.xlsx", "deliver": True}, "caller": caller},
+        runner=write_export_runner,
+        deliver_fn=fake_deliver,
+    )
+    assert r_push["exported"] is True and r_push["delivered"] is True
+    assert len(deliver_calls) == 1 and deliver_calls[0][2] == "zly"
+    assert str(paths["exports"]) not in r_push["text"]
+    assert "库存2.xlsx" in r_push["text"] and "已私信推送文件。" in r_push["text"]
+
+    # Non-exported stdout skips delivery even with deliver=True
+    r_empty = erp_query.handle_request(
+        {"arguments": {"query": "stock_sum", "export": "empty.xlsx", "deliver": True}, "caller": caller},
+        runner=lambda _c, _e, _t: (0, "（无数据）", ""),
+        deliver_fn=fake_deliver,
+    )
+    assert r_empty["exported"] is False and len(deliver_calls) == 1
+
+    # Exit code 2 returns readable Chinese text with ok=False and denied=True
+    r_deny = erp_query.handle_request(
+        {"arguments": {"query": "price"}, "caller": caller},
+        runner=lambda _c, _e, _t: (2, "无权限访问菜单 010799", ""),
+    )
+    assert r_deny["ok"] is False and r_deny["denied"] is True and r_deny["exit_code"] == 2
+    assert "无权限访问菜单 010799" in r_deny["text"]
+
+    # Empty stdout fails hard
+    with pytest.raises(AdapterError) as exc_empty:
+        erp_query.handle_request(
+            {"arguments": {"query": "stock"}, "caller": caller},
+            runner=lambda _c, _e, _t: (1, "", "boom"),
+        )
+    assert exc_empty.value.code == "ERP_QUERY_ERROR"
+
+    # Feature gates: export=False strips --out and adds note; query=False raises FEATURE_DISABLED
+    _setup_erp_env(tmp_path, monkeypatch, features={"export": False}, wecom_map={"by_wecom_id": {"u1": {"bh": "zly"}}})
+    seen_cmd: list[str] = []
+
+    def cap_runner(cmd: list[str], _e: dict[str, str], _t: float) -> tuple[int, str, str]:
+        seen_cmd[:] = cmd
+        return 0, "表格正文", ""
+
+    r_exp_off = erp_query.handle_request(
+        {"arguments": {"query": "stock_sum", "export": "a.xlsx"}, "caller": caller},
+        runner=cap_runner,
+    )
+    assert "--out" not in seen_cmd
+    assert "导出功能暂时关闭" in r_exp_off["text"]
+
+    _setup_erp_env(tmp_path, monkeypatch, features={"query": False}, wecom_map={"by_wecom_id": {"u1": {"bh": "zly"}}})
+    with pytest.raises(AdapterError) as exc_qoff:
+        erp_query.handle_request({"arguments": {"query": "stock"}, "caller": caller}, runner=cap_runner)
+    assert exc_qoff.value.code == "FEATURE_DISABLED"
+
+
+# --------------------------------------------------------------------------- erp_perm
+
+
+def test_erp_perm_actions_gates_and_temp_context_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_erp_env(tmp_path, monkeypatch, wecom_map={"by_wecom_id": {"u_admin": {"bh": "mll"}}})
+    caller = {"contact_id": "dws:u_admin", "chat_type": "dm"}
+    recorded: list[tuple[list[str], dict[str, str], str]] = []
+
+    def fake_runner(cmd: list[str], env: dict[str, str], _t: float) -> tuple[int, str, str]:
+        ctx_file = env.get("DWS_TASK_CONTEXT_FILE", "")
+        ctx_raw = Path(ctx_file).read_text(encoding="utf-8") if ctx_file and Path(ctx_file).is_file() else ""
+        recorded.append((cmd, env, ctx_raw))
+        return 0, "操作完成", ""
+
+    r_apply = erp_perm.handle_request(
+        {"arguments": {"action": "apply", "menus": ["库存总帐查询", "010707"], "applicant": "张三", "reason": "对账"}, "caller": caller},
+        runner=fake_runner,
+    )
+    assert r_apply["ok"] is True and r_apply["accepted"] is True
+    assert recorded[-1][0][2:] == [
+        "apply",
+        "--menu",
+        "库存总帐查询",
+        "--menu",
+        "010707",
+        "--applicant",
+        "张三",
+        "--reason",
+        "对账",
+        "--wecom-id",
+        "u_admin",
+    ]
+    ctx_path = Path(recorded[-1][1]["DWS_TASK_CONTEXT_FILE"])
+    assert not ctx_path.exists()  # cleaned up after call
+    assert json.loads(recorded[-1][2])["contact_id"] == "u_admin"
+
+    erp_perm.handle_request(
+        {"arguments": {"action": "decide", "request_id": "QX-20261223-01", "decision": "reject", "note": "不需要"}, "caller": caller},
+        runner=fake_runner,
+    )
+    assert recorded[-1][0][2:7] == ["decide", "--id", "QX-20261223-01", "--decision", "reject"]
+
+    erp_perm.handle_request(
+        {"arguments": {"action": "bind", "target": "dt_9", "bh": "zly", "note": "转正", "force": True}, "caller": caller},
+        runner=fake_runner,
+    )
+    assert "--force" in recorded[-1][0] and "--target" in recorded[-1][0] and "--bh" in recorded[-1][0]
+
+    # list allowed with empty caller
+    r_list = erp_perm.handle_request({"arguments": {"action": "list"}, "caller": {}}, runner=fake_runner)
+    assert r_list["ok"] is True
+    assert recorded[-1][0][-2:] == ["--wecom-id", ""]
+
+    # non-list requires caller identity
+    with pytest.raises(AdapterError) as exc_nocid:
+        erp_perm.handle_request({"arguments": {"action": "whois", "name": "张三"}, "caller": {}}, runner=fake_runner)
+    assert exc_nocid.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Validation checks
+    for bad_args in (
+        {"action": "apply", "menus": []},
+        {"action": "decide", "request_id": "QX-1"},
+        {"action": "whois"},
+        {"action": "bind", "target": "u"},
+        {"action": "unbind"},
+        {"action": "apply", "menus": ["--flag"]},
+    ):
+        with pytest.raises(AdapterError):
+            erp_perm.handle_request({"arguments": bad_args, "caller": caller}, runner=fake_runner)
+
+    # Exit code 2 returned as readable response with ok=False
+    r_denied = erp_perm.handle_request(
+        {"arguments": {"action": "decide", "request_id": "QX-1", "decision": "approve"}, "caller": caller},
+        runner=lambda _c, _e, _t: (2, "只有管理员可以审批权限申请。", ""),
+    )
+    assert r_denied["ok"] is False and r_denied["accepted"] is False and r_denied["exit_code"] == 2
+    assert "只有管理员可以审批权限申请。" in r_denied["text"]
+
+    # Feature gates
+    _setup_erp_env(tmp_path, monkeypatch, features={"perm_apply": False, "perm_decide": False})
+    with pytest.raises(AdapterError) as exc_pa:
+        erp_perm.handle_request({"arguments": {"action": "apply", "menus": ["010707"]}, "caller": caller}, runner=fake_runner)
+    assert exc_pa.value.code == "FEATURE_DISABLED"
+    with pytest.raises(AdapterError) as exc_pd:
+        erp_perm.handle_request(
+            {"arguments": {"action": "decide", "request_id": "QX-1", "decision": "approve"}, "caller": caller},
+            runner=fake_runner,
+        )
+    assert exc_pd.value.code == "FEATURE_DISABLED"
+
+
+# --------------------------------------------------------------------------- erp_po
+
+
+def test_erp_po_gates_validation_and_ps_invocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        po_allow=["u_po", "u_prot"],
+        wecom_map={"by_wecom_id": {"u_po": {"bh": "kss", "dbs": ["newnuvo"]}, "u_prot": {"bh": "mll"}}},
+    )
+    _make_session(paths, "kss", "newnuvo")
+    caller = {"contact_id": "dws:u_po", "chat_type": "dm"}
+
+    # DM-only & synthetic & allowlist & protected op & dbs checks
+    with pytest.raises(AdapterError) as exc_grp:
+        erp_po.handle_request({"arguments": {"action": "cancel", "stock_no": "PO1234"}, "caller": {**caller, "chat_type": "group"}})
+    assert exc_grp.value.code == "DM_ONLY"
+    with pytest.raises(AdapterError) as exc_syn:
+        erp_po.handle_request({"arguments": {"action": "cancel", "stock_no": "PO1234"}, "caller": {**caller, "synthetic": True}})
+    assert exc_syn.value.code == "DM_ONLY"
+    with pytest.raises(AdapterError) as exc_allow:
+        erp_po.handle_request({"arguments": {"action": "cancel", "stock_no": "PO1234"}, "caller": {"contact_id": "dws:stranger", "chat_type": "dm"}})
+    assert exc_allow.value.code == "NOT_ALLOWLISTED"
+    with pytest.raises(AdapterError) as exc_prot:
+        erp_po.handle_request({"arguments": {"action": "cancel", "stock_no": "PO1234"}, "caller": {"contact_id": "dws:u_prot", "chat_type": "dm"}})
+    assert exc_prot.value.code == "PROTECTED_OPERATOR"
+    with pytest.raises(AdapterError) as exc_db:
+        erp_po.handle_request({"arguments": {"action": "cancel", "db": "maixu", "stock_no": "PO1234"}, "caller": caller})
+    assert exc_db.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Dry-run create + validation + output sanitization
+    ps_calls: list[tuple[Path, list[str]]] = []
+
+    def fake_ps(script: Path, args: list[str], _t: float) -> tuple[int, str]:
+        ps_calls.append((script, args))
+        return 0, r"ok D:\work\sksoft-erp\erp.ps1 cg_stock_master"
+
+    r_dry = erp_po.handle_request(
+        {
+            "arguments": {
+                "action": "create",
+                "client": "00123",
+                "items": [
+                    {"item_no": "712KB3", "qty": 200.5, "price": 1.25},
+                    {"item_no": "A002", "qty": 10, "price": 0},
+                ],
+                "delivery_date": "2026-12-30",
+                "money_code": "usd",
+                "tax_rate": 13,
+            },
+            "caller": caller,
+        },
+        ps_runner=fake_ps,
+    )
+    assert r_dry["ok"] is True and r_dry["commit"] is False
+    assert "[internal-path]" in r_dry["text"] and "ERP基础表" in r_dry["text"] and "erp.ps1" not in r_dry["text"]
+    assert ps_calls[0][1] == ["ensure", "-Bh", "kss", "-Database", "newnuvo"]
+    exec_args = ps_calls[1][1]
+    assert "712KB3:200.5:1.25;A002:10" in exec_args
+    assert "-MoneyCode" in exec_args and "USD" in exec_args
+    assert "-Commit" not in exec_args
+
+    # Commit requires 4..200 single-line note
+    with pytest.raises(AdapterError) as exc_note:
+        erp_po.handle_request(
+            {"arguments": {"action": "cancel", "stock_no": "PO1234", "commit": True, "note": "好"}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc_note.value.code == "INVALID_ARG"
+
+    r_cancel = erp_po.handle_request(
+        {"arguments": {"action": "cancel", "stock_no": "PO1234", "commit": True, "note": "柯尚水同意取消"}, "caller": caller},
+        ps_runner=fake_ps,
+    )
+    assert r_cancel["commit"] is True
+    assert ps_calls[-1][1][:4] == ["po-status", "PO1234", "-Status", "cancelled"]
+    assert "-Commit" in ps_calls[-1][1] and "-Note" in ps_calls[-1][1]
+
+    # Invalid calendar date rejected
+    with pytest.raises(AdapterError):
+        erp_po.handle_request(
+            {
+                "arguments": {
+                    "action": "create",
+                    "client": "001",
+                    "items": [{"item_no": "X1", "qty": 1}],
+                    "delivery_date": "2026-02-30",
+                },
+                "caller": caller,
+            },
+            ps_runner=fake_ps,
+        )
+
+    # Verify default subprocess runner uses shell=False and strips ERP_* env vars
+    monkeypatch.setenv("ERP_SECRET_LEAK", "should-strip")
+    seen_sub: dict[str, Any] = {}
+
+    def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> Any:
+        seen_sub["cmd"] = cmd
+        seen_sub["kwargs"] = kwargs
+        return type("P", (), {"returncode": 0, "stdout": b"ok", "stderr": b""})()
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    rc, out = erp_po._default_ps_runner(paths["erp_cli"], ["po-status", "PO1234"], 10.0)
+    assert rc == 0 and out == "ok"
+    assert seen_sub["kwargs"]["shell"] is False
+    assert "ERP_SECRET_LEAK" not in seen_sub["kwargs"]["env"]
+
+    # Missing config fails closed
+    monkeypatch.setenv("DWS_AGENT_CONFIG", str(tmp_path / "missing-cfg.json"))
+    with pytest.raises(AdapterError) as exc_cfg:
+        erp_po.handle_request({"arguments": {"action": "cancel", "stock_no": "PO1234"}, "caller": caller})
+    assert exc_cfg.value.code == "CONFIG_UNAVAILABLE"
+
+    # Fallback to caller.accounts.erp when map file absent
+    _setup_erp_env(tmp_path, monkeypatch, po_allow=["u_gw"], create_wecom_map=False)
+    _make_session(paths, "gwop", "newnuvo")
+    ps_calls.clear()
+    r_fb = erp_po.handle_request(
+        {
+            "arguments": {"action": "cancel", "stock_no": "PO5678"},
+            "caller": {"contact_id": "dws:u_gw", "chat_type": "dm", "accounts": {"erp": {"newnuvo": "gwop"}}},
+        },
+        ps_runner=fake_ps,
+    )
+    assert r_fb["operator"] == "gwop"
+
+
+# --------------------------------------------------------------------------- erp_stock_pick
+
+
+def test_erp_stock_pick_plan_lines_and_create(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        pick_allow=["u_pick"],
+        wecom_map={"by_wecom_id": {"u_pick": {"bh": "wxl"}}},
+    )
+    _make_session(paths, "wxl", "newnuvo")
+    caller = {"contact_id": "dws:u_pick", "chat_type": "dm"}
+
+    sql_seen: list[str] = []
+
+    def fake_pipe(db: str, sql: str, max_rows: int) -> dict[str, Any]:
+        sql_seen.append(sql)
+        assert db == "newnuvo" and max_rows == 50
+        return {
+            "ok": True,
+            "cols": ["plan_xh"],
+            "rows": [["101", "PO.26", "P1", "C1", "I1", "电阻|贴片", "01", "A1", "10", "2", "8", "50", "0.5", "未完"]],
+        }
+
+    r_plan = erp_stock_pick.handle_request(
+        {"arguments": {"action": "plan_lines", "order_no": "PO.26", "warehouse": "01", "limit": 50}, "caller": caller},
+        pipe_query=fake_pipe,
+    )
+    assert r_plan["ok"] is True
+    assert "电阻/贴片" in r_plan["text"]
+    assert "ISNULL(m.xqsl, 0) > ISNULL(m.sfsl, 0)" in sql_seen[0]
+
+    with pytest.raises(AdapterError):
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "plan_lines", "order_no": "PO';DROP TABLE x"}, "caller": caller},
+            pipe_query=fake_pipe,
+        )
+
+    ps_calls: list[list[str]] = []
+
+    def fake_ps(_script: Path, args: list[str], _t: float) -> tuple[int, str]:
+        ps_calls.append(args)
+        return 0, "ok f2026122301 kc_kczz"
+
+    r_create = erp_stock_pick.handle_request(
+        {
+            "arguments": {
+                "action": "create",
+                "warehouse": "01",
+                "items": [
+                    {"item_no": "IT1", "qty": 5},
+                    {"item_no": "IT2", "qty": 3, "price": 1.5, "location": "A-01", "order_no": "PO1", "plan_xh": "123"},
+                ],
+                "commit": True,
+                "note": "王晓莲同意开立领料单",
+            },
+            "caller": caller,
+        },
+        ps_runner=fake_ps,
+    )
+    assert r_create["ok"] is True and r_create["commit"] is True
+    assert "ERP业务表" in r_create["text"]
+    exec_args = ps_calls[1]
+    assert exec_args[:3] == ["stock-new", "-Event", "2002"]
+    assert "IT1:5;IT2:3:1.5:A-01:PO1:123" in exec_args
+    assert "-Commit" in exec_args and "-DeptNo" in exec_args and "010501" in exec_args
+
+    # Reject non-numeric plan_xh and extra fields
+    with pytest.raises(AdapterError):
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1, "plan_xh": "abc"}]}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    with pytest.raises(AdapterError) as exc_ev:
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "event_no": "2001", "items": [{"item_no": "IT1", "qty": 1}]}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc_ev.value.code == "UNKNOWN_ARG"
+
+
+# --------------------------------------------------------------------------- erp_purchase_inbound
+
+
+def test_erp_purchase_inbound_po_lines_create_and_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        inbound_allow=["u_in"],
+        wecom_map={"by_wecom_id": {"u_in": {"bh": "zly"}}},
+    )
+    _make_session(paths, "zly", "newnuvo")
+    caller = {"contact_id": "dws:u_in", "chat_type": "dm"}
+
+    # Unknown action must NOT fall through to create
+    with pytest.raises(AdapterError) as exc_act:
+        erp_purchase_inbound.handle_request({"arguments": {"action": "delete", "po_no": "2026003089"}, "caller": caller})
+    assert exc_act.value.code == "INVALID_ARG"
+
+    def fake_pipe(_db: str, _sql: str, _max_rows: int) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "cols": [
+                "po_no", "po_status", "client_no", "supplier_name", "money_code", "stock_man",
+                "po_xh", "item_no", "item_name", "unit", "po_qty", "delivered_qty", "pend_qty",
+                "price", "line_status", "loc_rows", "erp_loc", "default_loc",
+            ],
+            "rows": [
+                ["2026003089", "已确认", "S001", "测试供应商", "RMB", "柯尚水", "1", "M1", "电阻", "只", "100", "20", "10", "1.2", "未完", "2", "A1", ""],
+                ["2026003089", "已确认", "S001", "测试供应商", "RMB", "柯尚水", "2", "M2", "电容", "只", "50", "0", "0", "0.5", "未完", "0", "", "B2"],
+            ],
+        }
+
+    r_po = erp_purchase_inbound.handle_request(
+        {"arguments": {"action": "po_lines", "po_no": "2026003089", "warehouse": "01"}, "caller": caller},
+        pipe_query=fake_pipe,
+    )
+    assert r_po["ok"] is True
+    assert "⚠️多货位(2)禁自动入库" in r_po["text"]
+    assert "首次入该仓" in r_po["text"]
+    assert "| 70 |" in r_po["text"]
+
+    # Reject duplicate po_xh and bool po_xh
+    with pytest.raises(AdapterError):
+        erp_purchase_inbound.handle_request(
+            {
+                "arguments": {
+                    "action": "create",
+                    "po_no": "2026003089",
+                    "delivery_no": "2103238",
+                    "items": [{"po_xh": 1, "qty": 10}, {"po_xh": 1, "qty": 5}],
+                },
+                "caller": caller,
+            }
+        )
+    with pytest.raises(AdapterError):
+        erp_purchase_inbound.handle_request(
+            {
+                "arguments": {
+                    "action": "create",
+                    "po_no": "2026003089",
+                    "delivery_no": "2103238",
+                    "items": [{"po_xh": True, "qty": 10}],
+                },
+                "caller": caller,
+            }
+        )
+
+    ps_calls: list[list[str]] = []
+
+    def fake_ps(_script: Path, args: list[str], _t: float) -> tuple[int, str]:
+        ps_calls.append(args)
+        return 0, "AC202612001~s202612345~新单~2~S001~30~36.00"
+
+    r_in = erp_purchase_inbound.handle_request(
+        {
+            "arguments": {
+                "action": "create",
+                "po_no": "2026003089",
+                "delivery_no": "2103238",
+                "items": [{"po_xh": 1, "qty": 10, "location": "A1"}, {"po_xh": 2, "qty": 20}],
+                "allow_over": True,
+                "allow_loc_mismatch": True,
+                "remark": "加急",
+                "commit": True,
+                "note": "赵利燕确认：PO 2026003089 入库",
+            },
+            "caller": caller,
+        },
+        ps_runner=fake_ps,
+    )
+    assert r_in["ok"] is True and r_in["commit"] is True
+    assert "采购收货单号：AC202612001" in r_in["text"]
+    assert "1001 入库单号：s202612345" in r_in["text"]
+    exec_args = ps_calls[1]
+    assert exec_args[0] == "po-inbound-new"
+    assert "1:10:A1;2:20" in exec_args
+    assert "-AllowOver" in exec_args and "-AllowLocMismatch" in exec_args
+    assert "-Commit" in exec_args and "-Note" in exec_args and "-Remark" in exec_args
+
+
+# --------------------------------------------------------------------------- security regressions
+
+
+def test_export_deliver_identity_chat_type_and_safe_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # parse_caller_identity: dingtalk alias matches dws, mismatches raise CHANNEL_MISMATCH
+    assert _export_deliver.parse_caller_identity({"channel": "dingtalk", "contact_id": "dws:123"}) == ("dws", "123")
+    assert _export_deliver.parse_caller_identity({"channel": "dws", "contact_id": "dingtalk:123"}) == ("dws", "123")
+    assert _export_deliver.parse_caller_identity({"channel": "wecom", "contact_id": "wecom:wob_1"}) == ("wecom", "wob_1")
+    with pytest.raises(ValueError, match="CHANNEL_MISMATCH"):
+        _export_deliver.parse_caller_identity({"channel": "wecom", "contact_id": "dws:123"})
+    with pytest.raises(ValueError, match="CHANNEL_MISMATCH"):
+        _export_deliver.parse_caller_identity({"channel": "dws", "contact_id": "wecom:wob_1"})
+
+    # normalize_chat_type: strict mapping, never defaults unknown or "2" to "dm"
+    for dm_val in ("dm", "Direct", "PRIVATE", "p2p", "single", "1", 1):
+        assert _export_deliver.normalize_chat_type(dm_val) == "dm"
+    for grp_val in ("group", "GROUP", "2", 2):
+        assert _export_deliver.normalize_chat_type(grp_val) == "group"
+    for unk_val in ("", None, "channel", "3", "unknown", True, False):
+        assert _export_deliver.normalize_chat_type(unk_val) == "unknown"
+
+    # build_task_context reuses normalize_chat_type
+    assert _export_deliver.build_task_context({"contact_id": "dws:123", "chat_type": "2"})["chat_type"] == "group"
+    assert _export_deliver.build_task_context({"contact_id": "dws:123"})["chat_type"] == "unknown"
+    assert _export_deliver.build_task_context({"contact_id": "dws:123", "chat_type": "weird"})["chat_type"] == "unknown"
+
+    # is_bare_id_allowed_for_channel
+    assert _export_deliver.is_bare_id_allowed_for_channel("dws", "") is False
+    assert _export_deliver.is_bare_id_allowed_for_channel("dws", "123456") is True
+    assert _export_deliver.is_bare_id_allowed_for_channel("dingtalk", "123456") is True
+    assert _export_deliver.is_bare_id_allowed_for_channel("dws", "wob_abc") is False
+    assert _export_deliver.is_bare_id_allowed_for_channel("wecom", "wob_abc") is True
+    assert _export_deliver.is_bare_id_allowed_for_channel("wecom", "123456") is False
+    assert _export_deliver.is_bare_id_allowed_for_channel("feishu", "123456") is False
+
+    # build_safe_subprocess_env strips secrets and keeps only base + allowed + extra
+    for secret_key in (
+        "ICKEY_APPKEY",
+        "PULSAR_GATEWAY_SIGNING_KEY",
+        "NUVO_PREVIEW_SECRET",
+        "DEEPSEEK_API_KEY",
+    ):
+        monkeypatch.setenv(secret_key, "top-secret")
+    monkeypatch.setenv("CUSTOM_ALLOWED", "ok-val")
+    env = _export_deliver.build_safe_subprocess_env(
+        allowed_keys=("CUSTOM_ALLOWED",),
+        extra={"EXTRA_NUM": "42", "SKIP_NONE": None},  # type: ignore[dict-item]
+    )
+    assert env.get("CUSTOM_ALLOWED") == "ok-val"
+    assert env.get("EXTRA_NUM") == "42"
+    assert "SKIP_NONE" not in env
+    for secret_key in (
+        "ICKEY_APPKEY",
+        "PULSAR_GATEWAY_SIGNING_KEY",
+        "NUVO_PREVIEW_SECRET",
+        "DEEPSEEK_API_KEY",
+    ):
+        assert secret_key not in env
+
+
+def test_cross_channel_mismatch_and_bare_key_interception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        po_allow=["u_same"],
+        pick_allow=["u_same"],
+        inbound_allow=["u_same"],
+        wecom_map={
+            "by_wecom_id": {
+                "u_same": {"bh": "zly"},
+                "dws:u_pref": {"bh": "wxj"},
+                "u_pref": {"bh": "wrong"},
+                "wob_only": {"bh": "mll"},
+            }
+        },
+    )
+    _make_session(paths, "zly", "newnuvo")
+
+    mismatch_caller = {"channel": "wecom", "contact_id": "dws:u_same", "chat_type": "dm"}
+    for mod, args in (
+        (erp_query, {"query": "stock"}),
+        (erp_perm, {"action": "whois", "name": "张三"}),
+        (erp_po, {"action": "cancel", "stock_no": "PO1234"}),
+        (erp_stock_pick, {"action": "plan_lines", "order_no": "PO1"}),
+        (erp_purchase_inbound, {"action": "po_lines", "po_no": "PO1"}),
+    ):
+        with pytest.raises(AdapterError) as exc:
+            mod.handle_request({"arguments": args, "caller": mismatch_caller})
+        assert exc.value.code == "CHANNEL_MISMATCH"
+
+    # Prefixed entry dws:u_pref takes precedence over bare u_pref
+    seen_ids: list[str] = []
+    erp_query.handle_request(
+        {"arguments": {"query": "stock"}, "caller": {"contact_id": "dws:u_pref", "chat_type": "dm"}},
+        runner=lambda cmd, _e, _t: (seen_ids.append(cmd[cmd.index("--wecom-id") + 1]) or (0, "ok", "")),
+    )
+    assert seen_ids == ["dws:u_pref"]
+
+    # Cross-channel bare key interception: wecom:u_same must not match bare u_same; dws:wob_only must not match bare wob_only
+    for bad_caller in (
+        {"contact_id": "wecom:u_same", "chat_type": "dm"},
+        {"contact_id": "dws:wob_only", "chat_type": "dm"},
+    ):
+        with pytest.raises(AdapterError) as exc_q:
+            erp_query.handle_request(
+                {"arguments": {"query": "stock"}, "caller": bad_caller},
+                runner=lambda _c, _e, _t: (0, "ok", ""),
+            )
+        assert exc_q.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Allowlist also rejects wecom:u_same against bare u_same entry
+    for write_mod, write_args in (
+        (erp_po, {"action": "cancel", "stock_no": "PO1234"}),
+        (erp_stock_pick, {"action": "plan_lines", "order_no": "PO1"}),
+        (erp_purchase_inbound, {"action": "po_lines", "po_no": "PO1"}),
+    ):
+        with pytest.raises(AdapterError) as exc_w:
+            write_mod.handle_request({"arguments": write_args, "caller": {"contact_id": "wecom:u_same", "chat_type": "dm"}})
+        assert exc_w.value.code == "NOT_ALLOWLISTED"
+
+    # dws:wob_only must not match bare wob_only in write adapters either
+    _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        po_allow=["dws:wob_only"],
+        pick_allow=["dws:wob_only"],
+        inbound_allow=["dws:wob_only"],
+        wecom_map={"by_wecom_id": {"wob_only": {"bh": "zly"}}},
+    )
+    for write_mod, write_args in (
+        (erp_po, {"action": "cancel", "stock_no": "PO1234"}),
+        (erp_stock_pick, {"action": "plan_lines", "order_no": "PO1"}),
+        (erp_purchase_inbound, {"action": "po_lines", "po_no": "PO1"}),
+    ):
+        with pytest.raises(AdapterError) as exc_wob:
+            write_mod.handle_request({"arguments": write_args, "caller": {"contact_id": "dws:wob_only", "chat_type": "dm"}})
+        assert exc_wob.value.code == "UNBOUND_ERP_ACCOUNT"
+
+
+def test_erp_perm_dm_only_bare_cid_and_env_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        wecom_map={"by_wecom_id": {"dws:0219283016": {"bh": "mll"}}},
+    )
+    for secret_key in ("ICKEY_APPKEY", "PULSAR_GATEWAY_SIGNING_KEY", "NUVO_PREVIEW_SECRET", "DEEPSEEK_API_KEY"):
+        monkeypatch.setenv(secret_key, "secret-value")
+
+    dm_caller = {"contact_id": "dws:0219283016", "chat_type": "dm"}
+    action_cases = [
+        {"action": "apply", "menus": ["010707"]},
+        {"action": "decide", "request_id": "QX-1", "decision": "approve"},
+        {"action": "bind", "target": "123456", "bh": "zly"},
+        {"action": "unbind", "target": "123456"},
+        {"action": "whois", "name": "张三"},
+    ]
+    for args in action_cases:
+        for bad_extra in ({"chat_type": "group"}, {"chat_type": "2"}, {"chat_type": "unknown"}, {"synthetic": True}):
+            with pytest.raises(AdapterError) as exc:
+                erp_perm.handle_request(
+                    {"arguments": args, "caller": {**dm_caller, **bad_extra}},
+                    runner=lambda _c, _e, _t: (0, "ok", ""),
+                )
+            assert exc.value.code == "DM_ONLY"
+
+    # Cross-channel wecom non-wob id fails closed instead of leaking bare digits to perm_flow.py
+    with pytest.raises(AdapterError) as exc_wecom:
+        erp_perm.handle_request(
+            {"arguments": {"action": "whois", "name": "张三"}, "caller": {"contact_id": "wecom:0219283016", "chat_type": "dm"}},
+            runner=lambda _c, _e, _t: (0, "ok", ""),
+        )
+    assert exc_wecom.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Prefixed map entry still passes bare_cid to --wecom-id and temp DWS_TASK_CONTEXT_FILE, and isolates secrets
+    captured: list[tuple[list[str], dict[str, str], str]] = []
+
+    def cap_runner(cmd: list[str], env: dict[str, str], _t: float) -> tuple[int, str, str]:
+        ctx_raw = Path(env["DWS_TASK_CONTEXT_FILE"]).read_text(encoding="utf-8")
+        captured.append((cmd, env, ctx_raw))
+        return 0, "done", ""
+
+    r_ok = erp_perm.handle_request({"arguments": {"action": "whois", "name": "张三"}, "caller": dm_caller}, runner=cap_runner)
+    assert r_ok["ok"] is True
+    cmd, env, ctx_raw = captured[0]
+    assert cmd[cmd.index("--wecom-id") + 1] == "0219283016"
+    assert json.loads(ctx_raw)["contact_id"] == "0219283016"
+    assert "DWS_ERP_WECOM_MAP" in env and "DWS_AGENT_CONFIG" in env
+    for secret_key in ("ICKEY_APPKEY", "PULSAR_GATEWAY_SIGNING_KEY", "NUVO_PREVIEW_SECRET", "DEEPSEEK_API_KEY"):
+        assert secret_key not in env
+
+    # _write_temp_task_context never defaults "2" or missing chat_type to "dm"
+    for raw_ct, expected_ct in (("2", "group"), (None, "unknown"), ("weird", "unknown")):
+        c = {"contact_id": "dws:0219283016"} if raw_ct is None else {"contact_id": "dws:0219283016", "chat_type": raw_ct}
+        ctx_path, ctx_json = erp_perm._write_temp_task_context(c, "0219283016")
+        try:
+            assert json.loads(ctx_json)["chat_type"] == expected_ct
+        finally:
+            Path(ctx_path).unlink(missing_ok=True)
+
+
+def test_erp_query_chat_type_env_isolation_and_rc_nonzero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_erp_env(tmp_path, monkeypatch, wecom_map={"by_wecom_id": {"u1": {"bh": "zly"}}})
+    for secret_key in ("ICKEY_APPKEY", "PULSAR_GATEWAY_SIGNING_KEY", "NUVO_PREVIEW_SECRET", "DEEPSEEK_API_KEY"):
+        monkeypatch.setenv(secret_key, "secret-value")
+
+    seen_envs: list[dict[str, str]] = []
+
+    def cap_runner(_cmd: list[str], env: dict[str, str], _t: float) -> tuple[int, str, str]:
+        seen_envs.append(env)
+        return 1, "查询异常：数据库超时", ""
+
+    for raw_ct, expected_ct in (("2", "group"), (None, "unknown"), ("mystery", "unknown")):
+        caller: dict[str, Any] = {"contact_id": "dws:u1"} if raw_ct is None else {"contact_id": "dws:u1", "chat_type": raw_ct}
+        res = erp_query.handle_request({"arguments": {"query": "stock"}, "caller": caller}, runner=cap_runner)
+        assert res["ok"] is False and res["exit_code"] == 1
+        assert "查询异常：数据库超时" in res["text"]
+        env = seen_envs[-1]
+        assert json.loads(env["DWS_TASK_CONTEXT"])["chat_type"] == expected_ct
+        assert "DWS_ERP_WECOM_MAP" in env and "DWS_AGENT_CONFIG" in env
+        for secret_key in ("ICKEY_APPKEY", "PULSAR_GATEWAY_SIGNING_KEY", "NUVO_PREVIEW_SECRET", "DEEPSEEK_API_KEY"):
+            assert secret_key not in env
+
+
+def test_write_adapters_protected_ops_env_isolation_and_p1_9_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        po_allow=["u_po"],
+        pick_allow=["u_pick"],
+        inbound_allow=["u_mll", "u_agent", "u_ok"],
+        wecom_map={
+            "by_wecom_id": {
+                "u_po": {"bh": "kss"},
+                "u_pick": {"bh": "wxl"},
+                "u_mll": {"bh": "mll"},
+                "u_agent": {"bh": "agent001"},
+                "u_ok": {"bh": "zly"},
+            }
+        },
+        protected_ops=None,  # omitted -> defaults must still protect mll & agent001
+    )
+    _make_session(paths, "kss", "newnuvo")
+    _make_session(paths, "wxl", "newnuvo")
+    _make_session(paths, "zly", "newnuvo")
+
+    # P1-3: default protected_ops blocks both mll and agent001 on erp_purchase_inbound
+    for prot_uid in ("dws:u_mll", "dws:u_agent"):
+        with pytest.raises(AdapterError) as exc_prot:
+            erp_purchase_inbound.handle_request(
+                {"arguments": {"action": "po_lines", "po_no": "2026003089"}, "caller": {"contact_id": prot_uid, "chat_type": "dm"}}
+            )
+        assert exc_prot.value.code == "PROTECTED_OPERATOR"
+
+    # P1-8: subprocess env isolation on all three write adapters
+    for secret_key in ("ICKEY_APPKEY", "PULSAR_GATEWAY_SIGNING_KEY", "NUVO_PREVIEW_SECRET", "DEEPSEEK_API_KEY", "ERP_SECRET"):
+        monkeypatch.setenv(secret_key, "secret-value")
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_sub(_cmd: list[str], **kwargs: Any) -> Any:
+        captured_envs.append(kwargs["env"])
+        return type("P", (), {"returncode": 0, "stdout": b"ok", "stderr": b""})()
+
+    monkeypatch.setattr(subprocess, "run", fake_sub)
+    for mod in (erp_po, erp_stock_pick, erp_purchase_inbound):
+        rc, out = mod._default_ps_runner(paths["erp_cli"], ["ping"], 5.0)
+        assert rc == 0 and out == "ok"
+        env = captured_envs[-1]
+        for secret_key in ("ICKEY_APPKEY", "PULSAR_GATEWAY_SIGNING_KEY", "NUVO_PREVIEW_SECRET", "DEEPSEEK_API_KEY", "ERP_SECRET"):
+            assert secret_key not in env
+
+    # P1-9: erp_stock_pick limit=0 / negative / fractional < 1 rejected
+    pick_caller = {"contact_id": "dws:u_pick", "chat_type": "dm"}
+    for bad_lim in (0, -5, 0.5):
+        with pytest.raises(AdapterError) as exc_lim:
+            erp_stock_pick.handle_request(
+                {"arguments": {"action": "plan_lines", "order_no": "PO.1", "limit": bad_lim}, "caller": pick_caller},
+                pipe_query=lambda _d, _s, _m: {"ok": True, "cols": [], "rows": []},
+            )
+        assert exc_lim.value.code == "INVALID_ARG"
+
+    # P1-9: leading '-' and NUL rejected across erp_po / erp_stock_pick / erp_purchase_inbound
+    po_caller = {"contact_id": "dws:u_po", "chat_type": "dm"}
+    for bad_args in (
+        {"action": "create", "client": "001", "items": [{"item_no": "-evil", "qty": 1}]},
+        {"action": "create", "client": "001", "items": [{"item_no": "X1", "qty": 1}], "stock_man": "-flag"},
+        {"action": "create", "client": "001", "items": [{"item_no": "X1", "qty": 1}], "stock_man": "a\x00b"},
+        {"action": "cancel", "stock_no": "PO1234", "note": "-flag"},
+        {"action": "cancel", "stock_no": "PO1234", "note": "bad\x00note"},
+    ):
+        with pytest.raises(AdapterError) as exc_po:
+            erp_po.handle_request({"arguments": bad_args, "caller": po_caller})
+        assert exc_po.value.code == "INVALID_ARG"
+
+    for bad_args in (
+        {"action": "plan_lines", "order_no": "-flag"},
+        {"action": "plan_lines", "order_no": "PO1", "component_no": "-flag"},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1}], "by_man": "-flag"},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1}], "by_man": "a\x00b"},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1}], "dj_no": "-flag"},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1}], "location": "-flag"},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1, "location": "-flag"}]},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1, "order_no": "-flag"}]},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "-IT1", "qty": 1}]},
+        {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 1}], "note": "-flag"},
+    ):
+        with pytest.raises(AdapterError) as exc_sp:
+            erp_stock_pick.handle_request({"arguments": bad_args, "caller": pick_caller})
+        assert exc_sp.value.code == "INVALID_ARG"
+
+    in_caller = {"contact_id": "dws:u_ok", "chat_type": "dm"}
+    for bad_args in (
+        {"action": "po_lines", "po_no": "2026003089", "item_filter": "-flag"},
+        {"action": "po_lines", "po_no": "2026003089", "item_filter": "a\x00b"},
+        {"action": "create", "po_no": "2026003089", "delivery_no": "-flag", "items": [{"po_xh": 1, "qty": 1}]},
+        {"action": "create", "po_no": "2026003089", "delivery_no": "D1", "remark": "-flag", "items": [{"po_xh": 1, "qty": 1}]},
+        {"action": "create", "po_no": "2026003089", "delivery_no": "D1", "remark": "a\x00b", "items": [{"po_xh": 1, "qty": 1}]},
+        {"action": "create", "po_no": "2026003089", "delivery_no": "D1", "items": [{"po_xh": 1, "qty": 1, "location": "-flag"}]},
+        {"action": "create", "po_no": "2026003089", "delivery_no": "D1", "note": "-flag", "items": [{"po_xh": 1, "qty": 1}]},
+    ):
+        with pytest.raises(AdapterError) as exc_in:
+            erp_purchase_inbound.handle_request({"arguments": bad_args, "caller": in_caller})
+        assert exc_in.value.code == "INVALID_ARG"
+
+
+def test_legacy_erpquery_scripts_honor_env_overrides(tmp_path: Path) -> None:
+    map_path = tmp_path / "custom-map.json"
+    cfg_path = tmp_path / "custom-agent-config.json"
+    svc_path = tmp_path / "custom-service-config.json"
+    map_path.write_text(json.dumps({"by_wecom_id": {"1001": {"bh": "envop"}}}), encoding="utf-8")
+    cfg_path.write_text(
+        json.dumps({"admin": {"bh": "envadm", "name": "EnvAdmin", "dingtalk_ids": ["1001"]}}),
+        encoding="utf-8",
+    )
+    svc_path.write_text(json.dumps({"wecom": {"node": "custom-node"}}), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["DWS_ERP_WECOM_MAP"] = str(map_path)
+    env["DWS_AGENT_CONFIG"] = str(cfg_path)
+    env["DWS_SERVICE_CONFIG"] = str(svc_path)
+    script = (
+        "import json, sys, types\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'services' / 'sksoft_erp' / 'erpquery')!r})\n"
+        "sys.modules['queries_v1'] = types.SimpleNamespace(QUERIES=[], BY_KEY={})\n"
+        "sys.modules['build'] = types.SimpleNamespace(render=lambda *a, **k: '', MAX_LIMIT=100)\n"
+        "import erp_query, perm_flow\n"
+        "bh, why = erp_query.bh_for_wecom('1001')\n"
+        "perm_flow._write_map_entry('2002', {'bh': 'newop'})\n"
+        "node, _ = perm_flow._wecom_cli()\n"
+        "print(json.dumps({\n"
+        "  'bh': bh, 'why': why,\n"
+        "  'q_map': erp_query._wecom_map_path(),\n"
+        "  'q_cfg': erp_query._agent_config_path(),\n"
+        "  'approver_bh': perm_flow.APPROVER_BH,\n"
+        "  'entries': perm_flow._map_entries(),\n"
+        "  'node': node,\n"
+        "}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    data = json.loads(proc.stdout)
+    assert data["bh"] == "envop" and data["why"] == ""
+    assert data["q_map"] == str(map_path)
+    assert data["q_cfg"] == str(cfg_path)
+    assert data["approver_bh"] == "envadm"
+    assert data["entries"]["2002"]["bh"] == "newop"
+    assert data["node"] == "custom-node"

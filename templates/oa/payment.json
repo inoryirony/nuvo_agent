@@ -1,0 +1,33 @@
+{
+  "template_id": "payment",
+  "version": "1.0.0",
+  "status": "active",
+  "process_code": "PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E",
+  "voucher_type": "payment",
+  "title": "用款申请单",
+  "org_name": "杭州罗孚音响有限公司",
+  "page_orientation": "portrait",
+  "expected_pages": 1,
+  "require_business_id_in_pdf": true,
+  "layout_kind": "payment_grid",
+  "fields": [
+    { "key": "business_id", "label": "审批编号", "kind": "business_id", "required": true, "span": 1 },
+    { "key": "apply_date", "label": "申请时间", "kind": "date", "required": false, "form_names": ["申请日期"], "span": 1 },
+    { "key": "dept", "label": "申请人部门", "kind": "dept", "required": false, "span": 1 },
+    { "key": "applicant", "label": "申请人", "kind": "user", "required": true, "span": 1 },
+    { "key": "payee", "label": "收款单位", "kind": "text", "required": true, "form_names": ["收款单位"], "span": 2 },
+    { "key": "account", "label": "账号", "kind": "text", "required": false, "form_names": ["账号"], "span": 1 },
+    { "key": "bank", "label": "开户银行", "kind": "text", "required": false, "form_names": ["开户银行"], "span": 1 },
+    { "key": "amount_num", "label": "付款金额（元）", "kind": "money", "required": true, "form_names": ["付款金额（元）", "本次付款金额（元）"], "span": 1 },
+    { "key": "amount_upper", "label": "金额大写", "kind": "amount_upper", "required": false, "ext_upper_from": "amount_num", "span": 1 },
+    { "key": "purpose", "label": "用款用途", "kind": "multiline", "required": true, "form_names": ["用款用途"], "span": 2 }
+  ],
+  "detail_table": null,
+  "approval_slots": [
+    { "label": "部门主管", "match_keywords": ["部门主管", "直接主管"], "exclude_keywords": [] },
+    { "label": "会计主管", "match_keywords": ["财务主管", "会计主管"], "exclude_keywords": [] },
+    { "label": "总经理", "match_keywords": ["总经理"], "exclude_keywords": ["副总经理"] }
+  ],
+  "confirmed_by": "legacy-builtin",
+  "approved_by_msg_id": "legacy-builtin-payment"
+}

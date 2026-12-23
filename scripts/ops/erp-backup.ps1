@@ -1,4 +1,4 @@
-# erp-backup.ps1 - daily local backup of ERP databases (SQL Server 2000 @ 192.168.1.3)
+﻿# erp-backup.ps1 - daily local backup of ERP databases (SQL Server 2000 @ 192.168.1.3)
 # Strategy: BACKUP DATABASE over named-pipe TDS -> UNC staging share -> robocopy local
 #           -> zip via tar.exe -> delete ONLY this run's remote .bak -> atomic stage promote
 #           -> keep N valid dated generations.

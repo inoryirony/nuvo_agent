@@ -1114,8 +1114,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req.get("action") or req.get("tool") or "").strip()
     if action not in {"erp_cg_plan_draft", "mcp__erp__erp_cg_plan_draft"}:
         raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}")
-    args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
-    caller = req.get("caller") if isinstance(req.get("caller"), dict) else {}
+    raw_args = req.get("arguments")
+    raw_caller = req.get("caller")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    caller: dict[str, Any] = raw_caller if isinstance(raw_caller, dict) else {}
     try:
         return execute_cg_plan_draft(args, caller)
     except AdapterError as exc:

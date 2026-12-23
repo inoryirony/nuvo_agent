@@ -718,9 +718,15 @@ def test_erp_service_describe_tools_uniqueness_and_count() -> None:
         "erp_po_confirm",
         "erp_mrp_compile_list",
         "erp_mrp_compile",
+        "erp_cg_plan_draft",
+        "erp_query",
+        "erp_perm",
+        "erp_po",
+        "erp_stock_pick",
+        "erp_purchase_inbound",
     ]
-    assert len(names) == len(set(names)) == 8
-    assert len(actions) == len(set(actions)) == 8
+    assert len(names) == len(set(names)) == 14
+    assert len(actions) == len(set(actions)) == 14
 
 
 def test_erp_service_routing_for_all_tools_and_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -802,6 +808,12 @@ def test_erp_service_cli_subprocess_describe_and_child_error() -> None:
         "erp_po_confirm",
         "erp_mrp_compile_list",
         "erp_mrp_compile",
+        "erp_cg_plan_draft",
+        "erp_query",
+        "erp_perm",
+        "erp_po",
+        "erp_stock_pick",
+        "erp_purchase_inbound",
     ]
 
     # Child AdapterError (e.g. UNBOUND_ERP_ACCOUNT from erp_stock_draft) serializes cleanly
@@ -971,9 +983,9 @@ def test_ps1_hardening_invariants_and_encodings() -> None:
     assert "WHERE RTRIM(order_no)=" not in erp_src
 
     bridge_raw = (repo / "services" / "sksoft_erp" / "erp-bridge.ps1").read_bytes()
-    assert bridge_raw.startswith(b"\xef\xbb\xbf")
-    if os.name == "posix":
-        assert b"\r\n" not in bridge_raw
+    assert bridge_raw.startswith(b"\xef\xbb\xbf") and not bridge_raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
+    assert b"\r\n" in bridge_raw
+    assert b"\n" not in bridge_raw.replace(b"\r\n", b"")
     bridge_src = bridge_raw[3:].decode("utf-8")
     assert "$env:NUVO_POWERSHELL_BIN" in bridge_src
     assert "if($cand -and \"$($cand.msgid)\" -eq $MsgId)" in bridge_src

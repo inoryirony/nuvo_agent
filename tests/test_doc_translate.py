@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from tools import doc_translate
+from adapters.office import doc_translate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -209,7 +209,7 @@ class _FakeHttpResp:
 
 def test_describe_and_invoke_cli_roundtrip(tmp_path: Path) -> None:
     desc_proc = subprocess.run(
-        [sys.executable, "-m", "tools.doc_translate", "--describe"],
+        [sys.executable, "-m", "adapters.office.doc_translate", "--describe"],
         cwd=str(REPO_ROOT),
         env=_subproc_env(),
         capture_output=True,
@@ -239,7 +239,7 @@ def test_describe_and_invoke_cli_roundtrip(tmp_path: Path) -> None:
         }
     )
     inv_proc = subprocess.run(
-        [sys.executable, "-m", "tools.doc_translate", "--invoke"],
+        [sys.executable, "-m", "adapters.office.doc_translate", "--invoke"],
         cwd=str(REPO_ROOT),
         env=_subproc_env({"PULSAR_DOC_ALLOWED_DIRS": str(tmp_path)}),
         input=req_json,
@@ -271,7 +271,7 @@ def test_tool_gateway_discovers_and_invokes_doc_translate(
                     "doc_translate": {
                         "kind": "exec",
                         "lock": "doc_translate",
-                        "command": [sys.executable, "-X", "utf8", str(REPO_ROOT / "tools" / "doc_translate.py")],
+                        "command": [sys.executable, "-X", "utf8", str(REPO_ROOT / "adapters" / "office" / "doc_translate.py")],
                         "cwd": str(REPO_ROOT),
                         "discover": True,
                         "env": {"PULSAR_DOC_ALLOWED_DIRS": str(tmp_path)},

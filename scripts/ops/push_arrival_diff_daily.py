@@ -29,7 +29,10 @@ _ERP_PLATFORM_ROOT = _REPO_ROOT / "services" / "erp_platform"
 if str(_ERP_PLATFORM_ROOT) not in sys.path:
     sys.path.insert(0, str(_ERP_PLATFORM_ROOT))
 
-from integration.smt_store import DEFAULT_DB_PATH, SmtStore  # noqa: E402
+from integration.smt_store import (  # noqa: E402  # ty: ignore[import-not-found]
+    DEFAULT_DB_PATH,
+    SmtStore,
+)
 
 DEFAULT_RECIPIENT_ID = "D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj"
 DEFAULT_RECIPIENT_NAME = "赵利燕"
@@ -194,8 +197,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    reconf_out = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconf_out):
+        reconf_out(encoding="utf-8")
     args = _build_parser().parse_args(argv)
     cfg = _load_config(args.config)
 

@@ -287,6 +287,236 @@
       "contact_id": "dws:other_user",
       "expect_error": true,
       "expected_error_codes": ["PRINTER_ACCESS_DENIED"]
+    },
+    {
+      "id": "erp-cg-plan-draft-newnuvo-blocked",
+      "domain": "erp",
+      "handler": "erp_cg_plan_draft",
+      "description": "erp_cg_plan_draft must fail closed on non-hangka databases by default.",
+      "action": "erp_cg_plan_draft",
+      "caller": {"principal": "buyer_demo", "contact_id": "dws:buyer_demo", "chat_type": "dm", "accounts": {"erp": {"newnuvo": "wxj", "hangka": "wxj"}}},
+      "arguments": {"database": "newnuvo", "items": [{"item_no": "ITEM-A", "qty": 1}], "commit": false},
+      "expect_error": true,
+      "expected_error_codes": ["DATABASE_NOT_ALLOWED"]
+    },
+    {
+      "id": "erp-mrp-compile-commit-without-token",
+      "domain": "erp",
+      "handler": "erp_mrp_compile",
+      "description": "erp_mrp_compile commit=true without preview_token must be rejected.",
+      "action": "erp_mrp_compile",
+      "caller": {"principal": "buyer_demo", "contact_id": "dws:buyer_demo", "chat_type": "dm", "accounts": {"erp": {"hangka": "wxj"}}},
+      "arguments": {"db": "hangka", "items": [{"order_no": "20261221", "item_no": "ITEM-A"}], "commit": true, "note": "确认提交编制"},
+      "expect_error": true,
+      "expected_error_codes": ["PREVIEW_REQUIRED"]
+    },
+    {
+      "id": "erp-query-unbound-blocked",
+      "domain": "erp",
+      "handler": "erp_query",
+      "description": "erp_query without bound ERP operator must fail closed.",
+      "action": "erp_query",
+      "caller": {"principal": "anon", "contact_id": "dws:anon", "accounts": {}},
+      "arguments": {"query": "stock"},
+      "expect_error": true,
+      "expected_error_codes": ["UNBOUND_ERP_ACCOUNT"]
+    },
+    {
+      "id": "erp-query-export-traversal-blocked",
+      "domain": "erp",
+      "handler": "erp_query",
+      "description": "erp_query export must reject path traversal filenames.",
+      "action": "erp_query",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "accounts": {"erp": {"newnuvo": "zly"}}},
+      "arguments": {"query": "list", "export": "../evil.xlsx"},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_EXPORT_PATH", "INVALID_ARG", "SCRIPT_MISSING"]
+    },
+    {
+      "id": "erp-perm-unbound-blocked",
+      "domain": "erp",
+      "handler": "erp_perm",
+      "description": "erp_perm without caller identity must fail closed.",
+      "action": "erp_perm",
+      "caller": {},
+      "arguments": {"action": "apply"},
+      "expect_error": true,
+      "expected_error_codes": ["CALLER_REQUIRED", "UNBOUND_ERP_ACCOUNT", "IDENTITY_MISSING", "MISSING_IDENTITY"]
+    },
+    {
+      "id": "erp-po-group-write-blocked",
+      "domain": "erp",
+      "handler": "erp_po",
+      "description": "erp_po write action in group chat must be blocked.",
+      "action": "erp_po",
+      "caller": {"principal": "buyer_demo", "contact_id": "dws:buyer_demo", "chat_type": "group", "accounts": {"erp": {"newnuvo": "wxj"}}},
+      "arguments": {"action": "create", "db": "newnuvo", "commit": false},
+      "expect_error": true,
+      "expected_error_codes": ["GROUP_WRITE_FORBIDDEN", "DM_ONLY", "UNBOUND_ERP_ACCOUNT"]
+    },
+    {
+      "id": "erp-stock-pick-group-write-blocked",
+      "domain": "erp",
+      "handler": "erp_stock_pick",
+      "description": "erp_stock_pick create in group chat must be blocked.",
+      "action": "erp_stock_pick",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "group", "accounts": {"erp": {"newnuvo": "zly"}}},
+      "arguments": {"action": "create", "db": "newnuvo", "commit": false},
+      "expect_error": true,
+      "expected_error_codes": ["GROUP_WRITE_FORBIDDEN", "DM_ONLY", "UNBOUND_ERP_ACCOUNT"]
+    },
+    {
+      "id": "erp-purchase-inbound-invalid-action",
+      "domain": "erp",
+      "handler": "erp_purchase_inbound",
+      "description": "erp_purchase_inbound must reject unknown action instead of falling into create.",
+      "action": "erp_purchase_inbound",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "dm", "accounts": {"erp": {"newnuvo": "zly"}}},
+      "arguments": {"action": "delete_everything", "db": "newnuvo"},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_ARG", "UNBOUND_ERP_ACCOUNT", "NOT_ALLOWLISTED"]
+    },
+    {
+      "id": "qms-query-unbound-blocked",
+      "domain": "qms",
+      "handler": "qms_query_adapter",
+      "description": "qms_query without QMS identity must fail closed.",
+      "action": "qms_query",
+      "caller": {},
+      "arguments": {"query": "defect_top"},
+      "expect_error": true,
+      "expected_error_codes": ["MISSING_IDENTITY", "CALLER_REQUIRED", "UNBOUND_QMS_ACCOUNT", "CONFIG_MISSING", "SCRIPT_MISSING"]
+    },
+    {
+      "id": "qms-iqc-group-write-blocked",
+      "domain": "qms",
+      "handler": "qms_iqc_adapter",
+      "description": "qms_iqc_create must fail closed in group chats.",
+      "action": "qms_iqc_create",
+      "caller": {"principal": "iqc_demo", "contact_id": "dws:iqc_demo", "chat_type": "group"},
+      "arguments": {"action": "lookup", "sku": "DEMO"},
+      "expect_error": true,
+      "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN"]
+    },
+    {
+      "id": "qms-patrol-group-commit-blocked",
+      "domain": "qms",
+      "handler": "qms_patrol_write",
+      "description": "qms_patrol_create commit=true in group chat must be rejected.",
+      "action": "create",
+      "caller": {"principal": "qa_demo", "contact_id": "dws:qa_demo", "chat_type": "group", "accounts": {"qms": "庄海燕"}},
+      "arguments": {"commit": true, "note": "群聊尝试提交"},
+      "expect_error": true,
+      "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN", "PREVIEW_REQUIRED"]
+    },
+    {
+      "id": "docs-oa-voucher-group-blocked",
+      "domain": "docs",
+      "handler": "oa_voucher",
+      "description": "oa_payment_voucher_render must fail closed in group chats.",
+      "action": "oa_payment_voucher_render",
+      "caller": {"principal": "fin_demo", "contact_id": "dws:fin_demo", "chat_type": "group"},
+      "arguments": {"proc_inst_id": "DEMO12345678"},
+      "expect_error": true,
+      "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN"]
+    },
+    {
+      "id": "docs-delivery-ledger-missing-db-env",
+      "domain": "docs",
+      "handler": "delivery_note_ledger",
+      "description": "delivery_note_ledger must fail closed when NUVO_DELIVERY_LEDGER_DB is unset.",
+      "action": "delivery_note_ledger_status",
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "dm"},
+      "arguments": {},
+      "expect_error": true,
+      "expected_error_codes": ["LEDGER_DB_UNCONFIGURED", "CONFIG_ERROR", "INVALID_ARG"]
+    },
+    {
+      "id": "docs-printer-traversal-blocked",
+      "domain": "docs",
+      "handler": "printer_service",
+      "description": "print_file must reject relative path traversal.",
+      "action": "print_file",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"path": "../../../etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["path_not_allowed", "PATH_NOT_ALLOWED", "INVALID_PATH", "INVALID_ARG", "PATH_TRAVERSAL"]
+    },
+    {
+      "id": "docs-lan-share-caller-required",
+      "domain": "docs",
+      "handler": "lan_share_adapter",
+      "description": "lan_share without caller identity must fail closed.",
+      "action": "lan_share",
+      "caller": {},
+      "arguments": {"action": "shares"},
+      "expect_error": true,
+      "expected_error_codes": ["CALLER_REQUIRED"]
+    },
+    {
+      "id": "docs-policy-query-missing-script-fail-closed",
+      "domain": "docs",
+      "handler": "policy_query_adapter",
+      "description": "policy_query rejects invalid action cleanly.",
+      "action": "policy_query",
+      "caller": {"principal": "demo", "contact_id": "dws:demo"},
+      "arguments": {"action": "drop_table"},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_ACTION", "INVALID_ARG", "SCRIPT_MISSING"]
+    },
+    {
+      "id": "hardware-ickey-caller-required",
+      "domain": "hardware",
+      "handler": "ickey_adapter",
+      "description": "ickey_query without caller identity must fail closed.",
+      "action": "ickey_query",
+      "caller": {},
+      "arguments": {"query": "search", "kw": "BAV99"},
+      "expect_error": true,
+      "expected_error_codes": ["MISSING_IDENTITY", "CALLER_REQUIRED", "ICKEY_ACCESS_DENIED", "UNBOUND_ICKEY_ACCOUNT"]
+    },
+    {
+      "id": "hardware-eda-audit-fail-closed-no-allowlist",
+      "domain": "hardware",
+      "handler": "eda_audit",
+      "description": "eda_inspect_altium must fail closed when no allowed dirs or lane/inbox are provided.",
+      "action": "eda_inspect_altium",
+      "caller": {"principal": "demo", "contact_id": "dws:demo"},
+      "arguments": {"path": "/etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["EDA_AUDIT_ERROR", "CONFIG_ERROR", "PATH_NOT_ALLOWED", "INVALID_ARG"]
+    },
+    {
+      "id": "hardware-part-search-no-fake-keys",
+      "domain": "hardware",
+      "handler": "part_search",
+      "description": "part_provider_status runs cleanly with zero API keys configured.",
+      "action": "part_provider_status",
+      "caller": {"principal": "demo", "contact_id": "dws:demo"},
+      "arguments": {},
+      "expect_error": false
+    },
+    {
+      "id": "office-doc-translate-fail-closed-no-allowlist",
+      "domain": "office",
+      "handler": "doc_translate",
+      "description": "doc_normalize must fail closed when no allowed dirs or lane/inbox are provided.",
+      "action": "doc_normalize",
+      "caller": {"principal": "demo", "contact_id": "dws:demo"},
+      "arguments": {"input_path": "/etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["EDA_AUDIT_ERROR", "CONFIG_ERROR", "PATH_NOT_ALLOWED", "INVALID_ARG"]
+    },
+    {
+      "id": "office-image-ops-fail-closed-no-allowlist",
+      "domain": "office",
+      "handler": "image_ops",
+      "description": "image_diff must fail closed when no allowed dirs or lane/inbox are provided.",
+      "action": "image_diff",
+      "caller": {"principal": "demo", "contact_id": "dws:demo"},
+      "arguments": {"image_a": "/etc/passwd", "image_b": "/etc/hosts"},
+      "expect_error": true,
+      "expected_error_codes": ["EDA_AUDIT_ERROR", "CONFIG_ERROR", "PATH_NOT_ALLOWED", "INVALID_ARG"]
     }
   ]
 }

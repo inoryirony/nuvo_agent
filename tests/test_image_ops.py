@@ -1,4 +1,4 @@
-"""Tests for tools.image_ops (unit, security, regression, CLI, and ToolGatewayServer integration)."""
+"""Tests for adapters.office.image_ops (unit, security, regression, CLI, and ToolGatewayServer integration)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import pytest
 Image = pytest.importorskip("PIL.Image")
 ImageDraw = pytest.importorskip("PIL.ImageDraw")
 
-from tools import image_ops  # noqa: E402
+from adapters.office import image_ops  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -94,7 +94,7 @@ def _avg_luma(img: Image.Image, box: tuple[int, int, int, int]) -> float:
 def test_cli_describe_invoke_cjk_and_exit_codes(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     proc = subprocess.run(
-        [sys.executable, "-m", "tools.image_ops", "--describe"],
+        [sys.executable, "-m", "adapters.office.image_ops", "--describe"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -122,7 +122,7 @@ def test_cli_describe_invoke_cjk_and_exit_codes(tmp_path: Path) -> None:
         "arguments": {"image_a": str(img_a), "image_b": str(img_b)},
     }
     proc2 = subprocess.run(
-        [sys.executable, "-m", "tools.image_ops", "--invoke"],
+        [sys.executable, "-m", "adapters.office.image_ops", "--invoke"],
         cwd=str(repo_root),
         input=json.dumps(invoke_payload, ensure_ascii=False),
         capture_output=True,
@@ -140,7 +140,7 @@ def test_cli_describe_invoke_cjk_and_exit_codes(tmp_path: Path) -> None:
 
     # Invalid stdin JSON returns exit code 2 + structured JSON error (P1-8)
     proc_bad = subprocess.run(
-        [sys.executable, "-m", "tools.image_ops", "--invoke"],
+        [sys.executable, "-m", "adapters.office.image_ops", "--invoke"],
         cwd=str(repo_root),
         input="{not-json",
         capture_output=True,
@@ -156,7 +156,7 @@ def test_cli_describe_invoke_cjk_and_exit_codes(tmp_path: Path) -> None:
 
     # Unknown CLI flag rejects cleanly with exit code 2 without hanging on stdin (P2-6)
     proc_flag = subprocess.run(
-        [sys.executable, "-m", "tools.image_ops", "--unknown-flag"],
+        [sys.executable, "-m", "adapters.office.image_ops", "--unknown-flag"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -222,7 +222,7 @@ def test_tool_gateway_from_dict_discovery_and_invocation(tmp_path: Path) -> None
             "image_ops": {
                 "kind": "exec",
                 "lock": "image_ops",
-                "command": [sys.executable, "-X", "utf8", str(repo_root / "tools" / "image_ops.py")],
+                "command": [sys.executable, "-X", "utf8", str(repo_root / "adapters" / "office" / "image_ops.py")],
                 "cwd": str(repo_root),
                 "discover": True,
                 "timeout_sec": 30,

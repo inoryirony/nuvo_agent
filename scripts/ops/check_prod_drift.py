@@ -46,8 +46,15 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("sksoft-erp", "services/sksoft_erp/erp.ps1", r"D:\work\sksoft-erp\erp.ps1"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erp-bridge.ps1", r"D:\work\sksoft-erp\erp-bridge.ps1"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/erp_exec.ps1", r"D:\work\sksoft-erp\erpquery\erp_exec.ps1"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/erp_query.py", r"D:\work\sksoft-erp\erpquery\erp_query.py"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/perm_flow.py", r"D:\work\sksoft-erp\erpquery\perm_flow.py"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/export_deliver.mjs", r"D:\work\sksoft-erp\erpquery\export_deliver.mjs"),
     DriftMapping("sksoft-erp", "scripts/ops/erp-backup.ps1", r"D:\work\sksoft-erp\erp-backup.ps1"),
     DriftMapping("sksoft-erp", "scripts/ops/engram-backup.ps1", r"D:\work\sksoft-erp\engram-backup.ps1"),
+    # policy, printing & ickey
+    DriftMapping("policy", "services/policy/policy_query.py", r"D:\work\sksoft-erp\policy\policy_query.py"),
+    DriftMapping("printing", "services/printing/print_job.ps1", r"D:\work\dws-chat-agent\scripts\print_job.ps1"),
+    DriftMapping("ickey", "services/ickey/ickey_query.py", r"D:\work\ickey\ickeyquery\ickey_query.py"),
     # kustom-qms (authoritative source: services/kustom_qms/, NOT vendor/kustom-qms/)
     DriftMapping("kustom-qms", "services/kustom_qms/qms_iqc_write.py", r"D:\work\kustom-qms\qms_iqc_write.py"),
     DriftMapping("kustom-qms", "services/kustom_qms/qms_iqc_write_exec.ps1", r"D:\work\kustom-qms\qms_iqc_write_exec.ps1"),
@@ -61,12 +68,38 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("lan-share", "services/lan_share/sync_depts.py", r"D:\work\lan-share\sync_depts.py"),
     DriftMapping("lan-share", "services/lan_share/sync_mirrors.ps1", r"D:\work\lan-share\sync_mirrors.ps1"),
     DriftMapping("lan-share", "services/lan_share/sync_drive_backup.ps1", r"D:\work\lan-share\sync_drive_backup.ps1"),
-    # erp-pilot
+    # erp-pilot ops scripts
     DriftMapping("erp-pilot", "scripts/ops/start-pulsar-stack.ps1", r"D:\work\erp-pilot\start-pulsar-stack.ps1"),
     DriftMapping("erp-pilot", "scripts/ops/start-meeting-tunnel.ps1", r"D:\work\erp-pilot\scripts\start-meeting-tunnel.ps1"),
     DriftMapping("erp-pilot", "scripts/ops/start_dws_robot_receiver.py", r"D:\work\erp-pilot\scripts\start_dws_robot_receiver.py"),
     DriftMapping("erp-pilot", "scripts/ops/start_tool_gateway.py", r"D:\work\erp-pilot\scripts\start_tool_gateway.py"),
     DriftMapping("erp-pilot", "scripts/ops/engram_dream_helper.py", r"D:\work\erp-pilot\scripts\engram_dream_helper.py"),
+    # kept Pi runtime extensions (9 files incl. lan_share_guard.ts; 11 legacy business .ts migrated to 8891 Python adapters)
+    DriftMapping("extensions", "extensions/agent_features.ts", r"D:\work\erp-pilot\agent-home\extensions\agent_features.ts"),
+    DriftMapping("extensions", "extensions/audio_transcribe_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\audio_transcribe_tool.ts"),
+    DriftMapping("extensions", "extensions/browser_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\browser_tool.ts"),
+    DriftMapping("extensions", "extensions/computer_use_nuvo.ts", r"D:\work\erp-pilot\agent-home\extensions\computer_use_nuvo.ts"),
+    DriftMapping("extensions", "extensions/deliver_file_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\deliver_file_tool.ts"),
+    DriftMapping("extensions", "extensions/engram_memory_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\engram_memory_tool.ts"),
+    DriftMapping("extensions", "extensions/lan_share_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\lan_share_guard.ts"),
+    DriftMapping("extensions", "extensions/shell_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\shell_guard.ts"),
+    DriftMapping("extensions", "extensions/web_search_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\web_search_tool.ts"),
+    # active host DWS prompts (15 files)
+    DriftMapping("prompts-dws", "prompts/host/dws/00-shared.md", r"D:\work\erp-pilot\prompts\dws\00-shared.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/01-default.md", r"D:\work\erp-pilot\prompts\dws\01-default.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/02-nuvo-erp-stock-draft.md", r"D:\work\erp-pilot\prompts\dws\02-nuvo-erp-stock-draft.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/03-nuvo-qms-qa-draft.md", r"D:\work\erp-pilot\prompts\dws\03-nuvo-qms-qa-draft.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/04-nuvo-qms-tracking-oa.md", r"D:\work\erp-pilot\prompts\dws\04-nuvo-qms-tracking-oa.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/05-nuvo-printer-receipt.md", r"D:\work\erp-pilot\prompts\dws\05-nuvo-printer-receipt.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/06-nuvo-qms-process-write.md", r"D:\work\erp-pilot\prompts\dws\06-nuvo-qms-process-write.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/07-nuvo-voice-transcribe.md", r"D:\work\erp-pilot\prompts\dws\07-nuvo-voice-transcribe.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/08-nuvo-dws-workspace.md", r"D:\work\erp-pilot\prompts\dws\08-nuvo-dws-workspace.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/09-nuvo-dws-chat-reader.md", r"D:\work\erp-pilot\prompts\dws\09-nuvo-dws-chat-reader.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/10-nuvo-lan-mail.md", r"D:\work\erp-pilot\prompts\dws\10-nuvo-lan-mail.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/11-nuvo-qms-patrol-write.md", r"D:\work\erp-pilot\prompts\dws\11-nuvo-qms-patrol-write.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/12-nuvo-erp-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\12-nuvo-erp-plan-draft.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/13-nuvo-erp-po-confirm.md", r"D:\work\erp-pilot\prompts\dws\13-nuvo-erp-po-confirm.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/14-nuvo-erp-cg-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\14-nuvo-erp-cg-plan-draft.md"),
 )
 
 
@@ -508,7 +541,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if "error" in report:
             print(f"ERROR: {report['error']}", file=sys.stderr)
-        entries = [DriftEntry(**row) for row in report["entries"]]  # type: ignore[index]
+        raw_entries = report.get("entries")
+        entries = [DriftEntry(**row) for row in (raw_entries if isinstance(raw_entries, list) else [])]
         print(format_table(entries, str(report["target"])))
         if args.sync and "synced" in report:
             print(f"Synced: {report['synced_count']} file(s) (backup_tag={report.get('backup_tag')})")

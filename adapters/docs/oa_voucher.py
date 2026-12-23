@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -32,7 +32,26 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from adapters._export_deliver import build_safe_subprocess_env  # noqa: E402
 from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
+
+_DWS_ALLOWED_ENV_KEYS = (
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "DWS_CLIENT_ID",
+    "DWS_CLIENT_SECRET",
+    "DWS_PROFILE",
+    "DWS_CONFIG_DIR",
+    "DWS_CONFIG_PATH",
+    "DWS_HOME",
+    "NUVO_DWS_BIN",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
 
 SERVICE_NAME = "oa_voucher"
 TOOL_NAME = "oa_payment_voucher_render"
@@ -51,11 +70,22 @@ DEFAULT_PROCESS_CODES = (
 DEFAULT_ADMIN_PRINCIPALS = frozenset({"owner", "MALL", "MATZ"})
 DEFAULT_EXPORT_DIR = r"D:\work\sksoft-erp\exports\oa-vouchers"
 DEFAULT_USER_CACHE_FILE = r"D:\work\erp-state\oa-user-name-cache.json"
+DEFAULT_TEMPLATES_DIR = Path(_REPO_ROOT) / "templates" / "oa"
 USER_CACHE_TTL_SECONDS = 86400.0
+SUPPORTED_LAYOUT_KINDS = (
+    "payment_grid",
+    "reimbursement_grid",
+    "material_issue_grid",
+    "generic_kv_table",
+)
 
 _PROC_INST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TZ_SH = timezone(timedelta(hours=8))
+_TEMPLATE_CACHE: dict[
+    str,
+    tuple[tuple[tuple[str, int, int], ...], dict[str, VoucherSpec]],
+] = {}
 
 DwsRunner = Callable[[list[str], float], tuple[int, str, str]]
 
@@ -71,11 +101,18 @@ def _edge_bin() -> str:
     return (os.environ.get("NUVO_EDGE_BIN") or DEFAULT_EDGE_BIN).strip() or DEFAULT_EDGE_BIN
 
 
-def _allowed_process_codes() -> frozenset[str]:
+def _templates_dir() -> Path:
+    raw = (os.environ.get("NUVO_OA_TEMPLATES_DIR") or "").strip()
+    return Path(raw) if raw else DEFAULT_TEMPLATES_DIR
+
+
+def _allowed_process_codes(active_codes: Iterable[str] | None = None) -> frozenset[str]:
+    base = frozenset(active_codes) if active_codes is not None else frozenset(DEFAULT_PROCESS_CODES)
     raw = os.environ.get("NUVO_OA_VOUCHER_PROCESS_CODES")
     if raw is None or not raw.strip():
-        return frozenset(DEFAULT_PROCESS_CODES)
-    return frozenset(x.strip() for x in raw.split(",") if x.strip())
+        return base
+    explicit = frozenset(x.strip() for x in raw.split(",") if x.strip())
+    return explicit & base
 
 
 def _admin_principals() -> frozenset[str]:
@@ -175,6 +212,7 @@ def _extract_caller_uid(caller: dict[str, Any]) -> str:
 def _default_dws_runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
     proc = subprocess.run(
         cmd,
+        env=build_safe_subprocess_env(_DWS_ALLOWED_ENV_KEYS),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -828,7 +866,7 @@ def extract_reimbursement_data(
 
 def render_reimbursement_html(data: dict[str, Any]) -> str:
     esc = html.escape
-    slots = list(data.get("slots") or ())
+    slots: list[dict[str, Any]] = list(data.get("slots") or ())
     while len(slots) < 3:
         slots.append({})
     # Match sample PDF order: 主管签字 (slot 0) / 总经理签字 (slot 2) / 财务签字 (slot 1)
@@ -1138,7 +1176,7 @@ def extract_material_issue_data(
 
 def render_material_issue_html(data: dict[str, Any]) -> str:
     esc = html.escape
-    slots = list(data.get("slots") or ())
+    slots: list[dict[str, Any]] = list(data.get("slots") or ())
     while len(slots) < 2:
         slots.append({})
     sign_order = (
@@ -1358,6 +1396,8 @@ class VoucherSpec:
     extractor: Callable[[dict[str, Any], Callable[[str], str]], dict[str, Any]]
     renderer: Callable[[dict[str, Any]], str]
     summary_builder: Callable[[dict[str, Any]], dict[str, Any]]
+    require_business_id_in_pdf: bool = True
+    expected_pages: int = 1
 
 
 def _build_material_issue_summary(data: dict[str, Any]) -> dict[str, Any]:
@@ -1428,6 +1468,7 @@ VOUCHER_REGISTRY: dict[str, VoucherSpec] = {
         extractor=extract_reimbursement_data,
         renderer=render_reimbursement_html,
         summary_builder=_build_reimbursement_summary,
+        require_business_id_in_pdf=False,
     ),
     MATERIAL_ISSUE_PROCESS_CODE: VoucherSpec(
         voucher_type="material_issue",
@@ -1439,12 +1480,765 @@ VOUCHER_REGISTRY: dict[str, VoucherSpec] = {
 }
 
 
-def _validate_rendered_pdf(pdf_path: Path, png_path: Path, *, expected_business_id: str = "") -> int:
-    """Verify rendered PDF has pages > 0, non-empty text, and contains expected business_id."""
+def _index_form_fields(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    fields: dict[str, dict[str, Any]] = {}
+    for fv in detail.get("formValueVOS") or ():
+        if not isinstance(fv, dict):
+            continue
+        name = str(fv.get("name") or "").strip()
+        if name:
+            fields[name] = fv
+        fid = str(fv.get("id") or "").strip()
+        if fid and fid not in fields:
+            fields[fid] = fv
+    return fields
+
+
+def _lookup_form_field(
+    fields: dict[str, dict[str, Any]],
+    form_names: Iterable[str],
+) -> dict[str, Any]:
+    for name in form_names:
+        key = str(name or "").strip()
+        if key and key in fields:
+            return fields[key]
+    return {}
+
+
+def _resolve_user_field_value(raw_val: Any, resolve_name: Callable[[str], str]) -> str:
+    if raw_val is None or raw_val == "":
+        return ""
+    if isinstance(raw_val, list):
+        names = [_resolve_user_field_value(item, resolve_name) for item in raw_val]
+        return "、".join(n for n in names if n)
+    if isinstance(raw_val, dict):
+        uid = str(raw_val.get("emplId") or raw_val.get("userId") or raw_val.get("id") or "").strip()
+        if uid:
+            return resolve_name(uid)
+        return str(raw_val.get("name") or "").strip()
+    text = str(raw_val).strip()
+    if text.startswith(("[", "{")):
+        try:
+            parsed = json.loads(text)
+            return _resolve_user_field_value(parsed, resolve_name)
+        except json.JSONDecodeError:
+            pass
+    if text.isdigit() and len(text) >= 6:
+        return resolve_name(text)
+    return text
+
+
+def _stringify_generic_value(raw_val: Any) -> str:
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, list):
+        return "、".join(_stringify_generic_value(x) for x in raw_val if _stringify_generic_value(x))
+    if isinstance(raw_val, dict):
+        for k in ("label", "name", "value", "text"):
+            if k in raw_val and raw_val[k] is not None:
+                return str(raw_val[k]).strip()
+        return json.dumps(raw_val, ensure_ascii=False)
+    return str(raw_val).strip()
+
+
+def _extract_generic_approval_slots(
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+    slot_defs: list[dict[str, Any]],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    matchers: list[Callable[[str], bool]] = []
+    for sd in slot_defs:
+        mk = tuple(str(k).strip() for k in (sd.get("match_keywords") or ()) if str(k).strip())
+        ek = tuple(str(k).strip() for k in (sd.get("exclude_keywords") or ()) if str(k).strip())
+        matchers.append(
+            lambda sn, _mk=mk, _ek=ek: any(k in sn for k in _mk) and not any(k in sn for k in _ek)
+        )
+    return _extract_routed_approval_slots(detail, resolve_name, tuple(matchers))
+
+
+def extract_generic_voucher_data(
+    template: dict[str, Any],
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+) -> dict[str, Any]:
+    fields_map = _index_form_fields(detail)
+    business_id = str(detail.get("businessId") or "").strip() or str(
+        detail.get("processInstanceId") or ""
+    ).strip()
+    orig_uid = str(detail.get("originatorUserid") or detail.get("originatorUserId") or "").strip()
+    applicant = resolve_name(orig_uid) if orig_uid else ""
+    dept_default = str(detail.get("originatorDeptName") or "").strip()
+    apply_date_default = _format_ts(detail.get("createTime"), date_only=True)
+
+    rendered_fields: list[dict[str, Any]] = []
+    field_values: dict[str, str] = {}
+    money_meta: dict[str, tuple[Decimal | None, str]] = {}
+    warnings: list[str] = []
+
+    for fdef in template.get("fields") or ():
+        if not isinstance(fdef, dict):
+            continue
+        key = str(fdef.get("key") or "").strip()
+        label = str(fdef.get("label") or key).strip()
+        kind = str(fdef.get("kind") or "text").strip()
+        required = bool(fdef.get("required"))
+        form_names = fdef.get("form_names") or ()
+        span = 2 if (int(fdef.get("span") or 1) >= 2 or kind == "multiline") else 1
+        fallback = str(fdef.get("fallback") or "").strip()
+        fv = _lookup_form_field(fields_map, form_names) if form_names else {}
+
+        val = ""
+        if kind == "business_id":
+            val = business_id or _stringify_generic_value(fv.get("value")) or fallback
+        elif kind == "date":
+            val = _stringify_generic_value(fv.get("value")) or apply_date_default or fallback
+        elif kind == "dept":
+            val = dept_default or _stringify_generic_value(fv.get("value")) or fallback
+        elif kind == "user":
+            if form_names and fv:
+                val = _resolve_user_field_value(fv.get("value"), resolve_name)
+            else:
+                val = applicant
+            if not val:
+                val = fallback
+        elif kind == "money":
+            raw_amt = fv.get("value") if fv else fallback
+            dec = _to_decimal(raw_amt)
+            num_str, upper_str = _format_amount(raw_amt, fv.get("extValue") if fv else None)
+            val = num_str
+            money_meta[key] = (dec, upper_str)
+            if required and dec is None:
+                warnings.append(f"缺少或无法解析{label}")
+        elif kind == "amount_upper":
+            src_key = str(fdef.get("ext_upper_from") or "").strip()
+            if src_key and src_key in money_meta:
+                val = money_meta[src_key][1]
+            elif fv:
+                _, val = _format_amount(fv.get("value"), fv.get("extValue"))
+            if not val:
+                val = fallback
+        elif kind == "status":
+            status_raw = str(detail.get("status") or "").strip()
+            res_raw = str(detail.get("processInstanceResult") or "").strip()
+            val = f"{status_raw} / {res_raw}".strip(" /") if (status_raw or res_raw) else fallback
+        elif kind == "count":
+            val = str(len(_parse_json_list(fv.get("value")))) if fv else (fallback or "0")
+        else:
+            val = _stringify_generic_value(fv.get("value")) or fallback
+
+        if required and kind != "money" and not val:
+            warnings.append(f"缺少{label}")
+
+        field_values[key] = val
+        rendered_fields.append(
+            {
+                "key": key,
+                "label": label,
+                "kind": kind,
+                "value": val,
+                "span": span,
+            }
+        )
+
+    if not applicant and "缺少申请人信息" not in warnings:
+        warnings.append("缺少申请人信息")
+
+    table_def = template.get("detail_table")
+    table_data: dict[str, Any] | None = None
+    if isinstance(table_def, dict):
+        t_names = table_def.get("form_names") or ()
+        t_fv = _lookup_form_field(fields_map, t_names)
+        cols = [c for c in (table_def.get("columns") or ()) if isinstance(c, dict)]
+        rows: list[dict[str, str]] = []
+        total_col_key = str(table_def.get("total_column_key") or "").strip()
+        if not total_col_key:
+            for c in cols:
+                if str(c.get("kind") or "") == "money":
+                    total_col_key = str(c.get("key") or "")
+                    break
+        running_total = Decimal("0.00")
+        has_money_val = False
+        for raw_row in _parse_json_list(t_fv.get("value")):
+            if not isinstance(raw_row, dict):
+                continue
+            row_out: dict[str, str] = {str(c.get("key") or ""): "" for c in cols}
+            has_any = False
+            for cell in raw_row.get("rowValue") or ():
+                if not isinstance(cell, dict):
+                    continue
+                c_label = str(cell.get("label") or "").strip()
+                c_key = str(cell.get("key") or "").strip()
+                raw_cv = cell.get("value")
+                for col in cols:
+                    col_key = str(col.get("key") or "")
+                    m_labels = col.get("match_labels") or ()
+                    m_keys = col.get("match_keys") or ()
+                    matched = any(str(ml) in c_label for ml in m_labels if ml) or any(
+                        str(mk) == c_key or (mk and c_key.startswith(str(mk))) for mk in m_keys
+                    )
+                    if not matched:
+                        continue
+                    c_kind = str(col.get("kind") or "text")
+                    if c_kind == "money":
+                        dec = _to_decimal(raw_cv)
+                        if dec is not None:
+                            val_s = f"{dec:,.2f}"
+                            if col_key == total_col_key:
+                                running_total += dec
+                                has_money_val = True
+                        else:
+                            val_s = _stringify_generic_value(raw_cv)
+                    elif c_kind == "user":
+                        val_s = _resolve_user_field_value(raw_cv, resolve_name)
+                    else:
+                        val_s = _stringify_generic_value(raw_cv)
+                    row_out[col_key] = val_s
+                    if val_s:
+                        has_any = True
+                    break
+            if has_any:
+                rows.append(row_out)
+
+        if bool(table_def.get("required")) and not rows:
+            t_title = str(table_def.get("title") or "明细")
+            warnings.append(f"缺少或无法解析{t_title}")
+
+        total_num = ""
+        total_upper = ""
+        if bool(table_def.get("show_total")):
+            ext = _parse_json_dict(t_fv.get("extValue"))
+            stat_list = ext.get("statValue") if isinstance(ext.get("statValue"), list) else []
+            stat0 = stat_list[0] if stat_list and isinstance(stat_list[0], dict) else {}
+            total_raw = stat0.get("num")
+            if total_raw is None or str(total_raw).strip() == "":
+                total_raw = str(running_total) if has_money_val else ""
+            total_num, total_upper = _format_amount(total_raw, stat0)
+
+        table_data = {
+            "title": str(table_def.get("title") or ""),
+            "columns": cols,
+            "rows": rows,
+            "min_rows": int(table_def.get("min_rows") or 0),
+            "show_total": bool(table_def.get("show_total")),
+            "total_label": str(table_def.get("total_label") or "合计"),
+            "total_num": total_num,
+            "total_upper": total_upper,
+        }
+
+    slot_defs = [s for s in (template.get("approval_slots") or ()) if isinstance(s, dict)]
+    slots, extra_approvals = _extract_generic_approval_slots(detail, resolve_name, slot_defs)
+
+    return {
+        "voucher_type": str(template.get("voucher_type") or template.get("template_id") or "generic"),
+        "title": str(template.get("title") or "审批单"),
+        "org_name": str(template.get("org_name") or ""),
+        "page_orientation": str(template.get("page_orientation") or "portrait"),
+        "business_id": business_id,
+        "apply_date": field_values.get("apply_date") or apply_date_default,
+        "dept": field_values.get("dept") or dept_default,
+        "applicant": applicant,
+        "fields": rendered_fields,
+        "field_values": field_values,
+        "detail_table": table_data,
+        "slot_labels": [str(s.get("label") or "") for s in slot_defs],
+        "slots": slots,
+        "extra_approvals": extra_approvals,
+        "status": str(detail.get("status") or "").strip(),
+        "process_result": str(detail.get("processInstanceResult") or "").strip(),
+        "warnings": warnings,
+    }
+
+
+def render_generic_kv_html(template: dict[str, Any], data: dict[str, Any]) -> str:
+    esc = html.escape
+    title = str(template.get("title") or data.get("title") or "审批单")
+    org_name = str(template.get("org_name") or data.get("org_name") or "")
+    orientation = "landscape" if str(template.get("page_orientation") or "portrait") == "landscape" else "portrait"
+
+    kv_rows: list[str] = []
+    pending_pair: list[dict[str, Any]] = []
+    rendered_fields: list[dict[str, Any]] = list(data.get("fields") or ())
+    has_biz_field = any(f.get("kind") == "business_id" for f in rendered_fields)
+    if not has_biz_field and data.get("business_id"):
+        rendered_fields.insert(
+            0,
+            {
+                "key": "business_id",
+                "label": "审批编号",
+                "kind": "business_id",
+                "value": data["business_id"],
+                "span": 2,
+            },
+        )
+
+    def _flush_pair() -> None:
+        if not pending_pair:
+            return
+        if len(pending_pair) == 1:
+            f0 = pending_pair[0]
+            kv_rows.append(
+                f'<tr><td class="lbl">{esc(str(f0["label"]))}</td>'
+                f'<td class="val" colspan="3">{esc(str(f0["value"]))}</td></tr>'
+            )
+        else:
+            f0, f1 = pending_pair[0], pending_pair[1]
+            kv_rows.append(
+                f'<tr><td class="lbl">{esc(str(f0["label"]))}</td>'
+                f'<td class="val">{esc(str(f0["value"]))}</td>'
+                f'<td class="lbl">{esc(str(f1["label"]))}</td>'
+                f'<td class="val">{esc(str(f1["value"]))}</td></tr>'
+            )
+        pending_pair.clear()
+
+    for fld in rendered_fields:
+        if int(fld.get("span") or 1) >= 2:
+            _flush_pair()
+            cls = "val multiline" if fld.get("kind") == "multiline" else "val"
+            kv_rows.append(
+                f'<tr><td class="lbl">{esc(str(fld["label"]))}</td>'
+                f'<td class="{cls}" colspan="3">{esc(str(fld["value"]))}</td></tr>'
+            )
+        else:
+            pending_pair.append(fld)
+            if len(pending_pair) == 2:
+                _flush_pair()
+    _flush_pair()
+
+    table_html = ""
+    table_data = data.get("detail_table")
+    if isinstance(table_data, dict):
+        cols = list(table_data.get("columns") or ())
+        rows = list(table_data.get("rows") or ())
+        min_rows = max(int(table_data.get("min_rows") or 0), len(rows))
+        idx_w = 8.0
+        explicit_ws = [float(c["width_pct"]) for c in cols if c.get("width_pct")]
+        rem_cols = len(cols) - len(explicit_ws)
+        auto_w = max(8.0, (100.0 - idx_w - sum(explicit_ws)) / rem_cols) if rem_cols > 0 else 10.0
+
+        colgroup_parts = [f'<col style="width:{idx_w:.2f}%" />']
+        th_parts = ["<th>序号</th>"]
+        for col in cols:
+            w = float(col["width_pct"]) if col.get("width_pct") else auto_w
+            colgroup_parts.append(f'<col style="width:{w:.2f}%" />')
+            th_parts.append(f'<th>{esc(str(col.get("label") or ""))}</th>')
+
+        body_rows: list[str] = []
+        for idx in range(min_rows):
+            if idx < len(rows):
+                r = rows[idx]
+                cells = [f'<td class="idx">{idx + 1}</td>']
+                for col in cols:
+                    ckey = str(col.get("key") or "")
+                    align = str(col.get("align") or "left")
+                    if align not in ("left", "center", "right"):
+                        align = "left"
+                    cells.append(f'<td class="align-{align}">{esc(str(r.get(ckey) or ""))}</td>')
+                body_rows.append(f'<tr>{"".join(cells)}</tr>')
+            else:
+                empty_cells = "".join("<td>&nbsp;</td>" for _ in cols)
+                body_rows.append(f'<tr><td class="idx">&nbsp;</td>{empty_cells}</tr>')
+
+        total_row_html = ""
+        if table_data.get("show_total"):
+            col_span = len(cols) + 1
+            t_lbl = str(table_data.get("total_label") or "合计")
+            t_num = str(table_data.get("total_num") or "")
+            t_upper = str(table_data.get("total_upper") or "")
+            upper_part = f"（大写：{esc(t_upper)}）" if t_upper else ""
+            total_row_html = (
+                f'<tr class="total-row">'
+                f'<td class="lbl">{esc(t_lbl)}</td>'
+                f'<td colspan="{col_span - 1}" class="total-val">{esc(t_num)}{upper_part}</td>'
+                f"</tr>"
+            )
+
+        t_title = str(table_data.get("title") or "").strip()
+        t_heading = f'<div class="section-title">{esc(t_title)}</div>' if t_title else ""
+        table_html = (
+            f"{t_heading}"
+            '<table class="detail">'
+            f'<colgroup>{"".join(colgroup_parts)}</colgroup>'
+            f'<thead><tr>{"".join(th_parts)}</tr></thead>'
+            f'<tbody>{"".join(body_rows)}{total_row_html}</tbody>'
+            "</table>"
+        )
+
+    slot_labels = list(data.get("slot_labels") or ())
+    slots = list(data.get("slots") or ())
+    sign_cells: list[str] = []
+    for label, slot in zip(slot_labels, slots, strict=False):
+        if slot.get("status") or slot.get("name"):
+            meta_html = f'<span class="meta">{esc(slot["meta"])}</span>' if slot.get("meta") else ""
+            inner = (
+                f'<div class="agree">{esc(slot["status"])}'
+                f'<span class="name">{esc(slot["name"])}</span>'
+                f"{meta_html}</div>"
+            )
+        else:
+            inner = ""
+        sign_cells.append(f'<td class="slbl">{esc(label)}</td><td class="sval">{inner}</td>')
+
+    extra_rows_html = ""
+    extra_approvals = list(data.get("extra_approvals") or ())
+    if extra_approvals:
+        colspan = max(1, len(slot_labels) * 2 - 1)
+        extra_items: list[str] = []
+        for entry in extra_approvals:
+            role = str(entry.get("role") or "").strip()
+            role_html = f'<span class="role">{esc(role)}：</span>' if role else ""
+            status = str(entry.get("status") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            meta = str(entry.get("meta") or "").strip()
+            meta_html = f'<span class="meta">{esc(meta)}</span>' if meta else ""
+            extra_items.append(
+                f'<span class="extra-approval">{role_html}{esc(status)}'
+                f'<span class="name">{esc(name)}</span>{meta_html}</span>'
+            )
+        if slot_labels:
+            extra_rows_html = (
+                '<tr><td class="slbl slbl-extra">其他审批</td>'
+                f'<td colspan="{colspan}" class="sval-extra"><div class="extra-approvals">{"".join(extra_items)}</div></td></tr>'
+            )
+        else:
+            extra_rows_html = (
+                '<tr><td class="slbl slbl-extra">审批记录</td>'
+                f'<td class="sval-extra"><div class="extra-approvals">{"".join(extra_items)}</div></td></tr>'
+            )
+
+    sign_html = ""
+    if sign_cells or extra_rows_html:
+        slot_row = f"<tr>{''.join(sign_cells)}</tr>" if sign_cells else ""
+        sign_html = f'<table class="sign">{slot_row}{extra_rows_html}</table>'
+
+    org_line_html = f'<div class="org-line">{esc(org_name)}</div>' if org_name else ""
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  @page {{ size: A4 {orientation}; margin: 14mm 12mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 0;
+    font-family: "SimSun", "STSong", "Songti SC", "Microsoft YaHei", serif;
+    color: #000;
+    background: #fff;
+  }}
+  h1 {{
+    text-align: center;
+    font-family: "Microsoft YaHei", "SimHei", "PingFang SC", sans-serif;
+    font-size: 21pt;
+    font-weight: 700;
+    letter-spacing: 3px;
+    margin: 2mm 0 3mm 0;
+  }}
+  .org-line {{
+    font-size: 10.5pt;
+    margin: 0 0 2mm 0.5mm;
+  }}
+  .section-title {{
+    font-size: 10.5pt;
+    font-weight: 600;
+    margin: 3mm 0 1.2mm 0.5mm;
+  }}
+  table.main, table.detail, table.sign {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 10.5pt;
+  }}
+  table.main td, table.detail td, table.detail th, table.sign td {{
+    border: 1px solid #111;
+    padding: 2.5mm 2.8mm;
+    vertical-align: middle;
+    word-break: break-all;
+    line-height: 1.38;
+  }}
+  table.detail {{ margin-top: -1px; }}
+  table.detail th {{
+    font-weight: 600;
+    text-align: center;
+    background: #f7f7f7;
+  }}
+  table.sign {{ margin-top: -1px; }}
+  td.lbl {{ width: 15.5%; text-align: center; white-space: nowrap; background: #fafafa; }}
+  td.val {{ width: 34.5%; }}
+  td.multiline {{ white-space: pre-wrap; }}
+  td.idx {{ text-align: center; }}
+  td.align-left {{ text-align: left; }}
+  td.align-center {{ text-align: center; }}
+  td.align-right {{ text-align: right; white-space: nowrap; }}
+  tr.total-row td.total-val {{ font-weight: 600; text-align: left; padding-left: 3mm; }}
+  td.slbl {{ width: 11.5%; white-space: nowrap; text-align: center; background: #fafafa; }}
+  td.sval {{ min-height: 16mm; }}
+  .agree .name {{ font-weight: 600; margin-left: 4px; }}
+  .agree .meta {{ display: block; font-size: 8.2pt; color: #444; margin-top: 1.2mm; }}
+  td.slbl-extra {{ height: auto; min-height: 10mm; }}
+  td.sval-extra {{ width: auto; height: auto; min-height: 10mm; padding: 2.2mm 2.6mm; }}
+  .extra-approvals {{ display: flex; flex-wrap: wrap; gap: 1.5mm 5mm; }}
+  .extra-approval .role {{ color: #333; }}
+  .extra-approval .name {{ font-weight: 600; margin-left: 4px; }}
+  .extra-approval .meta {{ font-size: 8.2pt; color: #444; margin-left: 4px; }}
+  @media print {{
+    thead {{ display: table-header-group; }}
+    tr {{ break-inside: avoid; page-break-inside: avoid; }}
+    table.sign {{ break-inside: avoid; page-break-inside: avoid; }}
+  }}
+</style>
+</head>
+<body>
+  <h1>{esc(title)}</h1>
+  {org_line_html}
+  <table class="main">
+    <colgroup>
+      <col style="width:15.5%" />
+      <col style="width:34.5%" />
+      <col style="width:15.5%" />
+      <col style="width:34.5%" />
+    </colgroup>
+    <tbody>
+      {"".join(kv_rows)}
+    </tbody>
+  </table>
+  {table_html}
+  {sign_html}
+</body>
+</html>
+"""
+
+
+def _build_generic_summary(template: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "voucher_type": data["voucher_type"],
+        "title": str(template.get("title") or data["title"]),
+        "org_name": str(template.get("org_name") or data.get("org_name") or ""),
+        "apply_date": data["apply_date"],
+        "dept": data["dept"],
+        "applicant": data["applicant"],
+        "fields": dict(data.get("field_values") or {}),
+        "status": data["status"],
+        "process_result": data["process_result"],
+        "approvals": data["slots"],
+        "extra_approvals": data["extra_approvals"],
+    }
+    if isinstance(data.get("detail_table"), dict):
+        out["items"] = data["detail_table"]["rows"]
+        if data["detail_table"].get("show_total"):
+            out["amount_num"] = data["detail_table"]["total_num"]
+            out["amount_upper"] = data["detail_table"]["total_upper"]
+    return out
+
+
+def _warn_template(path: Path, reason: str) -> None:
+    try:
+        sys.stderr.write(f"[oa_voucher] skipping template {path.name}: {reason}\n")
+    except OSError:
+        pass
+
+
+def _validate_template_spec_fields(template: dict[str, Any]) -> tuple[bool, int]:
+    """Validate structural/numeric constraints needed for safe dynamic voucher loading."""
+    if "require_business_id_in_pdf" in template:
+        req_biz = template["require_business_id_in_pdf"]
+        if not isinstance(req_biz, bool):
+            raise ValueError(f"require_business_id_in_pdf must be boolean: {req_biz!r}")
+    else:
+        req_biz = True
+
+    if "expected_pages" in template:
+        exp_pages = template["expected_pages"]
+        if isinstance(exp_pages, bool) or not isinstance(exp_pages, int) or not (1 <= exp_pages <= 20):
+            raise ValueError(f"expected_pages must be int in 1..20: {exp_pages!r}")
+    else:
+        exp_pages = 1
+
+    fields = template.get("fields")
+    if fields is not None:
+        if not isinstance(fields, list):
+            raise ValueError("fields must be a list")
+        for idx, fld in enumerate(fields):
+            if not isinstance(fld, dict):
+                raise ValueError(f"fields[{idx}] must be an object")
+            if "span" in fld:
+                span = fld["span"]
+                if isinstance(span, bool) or not isinstance(span, int) or span not in (1, 2):
+                    raise ValueError(f"fields[{idx}].span must be int 1 or 2: {span!r}")
+
+    table = template.get("detail_table")
+    if table is not None:
+        if not isinstance(table, dict):
+            raise ValueError("detail_table must be an object or null")
+        if "min_rows" in table:
+            min_rows = table["min_rows"]
+            if isinstance(min_rows, bool) or not isinstance(min_rows, int) or not (0 <= min_rows <= 30):
+                raise ValueError(f"detail_table.min_rows must be int in 0..30: {min_rows!r}")
+        cols = table.get("columns")
+        if cols is not None:
+            if not isinstance(cols, list):
+                raise ValueError("detail_table.columns must be a list")
+            for idx, col in enumerate(cols):
+                if not isinstance(col, dict):
+                    raise ValueError(f"detail_table.columns[{idx}] must be an object")
+                if "width_pct" in col:
+                    w = col["width_pct"]
+                    if (
+                        isinstance(w, bool)
+                        or not isinstance(w, (int, float))
+                        or not math.isfinite(w)
+                        or not (0.0 < float(w) <= 100.0)
+                    ):
+                        raise ValueError(
+                            f"detail_table.columns[{idx}].width_pct must be finite number in (0, 100]: {w!r}"
+                        )
+    return req_biz, exp_pages
+
+
+def build_voucher_spec(template: dict[str, Any]) -> VoucherSpec:
+    """Construct a `VoucherSpec` from a declarative template dict."""
+    req_biz, exp_pages = _validate_template_spec_fields(template)
+    layout_kind = str(template.get("layout_kind") or "").strip()
+    if layout_kind == "payment_grid":
+        return VoucherSpec(
+            voucher_type="payment",
+            title="用款申请单",
+            extractor=extract_voucher_data,
+            renderer=render_voucher_html,
+            summary_builder=_build_payment_summary,
+            require_business_id_in_pdf=req_biz,
+            expected_pages=exp_pages,
+        )
+    if layout_kind == "reimbursement_grid":
+        return VoucherSpec(
+            voucher_type="reimbursement",
+            title="费用报销单",
+            extractor=extract_reimbursement_data,
+            renderer=render_reimbursement_html,
+            summary_builder=_build_reimbursement_summary,
+            require_business_id_in_pdf=req_biz,
+            expected_pages=exp_pages,
+        )
+    if layout_kind == "material_issue_grid":
+        return VoucherSpec(
+            voucher_type="material_issue",
+            title="领料单",
+            extractor=extract_material_issue_data,
+            renderer=render_material_issue_html,
+            summary_builder=_build_material_issue_summary,
+            require_business_id_in_pdf=req_biz,
+            expected_pages=exp_pages,
+        )
+    if layout_kind == "generic_kv_table":
+        tpl_copy = json.loads(json.dumps(template, ensure_ascii=False))
+        return VoucherSpec(
+            voucher_type=str(tpl_copy.get("voucher_type") or tpl_copy.get("template_id") or "generic"),
+            title=str(tpl_copy.get("title") or "审批单"),
+            extractor=lambda detail, resolve_name, _t=tpl_copy: extract_generic_voucher_data(
+                _t, detail, resolve_name
+            ),
+            renderer=lambda data, _t=tpl_copy: render_generic_kv_html(_t, data),
+            summary_builder=lambda data, _t=tpl_copy: _build_generic_summary(_t, data),
+            require_business_id_in_pdf=req_biz,
+            expected_pages=exp_pages,
+        )
+    raise ValueError(f"Unsupported layout_kind: {layout_kind!r}")
+
+
+def _load_active_templates(tpl_dir: Path | None = None) -> dict[str, VoucherSpec]:
+    """Dynamically load `status == 'active'` templates from `tpl_dir` keyed by dir signature."""
+    target_dir = tpl_dir if tpl_dir is not None else _templates_dir()
+    if not target_dir.is_dir():
+        return {}
+
+    dir_key = str(target_dir.resolve())
+    entries: list[tuple[Path, str, int, int]] = []
+    for p in sorted(target_dir.iterdir(), key=lambda x: x.name):
+        if p.name.startswith(".") or not p.is_file() or p.suffix.lower() != ".json":
+            continue
+        try:
+            st = p.stat()
+        except OSError as exc:
+            _warn_template(p, f"stat failed ({exc})")
+            continue
+        entries.append((p, p.name, int(st.st_mtime_ns), int(st.st_size)))
+
+    sig = tuple((name, mtime_ns, size) for _, name, mtime_ns, size in entries)
+    cached = _TEMPLATE_CACHE.get(dir_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    specs_by_code: dict[str, VoucherSpec] = {}
+    colliding_codes: set[str] = set()
+    seen_template_ids: dict[str, str] = {}
+    for p, _, _, _ in entries:
+        try:
+            tpl = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _warn_template(p, f"invalid JSON ({exc})")
+            continue
+        if not isinstance(tpl, dict):
+            _warn_template(p, "template root must be a JSON object")
+            continue
+        if str(tpl.get("status") or "").strip() != "active":
+            continue
+        process_code = str(tpl.get("process_code") or "").strip()
+        template_id = str(tpl.get("template_id") or "").strip()
+        if not process_code or not template_id:
+            _warn_template(p, "missing process_code or template_id")
+            continue
+        missing_meta = [
+            key
+            for key in ("confirmed_by", "approved_by_msg_id", "org_name")
+            if not isinstance(tpl.get(key), str) or not str(tpl.get(key)).strip()
+        ]
+        if missing_meta:
+            _warn_template(p, f"active template missing required non-empty fields: {missing_meta}")
+            continue
+        try:
+            spec = build_voucher_spec(tpl)
+        except ValueError as exc:
+            _warn_template(p, str(exc))
+            continue
+        if template_id in seen_template_ids:
+            # Fail closed on duplicate active template_id
+            prev_code = seen_template_ids[template_id]
+            _warn_template(p, f"duplicate active template_id {template_id!r}")
+            colliding_codes.add(prev_code)
+            colliding_codes.add(process_code)
+            continue
+        seen_template_ids[template_id] = process_code
+        if process_code in specs_by_code or process_code in colliding_codes:
+            _warn_template(p, f"duplicate active process_code {process_code!r}")
+            colliding_codes.add(process_code)
+            continue
+        specs_by_code[process_code] = spec
+
+    for bad_code in colliding_codes:
+        specs_by_code.pop(bad_code, None)
+
+    _TEMPLATE_CACHE[dir_key] = (sig, specs_by_code)
+    return specs_by_code
+
+
+def _active_voucher_registry() -> dict[str, VoucherSpec]:
+    return _load_active_templates()
+
+
+def _validate_rendered_pdf(
+    pdf_path: Path,
+    png_path: Path,
+    *,
+    expected_business_id: str | None = "",
+    expected_pages: int | None = 1,
+) -> int:
+    """Verify rendered PDF page count, non-empty text, and optional expected business_id."""
     full_text = ""
     pages = 0
     try:
-        import pymupdf
+        import importlib
+
+        pymupdf = importlib.import_module("pymupdf")
 
         with pymupdf.open(str(pdf_path)) as doc:
             pages = len(doc)
@@ -1454,7 +2248,7 @@ def _validate_rendered_pdf(pdf_path: Path, png_path: Path, *, expected_business_
             doc[0].get_pixmap(dpi=150).save(str(png_path))
     except ImportError:
         try:
-            from pypdf import PdfReader
+            PdfReader = importlib.import_module("pypdf").PdfReader
         except ImportError as exc:
             raise AdapterError(
                 "PDF_VALIDATION_UNAVAILABLE",
@@ -1466,6 +2260,11 @@ def _validate_rendered_pdf(pdf_path: Path, png_path: Path, *, expected_business_
             raise AdapterError("PDF_RENDER_FAILED", "生成的 PDF 页数为 0。") from None
         full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
 
+    if expected_pages is not None and pages != expected_pages:
+        raise AdapterError(
+            "PDF_RENDER_FAILED",
+            f"生成的 PDF 页数为 {pages}，预期为 {expected_pages} 页，拒绝输出。",
+        )
     if not full_text.strip():
         raise AdapterError("PDF_RENDER_FAILED", "生成的 PDF 文本为空，拒绝作为正式凭证输出。")
     if expected_business_id and expected_business_id not in full_text:
@@ -1481,7 +2280,8 @@ def _default_render_pdf_and_png(
     pdf_path: Path,
     png_path: Path,
     *,
-    expected_business_id: str = "",
+    expected_business_id: str | None = "",
+    expected_pages: int | None = 1,
 ) -> int:
     edge = _edge_bin()
     if not Path(edge).exists():
@@ -1497,6 +2297,7 @@ def _default_render_pdf_and_png(
             edge,
             "--headless=new",
             "--disable-gpu",
+            "--disable-extensions",
             "--no-pdf-header-footer",
             f"--user-data-dir={edge_profile_dir}",
             f"--print-to-pdf={pdf_path}",
@@ -1521,7 +2322,12 @@ def _default_render_pdf_and_png(
         tmp_html.unlink(missing_ok=True)
         shutil.rmtree(edge_profile_dir, ignore_errors=True)
 
-    return _validate_rendered_pdf(pdf_path, png_path, expected_business_id=expected_business_id)
+    return _validate_rendered_pdf(
+        pdf_path,
+        png_path,
+        expected_business_id=expected_business_id,
+        expected_pages=expected_pages,
+    )
 
 
 def handle_render(
@@ -1543,8 +2349,9 @@ def handle_render(
     detail = _fetch_oa_detail(proc_inst_id, runner=runner)
 
     process_code = str(detail.get("processCode") or "").strip()
-    allowed_codes = _allowed_process_codes()
-    spec = VOUCHER_REGISTRY.get(process_code)
+    active_registry = _active_voucher_registry()
+    allowed_codes = _allowed_process_codes(active_registry.keys())
+    spec = active_registry.get(process_code)
     if not process_code or process_code not in allowed_codes or spec is None:
         raise AdapterError(
             "PROCESS_CODE_NOT_ALLOWED",
@@ -1591,7 +2398,8 @@ def handle_render(
             html_doc,
             pdf_path,
             png_path,
-            expected_business_id=data["business_id"],
+            expected_business_id=data["business_id"] if spec.require_business_id_in_pdf else None,
+            expected_pages=spec.expected_pages,
         )
 
     return {

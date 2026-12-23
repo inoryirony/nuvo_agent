@@ -18,8 +18,8 @@ Directory access fails closed unless `PULSAR_IMAGE_ALLOWED_DIRS`, caller `lane_d
 or explicit `PULSAR_IMAGE_ALLOW_UNRESTRICTED=1` is configured.
 
 Usage:
-    python -m tools.image_ops --describe
-    echo '{"action":"image_diff","arguments":{...}}' | python -m tools.image_ops --invoke
+    python -m adapters.office.image_ops --describe
+    echo '{"action":"image_diff","arguments":{...}}' | python -m adapters.office.image_ops --invoke
 """
 
 from __future__ import annotations
@@ -41,20 +41,16 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-try:
-    from tools._compat import (
-        inspect_reparse_or_symlink,
-        parse_bool,
-        reconfigure_utf8_stdio,
-        replace_file_atomic,
-    )
-except ImportError:  # Direct script execution: `python tools/image_ops.py`
-    from _compat import (  # type: ignore[import-not-found,no-redef]  # ty: ignore[unresolved-import]
-        inspect_reparse_or_symlink,
-        parse_bool,
-        reconfigure_utf8_stdio,
-        replace_file_atomic,
-    )
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from adapters._tool_compat import (  # noqa: E402
+    inspect_reparse_or_symlink,
+    parse_bool,
+    reconfigure_utf8_stdio,
+    replace_file_atomic,
+)
 
 # ---------------------------------------------------------------------------
 # Constants, locks & security limits
@@ -1176,7 +1172,7 @@ def _normalize_illumination_cv2(rgb_img: Any) -> tuple[Any, bool]:
     """OpenCV-accelerated illumination background division; returns `(img, used_cv2)`."""
     try:
         import cv2  # type: ignore[import-not-found]  # ty: ignore[import-not-found]
-        import numpy as np
+        import numpy as np  # type: ignore[import-not-found]  # ty: ignore[import-not-found]
     except ImportError:
         return _normalize_illumination_pillow(rgb_img), False
 
@@ -2283,7 +2279,7 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     parser = argparse.ArgumentParser(
-        prog="python -m tools.image_ops",
+        prog="python -m adapters.office.image_ops",
         description="Pulsar ToolGatewayServer opt-in local deterministic image utilities",
     )
     parser.add_argument("--describe", action="store_true", help="Print ToolGatewayServer JSON tool manifest")

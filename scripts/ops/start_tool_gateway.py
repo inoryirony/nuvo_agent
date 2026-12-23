@@ -140,7 +140,7 @@ def main() -> int:
         return 1
     sys.path.insert(0, str(repo_dir))
 
-    from workflows.aide.tool_gateway import ToolGatewayServer
+    from workflows.aide.tool_gateway import ToolGatewayServer  # ty: ignore[import-not-found]
 
     srv = ToolGatewayServer.from_file(state_dir / "tool-gateway.json")
     srv.start()

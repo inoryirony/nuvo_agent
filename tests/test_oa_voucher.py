@@ -1,4 +1,4 @@
-"""Unit tests for adapters.dws.oa_voucher."""
+"""Unit tests for adapters.docs.oa_voucher."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from adapters._two_phase import AdapterError  # noqa: E402
-from adapters.dws import oa_voucher  # noqa: E402
+from adapters.docs import oa_voucher  # noqa: E402
 
 PROC_CODE = "PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E"
 
@@ -672,13 +672,283 @@ def test_voucher_registry_status_gate_edge_profile_and_no_pc_hardcode(
         return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(oa_voucher.subprocess, "run", _fake_run)
-    monkeypatch.setattr(oa_voucher, "_validate_rendered_pdf", lambda p, g, expected_business_id="": 1)
+    monkeypatch.setattr(
+        oa_voucher,
+        "_validate_rendered_pdf",
+        lambda p, g, expected_business_id="", expected_pages=1: 1,
+    )
     assert oa_voucher._default_render_pdf_and_png(
         "<html><body>202612210001</body></html>",
         tmp_path / "out.pdf",
         tmp_path / "out.png",
         expected_business_id="202612210001",
     ) == 1
+    assert "--disable-extensions" in seen_cmd
     user_data_args = [c for c in seen_cmd if c.startswith("--user-data-dir=")]
     assert len(user_data_args) == 1
     assert not Path(user_data_args[0].split("=", 1)[1]).exists()
+
+
+def _strip_html_tags(html_doc: str) -> str:
+    import re
+
+    return re.sub(r"<[^>]+>", " ", html_doc)
+
+
+def test_validate_rendered_pdf_payment_and_reimbursement_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1 regression: verify _validate_rendered_pdf with tag-stripped real rendered HTML."""
+    import importlib
+
+    pdf_path = tmp_path / "voucher.pdf"
+    png_path = tmp_path / "voucher.png"
+    pdf_path.write_bytes(b"%PDF-1.4")
+
+    pay_detail = _ye_detail()
+    pay_data = oa_voucher.extract_voucher_data(pay_detail, lambda uid: NAMES.get(uid, uid))
+    pay_html = oa_voucher.render_voucher_html(pay_data)
+    pay_text = _strip_html_tags(pay_html)
+
+    reimb_detail = _reimbursement_detail()
+    reimb_data = oa_voucher.extract_reimbursement_data(reimb_detail, lambda uid: NAMES.get(uid, uid))
+    reimb_html = oa_voucher.render_reimbursement_html(reimb_data)
+    reimb_text = _strip_html_tags(reimb_html)
+    assert reimb_data["business_id"] not in reimb_text
+
+    def _make_fake_pymupdf(page_texts: list[str]) -> object:
+        class _Pix:
+            def save(self, _p: str) -> None:
+                png_path.write_bytes(b"\x89PNG")
+
+        class _Page:
+            def __init__(self, text: str) -> None:
+                self._text = text
+
+            def get_text(self, _mode: str) -> str:
+                return self._text
+
+            def get_pixmap(self, dpi: int = 150) -> _Pix:
+                return _Pix()
+
+        class _Doc:
+            def __init__(self) -> None:
+                self._pages = [_Page(t) for t in page_texts]
+
+            def __enter__(self) -> _Doc:
+                return self
+
+            def __exit__(self, *_args: object) -> bool:
+                return False
+
+            def __len__(self) -> int:
+                return len(self._pages)
+
+            def __iter__(self):
+                return iter(self._pages)
+
+            def __getitem__(self, idx: int) -> _Page:
+                return self._pages[idx]
+
+        return type("FakePyMuPDF", (), {"open": staticmethod(lambda _p: _Doc())})
+
+    orig_import = importlib.import_module
+    state = {"texts": [pay_text]}
+
+    def _fake_import(name: str):
+        if name == "pymupdf":
+            return _make_fake_pymupdf(state["texts"])
+        return orig_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    # 1. Payment with business_id passes; missing business_id fails closed
+    assert oa_voucher._validate_rendered_pdf(
+        pdf_path, png_path, expected_business_id=pay_data["business_id"], expected_pages=1
+    ) == 1
+    state["texts"] = [pay_text.replace(pay_data["business_id"], "REDACTED")]
+    with pytest.raises(AdapterError) as exc_pay_missing:
+        oa_voucher._validate_rendered_pdf(
+            pdf_path, png_path, expected_business_id=pay_data["business_id"], expected_pages=1
+        )
+    assert exc_pay_missing.value.code == "PDF_RENDER_FAILED"
+
+    # 2. Reimbursement with require_business_id_in_pdf=False passes without business_id
+    state["texts"] = [reimb_text]
+    assert oa_voucher._validate_rendered_pdf(
+        pdf_path, png_path, expected_business_id=None, expected_pages=1
+    ) == 1
+
+    # 3. Reimbursement with empty text fails closed
+    state["texts"] = ["   \n\t  "]
+    with pytest.raises(AdapterError) as exc_empty:
+        oa_voucher._validate_rendered_pdf(
+            pdf_path, png_path, expected_business_id=None, expected_pages=1
+        )
+    assert exc_empty.value.code == "PDF_RENDER_FAILED"
+
+    # 4. Reimbursement with page count != 1 fails closed (0 pages and 2 pages)
+    for bad_pages in ([], [reimb_text, "overflow page"]):
+        state["texts"] = bad_pages
+        with pytest.raises(AdapterError) as exc_pg:
+            oa_voucher._validate_rendered_pdf(
+                pdf_path, png_path, expected_business_id=None, expected_pages=1
+            )
+        assert exc_pg.value.code == "PDF_RENDER_FAILED"
+
+    # 5. pypdf fallback enforces the same rules
+    def _fake_import_pypdf(name: str):
+        if name == "pymupdf":
+            raise ImportError("no pymupdf")
+        if name == "pypdf":
+            class _FakePage:
+                def __init__(self, text: str) -> None:
+                    self._text = text
+
+                def extract_text(self) -> str:
+                    return self._text
+
+            class _FakeReader:
+                def __init__(self, _p: str) -> None:
+                    self.pages = [_FakePage(t) for t in state["texts"]]
+
+            return type("FakePyPDF", (), {"PdfReader": _FakeReader})
+        return orig_import(name)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import_pypdf)
+    state["texts"] = [reimb_text]
+    assert oa_voucher._validate_rendered_pdf(
+        pdf_path, png_path, expected_business_id=None, expected_pages=1
+    ) == 1
+    state["texts"] = [reimb_text, "page 2"]
+    with pytest.raises(AdapterError) as exc_pypdf_pg:
+        oa_voucher._validate_rendered_pdf(
+            pdf_path, png_path, expected_business_id=None, expected_pages=1
+        )
+    assert exc_pypdf_pg.value.code == "PDF_RENDER_FAILED"
+
+    # 6. handle_render passes expected_business_id=None for reimbursement and business_id for payment
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path / "exp"))
+    seen_expected: list[tuple[str | None, int | None]] = []
+
+    def _cap_default_render(
+        _html: str,
+        _pdf: Path,
+        _png: Path,
+        *,
+        expected_business_id: str | None = "",
+        expected_pages: int | None = 1,
+    ) -> int:
+        seen_expected.append((expected_business_id, expected_pages))
+        return 1
+
+    monkeypatch.setattr(oa_voucher, "_default_render_pdf_and_png", _cap_default_render)
+    oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        dws_runner=_fake_runner_for(_ye_detail()),
+    )
+    oa_voucher.handle_render(
+        {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        dws_runner=_fake_runner_for(_reimbursement_detail()),
+    )
+    assert seen_expected == [("202612211302000152306", 1), (None, 1)]
+
+
+def test_load_active_templates_strict_validation_and_stderr_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tpl_dir = tmp_path / "tpls"
+    tpl_dir.mkdir()
+    base = {
+        "template_id": "demo",
+        "version": "1.0.0",
+        "status": "active",
+        "process_code": "PROC-DEMO-001",
+        "voucher_type": "demo",
+        "title": "演示单",
+        "org_name": "杭州罗孚音响有限公司",
+        "page_orientation": "portrait",
+        "expected_pages": 1,
+        "layout_kind": "generic_kv_table",
+        "fields": [{"key": "business_id", "label": "编号", "kind": "business_id", "required": True, "span": 1}],
+        "detail_table": {
+            "form_names": ["明细"],
+            "min_rows": 1,
+            "columns": [{"key": "col", "label": "列", "width_pct": 50.0}],
+        },
+        "approval_slots": [],
+        "confirmed_by": "徐皓",
+        "approved_by_msg_id": "msg_1",
+    }
+    (tpl_dir / "01_corrupt.json").write_text("{bad json", encoding="utf-8")
+    bad_variants = [
+        ("02_no_confirmer.json", {**base, "template_id": "t2", "process_code": "PROC-2", "confirmed_by": ""}),
+        ("03_no_msg.json", {**base, "template_id": "t3", "process_code": "PROC-3", "approved_by_msg_id": "  "}),
+        ("04_no_org.json", {**base, "template_id": "t4", "process_code": "PROC-4", "org_name": ""}),
+        (
+            "05_bad_width.json",
+            {
+                **base,
+                "template_id": "t5",
+                "process_code": "PROC-5",
+                "detail_table": {"form_names": ["明细"], "columns": [{"key": "c", "label": "列", "width_pct": -5}]},
+            },
+        ),
+        (
+            "06_nan_width.json",
+            {
+                **base,
+                "template_id": "t6",
+                "process_code": "PROC-6",
+                "detail_table": {"form_names": ["明细"], "columns": [{"key": "c", "label": "列", "width_pct": "bad"}]},
+            },
+        ),
+        (
+            "07_bad_span.json",
+            {
+                **base,
+                "template_id": "t7",
+                "process_code": "PROC-7",
+                "fields": [{"key": "a", "label": "A", "kind": "text", "required": False, "span": True}],
+            },
+        ),
+        (
+            "08_bad_min_rows.json",
+            {
+                **base,
+                "template_id": "t8",
+                "process_code": "PROC-8",
+                "detail_table": {"form_names": ["明细"], "min_rows": -1, "columns": [{"key": "c", "label": "列"}]},
+            },
+        ),
+        (
+            "09_bad_req_biz.json",
+            {**base, "template_id": "t9", "process_code": "PROC-9", "require_business_id_in_pdf": "false"},
+        ),
+    ]
+    for fname, obj in bad_variants:
+        (tpl_dir / fname).write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+    loaded = oa_voucher._load_active_templates(tpl_dir)
+    assert loaded == {}
+    stderr_out = capsys.readouterr().err
+    for fname in ("01_corrupt.json", *(f for f, _ in bad_variants)):
+        assert fname in stderr_out
+
+
+def test_default_dws_runner_uses_safe_subprocess_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UNRELATED_SECRET_TOKEN", "should-not-leak")
+    monkeypatch.setenv("DWS_PROFILE", "corp")
+    captured_env: dict[str, str] = {}
+
+    def _fake_run(cmd: list[str], **kwargs):
+        captured_env.update(kwargs.get("env") or {})
+        return type("P", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
+
+    monkeypatch.setattr(oa_voucher.subprocess, "run", _fake_run)
+    rc, out, _ = oa_voucher._default_dws_runner(["dws", "oa", "approval", "detail"], 5.0)
+    assert rc == 0 and out == "{}"
+    assert "UNRELATED_SECRET_TOKEN" not in captured_env
+    assert captured_env.get("DWS_PROFILE") == "corp"

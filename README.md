@@ -29,18 +29,19 @@ nuvo_agent/
 │   └── dws-workspace.md                   # 钉钉部门知识库 NuVo 叠加规范
 ├── adapters/
 │   ├── _common.py                         # 共享解码 + 委托 Pulsar preview_token 辅助层
-│   ├── erp/
-│   │   └── erp_stock_draft.py             # ERP 11 种单边出入库草稿（含 2001 兼容）
-│   ├── qms/
-│   │   ├── _qms_common.py                 # NuVo QMS 人员短码映射与操作员解析
-│   │   ├── qms_qa_draft.py                # QMS QA 检验单草稿 / 模板导入 / 实名审核
-│   │   ├── qms_qa_exec.ps1                # QMS QA SQL + GB18030 .txt 原子落盘脚本
-│   │   ├── qms_process_write.py           # QMS 过程检验录入与维修归因回写
-│   │   ├── qms_process_exec.ps1           # QMS 过程检验 SERIALIZABLE SQL 脚本
-│   │   ├── qms_tracking_write.py          # QMS 原材料跟踪单下半段回写与 OA 解析
-│   │   └── qms_tracking_exec.ps1          # QMS 原材料跟踪单 SQL + 归档脚本
-│   └── printer/
-│       └── printer_route.py               # 云打印多级路由与中文回执格式化
+│   ├── _two_phase.py                      # 统一两阶段干跑防重放框架
+│   ├── _export_deliver.py                 # 统一导出文件交付封装（经 export_deliver.mjs）
+│   ├── _tool_compat.py                    # 无 Pulsar 依赖的独立工具标准库公共层
+│   ├── erp/                               # ERP 域（erp_service.py 聚合 14 个读写工具）
+│   ├── qms/                               # QMS 域（qms_query/iqc/qa/process/patrol/tracking）
+│   ├── docs/                              # 单据/打印/台账/共享盘/制度知识库域
+│   ├── hardware/                          # 硬件行业域（part_search/ickey/eda_audit）
+│   └── office/                            # 跨企业通用办公域（doc_translate/image_ops）
+├── templates/
+│   ├── schema/oa_voucher.schema.json      # 声明式 OA 模板 JSON Schema
+│   └── oa/*.json                          # 活跃 OA 凭证声明（新单据零 Python 改代码）
+├── extensions/                            # 8 个保留的 Pi 运行时扩展（纳入漂移监控）
+├── services/                              # 底层驱动（sksoft_erp/kustom_qms/erp_platform/ickey/lan_share/policy/printing）
 └── tests/
     ├── test_erp_stock_draft.py            # ERP 适配器离线单测
     ├── test_qms_qa_draft.py               # QMS QA 适配器离线单测

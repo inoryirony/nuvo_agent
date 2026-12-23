@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from tools import part_search as ps
+from adapters.hardware import part_search as ps
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,7 +66,7 @@ def _run_module_cli(
     if env_overrides:
         env.update(env_overrides)
     return subprocess.run(
-        [sys.executable, "-m", "tools.part_search", *args],
+        [sys.executable, "-m", "adapters.hardware.part_search", *args],
         input=json.dumps(stdin_payload) if stdin_payload is not None else None,
         text=True,
         capture_output=True,
@@ -1070,7 +1070,7 @@ def test_tool_gateway_server_from_dict_exec_integration(monkeypatch: pytest.Monk
                 "part_search": {
                     "kind": "exec",
                     "lock": "part_search",
-                    "command": [sys.executable, "-X", "utf8", str(REPO_ROOT / "tools" / "part_search.py")],
+                    "command": [sys.executable, "-X", "utf8", str(REPO_ROOT / "adapters" / "hardware" / "part_search.py")],
                     "cwd": str(REPO_ROOT),
                     "timeout_sec": 15,
                     "env": {
@@ -1239,7 +1239,7 @@ def test_part_search_compat_bool_and_no_redirect_guard() -> None:
     import urllib.error
     import urllib.request
 
-    from tools import _compat
+    from adapters import _tool_compat as _compat
 
     handler = _compat.NoRedirectHandler()
     req = urllib.request.Request("https://api.example.test/search")

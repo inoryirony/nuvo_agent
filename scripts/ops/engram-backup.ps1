@@ -1,4 +1,4 @@
-# engram-backup.ps1 - consistent snapshot of the engram agent-memory DB (SQLite @ D:\work\engram\data\engram.db)
+﻿# engram-backup.ps1 - consistent snapshot of the engram agent-memory DB (SQLite @ D:\work\engram\data\engram.db)
 # Strategy: sqlite3 online backup API through the engram venv python (never cp a hot DB)
 #           -> integrity_check + node count -> zip via tar.exe -> <LocalRoot>\yyyy-MM-dd\engram_db_<ts>.zip
 #           No rotation here: erp-backup.ps1 prunes the dated dirs, so engram keeps the same N generations.

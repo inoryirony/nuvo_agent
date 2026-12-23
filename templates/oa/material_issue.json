@@ -1,0 +1,38 @@
+{
+  "template_id": "material_issue",
+  "version": "1.0.0",
+  "status": "active",
+  "process_code": "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-L9P1SGII-P3",
+  "voucher_type": "material_issue",
+  "title": "领料单",
+  "org_name": "杭州罗孚音响有限公司",
+  "page_orientation": "portrait",
+  "expected_pages": 1,
+  "require_business_id_in_pdf": true,
+  "layout_kind": "material_issue_grid",
+  "fields": [
+    { "key": "business_id", "label": "审批编号", "kind": "business_id", "required": true, "span": 1 },
+    { "key": "apply_date", "label": "申请时间", "kind": "date", "required": false, "span": 1 },
+    { "key": "applicant", "label": "申请人", "kind": "user", "required": true, "span": 1 },
+    { "key": "dept", "label": "申请人部门", "kind": "dept", "required": false, "form_names": ["申请人部门", "申请部门"], "span": 1 }
+  ],
+  "detail_table": {
+    "title": "物品明细",
+    "form_names": ["物品明细", "TableField-MINGXI"],
+    "required": true,
+    "min_rows": 1,
+    "show_total": false,
+    "columns": [
+      { "key": "code", "label": "物料编码", "match_labels": ["物料编码"], "match_keys": ["物品名称"], "kind": "text", "align": "center", "width_pct": 20.0 },
+      { "key": "name", "label": "物料名称", "match_labels": ["物料名称"], "match_keys": [], "kind": "text", "align": "center", "width_pct": 16.0 },
+      { "key": "qty", "label": "数量", "match_labels": ["数量"], "match_keys": ["数量"], "kind": "text", "align": "center", "width_pct": 15.0 },
+      { "key": "purpose", "label": "物料用途", "match_labels": ["物料用途", "用途"], "match_keys": ["物品用途"], "kind": "text", "align": "left", "width_pct": 36.0 }
+    ]
+  },
+  "approval_slots": [
+    { "label": "部门主管", "match_keywords": ["部门主管", "直接主管"], "exclude_keywords": [] },
+    { "label": "仓管员", "match_keywords": ["仓管员", "仓库"], "exclude_keywords": [] }
+  ],
+  "confirmed_by": "legacy-builtin",
+  "approved_by_msg_id": "legacy-builtin-material-issue"
+}

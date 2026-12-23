@@ -10,6 +10,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from services.erp_platform.integration.smt_store import SmtStore
 
 
@@ -2452,7 +2454,7 @@ def test_over_po_block_auto_logs_exception_and_notifies_buyer(tmp_path: Path) ->
 def test_arrival_diff_xlsx_and_csv_match_zly_template(tmp_path: Path) -> None:
     import io
 
-    import openpyxl
+    openpyxl = pytest.importorskip("openpyxl")
 
     store = SmtStore(tmp_path / "diff.db")
     ex1 = store.create_exception(
@@ -2674,7 +2676,7 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
     import subprocess
     import sys
 
-    import openpyxl
+    openpyxl = pytest.importorskip("openpyxl")
 
     store = SmtStore(str(tmp_path / "loop.db"))
 

@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nuvo.local/schemas/oa_voucher.schema.json",
+  "title": "NuVo Declarative OA Voucher Template",
+  "description": "Schema for declarative DingTalk OA voucher templates loaded dynamically by adapters/docs/oa_voucher.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "template_id",
+    "version",
+    "status",
+    "process_code",
+    "voucher_type",
+    "title",
+    "org_name",
+    "page_orientation",
+    "expected_pages",
+    "layout_kind",
+    "fields",
+    "detail_table",
+    "approval_slots",
+    "confirmed_by",
+    "approved_by_msg_id"
+  ],
+  "properties": {
+    "template_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,63}$",
+      "description": "Unique lowercase identifier for the template file and rollback history."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "Semantic version string (e.g. 1.0.0)."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["draft", "verified", "active", "deprecated"],
+      "description": "Only 'active' templates are visible in production oa_payment_voucher_render."
+    },
+    "process_code": {
+      "type": "string",
+      "pattern": "^PROC-[A-Za-z0-9-]+$",
+      "description": "DingTalk OA approval processCode."
+    },
+    "voucher_type": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,63}$",
+      "description": "Logical voucher type returned in summary payloads."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Formal Chinese voucher title rendered as H1 and PDF filename prefix."
+    },
+    "org_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Legal entity header; must be in the allowed organization whitelist."
+    },
+    "page_orientation": {
+      "type": "string",
+      "enum": ["portrait", "landscape"],
+      "description": "A4 print page orientation."
+    },
+    "expected_pages": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "description": "Expected PDF page count for Golden Replay verification."
+    },
+    "require_business_id_in_pdf": {
+      "type": "boolean",
+      "description": "Defaults to true; set to false only when the original business layout intentionally omits the approval business_id."
+    },
+    "layout_kind": {
+      "type": "string",
+      "enum": [
+        "payment_grid",
+        "reimbursement_grid",
+        "material_issue_grid",
+        "generic_kv_table"
+      ],
+      "description": "Renderer binding; new OA forms use 'generic_kv_table' with zero Python changes."
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "label", "kind", "required"],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "multiline",
+              "date",
+              "money",
+              "amount_upper",
+              "user",
+              "dept",
+              "business_id",
+              "status",
+              "count"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "form_names": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "span": {
+            "type": "integer",
+            "enum": [1, 2]
+          },
+          "ext_upper_from": {
+            "type": "string"
+          },
+          "fallback": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "detail_table": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["form_names", "columns"],
+          "properties": {
+            "title": { "type": "string" },
+            "form_names": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "required": { "type": "boolean" },
+            "min_rows": { "type": "integer", "minimum": 0, "maximum": 30 },
+            "show_total": { "type": "boolean" },
+            "total_label": { "type": "string" },
+            "total_column_key": { "type": "string" },
+            "columns": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key", "label"],
+                "properties": {
+                  "key": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+                  "label": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "match_labels": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "match_keys": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": ["text", "money", "user"]
+                  },
+                  "align": {
+                    "type": "string",
+                    "enum": ["left", "center", "right"]
+                  },
+                  "width_pct": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 100
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "approval_slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["label", "match_keywords"],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "match_keywords": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "exclude_keywords": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "confirmed_by": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "approved_by_msg_id": {
+      "type": "string",
+      "maxLength": 128
+    }
+  }
+}

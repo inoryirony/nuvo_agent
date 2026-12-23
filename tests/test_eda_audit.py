@@ -1,4 +1,4 @@
-"""Unit tests for pure-stdlib ``tools.eda_audit``."""
+"""Unit tests for pure-stdlib ``adapters.hardware.eda_audit``."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from tools import eda_audit
+from adapters.hardware import eda_audit
 
 
 def _dir_entry(

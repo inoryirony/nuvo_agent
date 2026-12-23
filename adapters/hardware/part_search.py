@@ -7,9 +7,9 @@ Pulsar ``ToolGatewayServer`` ``kind: exec`` adapter built strictly on Python std
 - LCSC / 立创 Open API (``LCSC_API_KEY``, ``LCSC_API_SECRET``, or ``LCSC_PUBLIC_ENDPOINT``)
 
 CLI / ToolGatewayServer protocol:
-    python -m tools.part_search --describe
-    python -m tools.part_search [--invoke]   # JSON on stdin -> JSON on stdout
-    python -m tools.part_search status       # human/operator diagnostics
+    python -m adapters.hardware.part_search --describe
+    python -m adapters.hardware.part_search [--invoke]   # JSON on stdin -> JSON on stdout
+    python -m adapters.hardware.part_search status       # human/operator diagnostics
 """
 
 from __future__ import annotations
@@ -32,15 +32,14 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-try:
-    from tools._compat import NoRedirectHandler, reconfigure_utf8_stdio
-except ImportError:  # Direct script execution: `python tools/part_search.py`
-    from _compat import (  # type: ignore[import-not-found,no-redef]  # ty: ignore[unresolved-import]
-        NoRedirectHandler,
-        reconfigure_utf8_stdio,
-    )
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from adapters._tool_compat import NoRedirectHandler, reconfigure_utf8_stdio  # noqa: E402
 
 SUPPORTED_PROVIDERS: tuple[str, ...] = ("mouser", "digikey", "lcsc")
 DEFAULT_TIMEOUT_SEC: float = 15.0

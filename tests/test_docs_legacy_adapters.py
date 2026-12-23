@@ -1,0 +1,720 @@
+"""Unit tests for migrated docs legacy exec adapters (printer, lan_share, policy_query)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adapters._two_phase import AdapterError
+from adapters.docs import lan_share_adapter, policy_query_adapter, printer_service
+
+# ---------------------------------------------------------------------------
+# printer_service
+# ---------------------------------------------------------------------------
+
+
+def _write_printer_routing(path: Path, *, allow_ids: list[str] | None = None) -> Path:
+    meta: dict[str, Any] = {
+        "label": "品管部爱普生彩喷",
+        "location": "三楼品管办公室",
+        "department": "品管部",
+        "aliases": ["QA彩喷"],
+    }
+    if allow_ids is not None:
+        meta["allowed_contact_ids"] = allow_ids
+    cfg = {
+        "printers": {
+            "EPSON_QA_L3250": meta,
+            "HPC01803AAD1FF": {
+                "label": "办公室 HP 黑白机",
+                "location": "二楼办公区",
+                "department": "综合办公",
+                "aliases": ["二楼黑白机"],
+            },
+        },
+        "by_contact_id": {
+            "dws:qa_user_1": "EPSON_QA_L3250",
+        },
+        "by_role": {
+            "qa": "EPSON_QA_L3250",
+            "office": "HPC01803AAD1FF",
+        },
+        "fallback_printer": "HPC01803AAD1FF",
+    }
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_printer_describe_contract() -> None:
+    desc = printer_service.describe_tools()
+    tools = desc["tools"]
+    assert [(t["name"], t["lock"]) for t in tools] == [
+        ("printers", "print"),
+        ("print_file", "print"),
+        ("print_status", "print"),
+    ]
+
+
+def test_printer_path_containment_and_symlink_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    erp_exports = tmp_path / "erp" / "exports"
+    erp_exports.mkdir(parents=True)
+    erp_artifacts = tmp_path / "erp" / "artifacts"
+    erp_artifacts.mkdir(parents=True)
+    lane_dir = tmp_path / "lane"
+    lane_artifacts = lane_dir / "artifacts"
+    lane_artifacts.mkdir(parents=True)
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    global_artifacts = tmp_path / "global_artifacts"
+    global_artifacts.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    fake_script = tmp_path / "print_job.ps1"
+    fake_script.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("DWS_PRINT_SCRIPT", str(fake_script))
+    monkeypatch.setenv("DWS_PRINT_ALLOWED_DIRS", str(allowed))
+    monkeypatch.setenv("DWS_ERP_EXPORT_DIR", str(erp_exports))
+    monkeypatch.setenv("DWS_ARTIFACTS_DIR", str(global_artifacts))
+    monkeypatch.delenv("PULSAR_PRINTER_ROUTING_CONFIG", raising=False)
+    monkeypatch.delenv("NUVO_PRINTER_ROUTING_CONFIG", raising=False)
+    monkeypatch.delenv("NUVO_PRINTER_ROUTE_CONFIG", raising=False)
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_DISABLE", "1")
+
+    caller = {"lane_dir": str(lane_dir), "inbox_dir": str(inbox_dir)}
+
+    outside_pdf = outside / "secret.pdf"
+    outside_pdf.write_bytes(b"%PDF-1.4")
+    traversal_pdf = f"{allowed}/../outside/secret.pdf"
+
+    symlink_pdf = allowed / "link.pdf"
+    symlink_pdf.symlink_to(outside_pdf)
+
+    inside_target = allowed / "real.pdf"
+    inside_target.write_bytes(b"%PDF-1.4")
+    symlink_inside = allowed / "link_inside.pdf"
+    symlink_inside.symlink_to(inside_target)
+
+    called = False
+
+    def _never_run(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        nonlocal called
+        called = True
+        return 0, "{}", ""
+
+    for bad_path in (
+        str(outside_pdf),
+        traversal_pdf,
+        str(symlink_pdf),
+        str(symlink_inside),
+        "relative.pdf",
+        f"{allowed}/bad\x00.pdf",
+    ):
+        res = printer_service.handle_print_file({"path": bad_path}, caller, ps_runner=_never_run)
+        assert res["ok"] is False, f"Expected block for {bad_path!r}"
+        assert res["error"] == "path_not_allowed"
+    assert called is False
+
+    # Every declared allowed root accepts a regular file
+    ok_runner = lambda cmd, env, timeout_s: (  # noqa: E731
+        0,
+        json.dumps({"ok": True, "action": "print", "job_id": 7, "copies": 1, "file": "ok.pdf"}),
+        "",
+    )
+    for root in (allowed, erp_exports, erp_artifacts, lane_artifacts, inbox_dir, global_artifacts):
+        pdf = root / "doc.pdf"
+        pdf.write_bytes(b"%PDF-1.4")
+        res = printer_service.handle_print_file({"path": str(pdf)}, caller, ps_runner=ok_runner)
+        assert res["ok"] is True, f"Expected allow under {root}: {res}"
+
+    # Symlinked intermediate dir beneath an alias to allowed root MUST still be blocked
+    real_sub = allowed / "real_sub"
+    real_sub.mkdir()
+    real_sub_pdf = real_sub / "inner.pdf"
+    real_sub_pdf.write_bytes(b"%PDF-1.4")
+    sub_link = allowed / "sub_link"
+    sub_link.symlink_to(real_sub)
+    alias_root = tmp_path / "alias_root"
+    alias_root.symlink_to(allowed)
+    for bad_dir_link in (sub_link / "inner.pdf", alias_root / "sub_link" / "inner.pdf", alias_root / "real_sub" / "inner.pdf"):
+        res_sym = printer_service.handle_print_file({"path": str(bad_dir_link)}, caller, ps_runner=_never_run)
+        assert res_sym["ok"] is False, f"Expected symlink dir block for {bad_dir_link}"
+        assert res_sym["error"] == "path_not_allowed"
+
+    # Missing default routing config fails closed unless NUVO_PRINTER_ROUTING_DISABLE=1
+    monkeypatch.delenv("NUVO_PRINTER_ROUTING_DISABLE", raising=False)
+    res_no_cfg = printer_service.handle_print_file({"path": str(inside_target)}, caller, ps_runner=_never_run)
+    assert res_no_cfg["ok"] is False
+    assert res_no_cfg["error"] == "ROUTING_CONFIG_MISSING"
+
+
+def test_printer_routing_acl_sumatra_env_and_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = tmp_path / "pdfs"
+    allowed.mkdir()
+    pdf = allowed / "voucher.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    script = tmp_path / "print_job.ps1"
+    script.write_text("# stub", encoding="utf-8")
+    route_cfg = _write_printer_routing(
+        tmp_path / "printer-routing.json",
+        allow_ids=["dws:qa_user_1"],
+    )
+
+    monkeypatch.setenv("DWS_PRINT_SCRIPT", str(script))
+    monkeypatch.setenv("DWS_PRINT_ALLOWED_DIRS", str(allowed))
+    monkeypatch.setenv("NUVO_PRINTER_ROUTE_CONFIG", str(route_cfg))
+    monkeypatch.setenv("DWS_PRINT_SUMATRA_EXE", r"D:\bin\SumatraPDF.exe")
+
+    seen: dict[str, Any] = {}
+
+    def _runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        seen["cmd"] = cmd
+        seen["sumatra"] = env.get("DWS_PRINT_SUMATRA_EXE")
+        return (
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "action": "print",
+                    "job_id": 12,
+                    "copies": 2,
+                    "printer": "EPSON_QA_L3250",
+                    "file": str(pdf),
+                }
+            ),
+            "",
+        )
+
+    # Role-based auto-route for allowed caller
+    res = printer_service.handle_print_file(
+        {"path": str(pdf), "copies": 2, "print_settings": "duplex"},
+        {"contact_id": "qa_user_1", "channel": "dws", "roles": ["qa"]},
+        ps_runner=_runner,
+    )
+    assert res["ok"] is True
+    assert res["resolved_printer"] == "EPSON_QA_L3250"
+    assert res["printer_label"] == "品管部爱普生彩喷"
+    assert res["route_source"] == "contact_default"
+    assert "三楼品管办公室" in res["human_summary"]
+    assert seen["sumatra"] == r"D:\bin\SumatraPDF.exe"
+    assert "-Printer" in seen["cmd"] and "EPSON_QA_L3250" in seen["cmd"]
+    assert "-Copies" in seen["cmd"] and "2" in seen["cmd"]
+    assert "-PrintSettings" in seen["cmd"] and "duplex" in seen["cmd"]
+
+    # Unauthorized caller blocked fail-closed by printer ACL
+    denied = printer_service.handle_print_file(
+        {"path": str(pdf), "printer": "QA彩喷"},
+        {"contact_id": "dws:other_user"},
+        ps_runner=_runner,
+    )
+    assert denied["ok"] is False
+    assert denied["error"] == "PRINTER_ACCESS_DENIED"
+
+    # Explicit route config missing -> fail closed (no bypass)
+    monkeypatch.setenv("PULSAR_PRINTER_ROUTING_CONFIG", str(tmp_path / "missing.json"))
+    fail_closed = printer_service.handle_print_file(
+        {"path": str(pdf), "printer": "HPC01803AAD1FF"},
+        {"contact_id": "dws:qa_user_1"},
+        ps_runner=_runner,
+    )
+    assert fail_closed["ok"] is False
+    assert fail_closed["error"] == "PRINTER_ROUTE_CHECK_FAILED"
+
+    # Restore valid route config and check arg validation, safe env, post_route warnings, and print_status ACL
+    monkeypatch.delenv("PULSAR_PRINTER_ROUTING_CONFIG", raising=False)
+    monkeypatch.setenv("UNRELATED_SECRET", "must-not-pass")
+    for bad_arg_pair in (
+        {"printer": "-evil"},
+        {"printer": "ok\x00bad"},
+        {"printer": "ok\nbad"},
+        {"print_settings": "-fit"},
+        {"print_settings": "duplex\x07"},
+    ):
+        with pytest.raises(AdapterError) as exc_arg:
+            printer_service.handle_print_file(
+                {"path": str(pdf), **bad_arg_pair},
+                {"contact_id": "dws:qa_user_1"},
+                ps_runner=_runner,
+            )
+        assert exc_arg.value.code == "INVALID_REQUEST"
+
+    env_seen: dict[str, str] = {}
+
+    def _mismatch_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        env_seen.update(env)
+        return (
+            0,
+            json.dumps({"ok": True, "action": "print", "job_id": 99, "printer": "OTHER_PRINTER"}),
+            "",
+        )
+
+    res_mismatch = printer_service.handle_print_file(
+        {"path": str(pdf)},
+        {"contact_id": "dws:qa_user_1"},
+        ps_runner=_mismatch_runner,
+    )
+    assert "UNRELATED_SECRET" not in env_seen
+    assert env_seen.get("DWS_PRINT_SUMATRA_EXE") == r"D:\bin\SumatraPDF.exe"
+    assert res_mismatch["printer_mismatch"] is True
+    assert "不一致" in res_mismatch["route_warning"]
+
+    # handle_print_status enforces printer ACL and rejects bad printer args
+    status_denied = printer_service.handle_print_status(
+        {"printer": "QA彩喷"},
+        {"contact_id": "dws:other_user"},
+        ps_runner=_runner,
+    )
+    assert status_denied["ok"] is False
+    assert status_denied["error"] == "PRINTER_ACCESS_DENIED"
+    status_ok = printer_service.handle_print_status(
+        {"job_id": 12},
+        {"contact_id": "dws:qa_user_1"},
+        ps_runner=_runner,
+    )
+    assert status_ok["ok"] is True
+    assert seen["cmd"][seen["cmd"].index("-Printer") + 1] == "EPSON_QA_L3250"
+    with pytest.raises(AdapterError):
+        printer_service.handle_print_status({"printer": "-bad"}, {"contact_id": "dws:qa_user_1"})
+
+    # post_route exception emits route_warning instead of silent swallow
+    cfg_no_default = tmp_path / "no_default_routing.json"
+    cfg_no_default.write_text(json.dumps({"printers": {}}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("NUVO_PRINTER_ROUTE_CONFIG", str(cfg_no_default))
+    orig_resolve = printer_service.printer_route.resolve_printer
+    calls = {"n": 0}
+
+    def _flaky_resolve(*a: Any, **kw: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"ok": True, "printer": "", "label": "", "location": "", "route_source": "system_default"}
+        raise RuntimeError("boom-post-route")
+
+    monkeypatch.setattr(printer_service.printer_route, "resolve_printer", _flaky_resolve)
+    res_warn = printer_service.handle_print_file(
+        {"path": str(pdf)},
+        {"contact_id": "dws:qa_user_1"},
+        ps_runner=_mismatch_runner,
+    )
+    monkeypatch.setattr(printer_service.printer_route, "resolve_printer", orig_resolve)
+    assert "post_route" in res_warn["route_warning"]
+
+
+def test_printer_list_status_and_bad_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "print_job.ps1"
+    script.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("DWS_PRINT_SCRIPT", str(script))
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_DISABLE", "1")
+
+    def _list_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        assert cmd[cmd.index("-Action") + 1] == "list"
+        return 0, "warning line\n" + json.dumps({"ok": True, "printers": []}), "stderr note"
+
+    r_list = printer_service.handle_printers({}, {}, ps_runner=_list_runner)
+    assert r_list["ok"] is True
+    assert r_list["ps_stderr"] == "stderr note"
+
+    def _status_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        assert cmd[cmd.index("-Action") + 1] == "status"
+        assert cmd[cmd.index("-JobId") + 1] == "42"
+        return 0, "not-json", ""
+
+    r_status = printer_service.handle_print_status({"job_id": 42}, {}, ps_runner=_status_runner)
+    assert r_status["ok"] is False
+    assert r_status["error"] == "bad_json"
+
+    def _empty_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        return 1, "", "boom"
+
+    r_empty = printer_service.handle_printers({}, {}, ps_runner=_empty_runner)
+    assert r_empty["ok"] is False
+    assert r_empty["error"] == "no_output"
+
+
+# ---------------------------------------------------------------------------
+# lan_share_adapter
+# ---------------------------------------------------------------------------
+
+
+def _write_lan_cfg(tmp_path: Path) -> tuple[Path, Path]:
+    share_dir = tmp_path / "share_root"
+    share_dir.mkdir()
+    (share_dir / "bom.xlsx").write_bytes(b"xlsx")
+    cfg = {
+        "admins": ["admin_1"],
+        "shares": {
+            "finance": {
+                "name": "财务共享",
+                "path": str(share_dir),
+                "enabled": True,
+                "allow_in_group": False,
+                "allow_users": {"u_alice": "Alice"},
+                "dept_users": {"u_ro": "ReadOnly"},
+                "no_export_users": {"u_ro": "ReadOnly"},
+                "aliases": ["cw"],
+            },
+            "public_docs": {
+                "name": "公共资料",
+                "path": str(share_dir),
+                "enabled": True,
+                "allow_in_group": True,
+                "allow_users": {"u_alice": "Alice"},
+            },
+        },
+    }
+    cfg_path = tmp_path / "lan-shares.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    return cfg_path, share_dir
+
+
+def test_lan_share_describe_acl_traversal_audit_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desc = lan_share_adapter.describe_tools()
+    assert [(t["name"], t["lock"]) for t in desc["tools"]] == [("lan_share", "files")]
+
+    cfg_path, share_dir = _write_lan_cfg(tmp_path)
+    script = tmp_path / "lan_share.py"
+    script.write_text("# stub", encoding="utf-8")
+    audit_log = tmp_path / "audit.jsonl"
+
+    monkeypatch.setenv("DWS_LAN_SHARE_CONFIG", str(cfg_path))
+    monkeypatch.setenv("DWS_LAN_SHARE_SCRIPT", str(script))
+    monkeypatch.setenv("LAN_SHARE_AUDIT_LOG", str(audit_log))
+
+    # Missing caller identity -> refused
+    r_nocaller = lan_share_adapter.handle_lan_share({"action": "shares"}, {})
+    assert r_nocaller["ok"] is False
+    assert r_nocaller["error_code"] == "CALLER_REQUIRED"
+
+    # Unauthorized share -> denied
+    r_denied = lan_share_adapter.handle_lan_share(
+        {"action": "list", "share": "finance"},
+        {"contact_id": "dws:u_stranger", "chat_type": "dm"},
+    )
+    assert r_denied["ok"] is False
+    assert r_denied["error_code"] == "SHARE_ACCESS_DENIED"
+
+    # Group chat blocked for allow_in_group=False share
+    r_grp = lan_share_adapter.handle_lan_share(
+        {"action": "list", "share": "finance"},
+        {"contact_id": "dws:u_alice", "chat_type": "group"},
+    )
+    assert r_grp["ok"] is False
+    assert r_grp["error_code"] == "SHARE_ACCESS_DENIED"
+
+    # no_export_users blocked on export (dept_users user can still list)
+    r_noexp = lan_share_adapter.handle_lan_share(
+        {"action": "export", "share": "finance", "path": "bom.xlsx"},
+        {"contact_id": "dws:u_ro", "chat_type": "dm"},
+    )
+    assert r_noexp["ok"] is False
+    assert r_noexp["error_code"] == "SHARE_ACCESS_DENIED"
+
+    # Admin action blocked in group chat and for non-admins
+    assert (
+        lan_share_adapter.handle_lan_share(
+            {"action": "admin_list"},
+            {"contact_id": "dws:admin_1", "chat_type": "group"},
+        )["error_code"]
+        == "SHARE_ACCESS_DENIED"
+    )
+    assert (
+        lan_share_adapter.handle_lan_share(
+            {"action": "grant", "share": "finance", "user_id": "u_new"},
+            {"contact_id": "dws:u_alice", "chat_type": "dm"},
+        )["error_code"]
+        == "SHARE_ACCESS_DENIED"
+    )
+
+    # Path traversal, UNC, ADS, absolute, reserved name, and symlink escape all blocked
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+    evil_link = share_dir / "evil_link.txt"
+    evil_link.symlink_to(outside_file)
+
+    for bad_rel in (
+        "../outside.txt",
+        r"\\server\share\a.txt",
+        "/etc/passwd",
+        r"C:\Windows\win.ini",
+        "bom.xlsx:secret",
+        "CON.txt",
+        "evil_link.txt",
+    ):
+        r_bad = lan_share_adapter.handle_lan_share(
+            {"action": "read", "share": "finance", "path": bad_rel},
+            {"contact_id": "dws:u_alice", "chat_type": "dm"},
+        )
+        assert r_bad["ok"] is False, f"Expected path block for {bad_rel!r}"
+        assert r_bad["error_code"] == "PATH_NOT_ALLOWED"
+
+    # Valid grep passes --flag=value (safe for leading '-') and isolates subprocess env
+    monkeypatch.setenv("UNRELATED_SECRET", "must-not-leak")
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+
+    def _grep_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        captured_cmds.append(cmd)
+        captured_envs.append(env)
+        return 0, "hit -12V", ""
+
+    r_grep = lan_share_adapter.handle_lan_share(
+        {"action": "grep", "share": "cw", "query": "-12V"},
+        {"contact_id": "dws:u_alice", "chat_type": "dm"},
+        script_runner=_grep_runner,
+    )
+    assert r_grep["ok"] is True
+    assert "--query=-12V" in captured_cmds[0]
+    assert "UNRELATED_SECRET" not in captured_envs[0]
+
+    # No bare user: prefix stripping, no cross-channel spoofing, channel mismatch, and NUL byte rejection
+    assert (
+        lan_share_adapter.handle_lan_share(
+            {"action": "admin_list"},
+            {"contact_id": "user:admin_1", "chat_type": "dm"},
+            script_runner=_grep_runner,
+        )["error_code"]
+        == "SHARE_ACCESS_DENIED"
+    )
+    assert (
+        lan_share_adapter.handle_lan_share(
+            {"action": "list", "share": "finance"},
+            {"contact_id": "wecom:u_alice", "chat_type": "dm"},
+            script_runner=_grep_runner,
+        )["error_code"]
+        == "SHARE_ACCESS_DENIED"
+    )
+    assert (
+        lan_share_adapter.handle_lan_share(
+            {"action": "list", "share": "finance"},
+            {"channel": "wecom", "contact_id": "dws:u_alice", "chat_type": "dm"},
+            script_runner=_grep_runner,
+        )["error_code"]
+        == "CHANNEL_MISMATCH"
+    )
+    assert (
+        lan_share_adapter.handle_lan_share(
+            {"action": "grep", "share": "finance", "query": "abc\x00def"},
+            {"contact_id": "dws:u_alice", "chat_type": "dm"},
+            script_runner=_grep_runner,
+        )["error_code"]
+        == "INVALID_REQUEST"
+    )
+
+    # Export with deliver=True calls deliver_fn in DM and strips duplicate deliver_file hint on success
+    exported_file = tmp_path / "exported_bom.xlsx"
+    exported_file.write_bytes(b"xlsx")
+    delivered_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _export_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        return (
+            0,
+            f"已导出私聊原件（4 字节）（请调用 deliver_file 仅私发给当前对话人）：\nEXPORT_PATH: {exported_file}\n",
+            "",
+        )
+
+    def _fake_deliver(fpath: str, caller: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        delivered_calls.append((fpath, kwargs))
+        return {"mode": "pushed", "message": "已推送至私聊。"}
+
+    r_exp = lan_share_adapter.handle_lan_share(
+        {"action": "export", "share": "finance", "path": "bom.xlsx", "deliver": True},
+        {"contact_id": "dws:u_alice", "chat_type": "dm"},
+        script_runner=_export_runner,
+        deliver_fn=_fake_deliver,
+    )
+    assert r_exp["ok"] is True
+    assert r_exp["export_path"] == str(exported_file)
+    assert r_exp["delivery"]["mode"] == "pushed"
+    assert "请调用 deliver_file 仅私发给当前对话人" not in r_exp["text"]
+    assert delivered_calls == [(str(exported_file), {"label": "exported_bom.xlsx", "target": "dm"})]
+
+    # When delivery fails, keep hint intact
+    r_exp_fail = lan_share_adapter.handle_lan_share(
+        {"action": "export", "share": "finance", "path": "bom.xlsx", "deliver": True},
+        {"contact_id": "dws:u_alice", "chat_type": "dm"},
+        script_runner=_export_runner,
+        deliver_fn=lambda f, c, **kw: {"mode": "failed", "message": "推送失败。"},
+    )
+    assert "请调用 deliver_file 仅私发给当前对话人" in r_exp_fail["text"]
+
+    # Audit log contains both denied and successful entries
+    lines = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(entry["error_code"] == "SHARE_ACCESS_DENIED" for entry in lines)
+    assert any(entry["error_code"] == "PATH_NOT_ALLOWED" for entry in lines)
+    assert any(entry["action"] == "export" and entry.get("deliver_mode") == "pushed" for entry in lines)
+
+
+def test_lan_share_missing_config_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DWS_LAN_SHARE_CONFIG", str(tmp_path / "absent.json"))
+    res = lan_share_adapter.handle_lan_share(
+        {"action": "shares"},
+        {"contact_id": "dws:u_alice", "chat_type": "dm"},
+    )
+    assert res["ok"] is False
+    assert res["error_code"] == "CONFIG_LOAD_FAILED"
+
+
+# ---------------------------------------------------------------------------
+# policy_query_adapter
+# ---------------------------------------------------------------------------
+
+
+def test_policy_query_adapter_contract_and_clamping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desc = policy_query_adapter.describe_tools()
+    assert [(t["name"], t["lock"]) for t in desc["tools"]] == [("policy_query", "knowledge")]
+
+    # Missing script fails closed
+    monkeypatch.setenv("DWS_POLICY_SCRIPT", str(tmp_path / "missing_policy.py"))
+    missing = policy_query_adapter.handle_policy_query({"action": "list"}, {})
+    assert missing["ok"] is False
+    assert missing["error_code"] == "SCRIPT_MISSING"
+    assert "制度库未配置" in missing["text"]
+
+    # Valid script invocation + limit clamping + invalid action + timeout
+    fake_script = tmp_path / "policy_query.py"
+    fake_script.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("DWS_POLICY_SCRIPT", str(fake_script))
+
+    bad_act = policy_query_adapter.handle_policy_query({"action": "drop_db"}, {})
+    assert bad_act["ok"] is False
+    assert bad_act["error_code"] == "INVALID_ACTION"
+
+    monkeypatch.setenv("UNRELATED_SECRET", "must-not-leak")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def _runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        seen.append((cmd, env))
+        return 0, "命中 1 条", ""
+
+    r_hi = policy_query_adapter.handle_policy_query(
+        {"action": "search", "q": "宿舍 罚款", "limit": 99},
+        {},
+        script_runner=_runner,
+    )
+    assert r_hi["ok"] is True
+    assert r_hi["text"] == "命中 1 条"
+    assert seen[0][0][-3:] == ["宿舍 罚款", "--limit", "20"]
+    assert seen[0][1].get("PYTHONIOENCODING") == "utf-8"
+    assert "UNRELATED_SECRET" not in seen[0][1]
+
+    for bad_q in ("-h", "--limit", "foo\x00bar"):
+        r_bad_q = policy_query_adapter.handle_policy_query({"action": "search", "q": bad_q}, {}, script_runner=_runner)
+        assert r_bad_q["ok"] is False
+        assert r_bad_q["error_code"] == "INVALID_QUERY"
+    assert policy_query_adapter.handle_policy_query({"action": "search\x00x"}, {}, script_runner=_runner)["error_code"] == "INVALID_ACTION"
+
+    r_lo = policy_query_adapter.handle_policy_query(
+        {"action": "search", "q": "公章", "limit": 0},
+        {},
+        script_runner=_runner,
+    )
+    assert r_lo["ok"] is True
+    assert seen[1][0][-2:] == ["--limit", "1"]
+
+    with pytest.raises(AdapterError) as exc_lim:
+        policy_query_adapter.handle_policy_query({"action": "search", "limit": True}, {})
+    assert exc_lim.value.code == "INVALID_REQUEST"
+
+    def _timeout_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        raise subprocess.TimeoutExpired(cmd, timeout_s)
+
+    r_to = policy_query_adapter.handle_policy_query({"action": "list"}, {}, script_runner=_timeout_runner)
+    assert r_to["ok"] is False
+    assert r_to["error_code"] == "TIMEOUT"
+
+    assert os.path.basename(str(policy_query_adapter.DEFAULT_POLICY_SCRIPT)) == "policy_query.py"
+
+
+def test_p1_round2_policy_data_lan_share_unknown_chat_and_printer_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # P1-A: DWS_POLICY_DATA passes through safe subprocess env
+    fake_policy = tmp_path / "policy_query.py"
+    fake_policy.write_text("# stub", encoding="utf-8")
+    policy_data_dir = tmp_path / "policy_data"
+    monkeypatch.setenv("DWS_POLICY_SCRIPT", str(fake_policy))
+    monkeypatch.setenv("DWS_POLICY_DATA", str(policy_data_dir))
+    monkeypatch.setenv("ICKEY_APPKEY", "must-not-leak")
+    captured_policy_env: dict[str, str] = {}
+
+    def _policy_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        captured_policy_env.update(env)
+        return 0, "ok", ""
+
+    r_pol = policy_query_adapter.handle_policy_query({"action": "list"}, {}, script_runner=_policy_runner)
+    assert r_pol["ok"] is True
+    assert captured_policy_env.get("DWS_POLICY_DATA") == str(policy_data_dir)
+    assert "ICKEY_APPKEY" not in captured_policy_env
+
+    # P1-B: lan_share treats unknown/missing chat_type as non-DM (fail-closed)
+    ls_cfg = tmp_path / "lan-shares.json"
+    ls_cfg.write_text(
+        json.dumps(
+            {
+                "admins": ["dws:adm_1"],
+                "shares": {
+                    "fin": {
+                        "name": "财务",
+                        "path": r"\\srv\fin",
+                        "allow_users": ["dws:adm_1"],
+                        "allow_in_group": False,
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    ls_script = tmp_path / "lan_share.py"
+    ls_script.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("DWS_LAN_SHARE_CONFIG", str(ls_cfg))
+    monkeypatch.setenv("DWS_LAN_SHARE_SCRIPT", str(ls_script))
+
+    for bad_chat_type in (None, "", "topic", "channel"):
+        for act in ("admin_list", "export", "list"):
+            r_ls = lan_share_adapter.handle_lan_share(
+                {"action": act, "share": "fin"},
+                {"channel": "dws", "contact_id": "adm_1", "chat_type": bad_chat_type},
+            )
+            assert r_ls["ok"] is False, f"expected non-DM block for act={act} chat_type={bad_chat_type!r}: {r_ls}"
+            assert r_ls["error_code"] == "SHARE_ACCESS_DENIED"
+
+    # P2-2: share fallback delivery strips duplicate deliver_file hint too
+    r_share = lan_share_adapter.handle_lan_share(
+        {"action": "export", "share": "fin", "path": "a.xlsx", "deliver": True},
+        {"channel": "dws", "contact_id": "adm_1", "chat_type": "dm"},
+        script_runner=lambda cmd, env, t: (
+            0,
+            f"EXPORT_PATH: {tmp_path}/a.xlsx\n（请调用 deliver_file 仅私发给当前对话人）",
+            "",
+        ),
+        deliver_fn=lambda p, c, label, target: {"mode": "share", "message": "已转存共享盘"},
+    )
+    assert r_share["ok"] is True
+    assert "deliver_file" not in r_share["text"]
+    assert "已转存共享盘" in r_share["text"]
+
+    # P1-C: printer_service rejects conflicting channel prefix and normalizes dingtalk -> dws
+    route_cfg = _write_printer_routing(tmp_path / "printer-routing-p1c.json", allow_ids=["dws:qa_user_1"])
+    monkeypatch.setenv("NUVO_PRINTER_ROUTE_CONFIG", str(route_cfg))
+    assert (
+        printer_service._extract_contact_id({"channel": "dingtalk", "contact_id": "qa_user_1"})
+        == "dws:qa_user_1"
+    )
+    with pytest.raises(AdapterError) as exc_ch:
+        printer_service._extract_contact_id({"channel": "wecom", "contact_id": "dws:qa_user_1"})
+    assert exc_ch.value.code == "CHANNEL_MISMATCH"

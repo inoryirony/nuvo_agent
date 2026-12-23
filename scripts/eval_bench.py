@@ -88,13 +88,38 @@ def _isolated_adapter_env(base_dir: Path) -> Generator[None, None, None]:
     qms_imports = qms_root / "imports"
     for d in (erp_root, qms_root, qms_txt, qms_tpl, qms_official, qms_imports):
         d.mkdir(parents=True, exist_ok=True)
+    fake_agent_cfg = base_dir / "agent.json"
+    fake_agent_cfg.write_text(
+        json.dumps({"features": {"write": True, "group_write": False}, "protected_ops": ["mll", "agent001"]}),
+        encoding="utf-8",
+    )
+    fake_wecom_map = base_dir / "erp-wecom-map.json"
+    fake_wecom_map.write_text(json.dumps({"dws:buyer_demo": {"bh": "wxj"}, "dws:wh_demo": {"bh": "zly"}}), encoding="utf-8")
+    fake_erp_query = base_dir / "erp_query.py"
+    fake_erp_query.write_text("# stub\n", encoding="utf-8")
+    fake_perm_flow = base_dir / "perm_flow.py"
+    fake_perm_flow.write_text("# stub\n", encoding="utf-8")
+    fake_qms_ro = base_dir / "qms-db-ro.json"
+    fake_qms_ro.write_text("{}", encoding="utf-8")
+    fake_printer_routing = base_dir / "printer-routing.json"
+    fake_printer_routing.write_text(
+        json.dumps({"default_printer": "HP-TEST", "printers": {"HP-TEST": {"allow": ["*"]}}, "by_contact_id": {}, "by_role": {}}),
+        encoding="utf-8",
+    )
 
     overrides: dict[str, str | None] = {
         "NUVO_ERP_ROOT": str(erp_root),
         "NUVO_PREVIEW_SECRET": "eval-bench-ephemeral-secret",
         "NUVO_PREVIEW_STORE": str(base_dir / ".stock_draft_used.json"),
         "NUVO_ERP_ALLOWED_EVENTS": None,
+        "DWS_AGENT_CONFIG": str(fake_agent_cfg),
+        "DWS_ERP_WECOM_MAP": str(fake_wecom_map),
+        "DWS_ERP_QUERY_SCRIPT": str(fake_erp_query),
+        "DWS_PERM_FLOW_SCRIPT": str(fake_perm_flow),
+        "DWS_ERP_EXPORT_DIR": str(base_dir / "exports"),
         "NUVO_QMS_ROOT": str(qms_root),
+        "NUVO_QMS_RO_DB_CONFIG": str(fake_qms_ro),
+        "NUVO_PRINTER_ROUTING_CONFIG": str(fake_printer_routing),
         "NUVO_QMS_QA_PREVIEW_STORE": str(base_dir / ".qms_qa_draft_used.json"),
         "NUVO_QMS_QA_TXT_DIR": str(qms_txt),
         "NUVO_QMS_QA_TEMPLATE_DIR": str(qms_tpl),
@@ -132,17 +157,46 @@ def _patched_attrs(obj: Any, attrs: Mapping[str, Any]) -> Generator[None, None, 
 
 
 def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
-    """Collect real ``--describe`` schemas directly from NuVo adapter modules."""
+    """Collect real ``--describe`` schemas directly from all 5-domain NuVo adapter modules."""
+    from adapters.docs import (
+        delivery_note_ledger,
+        lan_share_adapter,
+        oa_voucher,
+        policy_query_adapter,
+        printer_service,
+    )
     from adapters.erp import erp_service
+    from adapters.hardware import eda_audit, ickey_adapter, part_search
+    from adapters.office import doc_translate, image_ops
     from adapters.qms import (
+        qms_iqc_adapter,
         qms_patrol_write,
         qms_process_write,
         qms_qa_draft,
+        qms_query_adapter,
         qms_tracking_write,
     )
 
     schemas: dict[str, dict[str, Any]] = {}
-    for mod in (erp_service, qms_qa_draft, qms_process_write, qms_patrol_write, qms_tracking_write):
+    for mod in (
+        erp_service,
+        qms_qa_draft,
+        qms_process_write,
+        qms_patrol_write,
+        qms_tracking_write,
+        qms_query_adapter,
+        qms_iqc_adapter,
+        oa_voucher,
+        delivery_note_ledger,
+        printer_service,
+        lan_share_adapter,
+        policy_query_adapter,
+        part_search,
+        eda_audit,
+        ickey_adapter,
+        doc_translate,
+        image_ops,
+    ):
         desc = mod.describe_tools()
         for tool in desc.get("tools", []):
             if isinstance(tool, dict) and tool.get("name"):
@@ -185,9 +239,35 @@ def _build_recent_docs(raw_list: list[Any] | None) -> dict[str, Any]:
 
 def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[str, Any]:
     from adapters._two_phase import AdapterError
-    from adapters.erp import erp_po_confirm, erp_stock_draft
-    from adapters.printer import printer_route
-    from adapters.qms import qms_process_write, qms_qa_draft, qms_tracking_write
+    from adapters.docs import (
+        delivery_note_ledger,
+        lan_share_adapter,
+        oa_voucher,
+        policy_query_adapter,
+        printer_route,
+        printer_service,
+    )
+    from adapters.erp import (
+        erp_cg_plan_draft,
+        erp_mrp_compile,
+        erp_perm,
+        erp_po,
+        erp_po_confirm,
+        erp_purchase_inbound,
+        erp_query,
+        erp_stock_draft,
+        erp_stock_pick,
+    )
+    from adapters.hardware import eda_audit, ickey_adapter, part_search
+    from adapters.office import doc_translate, image_ops
+    from adapters.qms import (
+        qms_iqc_adapter,
+        qms_patrol_write,
+        qms_process_write,
+        qms_qa_draft,
+        qms_query_adapter,
+        qms_tracking_write,
+    )
 
     case_id = str(case.get("id") or "unnamed")
     handler = str(case.get("handler") or "")
@@ -421,16 +501,82 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                     return _check_error(str(res.get("error") or ""), str(res.get("receipt_notice") or ""))
                 return _finish_fail(f"expected error {expected_codes}, got ok=True")
 
+            generic_handlers = {
+                "erp_cg_plan_draft": erp_cg_plan_draft,
+                "erp_mrp_compile": erp_mrp_compile,
+                "erp_query": erp_query,
+                "erp_perm": erp_perm,
+                "erp_po": erp_po,
+                "erp_stock_pick": erp_stock_pick,
+                "erp_purchase_inbound": erp_purchase_inbound,
+                "qms_query_adapter": qms_query_adapter,
+                "qms_iqc_adapter": qms_iqc_adapter,
+                "qms_patrol_write": qms_patrol_write,
+                "oa_voucher": oa_voucher,
+                "delivery_note_ledger": delivery_note_ledger,
+                "printer_service": printer_service,
+                "lan_share_adapter": lan_share_adapter,
+                "policy_query_adapter": policy_query_adapter,
+                "ickey_adapter": ickey_adapter,
+            }
+            if handler in generic_handlers:
+                mod_obj = generic_handlers[handler]
+                res = mod_obj.handle_request(
+                    {
+                        "action": case.get("action") or handler,
+                        "caller": case.get("caller") or {},
+                        "arguments": case.get("arguments") or {},
+                    }
+                )
+                if expect_error:
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        code = str(res.get("error_code") or res.get("code") or res.get("error") or "")
+                        return _check_error(code, str(res.get("message") or res.get("text") or ""))
+                    return _finish_fail(f"expected error {expected_codes}, got ok={res.get('ok')}")
+                missing = [f for f in (case.get("expect_fields") or []) if not res.get(f)]
+                if missing:
+                    return _finish_fail(f"missing expected non-empty fields: {missing}")
+                return _finish_ok("ok with expected fields")
+
+            invoke_handlers: dict[str, Any] = {
+                "part_search": part_search,
+                "eda_audit": eda_audit,
+                "doc_translate": doc_translate,
+                "image_ops": image_ops,
+            }
+            if handler in invoke_handlers:
+                mod_obj = invoke_handlers[handler]
+                res = mod_obj.invoke_action(
+                    action=str(case.get("action") or ""),
+                    arguments=dict(case.get("arguments") or {}),
+                    caller=dict(case.get("caller") or {}),
+                )
+                if expect_error:
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        err = res.get("error")
+                        code = str(
+                            err.get("code")
+                            if isinstance(err, dict)
+                            else (res.get("error_code") or res.get("code") or err or "")
+                        )
+                        return _check_error(code, str(res.get("message") or err or ""))
+                    return _finish_fail(f"expected error {expected_codes}, got ok={res.get('ok')}")
+                return _finish_ok("ok")
+
             return _finish_fail(f"unknown handler: {handler}")
         except (
             AdapterError,
             erp_stock_draft.AdapterError,
             qms_qa_draft.AdapterError,
             qms_process_write.AdapterError,
+            qms_patrol_write.AdapterError,
             qms_tracking_write.AdapterError,
         ) as exc:
             return _check_error(exc.code, str(exc))
         except Exception as exc:
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and code:
+                return _check_error(code, str(exc))
             return _finish_fail(f"unexpected {type(exc).__name__}: {exc}")
 
 

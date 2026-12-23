@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from adapters._two_phase import AdapterError
-from adapters.dws import delivery_note_ledger as mod
+from adapters.docs import delivery_note_ledger as mod
 
 
 def _db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

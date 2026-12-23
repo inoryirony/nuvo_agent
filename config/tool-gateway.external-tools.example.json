@@ -1,11 +1,11 @@
 {
-  "comment": "External standalone exec tool definitions migrated from Pulsar (merge desired entries under `services` in config/tool-gateway.json and replace `D:/work/nuvo_agent` with your actual <nuvo_root> path). Each script vendors its minimal stdlib compatibility helpers in tools/_compat.py and runs via `python -X utf8 <nuvo_root>/tools/<name>.py` with zero dependency on Pulsar on PYTHONPATH.",
+  "comment": "External standalone exec tool definitions migrated from Pulsar (merge desired entries under `services` in config/tool-gateway.json and replace `D:/work/nuvo_agent` with your actual <nuvo_root> path). Each script vendors its minimal stdlib compatibility helpers in adapters/_tool_compat.py and runs via `python -X utf8 <nuvo_root>/adapters/<domain>/<name>.py` with zero dependency on Pulsar on PYTHONPATH.",
   "services": {
     "eda_audit": {
       "comment": "Pure-stdlib read-only Altium OLE2 / BOM / Audio Precision inspection (eda_inspect_altium, eda_check_bom, eda_inspect_apx). Fail-closed unless PULSAR_EDA_ALLOWED_DIRS or caller lane_dir/inbox_dir is set.",
       "kind": "exec",
       "lock": "eda_audit",
-      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/tools/eda_audit.py"],
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/hardware/eda_audit.py"],
       "cwd": "D:/work/nuvo_agent",
       "discover": true,
       "env": {
@@ -17,7 +17,7 @@
       "comment": "Pure-stdlib multi-distributor electronic component search & BOM cross-check (part_provider_status, part_search, part_compare_bom). Pass only the distributor credentials you have via env:/file:/dpapi: secret refs. Optional: DIGIKEY_SANDBOX, DIGIKEY_LOCALE_CURRENCY, DIGIKEY_LOCALE_SITE, DIGIKEY_LOCALE_LANGUAGE, DIGIKEY_API_BASE, MOUSER_API_BASE, LCSC_API_BASE, LCSC_CURRENCY, LCSC_PUBLIC_ENDPOINT.",
       "kind": "exec",
       "lock": "part_search",
-      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/tools/part_search.py"],
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/hardware/part_search.py"],
       "cwd": "D:/work/nuvo_agent",
       "discover": true,
       "env": {
@@ -34,7 +34,7 @@
       "comment": "Pure-stdlib layout-preserving document normalization & translation (doc_normalize, doc_translate_ooxml, doc_translate_pdf). Two-step extract/apply works with zero API keys; optional 1-shot translate uses PULSAR_TRANSLATE_API_KEY (or OPENAI_API_KEY). Optional CLI overrides: PULSAR_SOFFICE_BIN (LibreOffice), PULSAR_BABELDOC_BIN (babeldoc/pdf2zh).",
       "kind": "exec",
       "lock": "doc_translate",
-      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/tools/doc_translate.py"],
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/office/doc_translate.py"],
       "cwd": "D:/work/nuvo_agent",
       "discover": true,
       "env": {
@@ -49,7 +49,7 @@
       "comment": "Opt-in local deterministic image utilities (image_cutout, image_clean_scan, image_grid_crop, image_diff). Requires Pillow; optional rembg[cpu] for image_cutout and opencv-python-headless/numpy for faster image_clean_scan. Fail-closed unless PULSAR_IMAGE_ALLOWED_DIRS or caller lane_dir/inbox_dir is set; optional PULSAR_REMBG_ALLOWED_MODELS.",
       "kind": "exec",
       "lock": "image_ops",
-      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/tools/image_ops.py"],
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/office/image_ops.py"],
       "cwd": "D:/work/nuvo_agent",
       "discover": true,
       "env": {

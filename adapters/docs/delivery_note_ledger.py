@@ -19,7 +19,7 @@ import re
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -215,7 +215,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+def _connect(db_path: Path | None = None) -> Generator[sqlite3.Connection]:
     target = db_path if db_path is not None else _resolve_db_path()
     conn = sqlite3.connect(str(target), timeout=15.0, isolation_level=None)
     conn.row_factory = sqlite3.Row

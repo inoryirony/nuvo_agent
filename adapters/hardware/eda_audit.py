@@ -7,11 +7,11 @@ dependencies. Inspects:
 - Audio Precision ``.approjx`` project archives
 
 CLI / ToolGatewayServer protocol:
-    python -m tools.eda_audit --describe
-    python -m tools.eda_audit [--invoke]   # JSON on stdin -> JSON on stdout
-    python -m tools.eda_audit inspect-altium <sch_or_zip> [--pcb <pcb>]
-    python -m tools.eda_audit check-bom <sch_or_zip> <bom> [--pcb <pcb>]
-    python -m tools.eda_audit inspect-apx <approjx>
+    python -m adapters.hardware.eda_audit --describe
+    python -m adapters.hardware.eda_audit [--invoke]   # JSON on stdin -> JSON on stdout
+    python -m adapters.hardware.eda_audit inspect-altium <sch_or_zip> [--pcb <pcb>]
+    python -m adapters.hardware.eda_audit check-bom <sch_or_zip> <bom> [--pcb <pcb>]
+    python -m adapters.hardware.eda_audit inspect-apx <approjx>
 """
 
 from __future__ import annotations
@@ -33,13 +33,11 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-try:
-    from tools._compat import inspect_reparse_or_symlink, reconfigure_utf8_stdio
-except ImportError:  # Direct script execution: `python tools/eda_audit.py`
-    from _compat import (  # type: ignore[import-not-found,no-redef]  # ty: ignore[unresolved-import]
-        inspect_reparse_or_symlink,
-        reconfigure_utf8_stdio,
-    )
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from adapters._tool_compat import inspect_reparse_or_symlink, reconfigure_utf8_stdio  # noqa: E402
 
 MAX_INPUT_BYTES: int = 50 * 1024 * 1024
 MAX_STREAM_BYTES: int = 50 * 1024 * 1024
@@ -1349,9 +1347,9 @@ def _parse_resistor_ohms(text: str, is_bom: bool) -> float | None:
             return val
         raw = tok.replace("Ω", "OHM")
         # Distinguish lowercase milliohm 'mOHM' before uppercasing.
-        if re.fullmatch(r"\d+(?:\.\d+)?m(?:OHM)?", raw):
-            num = float(re.match(r"\d+(?:\.\d+)?", raw).group(0))  # type: ignore[union-attr]
-            return num * 1e-3
+        m_milli = re.fullmatch(r"(\d+(?:\.\d+)?)m(?:OHM)?", raw)
+        if m_milli:
+            return float(m_milli.group(1)) * 1e-3
         up = raw.upper()
         if up.endswith(("W", "V")):
             continue

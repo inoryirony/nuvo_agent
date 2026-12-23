@@ -1,6 +1,6 @@
 # Image Ops (Optional Local Deterministic Utilities)
 
-> Strictly opt-in (`tools.image_ops`), disabled by default, zero API keys, no external LLM/vision calls.
+> Strictly opt-in (`adapters.office.image_ops`), disabled by default, zero API keys, no external LLM/vision calls.
 
 ## Capabilities & Boundaries
 
@@ -27,7 +27,7 @@ Does NOT: generative redraw/inpainting/style transfer, OCR/vision understanding 
     "image_ops": {
       "kind": "exec",
       "lock": "image_ops",
-      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/tools/image_ops.py"],
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/office/image_ops.py"],
       "cwd": "D:/work/nuvo_agent",
       "discover": true,
       "timeout_sec": 60,

@@ -1065,11 +1065,22 @@ def test_tc14_erp_service_describe_routing_and_cli() -> None:
         "erp_po_confirm",
         "erp_mrp_compile_list",
         "erp_mrp_compile",
+        "erp_cg_plan_draft",
+        "erp_query",
+        "erp_perm",
+        "erp_po",
+        "erp_stock_pick",
+        "erp_purchase_inbound",
     ]
     by_name = {t["name"]: t for t in tools}
     assert by_name["erp_po_confirm_list"]["lock"] == "erp_read"
     assert by_name["erp_po_confirm"]["lock"] == "erp_po_confirm"
     assert by_name["erp_po_confirm"]["dry_run_when"] == {"commit": False}
+    assert by_name["erp_query"]["lock"] == "erp"
+    assert by_name["erp_perm"]["lock"] == "erp"
+    assert by_name["erp_po"]["lock"] == "erp_write"
+    assert by_name["erp_stock_pick"]["lock"] == "erp_write"
+    assert by_name["erp_purchase_inbound"]["lock"] == "erp_write"
 
     # Subprocess --describe verification
     env = dict(os.environ)

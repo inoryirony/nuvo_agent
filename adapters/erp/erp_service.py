@@ -21,9 +21,14 @@ from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 from adapters.erp import (  # noqa: E402
     erp_cg_plan_draft,
     erp_mrp_compile,
+    erp_perm,
     erp_plan_draft,
+    erp_po,
     erp_po_confirm,
+    erp_purchase_inbound,
+    erp_query,
     erp_stock_draft,
+    erp_stock_pick,
 )
 
 SERVICE_NAME = "erp"
@@ -36,6 +41,11 @@ CHILD_MODULES: tuple[Any, ...] = (
     erp_po_confirm,
     erp_mrp_compile,
     erp_cg_plan_draft,
+    erp_query,
+    erp_perm,
+    erp_po,
+    erp_stock_pick,
+    erp_purchase_inbound,
 )
 
 # Legacy action aliases kept for backward compatibility during erp_plan -> erp migration.

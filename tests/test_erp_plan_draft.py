@@ -114,7 +114,7 @@ def test_example_configs_align_with_adapter() -> None:
     assert "erp_plan" not in gw["services"]
     svc = gw["services"]["erp"]
     assert svc["command"][0] == "python"
-    assert svc["command"][1].endswith("adapters/erp/erp_service.py")
+    assert svc["command"][-1].endswith("adapters/erp/erp_service.py")
     assert svc["lock"] == "erp_read"
     assert svc["timeout_sec"] >= 120.0
     lock = perms["locks"]["erp_plan_draft"]

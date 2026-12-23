@@ -1,7 +1,8 @@
 """Standalone stdlib compatibility helpers vendored from Pulsar shared modules.
 
-Allows every tool under ``tools/`` to run both as ``python -m tools.<name>`` and
-directly as ``python -X utf8 <nuvo_root>/tools/<name>.py`` with zero dependency
+Allows every standalone tool under ``adapters/hardware/`` and ``adapters/office/``
+to run both as ``python -m adapters.<domain>.<name>`` and directly as
+``python -X utf8 <nuvo_root>/adapters/<domain>/<name>.py`` with zero dependency
 on ``pulsar`` being installed or present on ``PYTHONPATH``.
 """
 

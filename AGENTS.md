@@ -21,15 +21,23 @@
 | 网关 `exec` 服务注册 | `config/tool-gateway.example.json` |
 | 钉钉部门知识库配置与 NuVo 叠加规范 | `config/workspaces.example.json` / `prompts/dws-workspace.md` |
 | 内网共享盘备份配置 | `config/drive-backup.example.json` |
-| 适配器公共层（解码 + Pulsar `preview_token` 委托） | `adapters/_common.py` |
-| QMS 人员短码映射与操作员解析 | `adapters/qms/_qms_common.py` |
-| ERP 通用单边出入库草稿（11 种单据 + `stock_out_2001` 兼容动作） | `adapters/erp/erp_stock_draft.py` / `prompts/erp-stock-draft.md` |
-| QMS QA 成品最终检验单草稿（SQL + GB18030 `.txt`） | `adapters/qms/qms_qa_draft.py` / `adapters/qms/qms_qa_exec.ps1` / `prompts/qms-qa-draft.md` |
-| QMS 过程检验录入与维修归因回写（`dbo.[过程失效]`） | `adapters/qms/qms_process_write.py` / `adapters/qms/qms_process_exec.ps1` / `prompts/qms-process-write.md` |
-| QMS 原材料质量跟踪单下半段回写与 OA 审批映射 | `adapters/qms/qms_tracking_write.py` / `adapters/qms/qms_tracking_exec.ps1` / `prompts/qms-tracking-oa.md` |
-| 云打印按部门/人员自动路由与明确回执 | `adapters/printer/printer_route.py` / `config/printer-routing.example.json` |
+| 共享层（解码、两阶段防重放、导出交付、工具公共库） | `adapters/_common.py` / `adapters/_two_phase.py` / `adapters/_export_deliver.py` / `adapters/_tool_compat.py` |
+| **ERP 域（`adapters/erp/`）** | `erp_service.py` 聚合 14 工具：`erp_query`, `erp_perm`, `erp_po`, `erp_stock_pick`, `erp_purchase_inbound`, `check_stock`, `stock_out_2001`, `stock_draft`, `erp_plan_draft`, `erp_po_confirm_list`, `erp_po_confirm`, `erp_mrp_compile_list`, `erp_mrp_compile`, `erp_cg_plan_draft` |
+| **QMS 域（`adapters/qms/`）** | `qms_query_adapter.py`（RO 库）, `qms_iqc_adapter.py`, `qms_qa_draft.py`, `qms_process_write.py`, `qms_patrol_write.py`, `qms_tracking_write.py` + 共享 `_qms_common.py` / `_qms_exec_common.ps1` |
+| **单据/打印/台账/知识库域（`adapters/docs/`）** | `oa_voucher.py`, `delivery_note_ledger.py`, `printer_route.py`, `printer_service.py`, `lan_share_adapter.py`, `policy_query_adapter.py` |
+| **硬件行业域（`adapters/hardware/`）** | `part_search.py`, `ickey_adapter.py`, `eda_audit.py` |
+| **跨企业通用办公域（`adapters/office/`）** | `doc_translate.py`, `image_ops.py` |
+| **声明式模板与 4 关自动审核（L1）** | `templates/schema/oa_voucher.schema.json` / `templates/oa/*.json` / `scripts/ops/verify_template.py` |
+| **保留的 Pi 运行时扩展（非业务 MCP）** | `extensions/*.ts`（9 个文件，含 `lan_share_guard.ts` 反绕过守卫，纳入 `check_prod_drift.py`） |
 | 通用只读问数纪律与现场口语词汇表 | `prompts/erp-query-discipline.md` |
+| 4 级定死回归门禁 | `scripts/ops/check_repo_contracts.py` / `scripts/ops/check_ps1_ast.py` / `scripts/ops/verify_template.py` / `scripts/eval_bench.py` / `scripts/ops/check_prod_drift.py` |
 | 适配器离线单测 | `tests/test_*.py` |
+
+## 风险分级（L0 / L1 / L2）
+
+- **L0 只读/纯计算**：鉴权 + 脱敏即可上线。
+- **L1 声明式模板/打印排版（`templates/oa/*.json`）**：走 `verify_template.py` 4 关自动审核 + 业务确认启用（`--promote`），免改代码、免重启 `8891`；`draft`/`verified`/`deprecated` 在生产严格不可见。
+- **L2 业务写库 / 状态流转**：必须两阶段（干跑 `preview_token` → 下一轮私聊确认落库），严禁进入自动审核。（注：自老 `.ts` 平滑迁入的 3 个历史写工具 `erp_po` / `erp_stock_pick` / `erp_purchase_inbound` 暂保留原 `note` 确认与 `commit=false` 预演契约以保障零感知切流，后续单独排期接入 `TwoPhaseGuard`。）
 
 ## 开发工具链与提交前门禁
 
@@ -39,7 +47,11 @@
 uv sync --extra dev
 uv run ruff check
 uv run ty check
-PYTHONPATH=../pulsar uv run pytest -q
+PYTHONPATH=../pulsar:. uv run pytest -q
+PYTHONPATH=../pulsar:. uv run python scripts/eval_bench.py --tier all-offline
+PYTHONPATH=../pulsar:. uv run python scripts/ops/check_repo_contracts.py
+PYTHONPATH=../pulsar:. uv run python scripts/ops/verify_template.py --all-active
+uv run python scripts/ops/check_ps1_ast.py --ssh-host qm7lrnb-ts
 ```
 
 6. **模板修改与注册表铁律**：修改既有打印/文档模板必须先在沙箱出图与原件并排核对、经当事人确认后再切生产，仅改用户点名的局部区块；新增第 4 张以上 OA 单据需抽离声明式注册表。

@@ -33,10 +33,12 @@ if os.name == "nt":
 else:
     import fcntl
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+reconf_out = getattr(sys.stdout, "reconfigure", None)
+if callable(reconf_out):
+    reconf_out(encoding="utf-8", errors="replace")
+reconf_err = getattr(sys.stderr, "reconfigure", None)
+if callable(reconf_err):
+    reconf_err(encoding="utf-8", errors="replace")
 
 CST = dt.timezone(dt.timedelta(hours=8))
 WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -300,9 +302,11 @@ def parse_envelope(raw: Any) -> dict[str, Any]:
 
 def extract_node_meta(row: sqlite3.Row, indegree_map: dict[str, int]) -> dict[str, Any]:
     env = parse_envelope(row["envelope"])
-    lineage = env.get("lineage") if isinstance(env.get("lineage"), dict) else {}
+    raw_lineage = env.get("lineage")
+    lineage: dict[str, Any] = raw_lineage if isinstance(raw_lineage, dict) else {}
     tier = int(lineage.get("tier") or 1)
-    tags = env.get("tags") if isinstance(env.get("tags"), list) else []
+    raw_tags = env.get("tags")
+    tags: list[Any] = raw_tags if isinstance(raw_tags, list) else []
     return {
         "slug": row["slug"],
         "lifecycle": row["lifecycle"],

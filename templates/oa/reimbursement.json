@@ -1,0 +1,38 @@
+{
+  "template_id": "reimbursement",
+  "version": "1.0.0",
+  "status": "active",
+  "process_code": "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-U7P1SGII-M3",
+  "voucher_type": "reimbursement",
+  "title": "费用报销单",
+  "org_name": "杭州罗孚音响有限公司",
+  "page_orientation": "portrait",
+  "expected_pages": 1,
+  "require_business_id_in_pdf": false,
+  "layout_kind": "reimbursement_grid",
+  "fields": [
+    { "key": "dept", "label": "申请部门", "kind": "dept", "required": false, "form_names": ["报销部门", "申请部门"], "span": 1 },
+    { "key": "applicant", "label": "报销人", "kind": "user", "required": true, "span": 1 },
+    { "key": "apply_date", "label": "申请时间", "kind": "date", "required": false, "span": 1 }
+  ],
+  "detail_table": {
+    "title": "报销明细",
+    "form_names": ["报销明细", "TableField-MINGXI"],
+    "required": true,
+    "min_rows": 3,
+    "show_total": true,
+    "total_label": "汇总",
+    "total_column_key": "amount",
+    "columns": [
+      { "key": "content", "label": "报销内容", "match_labels": ["报销内容", "内容"], "match_keys": ["报销类别"], "kind": "text", "align": "left", "width_pct": 61.5 },
+      { "key": "amount", "label": "金额（元）", "match_labels": ["金额"], "match_keys": ["MoneyField"], "kind": "money", "align": "center", "width_pct": 28.0 }
+    ]
+  },
+  "approval_slots": [
+    { "label": "部门主管", "match_keywords": ["部门主管", "直接主管"], "exclude_keywords": [] },
+    { "label": "财务主管", "match_keywords": ["财务主管", "会计主管"], "exclude_keywords": [] },
+    { "label": "总经理", "match_keywords": ["总经理"], "exclude_keywords": ["副总经理"] }
+  ],
+  "confirmed_by": "legacy-builtin",
+  "approved_by_msg_id": "legacy-builtin-reimbursement"
+}
