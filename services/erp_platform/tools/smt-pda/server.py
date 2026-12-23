@@ -1176,6 +1176,73 @@ class DingTalkIqcNotifier:
         except Exception as exc:
             return {"sent": False, "error": str(exc)}
 
+    def notify_over_po_buyer(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Direct DingTalk alert to the PO buyer (fallback exception_fallback_buyer) on over-PO block."""
+        try:
+            cfg = self.load_targets()
+            if not cfg.get("enabled"):
+                out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+                if cfg.get("load_error"):
+                    out["load_error"] = cfg["load_error"]
+                return out
+            is_dry = info.get("mode") != "commit"
+            if is_dry and not cfg.get("notify_on_dry_run", True):
+                return {"sent": False, "reason": "dry_run_muted"}
+            raw_buyer = str(info.get("buyer") or "").strip()
+            fallback_name = str(cfg.get("exception_fallback_buyer") or "柯尚水").strip()
+            buyer_entry = _lookup_buyer(cfg, raw_buyer) if raw_buyer else None
+            if buyer_entry:
+                target = buyer_entry
+                used_fallback = False
+            else:
+                fb_entry = _lookup_buyer(cfg, fallback_name)
+                if not fb_entry:
+                    return {"sent": False, "reason": "buyer_not_found", "buyer": raw_buyer}
+                target = fb_entry
+                used_fallback = True
+            target_name = str(target.get("name") or raw_buyer or fallback_name).strip()
+            tag = "【演练测试】" if is_dry else ""
+            item_no = str(info.get("item_no") or "").strip()
+            title = f"{tag}超订单余量拦截提醒：{item_no or info.get('po_no') or ''}"
+            lines = [
+                f"### ⛔ {tag}超订单余量拦截（已自动记入到货差异表）",
+                f"- **拦截环节**：{info.get('stage') or '-'}",
+                f"- **差异编号**：`#{info.get('exception_id') or '-'}`",
+                f"- **负责采购**：{target_name}" + ("（未匹配到原采购员，按规则兜底）" if used_fallback else ""),
+            ]
+            if info.get("po_no"):
+                xh = f"#{info.get('po_xh')}" if info.get("po_xh") else ""
+                lines.append(f"- **采购单号**：`{info.get('po_no')}{xh}`")
+            if item_no:
+                lines.append(f"- **物料编码**：`{item_no}`")
+            if info.get("item_name"):
+                lines.append(f"- **品名**：{info.get('item_name')}")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            if info.get("accept_no"):
+                lines.append(f"- **收货单号**：`{info.get('accept_no')}`")
+            if info.get("delivery_no"):
+                lines.append(f"- **送货单号**：`{info.get('delivery_no')}`")
+            lines.append(f"- **数量对比**：订单最多允许 **{info.get('max_allowed', 0)}** / 本次实报 **{info.get('requested_qty', 0)}**")
+            if info.get("detail"):
+                lines.append(f"- **说明**：{info.get('detail')}")
+            if info.get("operator_bh"):
+                lines.append(f"- **操作员**：{info.get('operator_bh')}")
+            if is_dry:
+                lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+            res = self._send_markdown(
+                [target],
+                title,
+                "\n".join(lines),
+                buyer_name=target_name,
+                buyer_matched=not used_fallback,
+            )
+            res["at_name"] = target_name
+            res["used_fallback"] = used_fallback
+            return res
+        except Exception as exc:
+            return {"sent": False, "error": str(exc)}
+
     def notify_shortage_arrival(self, info: dict[str, Any]) -> dict[str, Any]:
         """Push arrival notice ONLY when ERP shortage still has open gap (shortage group only, never DM)."""
         try:
@@ -1892,6 +1959,98 @@ class SmtPdaApp:
                 "qms_sync": pending,
             }
 
+    def _handle_over_po_block(
+        self,
+        exc: SmtOpsError,
+        *,
+        stage: str,
+        operator_bh: str,
+        delivery_no: str = "",
+        accept_no: str = "",
+        flow_rec: dict[str, Any] | None = None,
+        mode: str = "commit",
+    ) -> dict[str, Any]:
+        """Auto-log over-PO block into smt_exceptions (short_over) and async-alert matching buyer."""
+        err = exc.to_dict()
+        d = exc.detail or {}
+        src = flow_rec or {}
+        po_no = str(d.get("po_no") or src.get("stock_no") or "").strip()
+        po_xh = int(d.get("po_xh") or src.get("stock_xh") or 0)
+        item_no = str(d.get("item_no") or src.get("item_no") or "").strip()
+        item_name = str(d.get("item_name") or src.get("item_name") or "").strip()
+        supplier_name = str(d.get("supplier_name") or src.get("supplier_name") or "").strip()
+        acc = str(d.get("accept_no") or accept_no or src.get("accept_no") or "").strip()
+        deliv = str(d.get("delivery_no") or delivery_no or src.get("delivery_no") or "").strip()
+        buyer = str(d.get("buyer") or "").strip()
+        try:
+            max_allowed = float(d.get("max_allowed") if d.get("max_allowed") is not None else d.get("remaining_qty") or 0.0)
+        except (TypeError, ValueError):
+            max_allowed = 0.0
+        try:
+            requested_qty = float(d.get("requested_qty") if d.get("requested_qty") is not None else d.get("qty") or 0.0)
+        except (TypeError, ValueError):
+            requested_qty = 0.0
+        detail_txt = f"[超订单余量拦截·{stage}] {exc.message}"
+        dedup_key = f"over_po:{stage}:{po_no}:{po_xh}:{acc or deliv}:{requested_qty:g}"
+        ex_rec = self.store.create_exception(
+            ex_type="short_over",
+            detail=detail_txt,
+            operator_bh=operator_bh,
+            item_no=item_no,
+            item_name=item_name,
+            po_no=f"{po_no}#{po_xh}" if po_no and po_xh else po_no,
+            accept_no=acc,
+            delivery_no=deliv,
+            supplier_name=supplier_name,
+            expected_qty=max_allowed,
+            actual_qty=requested_qty,
+            dedup_key=dedup_key,
+        )
+        ex_id = ex_rec.get("id")
+        err["exception_id"] = ex_id
+        err["notified_buyer"] = buyer or "柯尚水"
+        payload = {
+            "mode": mode,
+            "stage": stage,
+            "exception_id": ex_id,
+            "ex_type": "short_over",
+            "po_no": po_no,
+            "po_xh": po_xh,
+            "item_no": item_no,
+            "item_name": item_name,
+            "supplier_name": supplier_name,
+            "accept_no": acc,
+            "delivery_no": deliv,
+            "buyer": buyer,
+            "expected_qty": max_allowed,
+            "actual_qty": requested_qty,
+            "max_allowed": max_allowed,
+            "requested_qty": requested_qty,
+            "detail": detail_txt,
+            "operator_bh": operator_bh,
+        }
+        buyer_fn = getattr(self.notifier, "notify_over_po_buyer", None)
+        ex_fn = getattr(self.notifier, "notify_exception", None)
+        if callable(buyer_fn) or callable(ex_fn):
+            def _bg_over_po() -> None:
+                if callable(buyer_fn):
+                    try:
+                        buyer_fn(payload)
+                    except Exception:
+                        pass
+                if callable(ex_fn):
+                    try:
+                        ex_fn(payload)
+                    except Exception:
+                        pass
+
+            threading.Thread(
+                target=_bg_over_po,
+                name=f"smt-over-po-notify-{ex_id}",
+                daemon=True,
+            ).start()
+        return err
+
     def receive(self, body: dict[str, Any]) -> dict[str, Any]:
         tx_id = str(body.get("client_tx_id", "")).strip()
         if tx_id:
@@ -2034,7 +2193,16 @@ class SmtPdaApp:
             self.store.record_audit("receive", operator_bh, mode, body, True, res, client_tx_id=tx_id)
             return {"ok": True, "result": res}
         except SmtOpsError as exc:
-            err = exc.to_dict()
+            if exc.code in ("over_delivery_blocked", "over_po_qty_blocked"):
+                err = self._handle_over_po_block(
+                    exc,
+                    stage="收货",
+                    operator_bh=operator_bh,
+                    delivery_no=delivery_no,
+                    mode="commit" if do_commit else "dry_run",
+                )
+            else:
+                err = exc.to_dict()
             self.store.record_audit(
                 "receive",
                 operator_bh,
@@ -2197,7 +2365,16 @@ class SmtPdaApp:
                 ).start()
             return {"ok": True, "result": res}
         except SmtOpsError as exc:
-            err = exc.to_dict()
+            if exc.code in ("over_delivery_blocked", "over_po_qty_blocked"):
+                err = self._handle_over_po_block(
+                    exc,
+                    stage="批量收货",
+                    operator_bh=operator_bh,
+                    delivery_no=delivery_no,
+                    mode="commit" if do_commit else "dry_run",
+                )
+            else:
+                err = exc.to_dict()
             self.store.record_audit(
                 "receive_batch",
                 operator_bh,
@@ -2371,7 +2548,18 @@ class SmtPdaApp:
                 self.store.record_audit("putaway", operator_bh, erp_mode, body, True, res, client_tx_id=tx_id)
                 return {"ok": True, "result": res}
             except SmtOpsError as exc:
-                err = exc.to_dict()
+                if exc.code in ("over_po_qty_blocked", "over_delivery_blocked"):
+                    err = self._handle_over_po_block(
+                        exc,
+                        stage="上架",
+                        operator_bh=operator_bh,
+                        delivery_no=delivery_no,
+                        accept_no=accept_no,
+                        flow_rec=flow_rec,
+                        mode="commit" if do_commit else "dry_run",
+                    )
+                else:
+                    err = exc.to_dict()
                 self.store.record_audit("putaway", operator_bh, "error", body, False, err)
                 return err
 

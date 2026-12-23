@@ -1276,7 +1276,22 @@ class SmtErpOps:
             raise SmtOpsError(
                 "over_delivery_blocked",
                 f"本次实收 {qty_f} 超过 PO 剩余可收数 {remaining}（订购 {po_qty} / 已入 {delivered} / 在检 {pend_qty}）；请转「超短装异常」或经采购审批",
-                {"po_qty": po_qty, "delivered_qty": delivered, "pending_qty": pend_qty, "remaining_qty": remaining, "qty": qty_f},
+                {
+                    "po_no": po_c,
+                    "po_xh": xh_i,
+                    "item_no": _clean(po["item_no"]),
+                    "item_name": _clean(po.get("item_name")),
+                    "supplier_name": _clean(po.get("supplier_name")),
+                    "buyer": _clean(po.get("stock_man")),
+                    "delivery_no": deliv_c,
+                    "po_qty": po_qty,
+                    "delivered_qty": delivered,
+                    "pending_qty": pend_qty,
+                    "remaining_qty": remaining,
+                    "max_allowed": max(0.0, remaining),
+                    "requested_qty": qty_f,
+                    "qty": qty_f,
+                },
             )
 
         next_seq = _to_int(res["seq"]["rows"][0][0], 1) if res["seq"].get("rows") else 1
@@ -1579,7 +1594,22 @@ class SmtErpOps:
                 raise SmtOpsError(
                     "over_delivery_blocked",
                     f"第 {i} 行 {po_c}#{xh_i} 本次实收 {qty_f} 超过 PO 剩余可收数 {remaining}",
-                    {"po_no": po_c, "po_xh": xh_i, "remaining_qty": remaining, "qty": qty_f},
+                    {
+                        "po_no": po_c,
+                        "po_xh": xh_i,
+                        "item_no": _clean(po["item_no"]),
+                        "item_name": _clean(po.get("item_name")),
+                        "supplier_name": _clean(po.get("supplier_name")),
+                        "buyer": _clean(po.get("stock_man")),
+                        "delivery_no": deliv_c,
+                        "po_qty": po_qty,
+                        "delivered_qty": delivered,
+                        "pending_qty": pend_qty,
+                        "remaining_qty": remaining,
+                        "max_allowed": max(0.0, remaining),
+                        "requested_qty": qty_f,
+                        "qty": qty_f,
+                    },
                 )
             price = _to_float(po["price"])
             money = round(price * qty_f, 2)
@@ -2102,6 +2132,11 @@ class SmtErpOps:
                         {
                             "po_no": po_no_ln,
                             "po_xh": po_xh_ln,
+                            "item_no": item_no,
+                            "supplier_name": _clean(row.get("supplier_name")),
+                            "buyer": _clean(row.get("stock_man")),
+                            "accept_no": acc_c,
+                            "delivery_no": _clean(row.get("delivery_no")).rstrip("*"),
                             "po_qty": po_qty,
                             "delivered_qty": po_delivered,
                             "other_open_qty": other_open_qty,

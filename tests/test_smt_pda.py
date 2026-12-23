@@ -2356,5 +2356,80 @@ def test_putaway_qty_exact_adjust_split_and_po_cap(tmp_path: Path) -> None:
     assert len(notify_seen) == 1
 
 
+def test_over_po_block_auto_logs_exception_and_notifies_buyer(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    SmtOpsError = _pda_server.SmtOpsError
+
+    buyer_ev = threading.Event()
+    buyer_calls: list[dict[str, Any]] = []
+    group_calls: list[dict[str, Any]] = []
+
+    class _OverPoNotifier:
+        def notify_over_po_buyer(self, info: dict[str, Any]) -> dict[str, Any]:
+            buyer_calls.append(info)
+            buyer_ev.set()
+            return {"sent": True, "at_name": info.get("buyer") or "柯尚水"}
+
+        def notify_exception(self, info: dict[str, Any]) -> dict[str, Any]:
+            group_calls.append(info)
+            return {"sent": True}
+
+    class _OverPoOps(StubOps):
+        def accept_to_1001(self, accept_no, records, location_map, operator_bh, dj_no="", **kw):
+            raise SmtOpsError(
+                "over_po_qty_blocked",
+                "超出采购订单数量上限！最多允许 100（当前 120）",
+                {
+                    "po_no": "2026003999",
+                    "po_xh": 2,
+                    "item_no": "N1S2FR10700BQ",
+                    "supplier_name": "云汉芯城",
+                    "buyer": "杨建芳",
+                    "accept_no": accept_no,
+                    "delivery_no": "DN5500",
+                    "max_allowed": 100.0,
+                    "requested_qty": 120.0,
+                },
+            )
+
+    store = SmtStore(tmp_path / "over_po.db")
+    app = SmtPdaApp(ops=_OverPoOps(), store=store, commit=True, notifier=_OverPoNotifier())
+
+    r1 = app.putaway({
+        "operator_bh": "zly", "accept_no": "2026005500", "record": 1,
+        "location": "1-12-1-3-05", "qty": 120.0, "qty_mode": "adjust", "qty_reason": "超单测试",
+    })
+    assert r1["ok"] is False and r1["code"] == "over_po_qty_blocked"
+    assert r1["exception_id"] and r1["notified_buyer"] == "杨建芳"
+    assert buyer_ev.wait(timeout=2.0)
+    assert buyer_calls[0]["buyer"] == "杨建芳" and buyer_calls[0]["max_allowed"] == 100.0 and buyer_calls[0]["requested_qty"] == 120.0
+    # Dedup on repeated submission -> still 1 exception row
+    r2 = app.putaway({
+        "operator_bh": "zly", "accept_no": "2026005500", "record": 1,
+        "location": "1-12-1-3-05", "qty": 120.0, "qty_mode": "adjust", "qty_reason": "超单测试",
+    })
+    assert r2["exception_id"] == r1["exception_id"]
+    exs = store.list_exceptions(ex_type="short_over")
+    assert len(exs) == 1
+    assert exs[0]["expected_qty"] == 100.0 and exs[0]["actual_qty"] == 120.0 and exs[0]["po_no"] == "2026003999#2"
+
+    # Unit check DingTalkIqcNotifier.notify_over_po_buyer fallback to 柯尚水
+    cfg_path = tmp_path / "targets.json"
+    env_path = tmp_path / "env.json"
+    cfg_path.write_text(json.dumps({
+        "enabled": True,
+        "notify_on_dry_run": True,
+        "exception_fallback_buyer": "柯尚水",
+        "buyer_directory": {"柯尚水": {"dept": "采购部", "userId": "u-kss"}},
+    }, ensure_ascii=False), encoding="utf-8")
+    env_path.write_text(json.dumps({"DWS_CLIENT_ID": "cid", "DWS_CLIENT_SECRET": "sec"}), encoding="utf-8")
+    ntf = _pda_server.DingTalkIqcNotifier(targets_file=str(cfg_path), pilot_env_file=str(env_path))
+    with patch.object(ntf, "_send_markdown", return_value={"sent": True, "recipient_names": ["柯尚水"]}) as mock_send:
+        fb = ntf.notify_over_po_buyer({"mode": "commit", "buyer": "不存在采购员", "item_no": "X1", "max_allowed": 10, "requested_qty": 12})
+    assert fb["sent"] is True and fb["at_name"] == "柯尚水" and fb["used_fallback"] is True
+    assert mock_send.call_args.args[0][0]["userId"] == "u-kss"
+
+
+
 
 

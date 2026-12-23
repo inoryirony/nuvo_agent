@@ -1001,7 +1001,10 @@ async function submitPutaway(){
       toast(`已生成 1001 单据 ${d.rkd_id}`, 'ok');
       loadQueue();
     } else {
-      box.innerHTML = `<div class="pill pill-err">${esc(res.code||'拦截')}：${esc(res.message||res.error)}</div>`;
+      const exTip = res.exception_id
+        ? `<div class="muted" style="margin-top:4px">已自动记入到货差异表（#${esc(res.exception_id)}），并推送采购员 ${esc(res.notified_buyer||'柯尚水')}</div>`
+        : '';
+      box.innerHTML = `<div class="pill pill-err">${esc(res.code||'拦截')}：${esc(res.message||res.error)}</div>${exTip}`;
       toast(res.message || res.error || '上架被拦截', 'err');
     }
   }catch(e){ enqueueOffline('putaway', payload); }
