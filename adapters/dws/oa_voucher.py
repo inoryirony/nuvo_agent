@@ -1326,7 +1326,7 @@ def render_material_issue_html(data: dict[str, Any]) -> str:
 </head>
 <body>
   <h1>领料单</h1>
-  <div class="org-line">杭州罗孚音响</div>
+  <div class="org-line">杭州罗孚音响有限公司</div>
   <table class="grid meta-grid">
     <colgroup>
       <col style="width:13%" />

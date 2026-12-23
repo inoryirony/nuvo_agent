@@ -565,7 +565,7 @@ def test_material_issue_voucher_render_slots_and_warnings(
 
     h = captured["html"]
     assert "<h1>领料单</h1>" in h
-    assert "杭州罗孚音响" in h
+    assert "杭州罗孚音响有限公司" in h
     assert "02FR120001AQ" in h
     assert "部门主管" in h and "周主管（已同意）" in h
     assert "仓管员" in h and "周仓管（已同意）" in h
