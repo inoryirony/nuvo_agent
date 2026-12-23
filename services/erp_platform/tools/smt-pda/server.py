@@ -2285,8 +2285,22 @@ class SmtPdaApp:
         }
 
     def queue(self, days: int = 14) -> dict[str, Any]:
-        rows = self.ops.list_smt_queue(days=days, limit=200)
-        unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100)
+        extra_accept_nos: list[str] = []
+        if self.commit:
+            seen_acc: set[str] = set()
+            for fr in self.store.list_iqc_flow(erp_mode="commit", limit=200):
+                acc = str(fr.get("accept_no") or "").strip()
+                if acc and not acc.startswith("DRILL-") and acc not in seen_acc:
+                    seen_acc.add(acc)
+                    extra_accept_nos.append(acc)
+        try:
+            rows = self.ops.list_smt_queue(days=days, limit=200, extra_accept_nos=extra_accept_nos)
+        except TypeError:
+            rows = self.ops.list_smt_queue(days=days, limit=200)
+        try:
+            unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100, extra_accept_nos=extra_accept_nos)
+        except TypeError:
+            unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100)
         if self.commit and rows:
             pending_keys = [
                 (r["accept_no"], int(r["record"]))
@@ -2455,7 +2469,49 @@ class SmtPdaApp:
         if not item_no and not accept_no:
             return {"ok": False, "code": "missing_target", "message": "请先扫码或从待检列表选择物料"}
 
-        is_live = self.commit and bool(body.get("commit", True)) and bool(accept_no) and not accept_no.startswith("DRILL-")
+        req_commit = bool(body.get("commit", True))
+        if self.commit and req_commit and not accept_no:
+            item_u = item_no.upper()
+            pending_hits = [
+                r
+                for r in (self.queue(days=14).get("pending_iqc") or [])
+                if item_u and str(r.get("item_no") or "").strip().upper() == item_u
+                and str(r.get("accept_no") or "").strip()
+                and not str(r.get("accept_no") or "").strip().startswith("DRILL-")
+            ]
+            if len(pending_hits) == 1:
+                hit = pending_hits[0]
+                accept_no = str(hit.get("accept_no") or "").strip()
+                record = int(hit.get("record") or 1)
+                if not item_name:
+                    item_name = str(hit.get("item_name") or "").strip()
+                if not item_spec:
+                    item_spec = str(hit.get("item_spec") or "").strip()
+                if not supplier_name:
+                    supplier_name = str(hit.get("supplier_name") or "").strip()
+                if not stock_no:
+                    stock_no = str(hit.get("stock_no") or "").strip()
+                if not stock_xh:
+                    stock_xh = int(hit.get("stock_xh") or 0)
+                if not delivery_no:
+                    delivery_no = str(hit.get("delivery_no") or "").strip()
+                if not location:
+                    location = str(hit.get("location") or "").strip()
+                if qty <= 0:
+                    qty = float(hit.get("amount") or hit.get("should_amount") or hit.get("qty") or 0.0)
+                if not body.get("client_no") and hit.get("client_no"):
+                    body = {**body, "client_no": hit.get("client_no")}
+            else:
+                return {
+                    "ok": False,
+                    "code": "missing_accept_no",
+                    "message": (
+                        f"未关联到 ERP 待检收货单号（当前找到 {len(pending_hits)} 笔待检批次），"
+                        "请从下方「待检清单」点选对应批次后再判定"
+                    ),
+                }
+
+        is_live = self.commit and req_commit and bool(accept_no) and not accept_no.startswith("DRILL-")
         eff_mode = "commit" if is_live else "dry_run"
         override_reject = bool(body.get("override_reject", False))
         with self._lock_for(accept_no, record):

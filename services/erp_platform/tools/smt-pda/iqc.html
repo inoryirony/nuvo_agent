@@ -303,6 +303,10 @@ async function doIqcScan(){
       S._multiMatches = pm;
       toast(`匹配到 ${pm.length} 笔待检批次，请点选`, 'warn');
     } else if(res.matched_item){
+      if(S.mode === 'commit'){
+        toast('未找到该料号的 ERP 待检批次，请先确认仓库已收货或点击刷新待检清单', 'warn');
+        return;
+      }
       const it = res.matched_item;
       const p = res.parsed || {};
       openJudgeTarget({

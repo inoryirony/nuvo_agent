@@ -489,3 +489,105 @@ def test_user_name_cache_ttl_hit_stale_and_corrupt(tmp_path: Path) -> None:
     dir_as_file.mkdir()
     r7 = oa_voucher._make_name_resolver(_runner, cache_path=dir_as_file, now_fn=lambda: now[0])
     assert r7("123545315221803044") == "叶贵桃"
+
+
+def _material_issue_detail() -> dict:
+    return {
+        "processCode": oa_voucher.MATERIAL_ISSUE_PROCESS_CODE,
+        "businessId": "202612211628000409448",
+        "processInstanceId": "2Om85gFTTcisulBbe9qmaw07561797841720",
+        "createTime": 1797841720000,
+        "originatorUserid": "130626685533395811",
+        "originatorDeptName": "业务副总-国贸部",
+        "status": "COMPLETED",
+        "processInstanceResult": "agree",
+        "formValueVOS": [
+            {
+                "id": "TableField-MINGXI",
+                "name": "物品明细",
+                "componentType": "TableField",
+                "value": json.dumps(
+                    [
+                        {
+                            "rowValue": [
+                                {"label": "物料编码", "value": "02FR120001AQ", "key": "物品名称"},
+                                {"label": "物料名称", "value": "FR 12", "key": "TextField_SO5A3J5WGOG0"},
+                                {"label": "数量", "value": "1", "key": "数量"},
+                                {"label": "物料用途", "value": "测试", "key": "物品用途"},
+                            ]
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+            }
+        ],
+        "operationRecords": [
+            {"type": "START_PROCESS_INSTANCE", "result": "NONE", "userId": "130626685533395811", "showName": "提交申请", "date": 1797841720111},
+            {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "183464445124457146", "showName": "部门主管", "date": 1797841793135},
+            {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "015362621635481857", "showName": "仓管员", "date": 1797841837623},
+            {"type": "EXECUTE_TASK_AUTO", "result": "AGREE", "userId": "015362621635481857", "showName": "仓管员", "date": 1797841837900},
+            {"type": "PROCESS_CC", "result": "NONE", "userId": "130626685533395811", "showName": "抄送人", "date": 1797841837727},
+        ],
+        "tasks": [],
+    }
+
+
+def test_material_issue_voucher_render_slots_and_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    NAMES["130626685533395811"] = "蔡丽娟"
+    NAMES["183464445124457146"] = "周主管"
+    NAMES["015362621635481857"] = "周仓管"
+    captured: dict[str, str] = {}
+
+    def _cap(html_doc: str, pdf_path: Path, png_path: Path) -> int:
+        captured["html"] = html_doc
+        return 1
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "2Om85gFTTcisulBbe9qmaw07561797841720"},
+        {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ"},
+        dws_runner=_fake_runner_for(_material_issue_detail()),
+        pdf_renderer=_cap,
+    )
+    assert res["ok"] is True
+    assert res["warnings"] == []
+    assert res["pdf_path"].endswith("领料单_202612211628000409448.pdf")
+    s = res["summary"]
+    assert s["voucher_type"] == "material_issue"
+    assert s["title"] == "领料单"
+    assert s["applicant"] == "蔡丽娟"
+    assert s["dept"] == "业务副总-国贸部"
+    assert s["items"] == [{"code": "02FR120001AQ", "name": "FR 12", "qty": "1", "purpose": "测试"}]
+    assert [x["name"] for x in s["approvals"]] == ["周主管", "周仓管"]
+    assert s["extra_approvals"] == []
+
+    h = captured["html"]
+    assert "<h1>领料单</h1>" in h
+    assert "杭州罗孚音响" in h
+    assert "02FR120001AQ" in h
+    assert "部门主管" in h and "周主管（已同意）" in h
+    assert "仓管员" in h and "周仓管（已同意）" in h
+    assert "@media print" in h
+    assert "thead { display: table-header-group; }" in h
+    assert "break-inside: avoid;" in h
+    assert "page-break-inside: avoid;" in h
+
+    # Missing fields emit explicit warnings and extra approver renders separately
+    broken = _material_issue_detail()
+    broken["originatorUserid"] = ""
+    broken["formValueVOS"] = [{"id": "TableField-MINGXI", "name": "物品明细", "value": "[bad-json"}]
+    broken["operationRecords"].append(
+        {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "998877665544332211", "showName": "物控复核", "date": 1797841899000}
+    )
+    res_warn = oa_voucher.handle_render(
+        {"proc_inst_id": "2Om85gFTTcisulBbe9qmaw07561797841720"},
+        {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ"},
+        dws_runner=_fake_runner_for(broken),
+        pdf_renderer=_cap,
+    )
+    assert res_warn["ok"] is True
+    assert any("申请人" in w for w in res_warn["warnings"])
+    assert any("物品明细" in w for w in res_warn["warnings"])
+    assert "物控复核：林人事（已同意）" in captured["html"]

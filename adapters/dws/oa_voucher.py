@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Read-only DingTalk OA voucher renderer (`oa_payment_voucher_render`).
 
-Fetches an approved/in-progress OA payment request (`用款申请`) or reimbursement
-(`报销`) by `procInstId` using the host's `dws` CLI session, enforces fail-closed
-DM-only + processCode allowlist + participant access control, and renders an A4
-portrait `用款申请单` or `费用报销单` PDF plus a 150dpi PNG preview under an
-allowed print export directory. No handwritten signature images are embedded.
+Fetches an approved/in-progress OA payment request (`用款申请`), reimbursement
+(`报销`), or material issue (`领料出库`) by `procInstId` using the host's `dws`
+CLI session, enforces fail-closed DM-only + processCode allowlist + participant
+access control, and renders an A4 portrait `用款申请单`, `费用报销单`, or
+`领料单` PDF plus a 150dpi PNG preview under an allowed print export directory.
+No handwritten signature images are embedded.
 """
 
 from __future__ import annotations
@@ -39,7 +40,12 @@ DEFAULT_DWS_BIN = r"C:\Users\pc\Application Data\npm\dws.exe"
 DEFAULT_EDGE_BIN = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 PAYMENT_PROCESS_CODE = "PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E"
 REIMBURSEMENT_PROCESS_CODE = "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-U7P1SGII-M3"
-DEFAULT_PROCESS_CODES = (PAYMENT_PROCESS_CODE, REIMBURSEMENT_PROCESS_CODE)
+MATERIAL_ISSUE_PROCESS_CODE = "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-L9P1SGII-P3"
+DEFAULT_PROCESS_CODES = (
+    PAYMENT_PROCESS_CODE,
+    REIMBURSEMENT_PROCESS_CODE,
+    MATERIAL_ISSUE_PROCESS_CODE,
+)
 DEFAULT_ADMIN_PRINCIPALS = frozenset({"owner", "MALL", "MATZ"})
 DEFAULT_EXPORT_DIR = r"D:\work\sksoft-erp\exports\oa-vouchers"
 DEFAULT_USER_CACHE_FILE = r"D:\work\erp-state\oa-user-name-cache.json"
@@ -1013,6 +1019,355 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
 """
 
 
+def _dedup_execute_ops(detail: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_ops = [
+        op
+        for op in (detail.get("operationRecords") or ())
+        if isinstance(op, dict)
+        and str(op.get("type") or "").strip() in ("EXECUTE_TASK_NORMAL", "EXECUTE_TASK_AUTO")
+        and str(op.get("userId") or "").strip()
+    ]
+    raw_ops.sort(key=lambda op: int(op.get("date") or 0))
+    ops: list[dict[str, Any]] = []
+    for op in raw_ops:
+        op_type = str(op.get("type") or "").strip()
+        uid = str(op.get("userId") or "").strip()
+        res = str(op.get("result") or "").strip().upper()
+        ts = int(op.get("date") or 0)
+        if ops and op_type == "EXECUTE_TASK_AUTO":
+            prev = ops[-1]
+            if (
+                str(prev.get("type") or "").strip() == "EXECUTE_TASK_NORMAL"
+                and str(prev.get("userId") or "").strip() == uid
+                and str(prev.get("result") or "").strip().upper() == res
+                and abs(ts - int(prev.get("date") or 0)) <= 5000
+            ):
+                continue
+        ops.append(op)
+    return ops
+
+
+def _extract_material_issue_slots(
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    def _fmt_entry(op: dict[str, Any]) -> dict[str, str]:
+        res = str(op.get("result") or "").strip().upper()
+        status_label = {
+            "AGREE": "已同意",
+            "REFUSE": "已拒绝",
+            "REDIRECT": "已转交",
+            "NONE": "已处理",
+        }.get(res, res or "已处理")
+        name = resolve_name(str(op.get("userId") or ""))
+        dt_str = _format_ts(op.get("date"), date_only=False)
+        remark = str(op.get("remark") or "").strip()
+        meta = f"{dt_str} · {remark}" if (dt_str and remark) else (dt_str or remark)
+        return {"status": status_label, "name": name, "meta": meta}
+
+    slots: list[list[dict[str, str]]] = [[], []]
+    extra_approvals: list[dict[str, str]] = []
+    for op in _dedup_execute_ops(detail):
+        show_name = str(op.get("showName") or "").strip()
+        entry = _fmt_entry(op)
+        if "部门主管" in show_name or "直接主管" in show_name:
+            slots[0].append(entry)
+        elif "仓管员" in show_name or "仓库" in show_name:
+            slots[1].append(entry)
+        else:
+            extra_approvals.append({"role": show_name, **entry})
+
+    rendered: list[dict[str, str]] = []
+    for bucket in slots:
+        if not bucket:
+            rendered.append({"status": "", "name": "", "meta": ""})
+        elif len(bucket) == 1:
+            rendered.append(bucket[0])
+        else:
+            rendered.append(
+                {
+                    "status": bucket[-1]["status"],
+                    "name": " / ".join(x["name"] for x in bucket if x["name"]),
+                    "meta": bucket[-1]["meta"],
+                }
+            )
+    return rendered, extra_approvals
+
+
+def extract_material_issue_data(
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+) -> dict[str, Any]:
+    fields: dict[str, dict[str, Any]] = {}
+    for fv in detail.get("formValueVOS") or ():
+        if not isinstance(fv, dict):
+            continue
+        name = str(fv.get("name") or "").strip()
+        if name:
+            fields[name] = fv
+        fid = str(fv.get("id") or "").strip()
+        if fid and fid not in fields:
+            fields[fid] = fv
+
+    table_fv = fields.get("物品明细") or fields.get("TableField-MINGXI") or {}
+    rows: list[dict[str, str]] = []
+    for raw_row in _parse_json_list(table_fv.get("value")):
+        if not isinstance(raw_row, dict):
+            continue
+        code = ""
+        mat_name = ""
+        qty = ""
+        purpose = ""
+        for cell in raw_row.get("rowValue") or ():
+            if not isinstance(cell, dict):
+                continue
+            label = str(cell.get("label") or "").strip()
+            key = str(cell.get("key") or "").strip()
+            val = str(cell.get("value") or "").strip()
+            if "物料编码" in label or key == "物品名称":
+                code = val
+            elif "物料名称" in label:
+                mat_name = val
+            elif "数量" in label or key == "数量":
+                qty = val
+            elif "物料用途" in label or "用途" in label or key == "物品用途":
+                purpose = val
+        if code or mat_name or qty or purpose:
+            rows.append({"code": code, "name": mat_name, "qty": qty, "purpose": purpose})
+
+    orig_uid = str(detail.get("originatorUserid") or detail.get("originatorUserId") or "").strip()
+    applicant = resolve_name(orig_uid) if orig_uid else ""
+    dept = str(detail.get("originatorDeptName") or "").strip()
+    if not dept:
+        dept = str((fields.get("申请人部门") or fields.get("申请部门") or {}).get("value") or "").strip()
+    slots, extra_approvals = _extract_material_issue_slots(detail, resolve_name)
+
+    warnings: list[str] = []
+    if not applicant:
+        warnings.append("缺少申请人信息")
+    if not rows:
+        warnings.append("缺少或无法解析物品明细")
+
+    return {
+        "voucher_type": "material_issue",
+        "title": "领料单",
+        "business_id": str(detail.get("businessId") or "").strip()
+        or str(detail.get("processInstanceId") or "").strip(),
+        "apply_date": _format_ts(detail.get("createTime"), date_only=True),
+        "applicant": applicant,
+        "dept": dept,
+        "items": rows,
+        "status": str(detail.get("status") or "").strip(),
+        "process_result": str(detail.get("processInstanceResult") or "").strip(),
+        "slots": slots,
+        "extra_approvals": extra_approvals,
+        "warnings": warnings,
+    }
+
+
+def render_material_issue_html(data: dict[str, Any]) -> str:
+    esc = html.escape
+    slots = list(data.get("slots") or ())
+    while len(slots) < 2:
+        slots.append({})
+    sign_order = (
+        ("部门主管", slots[0]),
+        ("仓管员", slots[1]),
+    )
+    sign_cells: list[str] = []
+    for label, slot in sign_order:
+        name = str(slot.get("name") or "").strip()
+        status = str(slot.get("status") or "").strip()
+        if name and status:
+            sig_text = f"{name}（{status}）"
+        else:
+            sig_text = name or status
+        sig_html = f'<span class="sigval">{esc(sig_text)}</span>' if sig_text else ""
+        sign_cells.append(f'<div class="sigitem"><span class="siglbl">{esc(label)}</span>{sig_html}</div>')
+
+    extra_sign_html = ""
+    extra_approvals = list(data.get("extra_approvals") or ())
+    if extra_approvals:
+        extra_items: list[str] = []
+        for entry in extra_approvals:
+            role = str(entry.get("role") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            status = str(entry.get("status") or "").strip()
+            if name and status:
+                body = f"{name}（{status}）"
+            else:
+                body = name or status
+            text = f"{role}：{body}" if (role and body) else (role or body)
+            if text:
+                extra_items.append(f'<span class="extra-sigitem sigval">{esc(text)}</span>')
+        if extra_items:
+            extra_sign_html = (
+                '<div class="extra-sign-row"><span class="siglbl">其他审批</span>'
+                f'<div class="extra-sign-list">{"".join(extra_items)}</div></div>'
+            )
+
+    item_rows: list[str] = []
+    items = list(data.get("items") or ())
+    min_rows = max(1, len(items))
+    for idx in range(min_rows):
+        if idx < len(items):
+            it = items[idx]
+            item_rows.append(
+                f"<tr>"
+                f'<td class="idx">{idx + 1}</td>'
+                f'<td class="code">{esc(it["code"])}</td>'
+                f'<td class="name">{esc(it["name"])}</td>'
+                f'<td class="qty">{esc(it["qty"])}</td>'
+                f'<td class="purpose">{esc(it["purpose"])}</td>'
+                f"</tr>"
+            )
+        else:
+            item_rows.append(
+                '<tr><td class="idx">&nbsp;</td><td class="code">&nbsp;</td>'
+                '<td class="name">&nbsp;</td><td class="qty">&nbsp;</td>'
+                '<td class="purpose">&nbsp;</td></tr>'
+            )
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  @page {{ size: A4 portrait; margin: 16mm 18mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 0;
+    font-family: "SimSun", "STSong", "Songti SC", "Microsoft YaHei", serif;
+    color: #000;
+    background: #fff;
+  }}
+  h1 {{
+    text-align: center;
+    font-family: "Microsoft YaHei", "SimHei", "PingFang SC", sans-serif;
+    font-size: 20pt;
+    font-weight: 700;
+    letter-spacing: 3px;
+    margin: 2mm 0 4.5mm 0;
+  }}
+  .org-line {{
+    font-size: 10.5pt;
+    margin: 0 0 1.8mm 0.5mm;
+  }}
+  table.grid {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 10.5pt;
+  }}
+  table.grid td, table.grid th {{
+    border: 1px solid #111;
+    padding: 2.3mm 2.6mm;
+    height: 9mm;
+    vertical-align: middle;
+    word-break: break-all;
+    line-height: 1.35;
+  }}
+  table.grid th {{
+    font-weight: 400;
+    text-align: center;
+  }}
+  td.lbl {{ text-align: center; }}
+  td.val {{ text-align: left; padding-left: 3mm; }}
+  td.idx {{ text-align: center; }}
+  td.code {{ text-align: center; }}
+  td.name {{ text-align: center; }}
+  td.qty {{ text-align: center; white-space: nowrap; }}
+  td.purpose {{ text-align: left; padding-left: 3mm; }}
+  .sign-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 10.5pt;
+    margin: 3.6mm 2mm 0 2mm;
+    gap: 8mm;
+  }}
+  .sigitem {{
+    flex: 1 1 0;
+    white-space: nowrap;
+  }}
+  .siglbl {{
+    margin-right: 2.5mm;
+  }}
+  .sigval {{
+    font-size: 9.5pt;
+    color: #222;
+  }}
+  .extra-sign-row {{
+    display: flex;
+    align-items: baseline;
+    font-size: 10pt;
+    margin: 2.5mm 2mm 0 2mm;
+    gap: 2mm;
+  }}
+  .extra-sign-list {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.5mm 5mm;
+    flex: 1 1 auto;
+  }}
+  .extra-sigitem {{
+    white-space: nowrap;
+  }}
+  @media print {{
+    thead {{ display: table-header-group; }}
+    tr {{ break-inside: avoid; page-break-inside: avoid; }}
+    .sign-row, .extra-sign-row {{ break-inside: avoid; page-break-inside: avoid; }}
+  }}
+</style>
+</head>
+<body>
+  <h1>领料单</h1>
+  <div class="org-line">杭州罗孚音响</div>
+  <table class="grid">
+    <colgroup>
+      <col style="width:13%" />
+      <col style="width:20%" />
+      <col style="width:16%" />
+      <col style="width:15%" />
+      <col style="width:36%" />
+    </colgroup>
+    <tbody>
+      <tr>
+        <td class="lbl">审批编号</td>
+        <td class="val" colspan="2">{esc(data["business_id"])}</td>
+        <td class="lbl">申请时间</td>
+        <td class="val">{esc(data["apply_date"])}</td>
+      </tr>
+      <tr>
+        <td class="lbl">申请人</td>
+        <td class="val" colspan="2">{esc(data["applicant"])}</td>
+        <td class="lbl">申请人部门</td>
+        <td class="val">{esc(data["dept"])}</td>
+      </tr>
+    </tbody>
+    <thead>
+      <tr>
+        <th>序号</th>
+        <th>物料编码</th>
+        <th>物料名称</th>
+        <th>数量</th>
+        <th>物料用途</th>
+      </tr>
+    </thead>
+    <tbody>
+      {"".join(item_rows)}
+    </tbody>
+  </table>
+  <div class="sign-row">
+    {"".join(sign_cells)}
+  </div>
+  {extra_sign_html}
+</body>
+</html>
+"""
+
+
 def _default_render_pdf_and_png(html_doc: str, pdf_path: Path, png_path: Path) -> int:
     edge = _edge_bin()
     if not Path(edge).exists():
@@ -1093,11 +1448,27 @@ def handle_render(
         )
 
     resolve_name = _make_name_resolver(runner)
-    if process_code == REIMBURSEMENT_PROCESS_CODE:
+    if process_code == MATERIAL_ISSUE_PROCESS_CODE:
+        data = extract_material_issue_data(detail, resolve_name)
+        html_doc = render_material_issue_html(data)
+        doc_title = "领料单"
+        summary: dict[str, Any] = {
+            "voucher_type": "material_issue",
+            "title": doc_title,
+            "apply_date": data["apply_date"],
+            "applicant": data["applicant"],
+            "dept": data["dept"],
+            "items": data["items"],
+            "status": data["status"],
+            "process_result": data["process_result"],
+            "approvals": data["slots"],
+            "extra_approvals": data["extra_approvals"],
+        }
+    elif process_code == REIMBURSEMENT_PROCESS_CODE:
         data = extract_reimbursement_data(detail, resolve_name)
         html_doc = render_reimbursement_html(data)
         doc_title = "费用报销单"
-        summary: dict[str, Any] = {
+        summary = {
             "voucher_type": "reimbursement",
             "title": doc_title,
             "apply_date": data["apply_date"],
@@ -1164,9 +1535,9 @@ def describe_tools() -> dict[str, Any]:
                 "action": TOOL_NAME,
                 "lock": LOCK_NAME,
                 "description": (
-                    "只读拉取钉钉「用款申请」或「报销」OA 审批单（通过 procInstId），"
+                    "只读拉取钉钉「用款申请」、「报销」或「领料出库」OA 审批单（通过 procInstId），"
                     "校验私聊 + 模板白名单 + 审批参与者权限后，自动按模板对应 A4 竖版格式生成"
-                    "「用款申请单」或「费用报销单」PDF 与 150dpi 预览 PNG"
+                    "「用款申请单」、「费用报销单」或「领料单」PDF 与 150dpi 预览 PNG"
                     "（底栏印电子审批文字记录，不含手写签名图与免责脚注）。"
                     "返回 pdf_path 与 preview_png_path，请先用 read 视觉验收后再调用 printers / print_file 打印。"
                 ),

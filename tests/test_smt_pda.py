@@ -2086,3 +2086,114 @@ def test_async_iqc_qms_sync_retry_endpoint_and_health(tmp_path: Path) -> None:
             srv.server_close()
 
 
+def test_list_smt_queue_and_1001_include_extra_accept_nos() -> None:
+    from services.erp_platform.integration.sksoft.smt_ops import SmtErpOps
+
+    captured_sqls: list[str] = []
+
+    class _RecordingClient:
+        def query_dicts(self, sql: str, max_rows: int = 200) -> list[dict[str, Any]]:
+            captured_sqls.append(sql)
+            return []
+
+        def query_batch(self, jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            for j in jobs:
+                if j["id"] == "q":
+                    captured_sqls.append(j["sql"])
+            return {j["id"]: {"ok": True, "columns": [], "rows": []} for j in jobs}
+
+    ops = SmtErpOps(client=_RecordingClient())  # type: ignore[arg-type]
+    ops.list_smt_queue(days=14, extra_accept_nos=["2026005492", "DRILL-1223-001", "2026005492", ""])
+    ops.list_unaudited_1001_smt(days=14, extra_accept_nos=["2026005492", "DRILL-1223-002"])
+    assert len(captured_sqls) == 2
+    assert "OR RTRIM(a.accept_no) IN ('2026005492')" in captured_sqls[0]
+    assert "DRILL-" not in captured_sqls[0]
+    assert "OR RTRIM(ISNULL(d.plan_no,'')) IN ('2026005492')" in captured_sqls[1]
+    assert "DRILL-" not in captured_sqls[1]
+
+
+def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> None:
+    store = SmtStore(str(tmp_path / "pda.sqlite3"))
+    store.upsert_iqc_flow_receive(
+        accept_no="2026005492",
+        record=1,
+        item_no="N1J204M1620AQ",
+        client_no="22373",
+        supplier_name="云汉芯城（上海）电子科技有限公司*",
+        stock_no="2026003446",
+        stock_xh=5,
+        delivery_no="2600003",
+        qty=2000,
+        erp_mode="commit",
+        received_by="wly",
+    )
+
+    class _NonSmtQueueOps(StubOps):
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_extra_accept_nos: list[str] = []
+
+        def list_smt_queue(
+            self,
+            status_filter: Any = None,
+            days: int = 30,
+            limit: int = 200,
+            extra_accept_nos: Any = None,
+        ) -> list[dict[str, Any]]:
+            self.last_extra_accept_nos = list(extra_accept_nos or [])
+            if "2026005492" in self.last_extra_accept_nos:
+                return [
+                    {
+                        "accept_no": "2026005492",
+                        "record": 1,
+                        "item_no": "N1J204M1620AQ",
+                        "item_name": "二极管(内置双二极管)",
+                        "item_spec": "MUR1620CTRG",
+                        "client_no": "22373",
+                        "supplier_name": "云汉芯城（上海）电子科技有限公司*",
+                        "stock_no": "2026003446",
+                        "stock_xh": 5,
+                        "delivery_no": "2600003",
+                        "amount": 2000,
+                        "should_amount": 2000,
+                        "status": "新单",
+                        "stage": "pending_iqc",
+                    }
+                ]
+            return []
+
+        def list_unaudited_1001_smt(
+            self,
+            days: int = 30,
+            limit: int = 100,
+            extra_accept_nos: Any = None,
+        ) -> list[dict[str, Any]]:
+            return []
+
+    ops = _NonSmtQueueOps()
+    app = SmtPdaApp(ops=ops, store=store, commit=True, erp_iqc_sync=False)
+    app.notifier.enabled = False
+
+    # 1. queue() forwards commit accept_nos so non-SMT item appears in pending_iqc
+    q = app.queue(days=14)
+    assert "2026005492" in ops.last_extra_accept_nos
+    assert any(r["accept_no"] == "2026005492" and r["item_no"] == "N1J204M1620AQ" for r in q["pending_iqc"])
+
+    # 2. Missing accept_no with 0 pending matches fails closed (no DRILL- row created)
+    miss = app.iqc_decide({"inspector": "wyl", "result": "pass", "accept_no": "", "item_no": "UNKNOWN-NONSMT", "qty": 10})
+    assert miss["ok"] is False and miss["code"] == "missing_accept_no"
+    assert store.list_iqc_flow(erp_mode="dry_run", limit=20) == []
+
+    # 3. Missing accept_no with unique pending match auto-binds real accept_no and commits
+    from unittest.mock import patch
+
+    with patch.object(app, "sync_iqc_to_qms", return_value={"synced": False, "status": "skipped", "reason": "missing_item_record", "message": "缺少档案"}):
+        ok_res = app.iqc_decide({"inspector": "wyl", "result": "pass", "accept_no": "", "item_no": "N1J204M1620AQ", "qty": 0})
+    assert ok_res["ok"] is True
+    assert ok_res["result"]["accept_no"] == "2026005492"
+    committed = store.get_iqc_flow("2026005492", 1, "commit")
+    assert committed is not None and committed["qc_result"] == "pass"
+    assert store.list_iqc_flow(erp_mode="dry_run", limit=20) == []
+
+
+

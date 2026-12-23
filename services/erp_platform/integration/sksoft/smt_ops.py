@@ -732,16 +732,39 @@ class SmtErpOps:
         return out
 
     # ------------------------------------------------------------------ READ 2: SMT Receiving/IQC/Putaway Queue
+    @staticmethod
+    def _clean_extra_accept_nos(extra_accept_nos: Sequence[str] | None) -> list[str]:
+        if not extra_accept_nos:
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in extra_accept_nos:
+            val = _clean(raw)
+            if not val or val.startswith("DRILL-") or val in seen:
+                continue
+            seen.add(val)
+            out.append(val)
+            if len(out) >= 200:
+                break
+        return out
+
     def list_smt_queue(
         self,
         status_filter: Sequence[str] | None = None,
         days: int = 30,
         limit: int = 200,
+        extra_accept_nos: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)))).isoformat()
+        extras = self._clean_extra_accept_nos(extra_accept_nos)
+        if extras:
+            ext_lits = ",".join(sql_lit(x, 32) for x in extras)
+            item_cond = f"({SMT_ITEM_FILTER} OR RTRIM(a.accept_no) IN ({ext_lits}))"
+        else:
+            item_cond = SMT_ITEM_FILTER
         where = [
             f"a.accept_date >= {sql_lit(since)}",
-            SMT_ITEM_FILTER,
+            item_cond,
         ]
         if status_filter:
             lits = ",".join(sql_lit(s, 10) for s in status_filter)
@@ -1009,8 +1032,19 @@ class SmtErpOps:
         }
 
     # ------------------------------------------------------------------ READ helper: Unaudited 1001 slips
-    def list_unaudited_1001_smt(self, days: int = 30, limit: int = 100) -> list[dict[str, Any]]:
+    def list_unaudited_1001_smt(
+        self,
+        days: int = 30,
+        limit: int = 100,
+        extra_accept_nos: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
         since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)))).isoformat()
+        extras = self._clean_extra_accept_nos(extra_accept_nos)
+        if extras:
+            ext_lits = ",".join(sql_lit(x, 32) for x in extras)
+            item_cond = f"({SMT_ITEM_FILTER} OR RTRIM(ISNULL(d.plan_no,'')) IN ({ext_lits}))"
+        else:
+            item_cond = SMT_ITEM_FILTER
         sql = f"""
             SELECT TOP {int(min(max(limit, 1), 200))}
                 RTRIM(m.id) AS id,
@@ -1030,7 +1064,7 @@ class SmtErpOps:
               AND m.event_no = '1001'
               AND RTRIM(ISNULL(m.status,'')) = '新单'
               AND m.h_date >= {sql_lit(since)}
-              AND {SMT_ITEM_FILTER}
+              AND {item_cond}
             GROUP BY m.id, m.dj_no, m.h_date, m.client_no, s.client_name, m.kd_man, m.remark
             ORDER BY m.h_date DESC, m.id DESC
         """
