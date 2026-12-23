@@ -332,6 +332,177 @@ class QmsIqcWriteTest(unittest.TestCase):
         with mock.patch.object(Path, "is_dir", side_effect=OSError("SMB down")):
             self.assertEqual(q._probe_template_shares(), (False, False))
 
+    def test_lookup_strips_crlf_and_deduplicates_supplier_names(self) -> None:
+        calls: list[str] = []
+
+        def fake_sql(sql: str) -> list[dict[str, object]]:
+            calls.append(sql)
+            if "FROM NUVOSQL.dbo.供应商表 WHERE" in sql and "简拼,N'')))) =" not in sql:
+                return [
+                    {"id": 1, "code": "00146", "name": "杭州昊能纸塑包装有限公司", "jp": "hzhn"},
+                    {"id": 2, "code": "00146", "name": "杭州昊能纸塑包装有限公司\r\n", "jp": "hzhn"},
+                ]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "杭州昊能纸塑包装有限公司\r\n"}]
+            return []
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_sql),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="SKU1", qty=10, supplier_code="00146", supplier_code_map=""))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "missing_item_record")
+            self.assertEqual(out["qms_supplier_names"], ["杭州昊能纸塑包装有限公司"])
+            self.assertIn("CHAR(13)", calls[0])
+            self.assertIn("CHAR(10)", calls[0])
+
+    def test_lookup_jianpin_fallback_unique_vs_ambiguous(self) -> None:
+        # Case 1: unique jianpin resolves blank supplier row in 商品表 and backfills supplier name
+        def fake_unique(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 370, "code": "00028", "name": "现金购买*", "jp": "xjgmz"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "现金购买*"}]
+            self.assertIn("LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = N'xjgmz'", sql)
+            return [
+                {
+                    "item_id": 50586,
+                    "sku": "N710A98M000AQ",
+                    "item_name": "A98M模块",
+                    "spec": "",
+                    "supplier_code": "",
+                    "supplier": "",
+                    "category": "外协件类",
+                    "disabled": 0,
+                }
+            ]
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_unique),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={"00028": {"qms_code": "00028", "qms_name": "现金购买*"}}),
+            mock.patch.object(q, "_probe_template_shares", return_value=(True, True)),
+            mock.patch.object(q, "find_template", return_value=("tech", Path("N710.txt"), ["line"] * 10)),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N710A98M000AQ", qty=1000, supplier_code="00028", supplier_code_map=""))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "ok")
+            self.assertEqual(out["items"][0]["item_id"], 50586)
+            self.assertEqual(out["items"][0]["supplier"], "现金购买*")
+
+        # Case 2: ambiguous jianpin must NOT add jp fallback clause
+        item_sql_seen: list[str] = []
+
+        def fake_ambiguous(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 10, "code": "00999", "name": "甲厂", "jp": "dupjp"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "甲厂"}, {"name": "乙厂"}]
+            item_sql_seen.append(sql)
+            return []
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_ambiguous),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="SKU2", qty=10, supplier_code="00999", supplier_code_map=""))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "missing_item_record")
+            self.assertEqual(len(item_sql_seen), 1)
+            self.assertNotIn("dupjp", item_sql_seen[0])
+
+    def test_cmd_create_jianpin_backfill_and_fail_closed(self) -> None:
+        base_args = argparse.Namespace(
+            inspector_ding_id="u1",
+            delivery_no="2600010",
+            qty=100,
+            result="合格",
+            rohs="不测",
+            defect_qty=0,
+            defect_desc="",
+            ship_date="2026-12-23",
+            po_no="0000",
+            level="普通",
+            commit=False,
+            note="",
+            item_id=50586,
+            item_notes_json="",
+            sample_qty=None,
+            remark="",
+            allow_dup=False,
+            txt_dir="",
+        )
+        pilots = {"u1": {"qms_name": "汪燕玲", "inspector_num": 3}}
+        blank_item = [
+            {
+                "item_id": 50586,
+                "sku": "N710A98M000AQ",
+                "item_name": "A98M模块",
+                "spec": "spec",
+                "supplier": "",
+                "category": "外协件类",
+                "jp": "xjgmz",
+                "disabled": 0,
+            }
+        ]
+
+        # Unique jianpin backfills supplier into rendered TXT payload
+        captured_payload: dict[str, object] = {}
+
+        def fake_render(*args: object, **kwargs: object) -> tuple[list[str], int]:
+            captured_payload["supplier"] = kwargs.get("supplier")
+            return (["x"] * 155, 8)
+
+        def fake_unique_create(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(blank_item[0])]
+            return [{"name": "现金购买*"}]
+
+        def fake_ps1(cmd: list[str], **kwargs: object) -> object:
+            out_idx = cmd.index("-OutJson") + 1
+            Path(cmd[out_idx]).write_text(json.dumps({"ok": True}), encoding="utf-8")
+            return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_unique_create),
+            mock.patch.object(q, "find_template", return_value=("tech", Path("N710.txt"), ["line"] * 10)),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+            mock.patch.object(q, "render_147_txt_lines", side_effect=fake_render),
+            mock.patch.object(q.subprocess, "run", side_effect=fake_ps1),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(base_args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_payload["supplier"], "现金购买*")
+
+        # Ambiguous jianpin fails closed instead of writing empty supplier
+        def fake_ambiguous_create(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return blank_item
+            return [{"name": "现金购买*"}, {"name": "他厂"}]
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_ambiguous_create),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(base_args)
+            self.assertEqual(rc, 1)
+            self.assertIn("无法通过简拼唯一解析", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

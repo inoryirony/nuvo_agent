@@ -589,6 +589,28 @@ def _norm_sql_code_expr(col: str) -> str:
     return f"LTRIM(RTRIM(REPLACE(REPLACE(ISNULL({col},N''),CHAR(13),N''),CHAR(10),N'')))"
 
 
+def _norm_sql_name_expr(col: str) -> str:
+    return _norm_sql_code_expr(col)
+
+
+def _norm_supplier_text(val: Any) -> str:
+    return str(val or "").replace("\r", "").replace("\n", "").strip()
+
+
+def _resolve_unique_supplier_name_by_jp(jp: str) -> str:
+    jp_norm = (jp or "").strip().lower()
+    if not jp_norm:
+        return ""
+    sql = (
+        f"SELECT DISTINCT {_norm_sql_name_expr('供应商名称')} AS name "
+        f"FROM NUVOSQL.dbo.供应商表 "
+        f"WHERE LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = N'{sql_escape(jp_norm)}'"
+    )
+    rows = run_qms_readonly_sql(sql)
+    names = list(dict.fromkeys(_norm_supplier_text(r.get("name")) for r in rows if _norm_supplier_text(r.get("name"))))
+    return names[0] if len(names) == 1 else ""
+
+
 def _load_supplier_code_map(map_path: str) -> dict[str, Any]:
     path = (map_path or DEFAULT_SUPPLIER_CODE_MAP).strip()
     if not path or not os.path.exists(path):
@@ -642,11 +664,12 @@ def cmd_lookup(args: argparse.Namespace) -> int:
 
         sup_where = f"{_norm_sql_code_expr('供应商编号')} = N'{sql_escape(qms_code)}'"
         if pinned_name:
-            sup_where += f" AND RTRIM(ISNULL(供应商名称,N'')) = N'{sql_escape(pinned_name)}'"
+            sup_where += f" AND {_norm_sql_name_expr('供应商名称')} = N'{sql_escape(_norm_supplier_text(pinned_name))}'"
         sup_rows = run_qms_readonly_sql(
             "SELECT id, "
             f"{_norm_sql_code_expr('供应商编号')} AS code, "
-            "RTRIM(ISNULL(供应商名称,N'')) AS name "
+            f"{_norm_sql_name_expr('供应商名称')} AS name, "
+            "LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) AS jp "
             f"FROM NUVOSQL.dbo.供应商表 WHERE {sup_where}"
         )
         if not sup_rows:
@@ -663,7 +686,9 @@ def cmd_lookup(args: argparse.Namespace) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
 
-        qms_names = list(dict.fromkeys((r.get("name") or "").strip() for r in sup_rows if (r.get("name") or "").strip()))
+        qms_names = list(
+            dict.fromkeys(_norm_supplier_text(r.get("name")) for r in sup_rows if _norm_supplier_text(r.get("name")))
+        )
         if len(qms_names) > 1 and not pinned_name:
             print(json.dumps({
                 "ok": True,
@@ -680,16 +705,30 @@ def cmd_lookup(args: argparse.Namespace) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
         name_cond = ""
+        jp_cond = ""
+        unique_jp = ""
         if len(qms_names) == 1:
-            name_cond = f" OR RTRIM(ISNULL(供应商名称,N'')) = N'{sql_escape(qms_names[0])}'"
+            name_cond = f" OR {_norm_sql_name_expr('供应商名称')} = N'{sql_escape(qms_names[0])}'"
+            sup_jps = list(
+                dict.fromkeys(str(r.get("jp") or "").strip().lower() for r in sup_rows if str(r.get("jp") or "").strip())
+            )
+            if len(sup_jps) == 1:
+                jp_resolved = _resolve_unique_supplier_name_by_jp(sup_jps[0])
+                if jp_resolved == qms_names[0]:
+                    unique_jp = sup_jps[0]
+                    jp_cond = (
+                        f" OR (LTRIM(RTRIM(ISNULL(供应商编号,N''))) = N''"
+                        f" AND {_norm_sql_name_expr('供应商名称')} = N''"
+                        f" AND LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = N'{sql_escape(unique_jp)}')"
+                    )
         item_sql = (
             "SELECT TOP 20 供应商ID AS item_id, RTRIM(ISNULL(物料编码,N'')) AS sku, "
             "RTRIM(ISNULL(物料名称,N'')) AS item_name, RTRIM(ISNULL(型号规格,N'')) AS spec, "
             f"{_norm_sql_code_expr('供应商编号')} AS supplier_code, "
-            "RTRIM(ISNULL(供应商名称,N'')) AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
+            f"{_norm_sql_name_expr('供应商名称')} AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
             "CAST(停用 AS int) AS disabled "
             f"FROM NUVOSQL.dbo.商品表 WHERE 停用 = 0 AND 物料编码 = N'{sql_escape(sku)}' "
-            f"AND ({_norm_sql_code_expr('供应商编号')} = N'{sql_escape(qms_code)}'{name_cond}) "
+            f"AND ({_norm_sql_code_expr('供应商编号')} = N'{sql_escape(qms_code)}'{name_cond}{jp_cond}) "
             "ORDER BY 供应商ID DESC"
         )
         rows = run_qms_readonly_sql(item_sql)
@@ -712,6 +751,8 @@ def cmd_lookup(args: argparse.Namespace) -> int:
         enriched = []
         for r in rows:
             entry = dict(r)
+            if unique_jp and not _norm_supplier_text(entry.get("supplier")):
+                entry["supplier"] = qms_names[0]
             kind, path, tpl = (None, None, [])
             if tech_ok or cat_ok:
                 kind, path, tpl = find_template(r.get("sku", ""), r.get("category", ""))
@@ -883,7 +924,8 @@ def cmd_create(args: argparse.Namespace) -> int:
     sql = (
         "SELECT TOP 1 供应商ID AS item_id, RTRIM(ISNULL(物料编码,N'')) AS sku, "
         "RTRIM(ISNULL(物料名称,N'')) AS item_name, RTRIM(ISNULL(型号规格,N'')) AS spec, "
-        "RTRIM(ISNULL(供应商名称,N'')) AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
+        f"{_norm_sql_name_expr('供应商名称')} AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
+        "LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) AS jp, "
         "CAST(停用 AS int) AS disabled "
         f"FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = {int(args.item_id)}"
     )
@@ -895,6 +937,16 @@ def cmd_create(args: argparse.Namespace) -> int:
     if int(item.get("disabled") or 0) != 0:
         print(json.dumps({"ok": False, "error": f"物料 {item.get('sku')} (供应商ID={args.item_id}) 已停用，禁止录入"}, ensure_ascii=False))
         return 1
+    item["supplier"] = _norm_supplier_text(item.get("supplier"))
+    if not item["supplier"]:
+        resolved_sup = _resolve_unique_supplier_name_by_jp(str(item.get("jp") or ""))
+        if not resolved_sup:
+            print(json.dumps({
+                "ok": False,
+                "error": f"物料 {item.get('sku')} (供应商ID={args.item_id}) 供应商名称为空且无法通过简拼唯一解析，禁止录入",
+            }, ensure_ascii=False))
+            return 1
+        item["supplier"] = resolved_sup
 
     # 4. Load real inspection template (HARD REQUIREMENT — never fabricate empty TXT)
     tpl_kind, tpl_path, tpl_lines = find_template(item["sku"], item["category"])

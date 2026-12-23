@@ -157,7 +157,7 @@ try {
   # 1. Verify item exists in 商品表 and is active (停用 = 0)
   $cmdItem = $conn.CreateCommand()
   $cmdItem.Transaction = $tx
-  $cmdItem.CommandText = "SELECT TOP 1 供应商ID, ISNULL(物料编码, N'') AS sku, ISNULL(物料名称, N'') AS item_name, ISNULL(型号规格, N'') AS spec, ISNULL(供应商名称, N'') AS supplier, ISNULL(分类, N'') AS category, 停用 FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = @id"
+  $cmdItem.CommandText = "SELECT TOP 1 供应商ID, ISNULL(物料编码, N'') AS sku, ISNULL(物料名称, N'') AS item_name, ISNULL(型号规格, N'') AS spec, ISNULL(供应商名称, N'') AS supplier, ISNULL(简拼, N'') AS jp, ISNULL(分类, N'') AS category, 停用 FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = @id"
   Add-Param $cmdItem '@id' ([System.Data.SqlDbType]::Int) $itemId
   $rItem = $cmdItem.ExecuteReader()
   if (-not $rItem.Read()) {
@@ -167,12 +167,34 @@ try {
   $sku      = ([string]$rItem['sku']).Trim()
   $itemName = ([string]$rItem['item_name']).Trim()
   $spec     = ([string]$rItem['spec']).Trim()
-  $supplier = ([string]$rItem['supplier']).Trim()
+  $supplier = (([string]$rItem['supplier']).Replace("`r", '').Replace("`n", '')).Trim()
+  $jp       = ([string]$rItem['jp']).Trim().ToLowerInvariant()
   $category = ([string]$rItem['category']).Trim()
   $disabled = [bool]$rItem['停用']
   $rItem.Close()
   if ($disabled) { throw "item_id=$itemId ($sku) is disabled (停用=1) in 商品表" }
   if ([string]::IsNullOrWhiteSpace($sku)) { throw "item_id=$itemId has empty 物料编码" }
+  if ([string]::IsNullOrWhiteSpace($supplier) -and -not [string]::IsNullOrWhiteSpace($jp)) {
+    $cmdJp = $conn.CreateCommand()
+    $cmdJp.Transaction = $tx
+    $cmdJp.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name FROM NUVOSQL.dbo.供应商表 WHERE LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = @jp"
+    Add-Param $cmdJp '@jp' ([System.Data.SqlDbType]::NVarChar) $jp 100
+    $rJp = $cmdJp.ExecuteReader()
+    $jpNames = New-Object System.Collections.Generic.List[string]
+    while ($rJp.Read()) {
+      $nm = (([string]$rJp['sup_name']).Replace("`r", '').Replace("`n", '')).Trim()
+      if (-not [string]::IsNullOrWhiteSpace($nm) -and -not $jpNames.Contains($nm)) {
+        [void]$jpNames.Add($nm)
+      }
+    }
+    $rJp.Close()
+    if ($jpNames.Count -eq 1) {
+      $supplier = $jpNames[0]
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace($supplier)) {
+    throw "item_id=$itemId has empty 供应商名称 and cannot resolve uniquely via 简拼"
+  }
 
   # Truncate nvarchar(50) fields safely to match NUVOSQL.dbo.检验单 schema
   $sku50      = if ($sku.Length -gt 50) { $sku.Substring(0, 50) } else { $sku }
