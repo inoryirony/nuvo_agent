@@ -905,9 +905,6 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
     word-break: break-all;
     line-height: 1.35;
   }}
-  table.grid.meta-grid td {{
-    border-bottom: none;
-  }}
   table.grid th {{
     font-weight: 400;
     text-align: center;
@@ -1271,7 +1268,7 @@ def render_material_issue_html(data: dict[str, Any]) -> str:
     word-break: break-all;
     line-height: 1.35;
   }}
-  table.grid.meta-grid td {{
+  table.grid.meta-grid tr:last-child td {{
     border-bottom: none;
   }}
   table.grid th {{
