@@ -12,14 +12,15 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from adapters._two_phase import AdapterError
-from adapters.dws import oa_voucher
+from adapters._two_phase import AdapterError  # noqa: E402
+from adapters.dws import oa_voucher  # noqa: E402
 
 PROC_CODE = "PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E"
 
 NAMES = {
     "123545315221803044": "叶贵桃",
     "014816034226327945": "柯尚水",
+    "0451084512747444": "钱主管",
     "1635134918788739": "徐皓",
     "021928301638672783": "马凌良",
     "176625000629264569": "王月叶",
@@ -212,6 +213,7 @@ def _reimbursement_detail() -> dict:
         "originatorUserid": "014816034226327945",
         "createTime": 1797841723000,
         "status": "COMPLETED",
+        "processInstanceResult": "agree",
         "formValueVOS": [
             {
                 "componentType": "TableField",
@@ -272,7 +274,7 @@ def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: py
     assert res["summary"]["amount_num"] == "299.00"
     assert res["summary"]["amount_upper"] == "贰佰玖拾玖元整"
     assert res["summary"]["photo_count"] == 1
-    assert [s["name"] for s in res["summary"]["approvals"]] == ["0451084512747444", "徐皓", "马凌良"]
+    assert [s["name"] for s in res["summary"]["approvals"]] == ["钱主管", "徐皓", "马凌良"]
     assert res["summary"]["extra_approvals"] == []
     assert "其他审批" not in captured["html"]
     assert "<h1>费用报销单</h1>" in captured["html"]
@@ -348,7 +350,7 @@ def test_four_step_approval_puts_extra_in_other_row_not_finance_slot(
         dws_runner=_fake_runner_for(detail),
         pdf_renderer=_fake_pdf,
     )
-    assert [s["name"] for s in res["summary"]["approvals"]] == ["0451084512747444", "徐皓", "马凌良"]
+    assert [s["name"] for s in res["summary"]["approvals"]] == ["钱主管", "徐皓", "马凌良"]
     assert [(x["role"], x["name"]) for x in res["summary"]["extra_approvals"]] == [
         ("人事复核", "林人事"),
         ("副总经理", "王月叶"),
@@ -358,7 +360,7 @@ def test_four_step_approval_puts_extra_in_other_row_not_finance_slot(
     assert "副总经理：王月叶（已同意）" in captured["html"]
 
 
-def test_missing_critical_fields_emit_warnings_for_both_templates(
+def test_missing_critical_fields_fail_closed_for_both_templates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
@@ -372,33 +374,35 @@ def test_missing_critical_fields_emit_warnings_for_both_templates(
         {"name": "申请日期", "value": "2026-12-21"},
         {"name": "付款金额（元）", "value": "not-a-number"},
     ]
-    pay_res = oa_voucher.handle_render(
-        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
-        dws_runner=_fake_runner_for(pay_missing),
-        pdf_renderer=_fake_pdf,
-    )
-    assert pay_res["ok"] is True
-    assert any("申请人" in w for w in pay_res["warnings"])
-    assert any("收款单位" in w for w in pay_res["warnings"])
-    assert any("付款金额" in w for w in pay_res["warnings"])
-    assert any("用款用途" in w for w in pay_res["warnings"])
+    with pytest.raises(AdapterError) as exc_pay:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            dws_runner=_fake_runner_for(pay_missing),
+            pdf_renderer=_fake_pdf,
+        )
+    assert exc_pay.value.code == "REQUIRED_FIELDS_MISSING"
+    assert "申请人" in exc_pay.value.message
+    assert "收款单位" in exc_pay.value.message
+    assert "付款金额" in exc_pay.value.message
+    assert "用款用途" in exc_pay.value.message
 
     reimb_missing = _reimbursement_detail()
     reimb_missing["originatorUserid"] = ""
     reimb_missing["formValueVOS"] = [
         {"name": "报销明细", "id": "TableField-MINGXI", "value": "[broken-json", "extValue": "{}"},
     ]
-    reimb_res = oa_voucher.handle_render(
-        {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
-        dws_runner=_fake_runner_for(reimb_missing),
-        pdf_renderer=_fake_pdf,
-    )
-    assert reimb_res["ok"] is True
-    assert any("报销人" in w for w in reimb_res["warnings"])
-    assert any("报销明细" in w for w in reimb_res["warnings"])
-    assert any("报销总金额" in w for w in reimb_res["warnings"])
+    with pytest.raises(AdapterError) as exc_reimb:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            dws_runner=_fake_runner_for(reimb_missing),
+            pdf_renderer=_fake_pdf,
+        )
+    assert exc_reimb.value.code == "REQUIRED_FIELDS_MISSING"
+    assert "报销人" in exc_reimb.value.message
+    assert "报销明细" in exc_reimb.value.message
+    assert "报销总金额" in exc_reimb.value.message
 
 
 def test_print_pagination_css_and_thead_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -472,14 +476,27 @@ def test_user_name_cache_ttl_hit_stale_and_corrupt(tmp_path: Path) -> None:
     saved = json.loads(cache_path.read_text(encoding="utf-8"))
     assert saved["021928301638672783"]["name"] == "马凌良"
 
-    # 5. Failed dws lookup does not poison disk cache
+    # 5. Failed dws lookup fails closed with USER_NAME_UNRESOLVED and does not poison disk cache
     def _failing_runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
         return 1, "", "boom"
 
     r5 = oa_voucher._make_name_resolver(_failing_runner, cache_path=cache_path, now_fn=lambda: now[0])
-    assert r5("555555") == "555555"
+    with pytest.raises(AdapterError) as exc_unres:
+        r5("555555")
+    assert exc_unres.value.code == "USER_NAME_UNRESOLVED"
     saved_after_fail = json.loads(cache_path.read_text(encoding="utf-8"))
     assert "555555" not in saved_after_fail
+
+    # 5b. Echoed raw numeric UID is rejected and NOT cached
+    def _echo_uid_runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
+        uid = cmd[cmd.index("--user-id") + 1]
+        return 0, json.dumps({"success": True, "result": [{"orgEmployeeModel": {"orgUserName": uid}}]}), ""
+
+    r5b = oa_voucher._make_name_resolver(_echo_uid_runner, cache_path=cache_path, now_fn=lambda: now[0])
+    with pytest.raises(AdapterError) as exc_echo:
+        r5b("666666")
+    assert exc_echo.value.code == "USER_NAME_UNRESOLVED"
+    assert "666666" not in json.loads(cache_path.read_text(encoding="utf-8"))
 
     # 6. Non-dict JSON root and unreadable cache path safely fall back
     cache_path.write_text('["not", "a", "dict"]', encoding="utf-8")
@@ -576,20 +593,92 @@ def test_material_issue_voucher_render_slots_and_warnings(
     assert "break-inside: avoid;" in h
     assert "page-break-inside: avoid;" in h
 
-    # Missing fields emit explicit warnings and extra approver renders separately
+    # Missing fields fail closed on handle_render while extractor still reports exact warnings
     broken = _material_issue_detail()
     broken["originatorUserid"] = ""
     broken["formValueVOS"] = [{"id": "TableField-MINGXI", "name": "物品明细", "value": "[bad-json"}]
     broken["operationRecords"].append(
         {"type": "EXECUTE_TASK_NORMAL", "result": "AGREE", "userId": "998877665544332211", "showName": "物控复核", "date": 1797841899000}
     )
-    res_warn = oa_voucher.handle_render(
-        {"proc_inst_id": "2Om85gFTTcisulBbe9qmaw07561797841720"},
-        {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ"},
-        dws_runner=_fake_runner_for(broken),
-        pdf_renderer=_cap,
-    )
-    assert res_warn["ok"] is True
-    assert any("申请人" in w for w in res_warn["warnings"])
-    assert any("物品明细" in w for w in res_warn["warnings"])
-    assert "物控复核：林人事（已同意）" in captured["html"]
+    with pytest.raises(AdapterError) as exc_mat:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "2Om85gFTTcisulBbe9qmaw07561797841720"},
+            {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ"},
+            dws_runner=_fake_runner_for(broken),
+            pdf_renderer=_cap,
+        )
+    assert exc_mat.value.code == "REQUIRED_FIELDS_MISSING"
+    assert "申请人" in exc_mat.value.message
+    assert "物品明细" in exc_mat.value.message
+    extracted_broken = oa_voucher.extract_material_issue_data(broken, lambda uid: NAMES.get(uid, uid))
+    assert any("申请人" in w for w in extracted_broken["warnings"])
+    assert any("物品明细" in w for w in extracted_broken["warnings"])
+    html_broken = oa_voucher.render_material_issue_html(extracted_broken)
+    assert "物控复核：林人事（已同意）" in html_broken
+
+
+def test_voucher_registry_status_gate_edge_profile_and_no_pc_hardcode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+
+    # 1. Registry contains all 3 vouchers and unknown processCode fails closed (even if allowlisted by env)
+    assert set(oa_voucher.VOUCHER_REGISTRY.keys()) == {
+        oa_voucher.PAYMENT_PROCESS_CODE,
+        oa_voucher.REIMBURSEMENT_PROCESS_CODE,
+        oa_voucher.MATERIAL_ISSUE_PROCESS_CODE,
+    }
+    monkeypatch.setenv("NUVO_OA_VOUCHER_ALLOWED_PROCESS_CODES", "PROC-UNKNOWN-999")
+    unk = _ye_detail()
+    unk["processCode"] = "PROC-UNKNOWN-999"
+    with pytest.raises(AdapterError) as exc_unk:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            dws_runner=_fake_runner_for(unk),
+            pdf_renderer=lambda h, p, g: 1,
+        )
+    assert exc_unk.value.code == "PROCESS_CODE_NOT_ALLOWED"
+    monkeypatch.delenv("NUVO_OA_VOUCHER_ALLOWED_PROCESS_CODES", raising=False)
+
+    # 2. Non-COMPLETED or refused OA instance is rejected
+    for bad_status, bad_res in (("RUNNING", ""), ("COMPLETED", "refuse"), ("TERMINATED", "agree")):
+        bad = _ye_detail()
+        bad["status"] = bad_status
+        bad["processInstanceResult"] = bad_res
+        with pytest.raises(AdapterError) as exc_st:
+            oa_voucher.handle_render(
+                {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+                {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+                dws_runner=_fake_runner_for(bad),
+                pdf_renderer=lambda h, p, g: 1,
+            )
+        assert exc_st.value.code == "OA_INSTANCE_NOT_APPROVED"
+
+    # 3. No hardcoded C:\Users\pc\ path in _dws_bin
+    monkeypatch.delenv("NUVO_DWS_BIN", raising=False)
+    assert "Users\\pc" not in oa_voucher._dws_bin()
+
+    # 4. _default_render_pdf_and_png passes isolated --user-data-dir and validates PDF text/business_id
+    fake_edge = tmp_path / "msedge"
+    fake_edge.write_text("", encoding="utf-8")
+    monkeypatch.setenv("NUVO_EDGE_BIN", str(fake_edge))
+    seen_cmd: list[str] = []
+
+    def _fake_run(cmd: list[str], **kwargs) -> object:
+        seen_cmd[:] = cmd
+        pdf_arg = [c for c in cmd if c.startswith("--print-to-pdf=")][0]
+        Path(pdf_arg.split("=", 1)[1]).write_bytes(b"%PDF-1.4")
+        return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(oa_voucher.subprocess, "run", _fake_run)
+    monkeypatch.setattr(oa_voucher, "_validate_rendered_pdf", lambda p, g, expected_business_id="": 1)
+    assert oa_voucher._default_render_pdf_and_png(
+        "<html><body>202612210001</body></html>",
+        tmp_path / "out.pdf",
+        tmp_path / "out.png",
+        expected_business_id="202612210001",
+    ) == 1
+    user_data_args = [c for c in seen_cmd if c.startswith("--user-data-dir=")]
+    assert len(user_data_args) == 1
+    assert not Path(user_data_args[0].split("=", 1)[1]).exists()

@@ -57,6 +57,7 @@ from adapters._common import (  # noqa: E402
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
+    resolve_qms_state_path as _shared_resolve_qms_state_path,
 )
 
 DEFAULT_OA_SYNC_OPERATORS: frozenset[str] = frozenset({"庄海燕", "蔡谓明", "沈曙光", "马凌良", "杨洪"})
@@ -589,6 +590,177 @@ def _extract_form_field(form_values: dict[str, Any], *aliases: str) -> Any:
     return None
 
 
+_OA_NODE_SECTION_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("quality_director_approval", ("副总", "质量总监", "品质总监", "总监", "director", "vp_approve")),
+    ("warehouse_issue", ("仓库", "发料", "仓管", "warehouse")),
+    ("workshop_track", ("车间", "制造", "生产", "workshop", "mfg")),
+    ("outsource_track", ("外包", "委外", "外协", "outsource")),
+    ("iqc_review", ("部品", "来料", "iqc")),
+    ("qa_verify", ("质管", "品质", "qa_verify", "qa")),
+    ("tech_review", ("技术", "研发", "工程", "tech")),
+    ("applicant_opinion", ("申请", "发起", "applicant", "originator")),
+)
+
+
+def _match_sections_from_oa_node(activity_id: Any, show_name: Any) -> list[str]:
+    """Infer target QMS section(s) from DingTalk OA node activityId/showName before name fallback."""
+    tokens = [str(show_name or "").strip().lower(), str(activity_id or "").strip().lower()]
+    combined = " ".join(t for t in tokens if t)
+    if not combined:
+        return []
+    matched: list[str] = []
+    for sec_key, kws in _OA_NODE_SECTION_KEYWORDS:
+        if sec_key not in SECTION_SPECS:
+            continue
+        if any(kw in combined for kw in kws):
+            matched.append(sec_key)
+    return matched
+
+
+def _dws_bin() -> str:
+    explicit = str(os.environ.get("NUVO_DWS_BIN") or "").strip()
+    if explicit:
+        return explicit
+    return shutil.which("dws") or "dws"
+
+
+def fetch_oa_instance(oa_instance_id: str, *, timeout_sec: float = 15.0) -> dict[str, Any]:
+    """Fetch DingTalk OA approval instance server-side via dws CLI (injectable for tests)."""
+    dws_bin = _dws_bin()
+    cmd = [dws_bin, "oa", "approval", "detail", "--id", oa_instance_id, "--format", "json"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AdapterError(
+            "OA_FETCH_TIMEOUT",
+            f"Fetching OA instance {oa_instance_id} timed out after {timeout_sec:.0f}s.",
+            details={"oa_instance_id": oa_instance_id, "timeout_sec": timeout_sec},
+        ) from exc
+    except OSError as exc:
+        raise AdapterError(
+            "OA_INSTANCE_UNVERIFIED",
+            f"Failed to invoke dws CLI to verify OA instance {oa_instance_id}: {exc}",
+            details={"oa_instance_id": oa_instance_id},
+        ) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise AdapterError(
+            "OA_INSTANCE_UNVERIFIED",
+            f"OA instance {oa_instance_id} lookup failed (rc={proc.returncode}): {detail}",
+            details={"oa_instance_id": oa_instance_id, "returncode": proc.returncode},
+        )
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise AdapterError(
+            "OA_INSTANCE_UNVERIFIED",
+            f"Malformed JSON returned while verifying OA instance {oa_instance_id}: {exc}",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise AdapterError("OA_INSTANCE_UNVERIFIED", f"Unexpected OA response type for {oa_instance_id}.")
+    result = payload.get("result")
+    if isinstance(result, dict):
+        return result
+    if payload.get("status") or payload.get("operationRecords") or payload.get("operation_records"):
+        return payload
+    raise AdapterError(
+        "OA_INSTANCE_NOT_FOUND",
+        f"OA instance {oa_instance_id} not found or empty response.",
+        details={"oa_instance_id": oa_instance_id},
+    )
+
+
+def verify_oa_sync_instance(
+    oa_instance_id: str,
+    sections: list[dict[str, Any]],
+    *,
+    signers_map: dict[str, tuple[str, ...]],
+    fetcher: Any = None,
+) -> dict[str, Any]:
+    """Server-side verification for mode='oa_sync': instance exists, COMPLETED+agree, and matches sections/signers."""
+    fn = fetcher if fetcher is not None else fetch_oa_instance
+    detail = fn(oa_instance_id)
+    if not isinstance(detail, dict):
+        raise AdapterError("OA_INSTANCE_UNVERIFIED", f"Invalid OA detail payload for {oa_instance_id}.")
+
+    status = str(detail.get("status") or "").strip().upper()
+    proc_result = str(detail.get("processInstanceResult") or detail.get("result") or "").strip().lower()
+    if status != "COMPLETED" or proc_result != "agree":
+        raise AdapterError(
+            "OA_INSTANCE_NOT_APPROVED",
+            f"OA instance {oa_instance_id} is not completed+agree (status={status!r}, result={proc_result!r}).",
+            details={"oa_instance_id": oa_instance_id, "status": status, "result": proc_result},
+        )
+
+    raw_ops = detail.get("operationRecords")
+    if raw_ops is None:
+        raw_ops = detail.get("operation_records")
+    raw_forms = detail.get("formValueVOS")
+    if raw_forms is None:
+        raw_forms = detail.get("form_values")
+    if not isinstance(raw_ops, list) or not raw_ops:
+        raise AdapterError(
+            "OA_INSTANCE_UNVERIFIED",
+            f"OA instance {oa_instance_id} has no operationRecords to verify section approvals.",
+            details={"oa_instance_id": oa_instance_id},
+        )
+
+    form_dict: dict[str, Any] = {}
+    if isinstance(raw_forms, dict):
+        form_dict = raw_forms
+    elif isinstance(raw_forms, list):
+        for item in raw_forms:
+            if isinstance(item, dict):
+                key = str(item.get("name") or item.get("id") or "").strip()
+                if key:
+                    form_dict[key] = item.get("value")
+
+    parsed = parse_oa_records(
+        oa_instance_id=oa_instance_id,
+        operation_records=raw_ops,
+        form_values=form_dict,
+    )
+    raw_matched = parsed.get("matched_sections")
+    verified_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_matched, dict):
+        for k, entry in raw_matched.items():
+            if isinstance(entry, dict):
+                verified_map[str(k)] = entry
+
+    for sec in sections:
+        sec_key = str(sec.get("section") or "").strip()
+        req_signer = str(sec.get("signer_name") or "").strip()
+        matched = verified_map.get(sec_key)
+        if matched is None:
+            raise AdapterError(
+                "OA_APPROVAL_MISMATCH",
+                f"OA instance {oa_instance_id} has no approved server-side record for section {sec_key!r}.",
+                details={"oa_instance_id": oa_instance_id, "section": sec_key},
+            )
+        srv_signer = str(matched.get("signer_name") or matched.get("user_name") or "").strip()
+        if req_signer and srv_signer and req_signer != srv_signer:
+            raise AdapterError(
+                "OA_APPROVAL_MISMATCH",
+                f"Section {sec_key!r} signer mismatch: requested {req_signer!r}, OA instance shows {srv_signer!r}.",
+                details={
+                    "oa_instance_id": oa_instance_id,
+                    "section": sec_key,
+                    "requested_signer": req_signer,
+                    "oa_signer": srv_signer,
+                },
+            )
+    return {"status": status, "result": proc_result, "verified_sections": sorted(verified_map.keys())}
+
+
 def parse_oa_records(
     *,
     oa_instance_id: str,
@@ -689,7 +861,20 @@ def parse_oa_records(
             )
             continue
 
-        candidate_sections = signer_to_sections.get(user_name, [])
+        node_activity_id = str(rec.get("activity_id") or rec.get("activityId") or "").strip()
+        node_show_name = str(
+            rec.get("show_name") or rec.get("showName") or rec.get("task_name") or rec.get("activityName") or ""
+        ).strip()
+        node_sections = _match_sections_from_oa_node(node_activity_id, node_show_name)
+        name_sections = signer_to_sections.get(user_name, [])
+        if node_sections:
+            candidate_sections = node_sections
+        else:
+            candidate_sections = name_sections
+            if len(candidate_sections) > 1:
+                warnings.append(
+                    f"签核人 {user_name} 缺少 OA 节点名且配置在多个环节 {candidate_sections}，默认映射到 {candidate_sections[0]}，请人工复核。"
+                )
         if not candidate_sections:
             unrecognized_signers.append(
                 {
@@ -699,15 +884,15 @@ def parse_oa_records(
                     "operation_type": raw_op,
                     "remark": remark,
                     "date": raw_date,
-                    "reason": "Signer not found in configured QMS bottom-half signer role map",
+                    "reason": "Signer not found in configured QMS bottom-half signer role map and OA node unmatched",
                 }
             )
             continue
 
         sec_key = candidate_sections[0]
-        if len(candidate_sections) > 1:
+        if node_sections and len(node_sections) > 1:
             warnings.append(
-                f"签核人 {user_name} 同时配置在多个环节 {candidate_sections}，默认映射到 {sec_key}，请人工复核。"
+                f"OA 节点 {node_show_name or node_activity_id!r} 同时匹配多个环节 {node_sections}，默认映射到 {sec_key}，请人工复核。"
             )
 
         spec = SECTION_SPECS[sec_key]
@@ -1044,13 +1229,10 @@ def mint_preview_token(
 
 
 def _used_token_store_path() -> Path:
-    custom = str(os.environ.get("NUVO_PREVIEW_STORE") or "").strip()
-    if custom:
-        return Path(custom)
-    qms_root = str(os.environ.get("NUVO_QMS_ROOT") or "").strip()
-    if qms_root:
-        return Path(qms_root) / "sessions" / ".qms_tracking_write_used.json"
-    return Path(tempfile.gettempdir()) / "nuvo-qms-tracking-used-tokens.json"
+    return _shared_resolve_qms_state_path(
+        ".qms_tracking_write_used.json",
+        env_override="NUVO_PREVIEW_STORE",
+    )
 
 
 def _qms_db_config_path() -> str:
@@ -1149,13 +1331,20 @@ def run_powershell(script_path: Path, args: list[str], *, timeout_sec: float = 2
         str(script_path),
         *args,
     ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=timeout_sec,
-        shell=False,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout_sec,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AdapterError(
+            "QMS_EXEC_TIMEOUT",
+            f"{script_path.name} timed out after {timeout_sec:.0f}s.",
+            details={"script": script_path.name, "timeout_sec": timeout_sec},
+        ) from exc
     return proc.returncode, _decode_ps_bytes(proc.stdout), _decode_ps_bytes(proc.stderr)
 
 
@@ -1224,6 +1413,7 @@ def execute_tracking_write(
     caller: dict[str, Any],
     note: str,
     allow_overwrite: bool,
+    overwrite_before: dict[str, Any] | None = None,
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
     commit: bool,
@@ -1232,7 +1422,7 @@ def execute_tracking_write(
     if not script.exists():
         raise AdapterError("QMS_SCRIPT_MISSING", f"qms_tracking_exec.ps1 not found at {script}")
 
-    payload = {
+    payload: dict[str, Any] = {
         "tracking_no": tracking_no,
         "record_id": record_id,
         "mode": mode,
@@ -1247,6 +1437,8 @@ def execute_tracking_write(
         "sections": sections,
         "updates": updates,
     }
+    if allow_overwrite and overwrite_before is not None:
+        payload["overwrite_before"] = overwrite_before
 
     tmp_path: Path | None = None
     try:
@@ -1366,6 +1558,36 @@ def _merge_row_with_updates(row: dict[str, Any], updates: dict[str, Any]) -> dic
     return merged
 
 
+def _has_col(bottom: dict[str, Any], col: str) -> bool:
+    val = bottom.get(col)
+    return val is not None and str(val).strip() != ""
+
+
+def _is_section_done(sec_key: str, bottom: dict[str, Any]) -> bool:
+    """Require key signer/date/opinion fields rather than loose any() presence."""
+    if sec_key == "warehouse_issue":
+        return _has_col(bottom, "发料员") and _has_col(bottom, "仓库日期")
+    if sec_key == "workshop_track":
+        return _has_col(bottom, "车间负责人") and _has_col(bottom, "制造日期")
+    if sec_key == "outsource_track":
+        return _has_col(bottom, "外包跟踪结果") and (
+            _has_col(bottom, "外包单位") or _has_col(bottom, "外包日期") or _has_col(bottom, "外包流水号")
+        )
+    if sec_key == "iqc_review":
+        return _has_col(bottom, "部品部") and (_has_col(bottom, "部品日期") or _has_col(bottom, "部品审核"))
+    if sec_key == "qa_verify":
+        return _has_col(bottom, "质管部") and (_has_col(bottom, "质管日期") or _has_col(bottom, "质管部意见"))
+    if sec_key == "tech_review":
+        return _has_col(bottom, "技术部") and _has_col(bottom, "技术日期")
+    if sec_key == "quality_director_approval":
+        return _has_col(bottom, "副总审批")
+    if sec_key == "applicant_opinion":
+        return _has_col(bottom, "申请部门意见")
+    spec = SECTION_SPECS[sec_key]
+    check_cols = spec.completion_cols or spec.columns
+    return all(_has_col(bottom, col) for col in check_cols)
+
+
 def compute_relay_status(
     row: dict[str, Any],
     signers_map: dict[str, tuple[str, ...]] | None = None,
@@ -1381,11 +1603,7 @@ def compute_relay_status(
     optional_pending: list[dict[str, Any]] = []
 
     for sec_key, spec in SECTION_SPECS.items():
-        check_cols = spec.completion_cols or spec.columns
-        is_done = any(
-            bottom.get(col) is not None and str(bottom.get(col)).strip() != ""
-            for col in check_cols
-        )
+        is_done = _is_section_done(sec_key, bottom)
         item = {
             "section": sec_key,
             "label": spec.label,
@@ -1410,13 +1628,11 @@ def compute_relay_status(
 
 
 def _archive_output_dir() -> Path:
-    explicit = str(os.environ.get("NUVO_QMS_TRACKING_ARCHIVE_DIR") or "").strip()
-    if explicit:
-        return Path(explicit)
-    qms_root = str(os.environ.get("NUVO_QMS_ROOT") or "").strip()
-    if qms_root:
-        return Path(qms_root) / "exports" / "tracking-archive"
-    return Path(tempfile.gettempdir()) / "nuvo-qms-tracking-archive"
+    return _shared_resolve_qms_state_path(
+        "tracking-archive",
+        env_override="NUVO_QMS_TRACKING_ARCHIVE_DIR",
+        subdir="exports",
+    )
 
 
 def _edge_exe_path() -> str:
@@ -1794,6 +2010,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             operator=operator,
             signers_map=signers_map,
         )
+        if mode == "oa_sync":
+            verify_oa_sync_instance(
+                oa_instance_id,
+                sections,
+                signers_map=signers_map,
+            )
 
         note = ""
         if commit:
@@ -1850,6 +2072,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             caller=caller,
             note=note,
             allow_overwrite=allow_overwrite,
+            overwrite_before=overwrite_before,
             sections=sections,
             updates=updates,
             commit=commit,

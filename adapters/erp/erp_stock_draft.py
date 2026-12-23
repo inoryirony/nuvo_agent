@@ -39,10 +39,8 @@ Security invariants:
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -56,29 +54,51 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from adapters._common import (  # noqa: E402
+    PREVIEW_ERROR_CODE_MAP,
+    PreviewTokenError,
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
     mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
-    verify_adapter_preview_header as _shared_verify_preview_header,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
+    verify_token as _shared_verify_token,
+)
+from adapters._two_phase import (  # noqa: E402
+    AdapterError,
+    TwoPhaseGuard,
+    require_dm_only,
+    run_exec_cli,
+)
+from adapters.erp._erp_cli import (  # noqa: E402
+    ALLOWED_DATABASES as _ALLOWED_DBS_TUPLE,
+    DEFAULT_DATABASE,
+    check_cp936_bytes,
+    check_safe_text,
+    ensure_session,
+    erp_root as _erp_root,
+    resolve_database,
+    resolve_erp_bh,
+    run_powershell,
+    validate_bool,
+    validate_note,
 )
 
-ALLOWED_DATABASES = frozenset({"newnuvo", "nuvo", "maixu", "hangka"})
-DEFAULT_DATABASE = "newnuvo"
+ALLOWED_DATABASES = frozenset(_ALLOWED_DBS_TUPLE)
 DEFAULT_WAREHOUSE = "10"
 DEFAULT_DEPT_NO = "0113"
 PREVIEW_TTL_SEC = 300
 MAX_QTY = Decimal("1000000")
 MAX_PRICE = Decimal("100000000")
+MAX_BYTES_ITEM_NO = 40
+MAX_BYTES_TEXT_FIELD = 20
+MAX_BYTES_LOCATION = 40
+MAX_BYTES_NOTE = 200
 
 # Strict allowlists: never allow leading '-' (blocks PowerShell parameter injection),
-# never allow '..' or shell/SQL quote characters.
+# never allow '..' or shell/SQL/ConvertFrom-Items delimiter characters.
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 _SAFE_SHORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$")
-_SAFE_BH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
-_FORBIDDEN_TEXT_CHARS = frozenset({"'", '"', "`", "$", "\\", ";", ":"})
-_FORBIDDEN_NOTE_CHARS = frozenset({"'", '"', "`", "$", "\\"})
+_FORBIDDEN_TEXT_CHARS = frozenset({"'", '"', "`", "$", "\\", ";", ",", ":", "~"})
 _SENTINEL_PREFIX = "NUVO_STK~"
 _SENTINEL_SUFFIX = "END"
 
@@ -95,12 +115,9 @@ DUP_DJ_WINDOW_DAYS = 30
 _DUP_SENTINEL = "NUVO_DUP~"
 
 
-class AdapterError(Exception):
-    def __init__(self, code: str, message: str, *, details: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.details = details or {}
+def _approver_label() -> str:
+    """Return configurable business approver role/name (`NUVO_STOCK_APPROVER_LABEL` or generic role)."""
+    return str(os.environ.get("NUVO_STOCK_APPROVER_LABEL") or "").strip() or "业务审批负责人"
 
 
 @dataclass(frozen=True)
@@ -251,7 +268,7 @@ def _stock_out_2001_tool_spec() -> dict[str, Any]:
     return {
         "name": "stock_out_2001",
         "action": "stock_out_2001",
-        "lock": "erp_stock_out",
+        "lock": "erp_stock_draft",
         "dry_run_when": {"commit": False},
         "description": (
             "Create an ERP 2001 finished-goods stock-out draft (status='新单', unapproved; "
@@ -326,8 +343,8 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
             "never duplicate drafts, "
             "enforces ERP xt_yhqx menu permissions, and requires two-phase preview_token "
             "confirmation bound to event_no, po_no, allow_shortage, and order payload. "
-            "When stock is insufficient, the employee must ask 姚虎 for release (business approval, "
-            "not an ERP menu permission)."
+            "When stock is insufficient, the employee must ask the business approver "
+            "(业务审批负责人) for release (business approval, not an ERP menu permission)."
         ),
         "inputSchema": {
             "type": "object",
@@ -402,46 +419,6 @@ def describe_tools() -> dict[str, Any]:
     }
 
 
-def resolve_database(raw: Any) -> str:
-    db = str(raw or DEFAULT_DATABASE).strip().lower()
-    if db not in ALLOWED_DATABASES:
-        raise AdapterError(
-            "INVALID_DATABASE",
-            f"Unsupported database {db!r}; allowed: {', '.join(sorted(ALLOWED_DATABASES))}",
-        )
-    return db
-
-
-def resolve_erp_bh(caller: dict[str, Any], database: str) -> str:
-    """Resolve the caller's ERP operator code for `database` strictly from gateway-verified claims.
-
-    Requires explicit per-database mapping (`{"newnuvo": "op"}` or `{"*": "op"}`) so a user
-    never inherits accidental cross-database access.
-    """
-    account = caller.get("account")
-    if account is None and isinstance(caller.get("accounts"), dict):
-        account = caller["accounts"].get("erp")
-    bh = ""
-    if isinstance(account, dict):
-        lowered = {str(k).strip().lower(): str(v).strip() for k, v in account.items() if str(k).strip()}
-        bh = lowered.get(database) or lowered.get("*") or ""
-    elif isinstance(account, str) and account.strip():
-        raise AdapterError(
-            "AMBIGUOUS_ACCOUNT_BINDING",
-            'ERP account binding must be an explicit per-database object (e.g. {"newnuvo": "op"}).',
-            details={"database": database, "principal": caller.get("principal")},
-        )
-    if not bh:
-        raise AdapterError(
-            "UNBOUND_ERP_ACCOUNT",
-            f"Current user ({caller.get('principal') or 'unknown'}) has no ERP operator bound for database {database!r}.",
-            details={"database": database, "principal": caller.get("principal")},
-        )
-    if not _SAFE_BH_RE.match(bh) or ".." in bh:
-        raise AdapterError("INVALID_ERP_ACCOUNT", f"Invalid bound ERP operator code {bh!r}")
-    return bh
-
-
 def _validate_short_code(name: str, raw: Any, default: str) -> str:
     if isinstance(raw, (bool, dict, list)):
         raise AdapterError("INVALID_ARG", f"Invalid {name}: {raw!r}")
@@ -470,33 +447,31 @@ def _validate_item_code(raw: Any) -> str:
     val = str(raw or "").strip().upper()
     if not val or ".." in val or not _SAFE_CODE_RE.match(val):
         raise AdapterError("INVALID_ARG", f"Invalid item_no: {raw!r}")
-    return val
+    return check_cp936_bytes("item_no", val, MAX_BYTES_ITEM_NO)
 
 
-def _validate_optional_text(name: str, raw: Any, *, max_len: int = 80) -> str:
+def _validate_optional_text(name: str, raw: Any, *, max_bytes: int = MAX_BYTES_TEXT_FIELD) -> str:
     if raw is None:
         return ""
     if isinstance(raw, (bool, dict, list)):
         raise AdapterError("INVALID_ARG", f"Invalid {name}: {raw!r}")
-    val = str(raw).strip()
+    if not isinstance(raw, str):
+        raise AdapterError("INVALID_ARG", f"Invalid {name}: {raw!r}")
+    val = raw.strip()
     if not val:
         return ""
-    if len(val) > max_len or val.startswith("-") or ".." in val:
+    if val.startswith("-") or ".." in val:
         raise AdapterError("INVALID_ARG", f"Invalid {name}: {val!r}")
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_TEXT_CHARS for ch in val):
+    if any(ch in _FORBIDDEN_TEXT_CHARS for ch in val):
         raise AdapterError("INVALID_ARG", f"Forbidden character in {name}: {val!r}")
-    return val
+    check_safe_text(name, val)
+    return check_cp936_bytes(name, val, max_bytes)
 
 
 def _validate_note(raw: Any) -> str:
-    if isinstance(raw, (bool, dict, list)):
+    if not isinstance(raw, str) or len(raw.strip()) < 4:
         raise AdapterError("CONFIRM_NOTE_REQUIRED", "Formal commit requires a clear confirmation note (4-200 chars).")
-    val = str(raw or "").strip()
-    if len(val) < 4 or len(val) > 200 or val.startswith("-") or ".." in val:
-        raise AdapterError("CONFIRM_NOTE_REQUIRED", "Formal commit requires a clear confirmation note (4-200 chars).")
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_NOTE_CHARS for ch in val):
-        raise AdapterError("INVALID_ARG", "Confirmation note contains forbidden control or quote characters.")
-    return val
+    return validate_note(raw, min_len=4, max_bytes=MAX_BYTES_NOTE)
 
 
 def _parse_decimal(name: str, raw: Any, *, allow_zero: bool, max_val: Decimal) -> Decimal:
@@ -544,9 +519,9 @@ def parse_stock_lines(raw_items: Any) -> list[StockLine]:
         price: Decimal | None = None
         if entry.get("price") is not None:
             price = _parse_decimal(f"items[{idx}].price", entry.get("price"), allow_zero=True, max_val=MAX_PRICE)
-        location = _validate_optional_text(f"items[{idx}].location", entry.get("location"))
-        order_no = _validate_optional_text(f"items[{idx}].order_no", entry.get("order_no"))
-        plan_xh = _validate_optional_text(f"items[{idx}].plan_xh", entry.get("plan_xh"))
+        location = _validate_optional_text(f"items[{idx}].location", entry.get("location"), max_bytes=MAX_BYTES_LOCATION)
+        order_no = _validate_optional_text(f"items[{idx}].order_no", entry.get("order_no"), max_bytes=MAX_BYTES_TEXT_FIELD)
+        plan_xh = _validate_optional_text(f"items[{idx}].plan_xh", entry.get("plan_xh"), max_bytes=MAX_BYTES_TEXT_FIELD)
         lines.append(
             StockLine(
                 item_no=item_no,
@@ -596,6 +571,38 @@ def _shortage_signature(shortages: list[dict[str, Any]]) -> list[list[str]]:
     return sorted([str(s["item_no"]), str(s["shortage"])] for s in shortages)
 
 
+def _preview_payload_dict(
+    *,
+    caller: dict[str, Any],
+    database: str,
+    bh: str,
+    event_no: str,
+    warehouse: str,
+    dept_no: str,
+    dj_no: str,
+    by_man: str,
+    po_no: str = "",
+    allow_shortage: bool = False,
+    shortage_sig: list[list[str]] | None = None,
+    items_arg: str,
+) -> dict[str, Any]:
+    return {
+        "principal": str(caller.get("principal") or ""),
+        "contact_id": str(caller.get("contact_id") or ""),
+        "database": database,
+        "bh": bh,
+        "event_no": event_no,
+        "warehouse": warehouse,
+        "dept_no": dept_no,
+        "dj_no": dj_no,
+        "by_man": by_man,
+        "po_no": po_no,
+        "allow_shortage": bool(allow_shortage),
+        "shortage_sig": shortage_sig if allow_shortage and shortage_sig else [],
+        "items_arg": items_arg,
+    }
+
+
 def _preview_payload_digest(
     *,
     caller: dict[str, Any],
@@ -611,22 +618,22 @@ def _preview_payload_digest(
     shortage_sig: list[list[str]] | None = None,
     items_arg: str,
 ) -> str:
-    payload: dict[str, Any] = {
-        "principal": str(caller.get("principal") or ""),
-        "contact_id": str(caller.get("contact_id") or ""),
-        "database": database,
-        "bh": bh,
-        "event_no": event_no,
-        "warehouse": warehouse,
-        "dept_no": dept_no,
-        "dj_no": dj_no,
-        "by_man": by_man,
-        "po_no": po_no,
-        "allow_shortage": bool(allow_shortage),
-        "shortage_sig": shortage_sig if allow_shortage and shortage_sig else [],
-        "items_arg": items_arg,
-    }
-    return _shared_payload_digest(payload)
+    return _shared_payload_digest(
+        _preview_payload_dict(
+            caller=caller,
+            database=database,
+            bh=bh,
+            event_no=event_no,
+            warehouse=warehouse,
+            dept_no=dept_no,
+            dj_no=dj_no,
+            by_man=by_man,
+            po_no=po_no,
+            allow_shortage=allow_shortage,
+            shortage_sig=shortage_sig,
+            items_arg=items_arg,
+        )
+    )
 
 
 def mint_preview_token(
@@ -676,6 +683,17 @@ def _used_token_store_path() -> Path:
     return _erp_root() / "sessions" / ".stock_draft_used.json"
 
 
+def _make_guard(token_prefix: str) -> TwoPhaseGuard:
+    used_path = _used_token_store_path()
+    return TwoPhaseGuard(
+        prefix=token_prefix,
+        used_store_path=used_path,
+        minted_store_path=used_path.with_name(f"{used_path.stem}.minted.json"),
+        ttl_sec=PREVIEW_TTL_SEC,
+        known_prefixes=("pstock", "p2001", "pplan", "ppoc", "pmrp"),
+    )
+
+
 def verify_and_consume_preview_token(
     token: str,
     *,
@@ -719,56 +737,8 @@ def verify_and_consume_preview_token(
     )
 
 
-def _erp_root() -> Path:
-    return Path(os.environ.get("NUVO_ERP_ROOT") or r"D:\work\sksoft-erp")
-
-
-def _powershell_bin() -> str:
-    return os.environ.get("NUVO_POWERSHELL_BIN") or "powershell.exe"
-
-
 def _decode_ps_bytes(raw: bytes) -> str:
     return _shared_decode_ps_bytes(raw)
-
-
-def run_powershell(script_path: Path, args: list[str], *, timeout_sec: float = 25.0) -> tuple[int, str, str]:
-    """Execute a PowerShell script safely with shell=False and UTF-8 / GB18030 decoding."""
-    cmd = [
-        _powershell_bin(),
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script_path),
-        *args,
-    ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=timeout_sec,
-        shell=False,
-        check=False,
-    )
-    return proc.returncode, _decode_ps_bytes(proc.stdout), _decode_ps_bytes(proc.stderr)
-
-
-def ensure_session(bh: str, database: str) -> Path:
-    root = _erp_root()
-    bridge = root / "erp-bridge.ps1"
-    if not bridge.exists():
-        raise AdapterError("ERP_BRIDGE_MISSING", f"erp-bridge.ps1 not found at {bridge}")
-    rc, out, err = run_powershell(bridge, ["ensure", "-Bh", bh, "-Database", database])
-    if rc != 0:
-        raise AdapterError(
-            "ERP_SESSION_ERROR",
-            f"Failed to ensure ERP session for {bh}@{database}: {(err or out).strip()[:300]}",
-        )
-    safe_bh = re.sub(r"[^A-Za-z0-9._-]", "_", bh)
-    session_file = root / "sessions" / f"erp-{safe_bh}-{database}.json"
-    if not session_file.exists():
-        raise AdapterError("ERP_SESSION_MISSING", f"Session file not created: {session_file.name}")
-    return session_file
 
 
 def _build_stock_query_sql(warehouse: str, item_nos: list[str]) -> str:
@@ -909,8 +879,10 @@ def parse_recent_doc_rows(stdout: str) -> dict[str, dict[str, Any]]:
         if not text:
             continue
         low = text.lower()
-        if low.startswith(("[err", "[reject", "[deny")):
+        if low.startswith(("[err", "[reject", "[deny", "msg ")) or "sqlexception" in low:
             raise AdapterError("ERP_QUERY_ERROR", f"Duplicate-check query rejected: {text[:300]}")
+        if text == "...[truncated]" or text.endswith("...[truncated]"):
+            raise AdapterError("ERP_QUERY_INCOMPLETE", f"Duplicate-check query truncated: {text[:200]}")
         if not text.startswith(_DUP_SENTINEL):
             continue
         body = text[len(_DUP_SENTINEL):]
@@ -924,8 +896,8 @@ def parse_recent_doc_rows(stdout: str) -> dict[str, dict[str, Any]]:
             continue
         try:
             qty = Decimal(qty_raw).quantize(Decimal("0.0001"))
-        except (InvalidOperation, ValueError):
-            raise AdapterError("ERP_QUERY_ERROR", f"Corrupt amount in duplicate-check row: {text[:200]}")
+        except (InvalidOperation, ValueError) as exc:
+            raise AdapterError("ERP_QUERY_ERROR", f"Corrupt amount in duplicate-check row: {text[:200]}") from exc
         doc = docs.setdefault(
             doc_id,
             {"doc_id": doc_id, "date": h_date, "kd_man": kd_man, "status": status, "dj_no": dj_no, "lines": []},
@@ -1075,15 +1047,35 @@ def run_stock_new(
     )
     if rc != 0 or has_err_line:
         raise AdapterError("ERP_STOCK_NEW_FAILED", combined[:500] or f"erp.ps1 exited with code {rc}")
-    doc_match = re.search(rf"\b({spec.doc_prefix}\d{{8,12}})\b", combined)
-    account_no = doc_match.group(1) if doc_match else ""
+    saw_committed = any(
+        ln.strip().lower() == "[committed]" or ln.strip().lower().startswith("[committed] ")
+        for ln in out.splitlines()
+    )
+    saw_dry_run = any(ln.strip().lower().startswith("[dry-run]") for ln in out.splitlines())
+    if commit and (not saw_committed or saw_dry_run):
+        raise AdapterError(
+            "ERP_WRITE_UNCONFIRMED",
+            f"Expected [committed] marker without [dry-run] from erp.ps1 stock-new; got: {combined[:300]}",
+        )
+    if not commit and (not saw_dry_run or saw_committed):
+        raise AdapterError(
+            "ERP_WRITE_UNCONFIRMED",
+            f"Expected [dry-run] marker without [committed] from erp.ps1 stock-new; got: {combined[:300]}",
+        )
+    doc_re = re.compile(rf"^({re.escape(spec.doc_prefix)}\d{{8,12}})(?:~|\s|$)")
+    account_no = ""
+    for ln in out.splitlines():
+        m = doc_re.match(ln.strip())
+        if m:
+            account_no = m.group(1)
+            break
     out_dict: dict[str, Any] = {
         "account_no": account_no,
         "raw_output": combined[:1500],
     }
     if commit and not account_no:
         out_dict["account_no_warning"] = (
-            "erp.ps1 exited 0 on commit, but no document number matched expected pattern; inspect raw_output."
+            "erp.ps1 returned [committed] on commit, but no document number line matched expected pattern; inspect raw_output."
         )
     return out_dict
 
@@ -1103,20 +1095,18 @@ def _handle_stock_draft(
     query_stock_fn: Callable[[Path, str, str, list[str]], dict[str, StockSnapshot]],
     run_stock_new_fn: Callable[..., dict[str, Any]],
     query_dup_fn: Callable[..., dict[str, dict[str, Any]]] | None = None,
+    now_ts: int | None = None,
 ) -> dict[str, Any]:
+    approver = _approver_label()
     spec = resolve_event(event_no_raw)
-    dj_no = _validate_optional_text("dj_no", args.get("dj_no"))
-    by_man = _validate_optional_text("by_man", args.get("by_man"))
-    po_no = _validate_optional_text("po_no", args.get("po_no"))
+    dj_no = _validate_optional_text("dj_no", args.get("dj_no"), max_bytes=MAX_BYTES_TEXT_FIELD)
+    by_man = _validate_optional_text("by_man", args.get("by_man"), max_bytes=MAX_BYTES_TEXT_FIELD)
+    po_no = _validate_optional_text("po_no", args.get("po_no"), max_bytes=MAX_BYTES_TEXT_FIELD)
     lines = parse_stock_lines(args.get("items"))
-    raw_commit = args.get("commit", False)
-    if not isinstance(raw_commit, bool):
-        raise AdapterError("INVALID_ARG", "commit must be a boolean")
-    commit = raw_commit
-    raw_allow_shortage = args.get("allow_shortage", False)
-    if not isinstance(raw_allow_shortage, bool):
-        raise AdapterError("INVALID_ARG", "allow_shortage must be a boolean")
-    allow_shortage = raw_allow_shortage
+    commit = validate_bool("commit", args.get("commit"), default=False)
+    if "allow_shortage" in args and not isinstance(args.get("allow_shortage"), bool):
+        raise AdapterError("INVALID_ARG", "allow_shortage must be a boolean (true or false).")
+    allow_shortage = validate_bool("allow_shortage", args.get("allow_shortage"), default=False)
     if allow_shortage and spec.event_no not in ALLOW_SHORTAGE_EVENTS:
         raise AdapterError(
             "ALLOW_SHORTAGE_NOT_PERMITTED",
@@ -1131,13 +1121,27 @@ def _handle_stock_draft(
         )
     items_arg = format_items_arg(lines)
 
+    guard = _make_guard(token_prefix)
     note = ""
-    raw_preview_token = str(args.get("preview_token") or "")
+    raw_preview_token = str(args.get("preview_token") or "").strip()
     if commit:
+        require_dm_only(
+            caller,
+            message="出入库草稿正式提交仅允许在私聊中进行，群聊或合成会话不可提交。",
+        )
         note = _validate_note(args.get("note"))
+        if not raw_preview_token:
+            raise AdapterError(
+                "PREVIEW_REQUIRED",
+                f"Formal commit requires preview_token ({token_prefix}.*) from a commit=false dry-run.",
+            )
+        # Fast-fail BEFORE touching ERP: HMAC header, cross-tool prefix, expiry, same-turn, and replay checks
+        guard.preflight_commit_guard(raw_preview_token, caller, now_ts=now_ts)
         if not allow_shortage:
-            verify_and_consume_preview_token(
-                raw_preview_token,
+            # Verify canonical payload (without consuming yet) so allow_shortage tampering
+            # fails with PREVIEW_MISMATCH before stock checks, while TOCTOU stock drops
+            # still fail with INSUFFICIENT_STOCK without burning the token.
+            base_digest = _preview_payload_digest(
                 caller=caller,
                 database=database,
                 bh=bh,
@@ -1150,42 +1154,37 @@ def _handle_stock_draft(
                 allow_shortage=False,
                 shortage_sig=[],
                 items_arg=items_arg,
-                expected_prefix=token_prefix,
             )
-        else:
-            # Fast-fail format/prefix/expiry/HMAC check before touching ERP; full digest
-            # (including live shortage_sig) is verified and consumed after querying stock.
-            _shared_verify_preview_header(
-                raw_preview_token,
-                expected_prefix=token_prefix,
-                error_cls=AdapterError,
-            )
+            try:
+                _shared_verify_token(
+                    raw_preview_token,
+                    expected_prefix=token_prefix,
+                    expected_digest=base_digest,
+                    secret=_preview_secret(),
+                    now_ts=now_ts,
+                )
+            except PreviewTokenError as exc:
+                mapped_code = PREVIEW_ERROR_CODE_MAP.get(str(getattr(exc, "code", "")), "PREVIEW_MISMATCH")
+                raise AdapterError(mapped_code, str(exc)) from exc
 
     requested = aggregate_requested_qty(lines)
     session_file = ensure_session_fn(bh, database)
 
-    # Cross-account duplicate guard: an identical outbound draft already sitting in 新单/审核
-    # (by anyone) must never be created twice - the ERP desktop only blocks this after printing.
+    # Cross-account duplicate guard (fail-closed): an identical outbound draft already sitting in 新单/审核
+    # (by anyone) must never be created twice - and query failures block the draft instead of failing open.
     duplicate_check_state = "not_checked"
-    duplicate_check_warning = ""
     if spec.direction == "out" and spec.event_no in DUPLICATE_GUARD_EVENTS and _dup_guard_enabled():
         dup_fn = query_dup_fn or query_recent_docs
         window_days = _dup_window_days()
-        try:
-            existing_docs = dup_fn(
-                session_file,
-                database,
-                event_no=spec.event_no,
-                warehouse=warehouse,
-                window_days=window_days,
-                dj_no=dj_no,
-            )
-        except AdapterError as exc:
-            existing_docs = {}
-            duplicate_check_state = "unavailable"
-            duplicate_check_warning = f"repeat-draft check could not run: {exc.message}"
-        else:
-            duplicate_check_state = "clear"
+        existing_docs = dup_fn(
+            session_file,
+            database,
+            event_no=spec.event_no,
+            warehouse=warehouse,
+            window_days=window_days,
+            dj_no=dj_no,
+        )
+        duplicate_check_state = "clear"
         dup_hits = find_duplicate_docs(lines, existing_docs, dj_no=dj_no, content_window_days=window_days)
         if dup_hits:
             summaries = [
@@ -1215,7 +1214,7 @@ def _handle_stock_draft(
                     "window_days": window_days,
                     "dj_window_days": DUP_DJ_WINDOW_DAYS,
                     "existing_docs": summaries,
-                    "next_action": "先在 ERP 客户端作废原单再重开；不明情况请问姚虎或原开单人，不要重复建单",
+                    "next_action": f"先在 ERP 客户端作废原单再重开；不明情况请联系{approver}或原开单人，不要重复建单",
                 },
             )
 
@@ -1245,10 +1244,10 @@ def _handle_stock_draft(
                     "allow_shortage_supported": spec.event_no in ALLOW_SHORTAGE_EVENTS,
                     "shortages": shortages,
                     "next_action": (
-                        "超库存建单被拒后向姚虎申请放行（属业务审批，不是申请 ERP 菜单权限）；"
+                        f"超库存建单被拒后向{approver}申请放行（属业务审批，不是申请 ERP 菜单权限）；"
                         "2002/2003/2013 生产线领料也可改用 allow_shortage=true 开含欠料新单"
                         if spec.event_no in ALLOW_SHORTAGE_EVENTS
-                        else "超库存建单被拒后向姚虎申请放行（属业务审批，不是申请 ERP 菜单权限）"
+                        else f"超库存建单被拒后向{approver}申请放行（属业务审批，不是申请 ERP 菜单权限）"
                     ),
                 },
             )
@@ -1267,23 +1266,22 @@ def _handle_stock_draft(
             )
 
     shortage_sig = _shortage_signature(shortages) if allow_shortage else []
-    if commit and allow_shortage:
-        verify_and_consume_preview_token(
-            raw_preview_token,
-            caller=caller,
-            database=database,
-            bh=bh,
-            event_no=spec.event_no,
-            warehouse=warehouse,
-            dept_no=dept_no,
-            dj_no=dj_no,
-            by_man=by_man,
-            po_no=po_no,
-            allow_shortage=True,
-            shortage_sig=shortage_sig,
-            items_arg=items_arg,
-            expected_prefix=token_prefix,
-        )
+    payload_dict = _preview_payload_dict(
+        caller=caller,
+        database=database,
+        bh=bh,
+        event_no=spec.event_no,
+        warehouse=warehouse,
+        dept_no=dept_no,
+        dj_no=dj_no,
+        by_man=by_man,
+        po_no=po_no,
+        allow_shortage=allow_shortage,
+        shortage_sig=shortage_sig,
+        items_arg=items_arg,
+    )
+    if commit:
+        guard.consume(raw_preview_token, payload_dict, caller, now_ts=now_ts)
 
     effective_note = note
     if commit and shortages and "欠料" not in effective_note and len(effective_note) + 6 <= 200:
@@ -1310,9 +1308,9 @@ def _handle_stock_draft(
             status_hint = "预演通过（未落库）"
     elif spec.event_no in ALLOW_SHORTAGE_EVENTS:
         if shortages:
-            status_hint = "新单（含欠料项，未审核、不扣库存；请交由姚虎复核审批，待齐料后在桌面 011014 人工审单过账）"
+            status_hint = f"新单（含欠料项，未审核、不扣库存；请交由{approver}复核审批，待齐料后在桌面 011014 人工审单过账）"
         else:
-            status_hint = "新单（未审核，不扣库存；请交由姚虎复核审批后在桌面 011014 人工审单过账）"
+            status_hint = f"新单（未审核，不扣库存；请交由{approver}复核审批后在桌面 011014 人工审单过账）"
     elif spec.direction == "out":
         status_hint = "新单（未审核，不扣库存；请在桌面 011014 人工复核审单）"
     else:
@@ -1360,26 +1358,11 @@ def _handle_stock_draft(
     }
     if shortages:
         result["shortages"] = shortages
-    if duplicate_check_warning:
-        result["duplicate_check_warning"] = duplicate_check_warning
     if erp_res.get("account_no_warning"):
         result["account_no_warning"] = str(erp_res["account_no_warning"])
     if not commit:
-        preview_token, exp_ts = mint_preview_token(
-            caller=caller,
-            database=database,
-            bh=bh,
-            event_no=spec.event_no,
-            warehouse=warehouse,
-            dept_no=dept_no,
-            dj_no=dj_no,
-            by_man=by_man,
-            po_no=po_no,
-            allow_shortage=allow_shortage,
-            shortage_sig=shortage_sig,
-            items_arg=items_arg,
-            token_prefix=token_prefix,
-        )
+        preview_token = guard.mint(payload_dict, caller, now_ts=now_ts)
+        exp_ts = int(preview_token.split(".")[1]) if "." in preview_token else 0
         result["preview_token"] = preview_token
         result["preview_expires_at"] = exp_ts
     return result
@@ -1391,6 +1374,8 @@ def handle_request(
     ensure_session_fn: Callable[[str, str], Path] | None = None,
     query_stock_fn: Callable[[Path | None, str, str, list[str]], dict[str, StockSnapshot]] | None = None,
     run_stock_new_fn: Callable[..., dict[str, Any]] | None = None,
+    query_dup_fn: Callable[..., dict[str, dict[str, Any]]] | None = None,
+    now_ts: int | None = None,
 ) -> dict[str, Any]:
     action = str(req.get("action") or "").strip()
     raw_args = req.get("arguments")
@@ -1450,6 +1435,8 @@ def handle_request(
             ensure_session_fn=ensure_fn,
             query_stock_fn=query_fn,
             run_stock_new_fn=write_fn,
+            query_dup_fn=query_dup_fn,
+            now_ts=now_ts,
         )
 
     if action == "stock_draft":
@@ -1471,45 +1458,15 @@ def handle_request(
             ensure_session_fn=ensure_fn,
             query_stock_fn=query_fn,
             run_stock_new_fn=write_fn,
+            query_dup_fn=query_dup_fn,
+            now_ts=now_ts,
         )
 
     raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}")
 
 
-def _configure_utf8_stdio() -> None:
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        reconf = getattr(stream, "reconfigure", None)
-        if callable(reconf):
-            try:
-                reconf(encoding="utf-8")
-            except Exception:
-                pass
-
-
 def main() -> int:
-    _configure_utf8_stdio()
-    if "--describe" in sys.argv[1:]:
-        print(json.dumps(describe_tools(), ensure_ascii=False))
-        return 0
-    raw = sys.stdin.read()
-    try:
-        req = json.loads(raw or "{}")
-        if not isinstance(req, dict):
-            raise AdapterError("INVALID_REQUEST", "Request payload must be a JSON object")
-        res = handle_request(req)
-        print(json.dumps(res, ensure_ascii=False))
-        return 0
-    except AdapterError as exc:
-        print(
-            json.dumps(
-                {"ok": False, "error_code": exc.code, "error": exc.message, "details": exc.details},
-                ensure_ascii=False,
-            )
-        )
-        return 1
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error_code": "INTERNAL_ERROR", "error": str(exc)}, ensure_ascii=False))
-        return 1
+    return run_exec_cli(describe_tools, handle_request)
 
 
 if __name__ == "__main__":

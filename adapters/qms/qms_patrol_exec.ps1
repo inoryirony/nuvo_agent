@@ -16,6 +16,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "_qms_exec_common.ps1")
+
 $SENTINEL_START = "NUVO_PATROL_JSON_START"
 $SENTINEL_END = "NUVO_PATROL_JSON_END"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -23,11 +25,7 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 function Write-FramedJson {
     param([Parameter(Mandatory = $true)]$Object)
     $json = $Object | ConvertTo-Json -Depth 12 -Compress
-    $line = "$SENTINEL_START$json$SENTINEL_END`n"
-    $bytes = $Utf8NoBom.GetBytes($line)
-    $stdout = [Console]::OpenStandardOutput()
-    $stdout.Write($bytes, 0, $bytes.Length)
-    $stdout.Flush()
+    Write-QmsUtf8Stdout -Text "$SENTINEL_START$json$SENTINEL_END"
 }
 
 function Fail-Json {
@@ -63,83 +61,15 @@ function Assert-SafeFilenamePart {
     }
 }
 
-function Unprotect-QmsPassword {
-    param([string]$Encrypted)
-    $sec = ConvertTo-SecureString -String $Encrypted
-    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    try {
-        return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    } finally {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-}
-
 function Resolve-DbConfigPath {
     param([string]$ExplicitPath)
-    if ($ExplicitPath -and (Test-Path -LiteralPath $ExplicitPath)) {
-        return $ExplicitPath
-    }
-    $envRoot = $env:NUVO_QMS_ROOT
-    $candidates = @()
-    if ($envRoot) {
-        $candidates += (Join-Path $envRoot "qms-db.json")
-        $candidates += (Join-Path $envRoot "qmsquery\db_config.json")
-    }
-    $candidates += @(
-        "D:\work\kustom-qms\qms-db.json",
-        "D:\work\kustom-qms\qmsquery\db_config.json"
-    )
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
-    }
-    throw "DB_CONFIG_NOT_FOUND:Checked $($candidates -join ', ')"
+    return (Resolve-QmsDbConfigPath -ExplicitPath $ExplicitPath)
 }
 
 function Get-DbConnectionString {
     param([string]$ConfigPath, [string]$Database)
-    $resolved = Resolve-DbConfigPath -ExplicitPath $ConfigPath
-    $cfg = [System.IO.File]::ReadAllText($resolved, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-
-    $server = ""
-    foreach ($k in @("server", "host", "data_source")) {
-        $v = Get-PropValue $cfg $k ""
-        if (-not [string]::IsNullOrWhiteSpace([string]$v)) { $server = [string]$v; break }
-    }
-    $port = Get-PropValue $cfg "port" $null
-    if ($port -and ($server -notmatch ',')) { $server = "$server,$port" }
-
-    $user = ""
-    foreach ($k in @("user", "uid", "username")) {
-        $v = Get-PropValue $cfg $k ""
-        if (-not [string]::IsNullOrWhiteSpace([string]$v)) { $user = [string]$v; break }
-    }
-    $pwdSec = [string](Get-PropValue $cfg "pwd_secure" "")
-    $pwdPlain = [string](Get-PropValue $cfg "password" "")
-    $password = if ($pwdSec) {
-        Unprotect-QmsPassword -Encrypted $pwdSec
-    } elseif ($pwdPlain) {
-        $pwdPlain
-    } else {
-        throw "DB_CONFIG_INVALID:Missing pwd_secure or password in $resolved"
-    }
-
-    $db = if ($Database) { $Database } else { "NUVOSQL" }
-    if (-not $db) { $db = "NUVOSQL" }
-    if ($db -ine "NUVOSQL") {
-        throw "DATABASE_NOT_ALLOWED:Only NUVOSQL is permitted (got '$db')"
-    }
-
-    if (-not $server -or -not $user) {
-        throw "DB_CONFIG_INVALID:Missing server or user in $resolved"
-    }
-
-    $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-    $builder["Data Source"] = $server
-    $builder["Initial Catalog"] = $db
-    $builder["User ID"] = $user
-    $builder["Password"] = $password
-    $builder["Connect Timeout"] = 15
-    return $builder.ConnectionString
+    $dbOverride = if ($Database) { $Database } else { "" }
+    return (Resolve-QmsConnectionString -ConfigPath $ConfigPath -DatabaseOverride $dbOverride -AppName "nuvo-qms-patrol" -ConnectTimeout 15 -AllowedDatabases @("NUVOSQL"))
 }
 
 function Add-SqlParam {
@@ -270,7 +200,7 @@ function Write-PatrolXlsViaCom {
             $it = $Items[$i]
             $results = @($it.results)
             for ($s = 0; $s -lt 4; $s++) {
-                $v = if ($s -lt $results.Count) { [string]$results[$s] } else { "○" }
+                $v = if ($s -lt $results.Count) { [string]$results[$s] } else { "" }
                 $ws.Cells.Item(7 + $i, 4 + $s).Value2 = $v
             }
             $noteVal = [string]$it.note
@@ -322,17 +252,32 @@ function Write-PatrolXlsViaCom {
 
 function Append-AuditLog {
     param([string]$AuditPath, [hashtable]$Record)
-    if ([string]::IsNullOrWhiteSpace($AuditPath)) { return "" }
+    $resolved = Resolve-QmsAuditLogPath -ExplicitPath $AuditPath -FileName "patrol-write-audit.jsonl"
+    $res = Append-QmsAuditLog -AuditPath $resolved -Entry $Record -Depth 10
+    return [string]$res.warning
+}
+
+function Restore-PatrolXlsBytes {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][byte[]]$OriginalBytes
+    )
+    $restoreTmp = $TargetPath + ".restore." + [guid]::NewGuid().ToString("N")
     try {
-        $dir = Split-Path -Parent $AuditPath
-        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [System.IO.File]::WriteAllBytes($restoreTmp, $OriginalBytes)
+        if (Test-Path -LiteralPath $TargetPath) {
+            try {
+                [System.IO.File]::Replace($restoreTmp, $TargetPath, $null, $true)
+            } catch {
+                Move-Item -LiteralPath $restoreTmp -Destination $TargetPath -Force
+            }
+        } else {
+            Move-Item -LiteralPath $restoreTmp -Destination $TargetPath -Force
         }
-        $line = ($Record | ConvertTo-Json -Depth 10 -Compress) + "`n"
-        [System.IO.File]::AppendAllText($AuditPath, $line, $Utf8NoBom)
-        return ""
-    } catch {
-        return "Failed to append audit log: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path -LiteralPath $restoreTmp) {
+            Remove-Item -LiteralPath $restoreTmp -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -518,152 +463,190 @@ if ($action -eq "update_models") {
         Fail-Json -Code "INVALID_ARG" -Message "Valid patrol_no (XJYYYYMMDD-style 8 digits) and 4-slot models are required."
     }
     $patrolDir = [string](Get-PropValue $req "patrol_dir" "\\ZLGL\N-质量管理\巡检记录")
-    $auditLogPath = [string](Get-PropValue $req "audit_log_path" "")
+    $auditLogPath = Resolve-QmsAuditLogPath -ExplicitPath ([string](Get-PropValue $req "audit_log_path" "")) -FileName "patrol-write-audit.jsonl"
     $inspector = [string](Get-PropValue $req "inspector" "")
     $note = [string](Get-PropValue $req "note" "")
     $commit = [bool](Get-PropValue $req "commit" $false)
-    $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
-    $tx = $null
-    $committed = $false
-    try {
-        $conn.Open()
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
-        $cmdQ = $conn.CreateCommand()
-        $cmdQ.Transaction = $tx
-        $cmdQ.CommandText = "SELECT [ID],[单号名],[受检部门],[链接名],[机型1],[机型2],[机型3],[机型4] FROM dbo.[质量巡检记录] WITH (UPDLOCK, HOLDLOCK) WHERE [单号名]=@no"
-        [void](Add-SqlParam $cmdQ "@no" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
-        $rdr = $cmdQ.ExecuteReader()
+    $maxDeadlockAttempts = 4
+    $retryDelaysMs = @(200, 500, 1100)
+    for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+        $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
+        $tx = $null
+        $committed = $false
+        $xlsReplaced = $false
+        $origBytes = $null
+        $xlsPath = ""
+        $localWorkXls = ""
+        $uncTmp = ""
+        $shouldRetry = $false
         try {
-            if (-not $rdr.Read()) { Fail-Json -Code "PATROL_NOT_FOUND" -Message "巡检记录不存在: $patrolNo" }
-            $recId = [int]$rdr["ID"]
-            $linkName = ([string]$rdr["链接名"]).Trim()
-            $oldModels = @([string]$rdr["机型1"], [string]$rdr["机型2"], [string]$rdr["机型3"], [string]$rdr["机型4"])
-        } finally {
-            $rdr.Close()
-            $cmdQ.Dispose()
-        }
-        if ([string]::IsNullOrWhiteSpace($linkName) -or $linkName -ne [System.IO.Path]::GetFileName($linkName) -or $linkName.Contains("..")) {
-            Fail-Json -Code "UNSAFE_LINK_NAME" -Message "Unsafe link_name in DB: $linkName"
-        }
-        $xlsPath = Join-Path $patrolDir $linkName
-        if (-not $commit) {
-            try { $tx.Rollback() } catch {}
-            Write-FramedJson ([ordered]@{
-                ok         = $true
-                action     = "update_models"
-                mode       = "dry_run"
-                id         = $recId
-                patrol_no  = $patrolNo
-                old_models = $oldModels
-                new_models = $newModels
-                link_name  = $linkName
-                xls_exists = (Test-Path -LiteralPath $xlsPath)
-            })
-            exit 0
-        }
-        if (-not (Test-Path -LiteralPath $xlsPath)) {
-            Fail-Json -Code "XLS_NOT_FOUND" -Message "共享盘巡检文件不存在: $xlsPath"
-        }
-        $cmdU = $conn.CreateCommand()
-        $cmdU.Transaction = $tx
-        $cmdU.CommandText = "UPDATE dbo.[质量巡检记录] SET [机型1]=@m1, [机型2]=@m2, [机型3]=@m3, [机型4]=@m4 WHERE [ID]=@id"
-        [void](Add-SqlParam $cmdU "@m1" ([System.Data.SqlDbType]::NVarChar) $newModels[0] 50)
-        [void](Add-SqlParam $cmdU "@m2" ([System.Data.SqlDbType]::NVarChar) $newModels[1] 50)
-        [void](Add-SqlParam $cmdU "@m3" ([System.Data.SqlDbType]::NVarChar) $newModels[2] 50)
-        [void](Add-SqlParam $cmdU "@m4" ([System.Data.SqlDbType]::NVarChar) $newModels[3] 50)
-        [void](Add-SqlParam $cmdU "@id" ([System.Data.SqlDbType]::Int) $recId)
-        try {
-            $rc = $cmdU.ExecuteNonQuery()
-        } finally {
-            $cmdU.Dispose()
-        }
-        if ($rc -ne 1) { throw "ROWCOUNT_MISMATCH:UPDATE affected $rc rows" }
-
-        $excel = $null
-        $workbooks = $null
-        $wb = $null
-        $worksheets = $null
-        $ws = $null
-        try {
-            $excel = New-Object -ComObject Excel.Application
-            $excel.Visible = $false
-            $excel.DisplayAlerts = $false
-            $excel.AskToUpdateLinks = $false
-            $excel.EnableEvents = $false
-            try { $excel.Interactive = $false } catch {}
-            try { $excel.AutomationSecurity = 3 } catch {}
-            $workbooks = $excel.Workbooks
-            $wb = $workbooks.Open($xlsPath)
-            $worksheets = $wb.Worksheets
-            $ws = $worksheets.Item(1)
-            for ($s = 0; $s -lt 4; $s++) {
-                $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $newModels[$s])
-            }
-            $wb.Save()
-            $wb.Close($false)
-        } finally {
-            Release-ComObj $ws
-            Release-ComObj $worksheets
-            if ($null -ne $wb) { try { $wb.Close($false) } catch {} }
-            Release-ComObj $wb
-            Release-ComObj $workbooks
-            if ($null -ne $excel) { try { $excel.Quit() } catch {} }
-            Release-ComObj $excel
-            [GC]::Collect()
-            [GC]::WaitForPendingFinalizers()
-        }
-
-        $tx.Commit()
-        $committed = $true
-
-        $auditWarning = ""
-        if (-not [string]::IsNullOrWhiteSpace($auditLogPath)) {
+            $conn.Open()
+            $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+            $cmdQ = $conn.CreateCommand()
+            $cmdQ.Transaction = $tx
+            $cmdQ.CommandText = "SELECT [ID],[单号名],[受检部门],[链接名],[机型1],[机型2],[机型3],[机型4] FROM dbo.[质量巡检记录] WITH (UPDLOCK, HOLDLOCK) WHERE [单号名]=@no"
+            [void](Add-SqlParam $cmdQ "@no" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
+            $rdr = $cmdQ.ExecuteReader()
             try {
-                $auditDir = Split-Path -Parent $auditLogPath
-                if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) {
-                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-                }
-                $auditObj = [ordered]@{
-                    ts         = (Get-Date).ToString("o")
+                if (-not $rdr.Read()) { Fail-Json -Code "PATROL_NOT_FOUND" -Message "巡检记录不存在: $patrolNo" }
+                $recId = [int]$rdr["ID"]
+                $linkName = ([string]$rdr["链接名"]).Trim()
+                $oldModels = @([string]$rdr["机型1"], [string]$rdr["机型2"], [string]$rdr["机型3"], [string]$rdr["机型4"])
+            } finally {
+                $rdr.Close()
+                $cmdQ.Dispose()
+            }
+            if ([string]::IsNullOrWhiteSpace($linkName) -or $linkName -ne [System.IO.Path]::GetFileName($linkName) -or $linkName.Contains("..")) {
+                Fail-Json -Code "UNSAFE_LINK_NAME" -Message "Unsafe link_name in DB: $linkName"
+            }
+            $xlsPath = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir $linkName) -Label "link_name"
+            if (-not $commit) {
+                try { $tx.Rollback() } catch {}
+                Write-FramedJson ([ordered]@{
+                    ok         = $true
                     action     = "update_models"
+                    mode       = "dry_run"
                     id         = $recId
                     patrol_no  = $patrolNo
-                    inspector  = $inspector
                     old_models = $oldModels
                     new_models = $newModels
                     link_name  = $linkName
-                    note       = $note
+                    xls_exists = (Test-Path -LiteralPath $xlsPath)
+                })
+                exit 0
+            }
+            if (-not (Test-Path -LiteralPath $xlsPath)) {
+                Fail-Json -Code "XLS_NOT_FOUND" -Message "共享盘巡检文件不存在: $xlsPath"
+            }
+
+            $origBytes = [System.IO.File]::ReadAllBytes($xlsPath)
+            $localWorkXls = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvo_patrol_upd_" + [guid]::NewGuid().ToString("N") + ".xls")
+            [System.IO.File]::WriteAllBytes($localWorkXls, $origBytes)
+
+            $cmdU = $conn.CreateCommand()
+            $cmdU.Transaction = $tx
+            $cmdU.CommandText = "UPDATE dbo.[质量巡检记录] SET [机型1]=@m1, [机型2]=@m2, [机型3]=@m3, [机型4]=@m4 WHERE [ID]=@id"
+            [void](Add-SqlParam $cmdU "@m1" ([System.Data.SqlDbType]::NVarChar) $newModels[0] 50)
+            [void](Add-SqlParam $cmdU "@m2" ([System.Data.SqlDbType]::NVarChar) $newModels[1] 50)
+            [void](Add-SqlParam $cmdU "@m3" ([System.Data.SqlDbType]::NVarChar) $newModels[2] 50)
+            [void](Add-SqlParam $cmdU "@m4" ([System.Data.SqlDbType]::NVarChar) $newModels[3] 50)
+            [void](Add-SqlParam $cmdU "@id" ([System.Data.SqlDbType]::Int) $recId)
+            try {
+                $rc = $cmdU.ExecuteNonQuery()
+            } finally {
+                $cmdU.Dispose()
+            }
+            if ($rc -ne 1) { throw "ROWCOUNT_MISMATCH:UPDATE affected $rc rows" }
+
+            $excel = $null
+            $workbooks = $null
+            $wb = $null
+            $worksheets = $null
+            $ws = $null
+            try {
+                $excel = New-Object -ComObject Excel.Application
+                $excel.Visible = $false
+                $excel.DisplayAlerts = $false
+                $excel.AskToUpdateLinks = $false
+                $excel.EnableEvents = $false
+                try { $excel.Interactive = $false } catch {}
+                try { $excel.AutomationSecurity = 3 } catch {}
+                $workbooks = $excel.Workbooks
+                $wb = $workbooks.Open($localWorkXls)
+                $worksheets = $wb.Worksheets
+                $ws = $worksheets.Item(1)
+                for ($s = 0; $s -lt 4; $s++) {
+                    $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $newModels[$s])
                 }
-                $auditLine = ($auditObj | ConvertTo-Json -Compress -Depth 6) + [Environment]::NewLine
-                [System.IO.File]::AppendAllText($auditLogPath, $auditLine, (New-Object System.Text.UTF8Encoding($false)))
+                $wb.Save()
+                $wb.Close($false)
+                $wb = $null
+            } finally {
+                Release-ComObj $ws
+                Release-ComObj $worksheets
+                if ($null -ne $wb) { try { $wb.Close($false) } catch {} }
+                Release-ComObj $wb
+                Release-ComObj $workbooks
+                if ($null -ne $excel) { try { $excel.Quit() } catch {} }
+                Release-ComObj $excel
+                [GC]::Collect()
+                [GC]::WaitForPendingFinalizers()
+            }
+
+            $newBytes = [System.IO.File]::ReadAllBytes($localWorkXls)
+            if ($newBytes.Length -lt 4096) {
+                throw "XLS_CORRUPT:Updated .xls file is unexpectedly small ($($newBytes.Length) bytes)"
+            }
+            $uncTmp = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir ($linkName + ".tmp." + [guid]::NewGuid().ToString("N"))) -Label "link_tmp"
+            [System.IO.File]::WriteAllBytes($uncTmp, $newBytes)
+            try {
+                [System.IO.File]::Replace($uncTmp, $xlsPath, $null, $true)
             } catch {
-                $auditWarning = $_.Exception.Message
+                Move-Item -LiteralPath $uncTmp -Destination $xlsPath -Force -ErrorAction Stop
+            }
+            $uncTmp = ""
+            $xlsReplaced = $true
+
+            $tx.Commit()
+            $committed = $true
+            $xlsReplaced = $false
+
+            $auditWarn = Append-AuditLog -AuditPath $auditLogPath -Record ([ordered]@{
+                ts         = (Get-Date).ToString("o")
+                action     = "update_models"
+                id         = $recId
+                patrol_no  = $patrolNo
+                inspector  = $inspector
+                old_models = $oldModels
+                new_models = $newModels
+                link_name  = $linkName
+                note       = $note
+            })
+            $outObj = [ordered]@{
+                ok                = $true
+                action            = "update_models"
+                mode              = "commit"
+                id                = $recId
+                patrol_no         = $patrolNo
+                old_models        = $oldModels
+                new_models        = $newModels
+                link_name         = $linkName
+                xls_updated       = $true
+                audit_log         = $auditLogPath
+                audit_log_written = [string]::IsNullOrWhiteSpace($auditWarn)
+            }
+            if ($attempt -gt 1) { $outObj["deadlock_retries"] = ($attempt - 1) }
+            if ($auditWarn) { $outObj["audit_warning"] = $auditWarn }
+            Write-FramedJson $outObj
+            exit 0
+        } catch {
+            $caughtErr = $_
+            if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
+                try { $tx.Rollback() } catch {}
+            }
+            if (-not $committed -and $xlsReplaced -and $null -ne $origBytes -and $xlsPath) {
+                try { Restore-PatrolXlsBytes -TargetPath $xlsPath -OriginalBytes $origBytes } catch {}
+            }
+            if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
+                Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
+            }
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
+                $shouldRetry = $true
+            } else {
+                Fail-Json -Code "QMS_PATROL_UPDATE_FAILED" -Message $caughtErr.Exception.Message -Details @{ attempts = $attempt }
+            }
+        } finally {
+            if ($localWorkXls -and (Test-Path -LiteralPath $localWorkXls)) {
+                Remove-Item -LiteralPath $localWorkXls -Force -ErrorAction SilentlyContinue
+            }
+            if ($null -ne $tx) { try { $tx.Dispose() } catch {} }
+            if ($null -ne $conn) {
+                try { $conn.Close() } catch {}
+                try { $conn.Dispose() } catch {}
             }
         }
-        $outObj = [ordered]@{
-            ok          = $true
-            action      = "update_models"
-            mode        = "commit"
-            id          = $recId
-            patrol_no   = $patrolNo
-            old_models  = $oldModels
-            new_models  = $newModels
-            link_name   = $linkName
-            xls_updated = $true
-        }
-        if ($auditWarning) { $outObj["audit_warning"] = $auditWarning }
-        Write-FramedJson $outObj
-        exit 0
-    } catch {
-        if (-not $committed -and $null -ne $tx) {
-            try { $tx.Rollback() } catch {}
-        }
-        Fail-Json -Code "QMS_PATROL_UPDATE_FAILED" -Message $_.Exception.Message
-    } finally {
-        if ($null -ne $tx) { try { $tx.Dispose() } catch {} }
-        if ($null -ne $conn) {
-            try { $conn.Close() } catch {}
-            try { $conn.Dispose() } catch {}
+        if ($shouldRetry) {
+            Wait-QmsDeadlockBackoff -Attempt $attempt -DelaysMs $retryDelaysMs
         }
     }
 }
@@ -688,7 +671,7 @@ if ($action -eq "create") {
     $note = [string](Get-PropValue $req "note" "")
     $templatePath = [string](Get-PropValue $req "template_path" "\\ZLGL\N-质量管理\system\data\巡检记录.xls")
     $patrolDir = [string](Get-PropValue $req "patrol_dir" "\\ZLGL\N-质量管理\巡检记录")
-    $auditLogPath = [string](Get-PropValue $req "audit_log_path" "")
+    $auditLogPath = Resolve-QmsAuditLogPath -ExplicitPath ([string](Get-PropValue $req "audit_log_path" "")) -FileName "patrol-write-audit.jsonl"
 
     $rawModels = Get-PropValue $req "models" $null
     $models = if ($null -eq $rawModels) { @() } else { @($rawModels | ForEach-Object { [string]$_ }) }
@@ -717,15 +700,15 @@ if ($action -eq "create") {
     $yymmMin = $yymmInt * 10000
     $yymmMax = ($yymmInt + 1) * 10000
 
-    # Pre-warm Excel COM OUTSIDE the SQL transaction when committing so TABLOCKX stays brief (~1s)
+    # Keep Excel COM generation and SMB temp upload OUTSIDE TABLOCKX/HOLDLOCK transactions.
     $excelApp = $null
     $localOutXls = ""
     $uncTmp = ""
     $uncFinal = ""
     $finalPlaced = $false
     $committed = $false
-    $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
-    $tx = $null
+    $maxCreateAttempts = 4
+    $retryDelaysMs = @(200, 500, 1100)
 
     try {
         if ($commit) {
@@ -745,14 +728,80 @@ if ($action -eq "create") {
             try { $excelApp.Interactive = $false } catch {}
         }
 
-        $conn.Open()
-        $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+        for ($attempt = 1; $attempt -le $maxCreateAttempts; $attempt++) {
+            $conn = $null
+            $tx = $null
+            $shouldRetry = $false
+            $finalPlaced = $false
+            $localOutXls = ""
+            $uncTmp = ""
+            try {
+                $candPatrolInt = 0
+                $xlsSize = 0
+                $patrolNo = ""
+                $recordName = ""
+                $linkName = ""
+                $uncFinal = ""
+                if ($commit) {
+                    $connPeek = New-Object System.Data.SqlClient.SqlConnection($connStr)
+                    try {
+                        $connPeek.Open()
+                        $cmdPeek = $connPeek.CreateCommand()
+                        $cmdPeek.CommandTimeout = 30
+                        $cmdPeek.CommandText = "SELECT ISNULL(MAX([巡检单号]), @yymmMin) FROM dbo.[质量巡检记录] WHERE [巡检单号] >= @yymmMin AND [巡检单号] < @yymmMax"
+                        [void](Add-SqlParam $cmdPeek "@yymmMin" ([System.Data.SqlDbType]::Int) $yymmMin)
+                        [void](Add-SqlParam $cmdPeek "@yymmMax" ([System.Data.SqlDbType]::Int) $yymmMax)
+                        $candPatrolInt = [int]$cmdPeek.ExecuteScalar() + 1
+                        $cmdPeek.Dispose()
+                    } finally {
+                        $connPeek.Close()
+                        $connPeek.Dispose()
+                    }
+                    if ($candPatrolInt -ge $yymmMax) {
+                        throw "PATROL_SEQ_OVERFLOW:Monthly patrol sequence exhausted for $yymmInt (>= 9999)"
+                    }
+                    $patrolNo = "XJ" + $candPatrolInt.ToString("00000000")
+                    $recordName = "$patrolNo-$department"
+                    $linkName = "$recordName.xls"
+                    $uncFinal = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir $linkName) -Label "link_name"
+                    if (Test-Path -LiteralPath $uncFinal) {
+                        throw "XLS_ALREADY_EXISTS:Target patrol .xls already exists at $uncFinal"
+                    }
 
-        # 1. Atomically allocate next ID, 巡检单号, 序号 under TABLOCKX + HOLDLOCK (SQL 2005+ compatible)
-        $cmdAlloc = $conn.CreateCommand()
-        $cmdAlloc.Transaction = $tx
-        $cmdAlloc.CommandTimeout = 30
-        $cmdAlloc.CommandText = @"
+                    $localOutXls = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvo_patrol_out_" + [guid]::NewGuid().ToString("N") + ".xls")
+                    Write-PatrolXlsViaCom `
+                        -ExcelApp $excelApp `
+                        -TemplatePath $templatePath `
+                        -OutputLocalPath $localOutXls `
+                        -Department $department `
+                        -PatrolNo $patrolNo `
+                        -Inspector $inspector `
+                        -PatrolDate $patrolDt `
+                        -Models $models `
+                        -Items $items `
+                        -DeptOpinion $deptOpinion `
+                        -DeptSigner $deptSigner `
+                        -DeptSignDate $deptSignDt `
+                        -VerifyResult $verifyResult `
+                        -VerifySigner $verifySigner `
+                        -VerifyDate $verifyDt
+
+                    $xlsSize = (Get-Item -LiteralPath $localOutXls).Length
+                    if ($xlsSize -lt 4096) {
+                        throw "XLS_CORRUPT:Generated .xls file is unexpectedly small ($xlsSize bytes)"
+                    }
+                    $uncTmp = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir ($linkName + ".tmp." + [guid]::NewGuid().ToString("N"))) -Label "link_tmp"
+                    Copy-Item -LiteralPath $localOutXls -Destination $uncTmp -Force
+                }
+
+                $conn = New-Object System.Data.SqlClient.SqlConnection($connStr)
+                $conn.Open()
+                $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+
+                $cmdAlloc = $conn.CreateCommand()
+                $cmdAlloc.Transaction = $tx
+                $cmdAlloc.CommandTimeout = 30
+                $cmdAlloc.CommandText = @"
 DECLARE @nextId int;
 DECLARE @maxPatrolInt int;
 DECLARE @nextPatrolInt int;
@@ -772,75 +821,91 @@ FROM dbo.[质量巡检清单] WITH (TABLOCKX, HOLDLOCK);
 
 SELECT @nextId AS next_id, @nextPatrolInt AS next_patrol_int, @nextListSeq AS next_list_seq;
 "@
-        [void](Add-SqlParam $cmdAlloc "@yymmMin" ([System.Data.SqlDbType]::Int) $yymmMin)
-        [void](Add-SqlParam $cmdAlloc "@yymmMax" ([System.Data.SqlDbType]::Int) $yymmMax)
+                [void](Add-SqlParam $cmdAlloc "@yymmMin" ([System.Data.SqlDbType]::Int) $yymmMin)
+                [void](Add-SqlParam $cmdAlloc "@yymmMax" ([System.Data.SqlDbType]::Int) $yymmMax)
 
-        $nextId = 0
-        $nextPatrolInt = 0
-        $nextListSeq = 0
-        $rdrAlloc = $cmdAlloc.ExecuteReader()
-        try {
-            if ($rdrAlloc.Read()) {
-                $nextId = [int]$rdrAlloc["next_id"]
-                $nextPatrolInt = [int]$rdrAlloc["next_patrol_int"]
-                $nextListSeq = [int]$rdrAlloc["next_list_seq"]
-            }
-        } finally {
-            $rdrAlloc.Close()
-        }
+                $nextId = 0
+                $nextPatrolInt = 0
+                $nextListSeq = 0
+                $rdrAlloc = $cmdAlloc.ExecuteReader()
+                try {
+                    if ($rdrAlloc.Read()) {
+                        $nextId = [int]$rdrAlloc["next_id"]
+                        $nextPatrolInt = [int]$rdrAlloc["next_patrol_int"]
+                        $nextListSeq = [int]$rdrAlloc["next_list_seq"]
+                    }
+                } finally {
+                    $rdrAlloc.Close()
+                }
 
-        if ($nextPatrolInt -ge $yymmMax) {
-            throw "PATROL_SEQ_OVERFLOW:Monthly patrol sequence exhausted for $yymmInt (>= 9999)"
-        }
+                if ($nextPatrolInt -ge $yymmMax) {
+                    throw "PATROL_SEQ_OVERFLOW:Monthly patrol sequence exhausted for $yymmInt (>= 9999)"
+                }
 
-        # 2. Check existing records on same day + department using half-open date interval
-        $cmdDup = $conn.CreateCommand()
-        $cmdDup.Transaction = $tx
-        $cmdDup.CommandText = @"
+                if ($commit -and $nextPatrolInt -ne $candPatrolInt) {
+                    $tx.Rollback()
+                    $tx = $null
+                    if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
+                        Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
+                        $uncTmp = ""
+                    }
+                    if ($attempt -lt $maxCreateAttempts) {
+                        $shouldRetry = $true
+                        continue
+                    }
+                    throw "PATROL_SEQ_CONTENTION:Concurrent writers repeatedly changed patrol_no during COM render."
+                }
+
+                $cmdDup = $conn.CreateCommand()
+                $cmdDup.Transaction = $tx
+                $cmdDup.CommandText = @"
 SELECT [ID], [单号名], [巡检员], [机型1], [异常描述及处理意见]
 FROM dbo.[质量巡检记录]
 WHERE [巡检日期] >= @patrolDate AND [巡检日期] < @patrolDateNext AND [受检部门] = @department
 ORDER BY [ID] DESC
 "@
-        [void](Add-SqlParam $cmdDup "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)
-        [void](Add-SqlParam $cmdDup "@patrolDateNext" ([System.Data.SqlDbType]::DateTime) $patrolDtNext)
-        [void](Add-SqlParam $cmdDup "@department" ([System.Data.SqlDbType]::NVarChar) $department 50)
-        $existingSameDay = New-Object System.Collections.Generic.List[object]
-        $rdrDup = $cmdDup.ExecuteReader()
-        try {
-            while ($rdrDup.Read()) {
-                $existingSameDay.Add([ordered]@{
-                    id        = [int]$rdrDup["ID"]
-                    patrol_no = (Format-SqlStr $rdrDup["单号名"])
-                    inspector = (Format-SqlStr $rdrDup["巡检员"])
-                    model1    = (Format-SqlStr $rdrDup["机型1"])
-                })
-            }
-        } finally {
-            $rdrDup.Close()
-        }
+                [void](Add-SqlParam $cmdDup "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)
+                [void](Add-SqlParam $cmdDup "@patrolDateNext" ([System.Data.SqlDbType]::DateTime) $patrolDtNext)
+                [void](Add-SqlParam $cmdDup "@department" ([System.Data.SqlDbType]::NVarChar) $department 50)
+                $existingSameDay = New-Object System.Collections.Generic.List[object]
+                $rdrDup = $cmdDup.ExecuteReader()
+                try {
+                    while ($rdrDup.Read()) {
+                        $existingSameDay.Add([ordered]@{
+                            id        = [int]$rdrDup["ID"]
+                            patrol_no = (Format-SqlStr $rdrDup["单号名"])
+                            inspector = (Format-SqlStr $rdrDup["巡检员"])
+                            model1    = (Format-SqlStr $rdrDup["机型1"])
+                        })
+                    }
+                } finally {
+                    $rdrDup.Close()
+                }
 
-        if ($existingSameDay.Count -gt 0 -and -not $allowDuplicate) {
-            $tx.Rollback()
-            $tx = $null
-            Fail-Json -Code "DUPLICATE_PATROL_SAME_DAY" `
-                -Message "已有同日同部门巡检记录 ($($existingSameDay[0].patrol_no), 巡检员 $($existingSameDay[0].inspector))。如确需同日补录第二份，请显式传 allow_duplicate=true。" `
-                -Details @{ existing = @($existingSameDay.ToArray()) }
-        }
+                if ($existingSameDay.Count -gt 0 -and -not $allowDuplicate) {
+                    $tx.Rollback()
+                    $tx = $null
+                    if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
+                        Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
+                        $uncTmp = ""
+                    }
+                    Fail-Json -Code "DUPLICATE_PATROL_SAME_DAY" `
+                        -Message "已有同日同部门巡检记录 ($($existingSameDay[0].patrol_no), 巡检员 $($existingSameDay[0].inspector))。如确需同日补录第二份，请显式传 allow_duplicate=true。" `
+                        -Details @{ existing = @($existingSameDay.ToArray()) }
+                }
 
-        $patrolNo = "XJ" + $nextPatrolInt.ToString("00000000")
-        $recordName = "$patrolNo-$department"
-        $linkName = "$recordName.xls"
-        $uncFinal = Join-Path $patrolDir $linkName
+                $patrolNo = "XJ" + $nextPatrolInt.ToString("00000000")
+                $recordName = "$patrolNo-$department"
+                $linkName = "$recordName.xls"
+                $uncFinal = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir $linkName) -Label "link_name"
 
-        if ($commit -and (Test-Path -LiteralPath $uncFinal)) {
-            throw "XLS_ALREADY_EXISTS:Target patrol .xls already exists at $uncFinal"
-        }
+                if ($commit -and (Test-Path -LiteralPath $uncFinal)) {
+                    throw "XLS_ALREADY_EXISTS:Target patrol .xls already exists at $uncFinal"
+                }
 
-        # 3. Insert into dbo.[质量巡检记录] (verified 22 columns)
-        $cmdInsMain = $conn.CreateCommand()
-        $cmdInsMain.Transaction = $tx
-        $cmdInsMain.CommandText = @"
+                $cmdInsMain = $conn.CreateCommand()
+                $cmdInsMain.Transaction = $tx
+                $cmdInsMain.CommandText = @"
 INSERT INTO dbo.[质量巡检记录] (
     [ID], [巡检单号], [单号名], [受检部门], [巡检员], [巡检日期], [月份],
     [巡检项目], [机型1], [机型2], [机型3], [机型4],
@@ -853,170 +918,160 @@ INSERT INTO dbo.[质量巡检记录] (
     @verifyResult, @verifySigner, @verifyDate, @recordName, @linkName, 1
 )
 "@
-        [void](Add-SqlParam $cmdInsMain "@id" ([System.Data.SqlDbType]::Int) $nextId)
-        [void](Add-SqlParam $cmdInsMain "@patrolInt" ([System.Data.SqlDbType]::Int) $nextPatrolInt)
-        [void](Add-SqlParam $cmdInsMain "@patrolNo" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
-        [void](Add-SqlParam $cmdInsMain "@department" ([System.Data.SqlDbType]::NVarChar) $department 50)
-        [void](Add-SqlParam $cmdInsMain "@inspector" ([System.Data.SqlDbType]::NVarChar) $inspector 50)
-        [void](Add-SqlParam $cmdInsMain "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)
-        [void](Add-SqlParam $cmdInsMain "@monthYymm" ([System.Data.SqlDbType]::Int) $yymmInt)
-        [void](Add-SqlParam $cmdInsMain "@itemSummary" ([System.Data.SqlDbType]::NVarChar) $itemSummary)
-        [void](Add-SqlParam $cmdInsMain "@model1" ([System.Data.SqlDbType]::NVarChar) $models[0] 50)
-        [void](Add-SqlParam $cmdInsMain "@model2" ([System.Data.SqlDbType]::NVarChar) $models[1] 50)
-        [void](Add-SqlParam $cmdInsMain "@model3" ([System.Data.SqlDbType]::NVarChar) $models[2] 50)
-        [void](Add-SqlParam $cmdInsMain "@model4" ([System.Data.SqlDbType]::NVarChar) $models[3] 50)
-        [void](Add-SqlParam $cmdInsMain "@anomalyText" ([System.Data.SqlDbType]::NVarChar) $anomalyText)
-        [void](Add-SqlParam $cmdInsMain "@deptOpinion" ([System.Data.SqlDbType]::NVarChar) $deptOpinion)
-        [void](Add-SqlParam $cmdInsMain "@deptSigner" ([System.Data.SqlDbType]::NVarChar) $deptSigner 50)
-        [void](Add-SqlParam $cmdInsMain "@deptSignDate" ([System.Data.SqlDbType]::DateTime) $deptSignDt)
-        [void](Add-SqlParam $cmdInsMain "@verifyResult" ([System.Data.SqlDbType]::NVarChar) $verifyResult)
-        [void](Add-SqlParam $cmdInsMain "@verifySigner" ([System.Data.SqlDbType]::NVarChar) $verifySigner 50)
-        [void](Add-SqlParam $cmdInsMain "@verifyDate" ([System.Data.SqlDbType]::DateTime) $verifyDt)
-        [void](Add-SqlParam $cmdInsMain "@recordName" ([System.Data.SqlDbType]::NVarChar) $recordName)
-        [void](Add-SqlParam $cmdInsMain "@linkName" ([System.Data.SqlDbType]::NVarChar) $linkName)
+                [void](Add-SqlParam $cmdInsMain "@id" ([System.Data.SqlDbType]::Int) $nextId)
+                [void](Add-SqlParam $cmdInsMain "@patrolInt" ([System.Data.SqlDbType]::Int) $nextPatrolInt)
+                [void](Add-SqlParam $cmdInsMain "@patrolNo" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
+                [void](Add-SqlParam $cmdInsMain "@department" ([System.Data.SqlDbType]::NVarChar) $department 50)
+                [void](Add-SqlParam $cmdInsMain "@inspector" ([System.Data.SqlDbType]::NVarChar) $inspector 50)
+                [void](Add-SqlParam $cmdInsMain "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)
+                [void](Add-SqlParam $cmdInsMain "@monthYymm" ([System.Data.SqlDbType]::Int) $yymmInt)
+                [void](Add-SqlParam $cmdInsMain "@itemSummary" ([System.Data.SqlDbType]::NVarChar) $itemSummary)
+                [void](Add-SqlParam $cmdInsMain "@model1" ([System.Data.SqlDbType]::NVarChar) $models[0] 50)
+                [void](Add-SqlParam $cmdInsMain "@model2" ([System.Data.SqlDbType]::NVarChar) $models[1] 50)
+                [void](Add-SqlParam $cmdInsMain "@model3" ([System.Data.SqlDbType]::NVarChar) $models[2] 50)
+                [void](Add-SqlParam $cmdInsMain "@model4" ([System.Data.SqlDbType]::NVarChar) $models[3] 50)
+                [void](Add-SqlParam $cmdInsMain "@anomalyText" ([System.Data.SqlDbType]::NVarChar) $anomalyText)
+                [void](Add-SqlParam $cmdInsMain "@deptOpinion" ([System.Data.SqlDbType]::NVarChar) $deptOpinion)
+                [void](Add-SqlParam $cmdInsMain "@deptSigner" ([System.Data.SqlDbType]::NVarChar) $deptSigner 50)
+                [void](Add-SqlParam $cmdInsMain "@deptSignDate" ([System.Data.SqlDbType]::DateTime) $deptSignDt)
+                [void](Add-SqlParam $cmdInsMain "@verifyResult" ([System.Data.SqlDbType]::NVarChar) $verifyResult)
+                [void](Add-SqlParam $cmdInsMain "@verifySigner" ([System.Data.SqlDbType]::NVarChar) $verifySigner 50)
+                [void](Add-SqlParam $cmdInsMain "@verifyDate" ([System.Data.SqlDbType]::DateTime) $verifyDt)
+                [void](Add-SqlParam $cmdInsMain "@recordName" ([System.Data.SqlDbType]::NVarChar) $recordName)
+                [void](Add-SqlParam $cmdInsMain "@linkName" ([System.Data.SqlDbType]::NVarChar) $linkName)
 
-        $rcMain = $cmdInsMain.ExecuteNonQuery()
-        if ($rcMain -ne 1) {
-            throw "ROWCOUNT_MISMATCH:INSERT dbo.[质量巡检记录] affected $rcMain rows (expected 1)"
-        }
+                $rcMain = $cmdInsMain.ExecuteNonQuery()
+                if ($rcMain -ne 1) {
+                    throw "ROWCOUNT_MISMATCH:INSERT dbo.[质量巡检记录] affected $rcMain rows (expected 1)"
+                }
 
-        # 4. Insert into dbo.[质量巡检清单] (verified 9 columns)
-        $cmdInsList = $conn.CreateCommand()
-        $cmdInsList.Transaction = $tx
-        $cmdInsList.CommandText = @"
+                $cmdInsList = $conn.CreateCommand()
+                $cmdInsList.Transaction = $tx
+                $cmdInsList.CommandText = @"
 INSERT INTO dbo.[质量巡检清单] (
     [序号], [记录编号], [记录名称], [管理部门], [保存期限], [备注], [日期], [记录], [链接名]
 ) VALUES (
     @listSeq, @patrolNo, @department, N'质量部', N'三年', N'/', @patrolDate, @recordName, @linkName
 )
 "@
-        [void](Add-SqlParam $cmdInsList "@listSeq" ([System.Data.SqlDbType]::Int) $nextListSeq)
-        [void](Add-SqlParam $cmdInsList "@patrolNo" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
-        [void](Add-SqlParam $cmdInsList "@department" ([System.Data.SqlDbType]::NVarChar) $department 50)
-        [void](Add-SqlParam $cmdInsList "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)
-        [void](Add-SqlParam $cmdInsList "@recordName" ([System.Data.SqlDbType]::NVarChar) $recordName)
-        [void](Add-SqlParam $cmdInsList "@linkName" ([System.Data.SqlDbType]::NVarChar) $linkName)
+                [void](Add-SqlParam $cmdInsList "@listSeq" ([System.Data.SqlDbType]::Int) $nextListSeq)
+                [void](Add-SqlParam $cmdInsList "@patrolNo" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
+                [void](Add-SqlParam $cmdInsList "@department" ([System.Data.SqlDbType]::NVarChar) $department 50)
+                [void](Add-SqlParam $cmdInsList "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)
+                [void](Add-SqlParam $cmdInsList "@recordName" ([System.Data.SqlDbType]::NVarChar) $recordName)
+                [void](Add-SqlParam $cmdInsList "@linkName" ([System.Data.SqlDbType]::NVarChar) $linkName)
 
-        $rcList = $cmdInsList.ExecuteNonQuery()
-        if ($rcList -ne 1) {
-            throw "ROWCOUNT_MISMATCH:INSERT dbo.[质量巡检清单] affected $rcList rows (expected 1)"
-        }
+                $rcList = $cmdInsList.ExecuteNonQuery()
+                if ($rcList -ne 1) {
+                    throw "ROWCOUNT_MISMATCH:INSERT dbo.[质量巡检清单] affected $rcList rows (expected 1)"
+                }
 
-        if (-not $commit) {
-            # DRY RUN: always roll back; zero DB rows or .xls files persist
-            $tx.Rollback()
-            $tx = $null
-            Write-FramedJson ([ordered]@{
-                ok                = $true
-                action            = "create"
-                mode              = "dry_run"
-                preview_id        = $nextId
-                preview_list_seq  = $nextListSeq
-                preview_patrol_no = $patrolNo
-                record_name       = $recordName
-                link_name         = $linkName
-                xls_target_path   = $uncFinal
-                existing_same_day = @($existingSameDay.ToArray())
-            })
-            exit 0
-        }
+                if (-not $commit) {
+                    $tx.Rollback()
+                    $tx = $null
+                    Write-FramedJson ([ordered]@{
+                        ok                = $true
+                        action            = "create"
+                        mode              = "dry_run"
+                        preview_id        = $nextId
+                        preview_list_seq  = $nextListSeq
+                        preview_patrol_no = $patrolNo
+                        record_name       = $recordName
+                        link_name         = $linkName
+                        xls_target_path   = $uncFinal
+                        existing_same_day = @($existingSameDay.ToArray())
+                    })
+                    exit 0
+                }
 
-        # 5. Formal commit: render native BIFF8 .xls locally, copy to UNC temp, atomic rename, THEN SQL Commit
-        $localOutXls = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvo_patrol_out_" + [guid]::NewGuid().ToString("N") + ".xls")
-        Write-PatrolXlsViaCom `
-            -ExcelApp $excelApp `
-            -TemplatePath $templatePath `
-            -OutputLocalPath $localOutXls `
-            -Department $department `
-            -PatrolNo $patrolNo `
-            -Inspector $inspector `
-            -PatrolDate $patrolDt `
-            -Models $models `
-            -Items $items `
-            -DeptOpinion $deptOpinion `
-            -DeptSigner $deptSigner `
-            -DeptSignDate $deptSignDt `
-            -VerifyResult $verifyResult `
-            -VerifySigner $verifySigner `
-            -VerifyDate $verifyDt
+                Move-Item -LiteralPath $uncTmp -Destination $uncFinal -ErrorAction Stop
+                $uncTmp = ""
+                $finalPlaced = $true
 
-        $xlsSize = (Get-Item -LiteralPath $localOutXls).Length
-        if ($xlsSize -lt 4096) {
-            throw "XLS_CORRUPT:Generated .xls file is unexpectedly small ($xlsSize bytes)"
-        }
+                $tx.Commit()
+                $committed = $true
+                $finalPlaced = $false
+                $tx = $null
 
-        $uncTmp = Join-Path $patrolDir ($linkName + ".tmp." + [guid]::NewGuid().ToString("N"))
-        Copy-Item -LiteralPath $localOutXls -Destination $uncTmp -Force
-        Move-Item -LiteralPath $uncTmp -Destination $uncFinal -ErrorAction Stop
-        $uncTmp = ""
-        $finalPlaced = $true
+                $callerObj = Get-PropValue $req "caller" $null
+                $auditWarn = Append-AuditLog -AuditPath $auditLogPath -Record ([ordered]@{
+                    ts          = (Get-Date).ToString("o")
+                    action      = "create"
+                    id          = $nextId
+                    list_seq    = $nextListSeq
+                    patrol_no   = $patrolNo
+                    department  = $department
+                    inspector   = $inspector
+                    patrol_date = $patrolDateStr
+                    models      = $models
+                    anomaly     = $anomalyText
+                    link_name   = $linkName
+                    xls_bytes   = $xlsSize
+                    note        = $note
+                    caller      = $callerObj
+                })
 
-        $tx.Commit()
-        $committed = $true
-        $finalPlaced = $false
-        $tx = $null
-
-        $callerObj = Get-PropValue $req "caller" $null
-        $auditWarn = Append-AuditLog -AuditPath $auditLogPath -Record ([ordered]@{
-            ts          = (Get-Date).ToString("o")
-            action      = "create"
-            id          = $nextId
-            list_seq    = $nextListSeq
-            patrol_no   = $patrolNo
-            department  = $department
-            inspector   = $inspector
-            patrol_date = $patrolDateStr
-            models      = $models
-            anomaly     = $anomalyText
-            link_name   = $linkName
-            xls_bytes   = $xlsSize
-            note        = $note
-            caller      = $callerObj
-        })
-
-        $resp = [ordered]@{
-            ok          = $true
-            action      = "create"
-            mode        = "commit"
-            id          = $nextId
-            list_seq    = $nextListSeq
-            patrol_no   = $patrolNo
-            record_name = $recordName
-            link_name   = $linkName
-            xls_path    = $uncFinal
-            xls_bytes   = $xlsSize
-            audit_log   = $auditLogPath
-        }
-        if ($auditWarn) { $resp["audit_warning"] = $auditWarn }
-        Write-FramedJson $resp
-        exit 0
-    } catch {
-        $errMsg = $_.Exception.Message
-        if ($null -ne $tx) {
-            try { $tx.Rollback() } catch {}
-        }
-        if (-not $committed) {
-            if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
-                Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
+                $resp = [ordered]@{
+                    ok                = $true
+                    action            = "create"
+                    mode              = "commit"
+                    id                = $nextId
+                    list_seq          = $nextListSeq
+                    patrol_no         = $patrolNo
+                    record_name       = $recordName
+                    link_name         = $linkName
+                    xls_path          = $uncFinal
+                    xls_bytes         = $xlsSize
+                    audit_log         = $auditLogPath
+                    audit_log_written = [string]::IsNullOrWhiteSpace($auditWarn)
+                }
+                if ($attempt -gt 1) { $resp["deadlock_retries"] = ($attempt - 1) }
+                if ($auditWarn) { $resp["audit_warning"] = $auditWarn }
+                Write-FramedJson $resp
+                exit 0
+            } catch {
+                $caughtErr = $_
+                $errMsg = $caughtErr.Exception.Message
+                if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
+                    try { $tx.Rollback() } catch {}
+                }
+                if (-not $committed) {
+                    if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
+                        Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
+                        $uncTmp = ""
+                    }
+                    if ($finalPlaced -and $uncFinal -and (Test-Path -LiteralPath $uncFinal)) {
+                        Remove-Item -LiteralPath $uncFinal -Force -ErrorAction SilentlyContinue
+                        $finalPlaced = $false
+                    }
+                    if ($attempt -lt $maxCreateAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
+                        $shouldRetry = $true
+                    } else {
+                        Fail-Json -Code "QMS_PATROL_EXEC_FAILED" -Message $errMsg -Details @{ attempts = $attempt }
+                    }
+                } else {
+                    Fail-Json -Code "QMS_PATROL_POST_COMMIT_WARNING" -Message "SQL & .xls committed ($patrolNo), post-commit step failed: $errMsg"
+                }
+            } finally {
+                if ($localOutXls -and (Test-Path -LiteralPath $localOutXls)) {
+                    Remove-Item -LiteralPath $localOutXls -Force -ErrorAction SilentlyContinue
+                }
+                if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
+                    Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
+                }
+                if ($null -ne $tx) {
+                    try { $tx.Dispose() } catch {}
+                }
+                if ($null -ne $conn) {
+                    try { $conn.Close() } catch {}
+                    try { $conn.Dispose() } catch {}
+                }
             }
-            if ($finalPlaced -and $uncFinal -and (Test-Path -LiteralPath $uncFinal)) {
-                Remove-Item -LiteralPath $uncFinal -Force -ErrorAction SilentlyContinue
+            if ($shouldRetry) {
+                Wait-QmsDeadlockBackoff -Attempt $attempt -DelaysMs $retryDelaysMs
             }
-            Fail-Json -Code "QMS_PATROL_EXEC_FAILED" -Message $errMsg
         }
-        # Commit succeeded before post-commit I/O error: never delete committed .xls
-        Fail-Json -Code "QMS_PATROL_POST_COMMIT_WARNING" -Message "SQL & .xls committed ($patrolNo), post-commit step failed: $errMsg"
     } finally {
-        if ($localOutXls -and (Test-Path -LiteralPath $localOutXls)) {
-            Remove-Item -LiteralPath $localOutXls -Force -ErrorAction SilentlyContinue
-        }
-        if ($null -ne $tx) {
-            try { $tx.Dispose() } catch {}
-        }
-        if ($null -ne $conn) {
-            try { $conn.Close() } catch {}
-            try { $conn.Dispose() } catch {}
-        }
         if ($null -ne $excelApp) {
             try { $excelApp.Quit() } catch {}
             Release-ComObj $excelApp

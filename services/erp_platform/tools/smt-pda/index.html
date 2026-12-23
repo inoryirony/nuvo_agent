@@ -176,13 +176,27 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
 
     <!-- Open PO browser -->
     <div id="openPoCard" class="card hidden">
-      <div class="row"><div class="title" style="margin:0">在途贴片采购单</div><button class="btn btn-ghost btn-sm" onclick="document.getElementById('openPoCard').classList.add('hidden')">收起</button></div>
+      <div class="row">
+        <div class="title" id="openPoTitle" style="margin:0">在途采购单（全部电子仓）</div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="all" onclick="setScope('all')">全部电子仓</button>
+          <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="smt" onclick="setScope('smt')">仅贴片</button>
+          <button class="btn btn-ghost btn-sm" onclick="document.getElementById('openPoCard').classList.add('hidden')">收起</button>
+        </div>
+      </div>
       <div id="openPoBody"></div>
     </div>
   </section>
 
   <!-- TAB 2: PUTAWAY & QUEUE -->
   <section id="tab-putaway" class="hidden">
+    <div class="row" style="margin-bottom:8px">
+      <span class="muted">查询范围</span>
+      <div style="display:flex;gap:6px">
+        <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="all" onclick="setScope('all')">全部电子仓</button>
+        <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="smt" onclick="setScope('smt')">仅贴片</button>
+      </div>
+    </div>
     <div class="subtabs">
       <button class="subtab active" data-q="ready_putaway" onclick="switchQueueTab(this)">可上架 <span id="cntReady">0</span></button>
       <button class="subtab" data-q="pending_iqc" onclick="switchQueueTab(this)">待检 <span id="cntPend">0</span></button>
@@ -228,7 +242,11 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
     <div class="card">
       <div class="row">
         <div class="title" style="margin:0">按货位顺序拣料（领料单）</div>
-        <button class="btn btn-ghost btn-sm" onclick="loadPicks()">刷新</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="all" onclick="setScope('all')">全部电子仓</button>
+          <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="smt" onclick="setScope('smt')">仅贴片</button>
+          <button class="btn btn-ghost btn-sm" onclick="loadPicks()">刷新</button>
+        </div>
       </div>
       <div class="field">
         <select id="pickSelect" onchange="loadPickDetail(this.value)"></select>
@@ -255,6 +273,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
           <button class="btn btn-primary btn-sm" onclick="toggleNewExc()">+ 登记</button>
         </div>
       </div>
+      <div id="arrivalDiffSummary" class="muted" style="margin-top:8px;padding:8px 10px;border-radius:10px;background:#f8fafc;border:1px solid var(--line)">到货差异汇总加载中…</div>
       <div id="newExcBox" class="hidden" style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px">
         <div class="grid2">
           <div class="field"><label>异常类别</label>
@@ -271,6 +290,11 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
           <div class="field"><label>供应商/送货单</label><input id="exSup" placeholder="供应商或送货单号"></div>
           <div class="field"><label>实收数量</label><input id="exQty" type="number" step="any"></div>
         </div>
+        <div class="grid2">
+          <div class="field"><label>采购员</label><input id="exBuyer" placeholder="可空，自动按单据解析"></div>
+          <div class="field"><label>后续订单</label><input id="exFollowupPo" placeholder="补PO/后续单号"></div>
+        </div>
+        <div class="field"><label>处理意见</label><input id="exResolveNote" placeholder="采购员处理意见（可空）"></div>
         <div class="field"><label>异常说明</label><textarea id="exDetail" placeholder="现场情况简述"></textarea></div>
         <button class="btn btn-warn btn-block" style="margin-top:8px" onclick="submitException()">提交异常台账</button>
       </div>
@@ -295,6 +319,7 @@ const S = {
   mode: 'dry_run',
   operators: [],
   op: localStorage.getItem('smt_op') || 'wly',
+  scope: localStorage.getItem('smt_scope') === 'smt' ? 'smt' : 'all',
   matched: null,
   selectedPoIdx: 0,
   learnCtx: null,
@@ -453,6 +478,7 @@ async function init(){
     toast('后端连接失败，离线缓存可用', 'err');
   }
   restoreBatch(S.op);
+  renderScopeButtons();
   document.getElementById('recvScan').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); doScanParse(); } });
   document.getElementById('pickVerifyInput').addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); verifyPickScan(); } });
   document.getElementById('recvScan').focus();
@@ -827,16 +853,35 @@ async function submitBatch(){
   }
 }
 
+function renderScopeButtons(){
+  document.querySelectorAll('.scope-btn').forEach(b => {
+    const active = b.dataset.scope === S.scope;
+    b.classList.toggle('btn-primary', active);
+    b.classList.toggle('btn-ghost', !active);
+  });
+  const titleEl = document.getElementById('openPoTitle');
+  if(titleEl) titleEl.textContent = S.scope === 'smt' ? '在途贴片采购单' : '在途采购单（全部电子仓）';
+}
+function setScope(scope){
+  S.scope = scope === 'smt' ? 'smt' : 'all';
+  localStorage.setItem('smt_scope', S.scope);
+  renderScopeButtons();
+  const poCard = document.getElementById('openPoCard');
+  if(poCard && !poCard.classList.contains('hidden')) loadOpenPos();
+  if(!document.getElementById('tab-putaway').classList.contains('hidden')) loadQueue();
+  if(!document.getElementById('tab-pick').classList.contains('hidden')) loadPicks();
+}
 async function loadOpenPos(){
   const card = document.getElementById('openPoCard');
   card.classList.remove('hidden');
-  const res = await api('/api/pos/open');
+  renderScopeButtons();
+  const res = await api('/api/pos/open?scope=' + encodeURIComponent(S.scope));
   document.getElementById('openPoBody').innerHTML = (res.rows||[]).slice(0, 20).map(p => `
     <div class="list-item" data-item="${esc(p.item_no)}" onclick="pickOpenPoItem(this.dataset.item)">
       <div class="row"><strong class="code-mono">${esc(p.item_no)}</strong><span class="pill pill-ok">未交 ${p.remaining_qty}</span></div>
       <div class="muted">${esc(p.item_name)} · 货位 ${esc(p.location||'待建')}</div>
       <div class="muted">PO ${esc(p.stock_no)} #${p.stock_xh} · ${esc(p.supplier_name)}</div>
-    </div>`).join('');
+    </div>`).join('') || '<div class="muted" style="margin-top:8px">当前范围无在途采购单</div>';
 }
 function cardHide(id){ document.getElementById(id).classList.add('hidden'); }
 function pickOpenPoItem(code){ document.getElementById('recvScan').value=code; cardHide('openPoCard'); doScanParse(); }
@@ -852,7 +897,8 @@ function quickNoPoException(){
 
 // ---- TAB 2: PUTAWAY ----
 async function loadQueue(){
-  const res = await api('/api/queue?days=21');
+  renderScopeButtons();
+  const res = await api('/api/queue?days=21&scope=' + encodeURIComponent(S.scope));
   S.queue = res;
   document.getElementById('cntReady').textContent = (res.ready_putaway||[]).length;
   document.getElementById('cntPend').textContent = (res.pending_iqc||[]).length;
@@ -1013,12 +1059,13 @@ async function submitPutaway(){
 
 // ---- TAB 3: PICK BY LOCATION ----
 async function loadPicks(){
-  const res = await api('/api/picks?days=30');
+  renderScopeButtons();
+  const res = await api('/api/picks?days=30&scope=' + encodeURIComponent(S.scope));
   const sel = document.getElementById('pickSelect');
   const rows = res.rows || [];
   sel.innerHTML = rows.length
     ? rows.map(r => `<option value="${esc(r.slip_id)}">${esc(r.slip_id)} · ${esc(r.event_name)} · 部门:${esc(r.dept_no||'-')} (${r.smt_line_count}行 / ${esc(r.status)})</option>`).join('')
-    : '<option value="">近期无贴片领料单</option>';
+    : `<option value="">近期无${S.scope === 'smt' ? '贴片' : ''}领料单</option>`;
   if(rows.length) loadPickDetail(rows[0].slip_id);
 }
 async function loadPickDetail(slipId){
@@ -1071,36 +1118,103 @@ async function submitException(){
     item_no: document.getElementById('exItem').value.trim(),
     supplier_name: document.getElementById('exSup').value.trim(),
     actual_qty: parseFloat(document.getElementById('exQty').value || '0'),
+    buyer: document.getElementById('exBuyer').value.trim(),
+    followup_po: document.getElementById('exFollowupPo').value.trim(),
+    resolve_note: document.getElementById('exResolveNote').value.trim(),
     detail: document.getElementById('exDetail').value.trim(),
     operator_bh: S.op,
   };
   if(!payload.detail) return toast('请填写异常说明', 'warn');
   try{
-    await api('/api/exceptions', 'POST', payload);
+    const res = await api('/api/exceptions', 'POST', payload);
+    if(res.ok && res.exception && payload.resolve_note){
+      await api('/api/exceptions/update', 'POST', {
+        id: res.exception.id,
+        buyer: payload.buyer,
+        followup_po: payload.followup_po,
+        resolve_note: payload.resolve_note,
+      });
+    }
     toast('已登记异常台账', 'ok');
     document.getElementById('exDetail').value = '';
+    document.getElementById('exBuyer').value = '';
+    document.getElementById('exFollowupPo').value = '';
+    document.getElementById('exResolveNote').value = '';
     document.getElementById('newExcBox').classList.add('hidden');
     loadExceptions();
   }catch(e){ enqueueOffline('exception', payload); }
 }
+async function loadArrivalDiffSummary(){
+  const el = document.getElementById('arrivalDiffSummary');
+  if(!el) return;
+  try{
+    const s = await api('/api/exceptions/arrival-diff/summary');
+    if(s && s.ok){
+      el.innerHTML = `到货差异统计（${esc(s.date)}）：今日 <b>${s.today_count}</b> 条（未结案 ${s.today_open}） · 本月（${esc(s.month)}）累计 <b>${s.month_count}</b> 条（超短装 ${s.month_short_over} / 无单 ${s.month_no_po} / 未结案 ${s.month_open}）`;
+    }
+  }catch(e){}
+}
 async function loadExceptions(){
+  loadArrivalDiffSummary();
   const res = await api('/api/exceptions');
   const rows = res.rows || [];
   document.getElementById('excList').innerHTML = rows.length ? rows.map(e => `
     <div class="card">
       <div class="row">
         <span class="pill ${e.status==='open'?'pill-err':'pill-ok'}">#${e.id} ${esc(e.ex_type_label)} · ${e.status==='open'?'未结案':'已结案'}</span>
-        <span class="muted">${esc(e.created_at.slice(5,16))}</span>
+        <span class="muted">${esc((e.created_at||'').slice(5,16))}</span>
       </div>
       <div style="margin-top:6px"><strong class="code-mono">${esc(e.item_no)}</strong> ${esc(e.supplier_name)}</div>
       <div class="muted" style="margin-top:4px">${esc(e.detail)}</div>
-      ${e.status==='open' ? `<button class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="resolveExc(${e.id})">标记结案</button>` : `<div class="muted" style="margin-top:4px">结案：${esc(e.resolved_by)} ${esc(e.resolve_note)}</div>`}
+      <div class="muted" style="margin-top:4px">采购员：<b>${esc(e.buyer||'未分配')}</b> · 后续订单：<b>${esc(e.followup_po||'-')}</b> · 处理意见：${esc(e.resolve_note||'-')}</div>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        <button class="btn btn-ghost btn-sm" onclick="toggleExcEdit(${e.id})">编辑采购/后续单</button>
+        ${e.status==='open' ? `<button class="btn btn-ok btn-sm" onclick="resolveExc(${e.id})">标记结案</button>` : `<span class="muted" style="align-self:center">结案：${esc(e.resolved_by||'')}</span>`}
+      </div>
+      <div id="exEdit-${e.id}" class="hidden" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)">
+        <div class="grid2">
+          <div class="field" style="margin-top:0"><label>采购员</label><input id="exEditBuyer-${e.id}" value="${esc(e.buyer||'')}" placeholder="采购员姓名"></div>
+          <div class="field" style="margin-top:0"><label>后续订单</label><input id="exEditFollow-${e.id}" value="${esc(e.followup_po||'')}" placeholder="后续PO单号"></div>
+        </div>
+        <div class="field"><label>处理意见</label><input id="exEditNote-${e.id}" value="${esc(e.resolve_note||'')}" placeholder="采购员处理意见"></div>
+        <div style="display:flex;gap:6px;margin-top:8px">
+          <button class="btn btn-primary btn-sm" onclick="saveExcEdit(${e.id}, false)">保存</button>
+          ${e.status==='open' ? `<button class="btn btn-ok btn-sm" onclick="saveExcEdit(${e.id}, true)">保存并结案</button>` : ''}
+        </div>
+      </div>
     </div>`).join('') : '<div class="card muted" style="text-align:center">暂无异常记录</div>';
 }
+function toggleExcEdit(id){
+  const el = document.getElementById('exEdit-' + id);
+  if(el) el.classList.toggle('hidden');
+}
+async function saveExcEdit(id, markResolved){
+  const buyer = (document.getElementById('exEditBuyer-' + id) || {}).value || '';
+  const followup_po = (document.getElementById('exEditFollow-' + id) || {}).value || '';
+  const resolve_note = (document.getElementById('exEditNote-' + id) || {}).value || '';
+  const payload = { id, buyer: buyer.trim(), followup_po: followup_po.trim(), resolve_note: resolve_note.trim() };
+  if(markResolved){
+    payload.status = 'resolved';
+    payload.resolved_by = S.op;
+  }
+  const res = await api('/api/exceptions/update', 'POST', payload);
+  if(res.ok){
+    toast(markResolved ? '已保存并结案' : '已保存差异跟进信息', 'ok');
+    loadExceptions();
+  } else {
+    toast(res.error || '保存失败', 'err');
+  }
+}
 async function resolveExc(id){
-  const note = prompt('结案处理说明（可简写）：', '已处理');
+  const buyerEl = document.getElementById('exEditBuyer-' + id);
+  const followEl = document.getElementById('exEditFollow-' + id);
+  const noteEl = document.getElementById('exEditNote-' + id);
+  const note = prompt('结案处理说明（可简写）：', (noteEl && noteEl.value.trim()) || '已处理');
   if(note === null) return;
-  await api(`/api/exceptions/${id}/resolve`, 'POST', {resolved_by: S.op, resolve_note: note});
+  const payload = {resolved_by: S.op, resolve_note: note};
+  if(buyerEl) payload.buyer = buyerEl.value.trim();
+  if(followEl) payload.followup_po = followEl.value.trim();
+  await api(`/api/exceptions/${id}/resolve`, 'POST', payload);
   toast('已结案', 'ok');
   loadExceptions();
 }

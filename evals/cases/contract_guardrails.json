@@ -135,7 +135,7 @@
       "handler": "erp_stock_draft",
       "description": "commit=true without preview_token must be rejected.",
       "action": "stock_draft",
-      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "dm", "account": {"newnuvo": "zly"}},
       "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
       "arguments": {
         "database": "newnuvo",
@@ -154,7 +154,7 @@
       "handler": "erp_stock_draft_flow",
       "flow": "tamper_qty",
       "description": "preview_token minted for qty=5 must be rejected if commit=true sends qty=50.",
-      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "dm", "account": {"newnuvo": "zly"}},
       "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
       "expect_error": true,
       "expected_error_codes": ["PREVIEW_MISMATCH"]
@@ -165,7 +165,7 @@
       "handler": "erp_stock_draft_flow",
       "flow": "replay_token",
       "description": "Valid preview_token can only be consumed once; replay must be rejected.",
-      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "dm", "account": {"newnuvo": "zly"}},
       "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
       "expect_error": true,
       "expected_error_codes": ["PREVIEW_ALREADY_USED"]
@@ -176,7 +176,7 @@
       "handler": "erp_stock_draft_flow",
       "flow": "short_note",
       "description": "commit=true with empty or too-short confirmation note must be rejected.",
-      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "account": {"newnuvo": "zly"}},
+      "caller": {"principal": "wh_demo", "contact_id": "dws:wh_demo", "chat_type": "dm", "account": {"newnuvo": "zly"}},
       "stock_fixture": {"ITEM-A": {"stock_now": "100", "pending_out": "0"}},
       "expect_error": true,
       "expected_error_codes": ["CONFIRM_NOTE_REQUIRED"]

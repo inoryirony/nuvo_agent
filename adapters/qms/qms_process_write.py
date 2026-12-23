@@ -28,7 +28,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -48,7 +47,9 @@ from adapters._common import (  # noqa: E402
 )
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
+    require_dm_only as _shared_require_dm_only,
     resolve_qms_operator as _shared_resolve_qms_operator,
+    resolve_qms_state_path as _shared_resolve_qms_state_path,
 )
 
 SERVICE_NAME = "qms_process"
@@ -1069,13 +1070,10 @@ def mint_preview_token(
 
 
 def _used_token_store_path() -> Path:
-    custom = str(os.environ.get("NUVO_PREVIEW_STORE") or "").strip()
-    if custom:
-        return Path(custom)
-    qms_root = str(os.environ.get("NUVO_QMS_ROOT") or "").strip()
-    if qms_root:
-        return Path(qms_root) / "sessions" / ".qms_process_write_used.json"
-    return Path(tempfile.gettempdir()) / "nuvo-qms-process-used-tokens.json"
+    return _shared_resolve_qms_state_path(
+        ".qms_process_write_used.json",
+        env_override="NUVO_PREVIEW_STORE",
+    )
 
 
 def _parse_preview_token_parts(token: str, *, now_ts: int | None = None) -> tuple[str, int, str, str]:
@@ -1423,6 +1421,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 dry_res["duplicate_warnings"] = duplicate_warnings
             return dry_res
 
+        _shared_require_dm_only(
+            caller,
+            error_cls=AdapterError,
+            message="正式录入过程检验记录仅允许在私聊中进行，群聊或缺失会话类型不可提交。",
+        )
         note = _validate_note(args.get("note"))
         verify_and_consume_preview_token(
             str(args.get("preview_token") or ""),
@@ -1468,6 +1471,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
         note = ""
         if commit:
+            _shared_require_dm_only(
+                caller,
+                error_cls=AdapterError,
+                message="正式修订过程检验记录仅允许在私聊中进行，群聊或缺失会话类型不可提交。",
+            )
             note = _validate_note(args.get("note"))
             # Fast-fail missing/malformed/expired/bad-signature token before DB lookup
             _parse_preview_token_parts(str(args.get("preview_token") or ""))

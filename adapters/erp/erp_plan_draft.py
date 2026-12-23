@@ -34,14 +34,9 @@ Security invariants:
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import json
 import os
 import re
-import subprocess
 import sys
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
@@ -53,25 +48,37 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from adapters._common import (  # noqa: E402
-    decode_ps_bytes as _shared_decode_ps_bytes,
-    mint_adapter_preview_token as _shared_mint_preview_token,
-    payload_digest as _shared_payload_digest,
-    verify_adapter_preview_header as _shared_verify_preview_header,
-    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
+from adapters._two_phase import (  # noqa: E402
+    AdapterError,
+    TwoPhaseGuard,
+    run_exec_cli,
+)
+from adapters.erp._erp_cli import (  # noqa: E402
+    ALLOWED_DATABASES as _ALLOWED_DBS_TUPLE,
+    MAX_B64_CHARS,
+    TransitionSpec,
+    check_cp936_bytes as _check_cp936_bytes,
+    check_safe_text as _check_safe_text_chars,
+    encode_json_b64,
+    ensure_session,
+    erp_root as _erp_root,
+    resolve_database as resolve_database,
+    resolve_erp_bh as resolve_erp_bh,
+    run_powershell,
+    run_two_phase_transition,
+    sql_ascii_expr as _sql_ascii_expr,
+    validate_note as _validate_note,  # noqa: F401
 )
 
 SERVICE_NAME = "erp_plan"
 MENU_CDBH = "010601"
-ALLOWED_DATABASES = frozenset({"newnuvo", "nuvo", "maixu", "hangka"})
-DEFAULT_DATABASE = "newnuvo"
+ALLOWED_DATABASES = frozenset(_ALLOWED_DBS_TUPLE)
 PREVIEW_PREFIX = "pplan"
 PREVIEW_TTL_SEC = 300
 MAX_ITEMS_PER_CALL = 50
 MAX_QTY = Decimal("1000000")
 MAX_PRICE = Decimal("100000000")
 MAX_MONEY = Decimal("1000000000000")  # 1e12, safely within SQL Server decimal(18,2)
-MAX_B64_CHARS = 24000  # Keep well below Windows CreateProcess 32,767-char CLI ceiling
 
 # Exact SQL Server 2000 CP936 column byte widths on dbo.kc_ddjh
 MAX_BYTES_ORDER_NO = 20
@@ -154,14 +161,25 @@ class VerifiedInsertedRow:
     input_man: str
 
 
-@dataclass
-class AdapterError(Exception):
-    code: str
-    message: str
-    details: dict[str, Any] | None = None
+@dataclass(frozen=True)
+class _ValidatedPlan:
+    order_no: str
+    jhrq_date: date
+    jhrq: str
+    xsgj: str
+    client_no: str
+    client_name: str
+    scdw: str
+    lines: list[PlanLine]
+    ps_payload: dict[str, Any]
+    today: date
 
-    def __str__(self) -> str:
-        return f"{self.code}: {self.message}"
+
+@dataclass(frozen=True)
+class _PlanPreflightState:
+    item_map: dict[str, ItemMasterInfo]
+    exact_existing_lines: list[ExistingOrderLine]
+    similar_existing_lines: list[ExistingOrderLine]
 
 
 def describe_tools() -> dict[str, Any]:
@@ -270,14 +288,6 @@ def describe_tools() -> dict[str, Any]:
     }
 
 
-def _erp_root() -> Path:
-    return Path(os.environ.get("NUVO_ERP_ROOT") or r"D:\work\sksoft-erp")
-
-
-def _powershell_bin() -> str:
-    return str(os.environ.get("NUVO_POWERSHELL_BIN") or "powershell.exe").strip() or "powershell.exe"
-
-
 def _used_token_store_path() -> Path:
     explicit = str(os.environ.get("NUVO_PLAN_TOKEN_STORE") or "").strip()
     if explicit:
@@ -290,151 +300,15 @@ def _mint_store_path() -> Path:
     return used.with_name(used.stem + ".minted.json")
 
 
-def _token_fingerprint(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
-
-
-def _read_json_dict(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _check_token_not_already_used(token: str, *, store_path: Path) -> None:
-    """Fast-fail read-only check before calling ERP so replayed tokens report PREVIEW_ALREADY_USED immediately."""
-    data = _read_json_dict(store_path)
-    used_map = data.get("used") if isinstance(data.get("used"), dict) else data
-    if not isinstance(used_map, dict):
-        return
-    if token in used_map or _token_fingerprint(token) in used_map:
-        raise AdapterError(
-            "PREVIEW_ALREADY_USED",
-            "preview_token has already been consumed; run a fresh dry-run (commit=false) before committing again.",
-        )
-
-
-def _record_minted_run_id(token: str, run_id: str, exp_ts: int, *, now_ts: int | None = None) -> None:
-    if not run_id:
-        return
-    path = _mint_store_path()
-    now = int(time.time()) if now_ts is None else int(now_ts)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        existing = _read_json_dict(path)
-        cleaned = {
-            k: v
-            for k, v in existing.items()
-            if isinstance(v, dict) and int(v.get("exp") or 0) + 3600 >= now
-        }
-        cleaned[_token_fingerprint(token)] = {"run_id": run_id, "exp": int(exp_ts)}
-        tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(cleaned, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception:
-        # Best-effort atomic sidecar; fail-closed checks below still enforce HMAC + replay store
-        pass
-
-
-def _assert_not_same_turn_commit(token: str, caller: dict[str, Any]) -> None:
-    commit_run_id = str(caller.get("run_id") or "").strip()
-    if not commit_run_id:
-        return
-    existing = _read_json_dict(_mint_store_path())
-    rec = existing.get(_token_fingerprint(token))
-    if isinstance(rec, dict):
-        mint_run_id = str(rec.get("run_id") or "").strip()
-        if mint_run_id and mint_run_id == commit_run_id:
-            raise AdapterError(
-                "SAME_TURN_COMMIT_FORBIDDEN",
-                "Dry-run preview (commit=false) and formal commit (commit=true) cannot run in the same turn; "
-                "show the preview table to the user and wait for explicit confirmation in a new turn.",
-                details={"run_id": commit_run_id},
-            )
-
-
-def resolve_database(raw: Any) -> str:
-    if raw is None:
-        return DEFAULT_DATABASE
-    if not isinstance(raw, str):
-        raise AdapterError("INVALID_DATABASE", f"Database must be a string, got {type(raw).__name__}: {raw!r}")
-    db = raw.strip().lower()
-    if not db:
-        return DEFAULT_DATABASE
-    if db not in ALLOWED_DATABASES:
-        raise AdapterError(
-            "INVALID_DATABASE",
-            f"Unsupported database {db!r}; allowed: {', '.join(sorted(ALLOWED_DATABASES))}",
-        )
-    return db
-
-
-def resolve_erp_bh(caller: dict[str, Any], database: str) -> str:
-    """Resolve the caller's ERP operator code for `database` strictly from gateway-verified claims."""
-    account = caller.get("account")
-    if account is None and isinstance(caller.get("accounts"), dict):
-        account = caller["accounts"].get("erp")
-    bh = ""
-    if isinstance(account, dict):
-        lowered: dict[str, str] = {}
-        for k, v in account.items():
-            if not isinstance(k, str) or not k.strip():
-                continue
-            if v is None:
-                continue
-            if not isinstance(v, str):
-                raise AdapterError(
-                    "INVALID_ERP_ACCOUNT",
-                    f"ERP account mapping for {k!r} must be a string, got {type(v).__name__}.",
-                )
-            val = v.strip()
-            if val:
-                lowered[k.strip().lower()] = val
-        bh = lowered.get(database) or lowered.get("*") or ""
-    elif isinstance(account, str) and account.strip():
-        raise AdapterError(
-            "AMBIGUOUS_ACCOUNT_BINDING",
-            'ERP account binding must be an explicit per-database object (e.g. {"newnuvo": "op"}).',
-            details={"database": database, "principal": caller.get("principal")},
-        )
-    if not bh:
-        raise AdapterError(
-            "UNBOUND_ERP_ACCOUNT",
-            f"Current user ({caller.get('principal') or 'unknown'}) has no ERP operator bound for database {database!r}.",
-            details={"database": database, "principal": caller.get("principal")},
-        )
-    if not _SAFE_BH_RE.match(bh) or ".." in bh:
-        raise AdapterError("INVALID_ERP_ACCOUNT", f"Invalid bound ERP operator code {bh!r}")
-    return bh
-
-
-def _check_cp936_bytes(name: str, text: str, max_bytes: int) -> str:
-    try:
-        encoded = text.encode("gbk")
-    except UnicodeEncodeError as exc:
-        raise AdapterError(
-            "INVALID_ENCODING",
-            f"{name} contains characters not supported by ERP SQL Server CP936/GBK encoding: {text!r}",
-        ) from exc
-    if len(encoded) > max_bytes:
-        raise AdapterError(
-            "FIELD_TOO_LONG",
-            f"{name} exceeds ERP column limit of {max_bytes} GBK bytes (got {len(encoded)} bytes): {text!r}",
-            details={"field": name, "max_bytes": max_bytes, "actual_bytes": len(encoded)},
-        )
-    return text
-
-
-def _check_safe_text_chars(name: str, s: str) -> None:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
-        raise AdapterError("INVALID_ARG", f"{name} contains forbidden control characters.")
-    if any(ch in _FORBIDDEN_CHARS for ch in s):
-        raise AdapterError("INVALID_ARG", f"{name} contains forbidden characters (quotes/semicolon/tilde/backslash/dollar).")
-    if any(sub in s for sub in _FORBIDDEN_SUBSTRINGS):
-        raise AdapterError("INVALID_ARG", f"{name} contains forbidden SQL comment token (--, /*, or */).")
+def _make_guard() -> TwoPhaseGuard:
+    used_path = _used_token_store_path()
+    return TwoPhaseGuard(
+        prefix=PREVIEW_PREFIX,
+        used_store_path=used_path,
+        minted_store_path=used_path.with_name(used_path.stem + ".minted.json"),
+        ttl_sec=PREVIEW_TTL_SEC,
+        known_prefixes=(PREVIEW_PREFIX, "pstock", "p2001", "ppoc", "pmrp"),
+    )
 
 
 def _validate_order_no(raw: Any) -> str:
@@ -489,20 +363,6 @@ def _validate_optional_client_no(raw: Any) -> str:
     if ".." in s or not _SAFE_CLIENT_NO_RE.match(s):
         raise AdapterError("INVALID_ARG", f"Invalid client_no: {s!r}")
     return _check_cp936_bytes("client_no", s, MAX_BYTES_CLIENT_NO)
-
-
-def _validate_note(raw: Any) -> str:
-    if not isinstance(raw, str):
-        raise AdapterError("INVALID_ARG", "Formal commit requires a descriptive `note` (>= 4 characters).")
-    s = raw.strip()
-    if len(s) < 4:
-        raise AdapterError("INVALID_ARG", "Formal commit requires a descriptive `note` (>= 4 characters).")
-    if s.startswith("-"):
-        raise AdapterError("INVALID_ARG", "note cannot start with '-'.")
-    if ".." in s:
-        raise AdapterError("INVALID_ARG", "note cannot contain '..'.")
-    _check_safe_text_chars("note", s)
-    return _check_cp936_bytes("note", s, MAX_BYTES_NOTE)
 
 
 def _parse_decimal(name: str, raw: Any, *, allow_zero: bool, max_val: Decimal, scale: str) -> Decimal:
@@ -596,69 +456,6 @@ def _parse_items(raw: Any) -> list[PlanLine]:
     return lines
 
 
-def _sql_ascii_expr(text: str) -> str:
-    """Encode any Unicode string as a 100% 7-bit ASCII T-SQL expression using NCHAR(...) for non-ASCII chars."""
-    if not text:
-        return "''"
-    parts: list[str] = []
-    buf: list[str] = []
-
-    def _flush() -> None:
-        if buf:
-            escaped = "".join(buf).replace("'", "''")
-            parts.append(f"'{escaped}'")
-            buf.clear()
-
-    for ch in text:
-        code = ord(ch)
-        if 32 <= code <= 126:
-            buf.append(ch)
-        else:
-            _flush()
-            parts.append(f"NCHAR({code})")
-    _flush()
-    return "+".join(parts)
-
-
-def run_powershell(script_path: Path, args: list[str], *, timeout_sec: float = 30.0) -> tuple[int, str, str]:
-    cmd = [
-        _powershell_bin(),
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script_path),
-        *args,
-    ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=timeout_sec,
-        shell=False,
-        check=False,
-    )
-    return proc.returncode, _shared_decode_ps_bytes(proc.stdout), _shared_decode_ps_bytes(proc.stderr)
-
-
-def ensure_session(bh: str, database: str) -> Path:
-    root = _erp_root()
-    bridge = root / "erp-bridge.ps1"
-    if not bridge.exists():
-        raise AdapterError("ERP_BRIDGE_MISSING", f"erp-bridge.ps1 not found at {bridge}")
-    rc, out, err = run_powershell(bridge, ["ensure", "-Bh", bh, "-Database", database], timeout_sec=30.0)
-    if rc != 0:
-        raise AdapterError(
-            "ERP_SESSION_ERROR",
-            f"Failed to ensure ERP session for {bh}@{database}: {(err or out).strip()[:300]}",
-        )
-    safe_bh = re.sub(r"[^A-Za-z0-9._-]", "_", bh)
-    session_file = root / "sessions" / f"erp-{safe_bh}-{database}.json"
-    if not session_file.exists():
-        raise AdapterError("ERP_SESSION_MISSING", f"Session file not created: {session_file.name}")
-    return session_file
-
-
 def _sql_clean_text(col: str, *, max_len: int | None = None) -> str:
     expr = f"REPLACE(REPLACE(REPLACE(RTRIM(ISNULL({col},'')),'~',' '),CHAR(13),' '),CHAR(10),' ')"
     if max_len is not None:
@@ -690,24 +487,26 @@ def _build_preflight_sql(order_no: str, item_nos: list[str]) -> str:
         )
     else:
         exist_where = f"RTRIM(order_no) = {ord_expr}"
+    # Split across 3 columns so every varchar stays strictly below TDS 4.2's 255-byte single-column ceiling
+    # even in worst-case all-CJK (2 CP936 bytes per char).
     return (
         "SELECT 'NUVO_PLAN_ITEM~' + UPPER(RTRIM(item_no)) + '~' + "
-        f"{_sql_clean_text('item_name', max_len=40)} + '~' + "
+        f"{_sql_clean_text('item_name', max_len=40)} + '~' AS c1, "
         f"{_sql_clean_text('xhgg', max_len=40)} + '~' + "
-        f"{_sql_clean_text('item_source', max_len=20)} + '~' + "
+        f"{_sql_clean_text('item_source', max_len=20)} + '~' AS c2, "
         f"{_sql_clean_text('unit', max_len=16)} + '~' + "
-        f"{_sql_clean_text('item_status', max_len=20)} + '~END' AS row_text "
+        f"{_sql_clean_text('item_status', max_len=20)} + '~END' AS c3 "
         f"FROM jc_itemdata WHERE UPPER(RTRIM(item_no)) IN ({quoted}) "
         "UNION ALL "
         "SELECT 'NUVO_PLAN_EXIST~' + "
         f"{_sql_clean_text('order_no', max_len=20)} + '~' + "
-        "UPPER(RTRIM(item_no)) + '~' + "
+        "UPPER(RTRIM(item_no)) + '~' AS c1, "
         "CAST(ISNULL(scsl,0) AS varchar(30)) + '~' + "
-        "ISNULL(CONVERT(varchar(10), jhrq, 120), '') + '~' + "
-        f"{_sql_clean_text('status', max_len=16)} + '~END' AS row_text "
+        "ISNULL(CONVERT(varchar(10), jhrq, 120), '') + '~' AS c2, "
+        f"{_sql_clean_text('status', max_len=16)} + '~END' AS c3 "
         f"FROM kc_ddjh WHERE {exist_where} "
         "UNION ALL "
-        f"SELECT '{_PREFLIGHT_DONE_SENTINEL}' AS row_text"
+        f"SELECT '{_PREFLIGHT_DONE_SENTINEL}' AS c1, '' AS c2, '' AS c3"
     )
 
 
@@ -738,36 +537,41 @@ def parse_preflight_output(
         text = line.strip()
         if not text:
             continue
+        if text == "...[truncated]" or text.endswith("...[truncated]"):
+            raise AdapterError(
+                "ERP_QUERY_INCOMPLETE",
+                f"Pre-flight query output was truncated before completion: {text[:140]!r}",
+            )
         if _PREFLIGHT_DONE_SENTINEL in text:
             saw_done = True
             continue
         if _ITEM_SENTINEL in text:
             payload = text[text.index(_ITEM_SENTINEL) :]
-            parts = payload.split("~")
+            parts = [p.strip() for p in payload.split("~")]
             if len(parts) != 8 or parts[0] != "NUVO_PLAN_ITEM" or parts[7] != _SENTINEL_END:
                 raise AdapterError("ERP_PARSE_ERROR", f"Malformed item row from ERP: {payload[:140]!r}")
             code = parts[1].strip().upper()
             items[code] = ItemMasterInfo(
                 item_no=code,
-                item_name=parts[2].strip(),
-                xhgg=parts[3].strip(),
-                item_source=parts[4].strip(),
-                unit=parts[5].strip(),
-                item_status=parts[6].strip(),
+                item_name=parts[2],
+                xhgg=parts[3],
+                item_source=parts[4],
+                unit=parts[5],
+                item_status=parts[6],
             )
             continue
         if _EXIST_SENTINEL in text:
             payload = text[text.index(_EXIST_SENTINEL) :]
-            parts = payload.split("~")
+            parts = [p.strip() for p in payload.split("~")]
             if len(parts) != 7 or parts[0] != "NUVO_PLAN_EXIST" or parts[6] != _SENTINEL_END:
                 raise AdapterError("ERP_PARSE_ERROR", f"Malformed existing-order row from ERP: {payload[:140]!r}")
             existing.append(
                 ExistingOrderLine(
-                    order_no=parts[1].strip(),
-                    item_no=parts[2].strip().upper(),
-                    scsl=parts[3].strip(),
-                    jhrq=parts[4].strip(),
-                    status=parts[5].strip(),
+                    order_no=parts[1],
+                    item_no=parts[2].upper(),
+                    scsl=parts[3],
+                    jhrq=parts[4],
+                    status=parts[5],
                 )
             )
 
@@ -913,16 +717,7 @@ def query_preflight(
 
 
 def encode_plan_payload_b64(payload: dict[str, Any]) -> str:
-    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    b64 = base64.b64encode(raw_json).decode("ascii")
-    if len(b64) > MAX_B64_CHARS:
-        raise AdapterError(
-            "PAYLOAD_TOO_LARGE",
-            f"Encoded payload ({len(b64)} chars) exceeds safe Windows command-line limit ({MAX_B64_CHARS}); "
-            "please split the order into smaller batches.",
-            details={"encoded_chars": len(b64), "limit": MAX_B64_CHARS},
-        )
-    return b64
+    return encode_json_b64(payload, max_chars=MAX_B64_CHARS)
 
 
 def run_plan_new(
@@ -1018,6 +813,44 @@ def _canonical_token_payload(
     }
 
 
+def _build_warnings(
+    validated: _ValidatedPlan,
+    state: _PlanPreflightState,
+    *,
+    commit: bool,
+) -> list[str]:
+    warnings: list[str] = []
+    if validated.jhrq_date < validated.today:
+        warnings.append(f"交货日期 {validated.jhrq} 早于当前日期 {validated.today.isoformat()}，请再次核对。")
+    elif (validated.jhrq_date - validated.today).days > 730:
+        warnings.append(f"交货日期 {validated.jhrq} 距今超过 2 年，请再次核对年份。")
+    if not validated.xsgj:
+        warnings.append("销售国家 (xsgj) 当前留空，如需填写（如 英国/美国）请在正式提交前补齐。")
+    if state.exact_existing_lines:
+        warnings.append(
+            f"ERP 中已存在同订单号 {validated.order_no} 的 {len(state.exact_existing_lines)} 条其他物料计划，本次为该订单号追加新行。"
+        )
+    if state.similar_existing_lines:
+        sim_orders = sorted({r.order_no for r in state.similar_existing_lines})
+        if commit:
+            warnings.append(
+                f"【疑似重单留痕】ERP 中同时存在形似订单号 {', '.join(sim_orders)}（0/O 或 1/I/L 差异）的 "
+                f"{len(state.similar_existing_lines)} 条同物料计划；本次已按用户确认正式写入 {validated.order_no}。"
+            )
+        else:
+            warnings.append(
+                f"【疑似重单告警】ERP 中已存在形似订单号 {', '.join(sim_orders)}（0/O 或 1/I/L 差异）的 "
+                f"{len(state.similar_existing_lines)} 条同物料计划！请务必先发给用户核对是否为同一张订单，确认无重复后再提交。"
+            )
+    for ln in validated.lines:
+        info = state.item_map[ln.item_no]
+        if info.item_status and info.item_status != "在生产":
+            warnings.append(f"物料 {ln.item_no}（{info.item_name}）当前状态为「{info.item_status}」，非「在生产」。")
+        if not info.item_source:
+            warnings.append(f"物料 {ln.item_no} 在 jc_itemdata 中 item_source 为空。")
+    return warnings
+
+
 def handle_request(
     req: dict[str, Any],
     *,
@@ -1049,306 +882,278 @@ def handle_request(
     if not isinstance(caller, dict):
         raise AdapterError("MISSING_CALLER", "Gateway caller context is required.")
 
-    raw_commit = args.get("commit", False)
-    if not isinstance(raw_commit, bool):
-        raise AdapterError("INVALID_ARG", "commit must be a boolean (true or false).")
-    commit = raw_commit
-
-    database = resolve_database(args.get("database"))
-    bh = resolve_erp_bh(caller, database)
-    order_no = _validate_order_no(args.get("order_no"))
-    jhrq_date = _validate_date("jhrq", args.get("jhrq"))
-    jhrq = jhrq_date.isoformat()
-    xsgj = _validate_optional_text("xsgj", args.get("xsgj"), max_bytes=MAX_BYTES_XSGJ)
-    client_no = _validate_optional_client_no(args.get("client_no"))
-    client_name = _validate_optional_text("client_name", args.get("client_name"), max_bytes=MAX_BYTES_CLIENT_NAME)
-    scdw = _validate_optional_text("scdw", args.get("scdw"), max_bytes=MAX_BYTES_SCDW)
-    lines = _parse_items(args.get("items"))
-
-    token = str(args.get("preview_token") or "").strip()
-    note = ""
-    if commit:
-        note = _validate_note(args.get("note"))
-        if not token:
-            raise AdapterError(
-                "PREVIEW_REQUIRED",
-                "Formal commit requires preview_token from a commit=false dry-run with identical parameters.",
-            )
-        # Fast-fail before hitting ERP: validate HMAC header, same-turn guard, and replay store
-        _shared_verify_preview_header(
-            token,
-            expected_prefix=PREVIEW_PREFIX,
-            now_ts=now_ts,
-            error_cls=AdapterError,
-        )
-        _assert_not_same_turn_commit(token, caller)
-        _check_token_not_already_used(token, store_path=_used_token_store_path())
-
-    ps_payload = {
-        "order_no": order_no,
-        "jhrq": jhrq,
-        "xsgj": xsgj,
-        "client_no": client_no,
-        "client_name": client_name,
-        "scdw": scdw,
-        "items": [
-            {
-                "item_no": ln.item_no,
-                "scsl": _format_dec(ln.scsl),
-                "price": _format_dec(ln.price),
-                "xs_money": _format_dec(ln.xs_money),
-                "remark": ln.remark,
-                "order_mt": ln.order_mt,
-            }
-            for ln in lines
-        ],
-    }
-    # Fail-fast before hitting ERP if serialized payload exceeds safe Windows CLI length
-    encode_plan_payload_b64({**ps_payload, "note": note} if commit else ps_payload)
-
-    ensure_fn = ensure_session_fn or ensure_session
     preflight_fn = query_preflight_fn or query_preflight
     write_fn = run_plan_new_fn or run_plan_new
     today = (today_fn or date.today)()
 
-    session_file = ensure_fn(bh, database)
-    item_nos = [ln.item_no for ln in lines]
-    item_map, all_existing_lines = preflight_fn(session_file, database, order_no, item_nos)
-    exact_existing_lines = [r for r in all_existing_lines if r.order_no.strip().upper() == order_no.upper()]
-    similar_existing_lines = [r for r in all_existing_lines if r.order_no.strip().upper() != order_no.upper()]
-
-    existing_by_item = {row.item_no.upper(): row for row in exact_existing_lines}
-    collisions = [
-        {
-            "order_no": existing_by_item[ln.item_no].order_no,
-            "item_no": ln.item_no,
-            "existing_scsl": existing_by_item[ln.item_no].scsl,
-            "existing_jhrq": existing_by_item[ln.item_no].jhrq,
-            "existing_status": existing_by_item[ln.item_no].status,
-        }
-        for ln in lines
-        if ln.item_no in existing_by_item
-    ]
-    if collisions:
-        raise AdapterError(
-            "DUPLICATE_PLAN_LINE",
-            f"kc_ddjh already contains {len(collisions)} line(s) for order_no {order_no!r}: "
-            + ", ".join(c["item_no"] for c in collisions),
-            details={"order_no": order_no, "collisions": collisions},
-        )
-
-    canonical = _canonical_token_payload(
-        caller=caller,
-        database=database,
-        bh=bh,
-        order_no=order_no,
-        jhrq=jhrq,
-        xsgj=xsgj,
-        client_no=client_no,
-        client_name=client_name,
-        scdw=scdw,
-        lines=lines,
-        item_map=item_map,
-        existing_order_lines=exact_existing_lines,
+    spec = TransitionSpec(
+        prefix=PREVIEW_PREFIX,
+        menu_cdbh=MENU_CDBH,
+        guard=_make_guard(),
+        dm_only_commit=True,
+        dm_only_message="计划录入正式提交仅允许在私聊中进行，群聊或合成会话不可提交。",
     )
-    digest = _shared_payload_digest(canonical)
 
-    warnings: list[str] = []
-    if jhrq_date < today:
-        warnings.append(f"交货日期 {jhrq} 早于当前日期 {today.isoformat()}，请再次核对。")
-    elif (jhrq_date - today).days > 730:
-        warnings.append(f"交货日期 {jhrq} 距今超过 2 年，请再次核对年份。")
-    if not xsgj:
-        warnings.append("销售国家 (xsgj) 当前留空，如需填写（如 英国/美国）请在正式提交前补齐。")
-    if exact_existing_lines:
-        warnings.append(
-            f"ERP 中已存在同订单号 {order_no} 的 {len(exact_existing_lines)} 条其他物料计划，本次为该订单号追加新行。"
-        )
-    if similar_existing_lines:
-        sim_orders = sorted({r.order_no for r in similar_existing_lines})
-        if commit:
-            warnings.append(
-                f"【疑似重单留痕】ERP 中同时存在形似订单号 {', '.join(sim_orders)}（0/O 或 1/I/L 差异）的 "
-                f"{len(similar_existing_lines)} 条同物料计划；本次已按用户确认正式写入 {order_no}。"
-            )
-        else:
-            warnings.append(
-                f"【疑似重单告警】ERP 中已存在形似订单号 {', '.join(sim_orders)}（0/O 或 1/I/L 差异）的 "
-                f"{len(similar_existing_lines)} 条同物料计划！请务必先发给用户核对是否为同一张订单，确认无重复后再提交。"
-            )
-    for ln in lines:
-        info = item_map[ln.item_no]
-        if info.item_status and info.item_status != "在生产":
-            warnings.append(f"物料 {ln.item_no}（{info.item_name}）当前状态为「{info.item_status}」，非「在生产」。")
-        if not info.item_source:
-            warnings.append(f"物料 {ln.item_no} 在 jc_itemdata 中 item_source 为空。")
-
-    total_qty = sum((ln.scsl for ln in lines), Decimal("0"))
-    total_money = sum((ln.xs_money for ln in lines), Decimal("0"))
-    enriched_lines = [
-        {
-            "item_no": ln.item_no,
-            "item_name": item_map[ln.item_no].item_name,
-            "xhgg": item_map[ln.item_no].xhgg,
-            "item_source": item_map[ln.item_no].item_source,
-            "unit": item_map[ln.item_no].unit,
-            "item_status": item_map[ln.item_no].item_status,
-            "scsl": _format_dec(ln.scsl),
-            "price": _format_dec(ln.price),
-            "xs_money": _format_dec(ln.xs_money),
-            "remark": ln.remark,
-            "order_mt": ln.order_mt,
-        }
-        for ln in lines
-    ]
-
-    if not commit:
-        verified_rows = write_fn(session_file, database, ps_payload, commit=False)
-        preview_token, exp_ts = _shared_mint_preview_token(
-            prefix=PREVIEW_PREFIX,
-            digest=digest,
-            ttl_sec=PREVIEW_TTL_SEC,
-            now_ts=now_ts,
-            error_cls=AdapterError,
-        )
-        _record_minted_run_id(preview_token, str(caller.get("run_id") or "").strip(), exp_ts, now_ts=now_ts)
-        input_man = verified_rows[0].input_man if verified_rows else ""
-        out: dict[str, Any] = {
-            "ok": True,
-            "action": "draft",
-            "mode": "dry_run",
-            "database": database,
-            "menu_cdbh": MENU_CDBH,
-            "operator_bh": bh,
-            "input_man": input_man,
+    def _validate(raw_args: dict[str, Any], _db: str, _bh: str) -> _ValidatedPlan:
+        order_no = _validate_order_no(raw_args.get("order_no"))
+        jhrq_date = _validate_date("jhrq", raw_args.get("jhrq"))
+        jhrq = jhrq_date.isoformat()
+        xsgj = _validate_optional_text("xsgj", raw_args.get("xsgj"), max_bytes=MAX_BYTES_XSGJ)
+        client_no = _validate_optional_client_no(raw_args.get("client_no"))
+        client_name = _validate_optional_text("client_name", raw_args.get("client_name"), max_bytes=MAX_BYTES_CLIENT_NAME)
+        scdw = _validate_optional_text("scdw", raw_args.get("scdw"), max_bytes=MAX_BYTES_SCDW)
+        lines = _parse_items(raw_args.get("items"))
+        ps_payload = {
             "order_no": order_no,
             "jhrq": jhrq,
             "xsgj": xsgj,
             "client_no": client_no,
             "client_name": client_name,
             "scdw": scdw,
+            "items": [
+                {
+                    "item_no": ln.item_no,
+                    "scsl": _format_dec(ln.scsl),
+                    "price": _format_dec(ln.price),
+                    "xs_money": _format_dec(ln.xs_money),
+                    "remark": ln.remark,
+                    "order_mt": ln.order_mt,
+                }
+                for ln in lines
+            ],
+        }
+        is_commit = bool(raw_args.get("commit"))
+        note_val = str(raw_args.get("note") or "").strip() if is_commit else ""
+        encode_plan_payload_b64({**ps_payload, "note": note_val} if is_commit else ps_payload)
+        return _ValidatedPlan(
+            order_no=order_no,
+            jhrq_date=jhrq_date,
+            jhrq=jhrq,
+            xsgj=xsgj,
+            client_no=client_no,
+            client_name=client_name,
+            scdw=scdw,
+            lines=lines,
+            ps_payload=ps_payload,
+            today=today,
+        )
+
+    def _fetch_state(
+        session_file: Path,
+        database: str,
+        _bh: str,
+        validated: _ValidatedPlan,
+    ) -> _PlanPreflightState:
+        item_nos = [ln.item_no for ln in validated.lines]
+        item_map, all_existing_lines = preflight_fn(session_file, database, validated.order_no, item_nos)
+        exact_existing_lines = [
+            r for r in all_existing_lines if r.order_no.strip().upper() == validated.order_no.upper()
+        ]
+        similar_existing_lines = [
+            r for r in all_existing_lines if r.order_no.strip().upper() != validated.order_no.upper()
+        ]
+        existing_by_item = {row.item_no.upper(): row for row in exact_existing_lines}
+        collisions = [
+            {
+                "order_no": existing_by_item[ln.item_no].order_no,
+                "item_no": ln.item_no,
+                "existing_scsl": existing_by_item[ln.item_no].scsl,
+                "existing_jhrq": existing_by_item[ln.item_no].jhrq,
+                "existing_status": existing_by_item[ln.item_no].status,
+            }
+            for ln in validated.lines
+            if ln.item_no in existing_by_item
+        ]
+        if collisions:
+            raise AdapterError(
+                "DUPLICATE_PLAN_LINE",
+                f"kc_ddjh already contains {len(collisions)} line(s) for order_no {validated.order_no!r}: "
+                + ", ".join(c["item_no"] for c in collisions),
+                details={"order_no": validated.order_no, "collisions": collisions},
+            )
+        return _PlanPreflightState(
+            item_map=item_map,
+            exact_existing_lines=exact_existing_lines,
+            similar_existing_lines=similar_existing_lines,
+        )
+
+    def _build_digest(
+        req_caller: dict[str, Any],
+        database: str,
+        bh: str,
+        validated: _ValidatedPlan,
+        state: _PlanPreflightState,
+    ) -> dict[str, Any]:
+        return _canonical_token_payload(
+            caller=req_caller,
+            database=database,
+            bh=bh,
+            order_no=validated.order_no,
+            jhrq=validated.jhrq,
+            xsgj=validated.xsgj,
+            client_no=validated.client_no,
+            client_name=validated.client_name,
+            scdw=validated.scdw,
+            lines=validated.lines,
+            item_map=state.item_map,
+            existing_order_lines=state.exact_existing_lines,
+        )
+
+    def _exec(
+        session_file: Path,
+        database: str,
+        _bh: str,
+        validated: _ValidatedPlan,
+        _state: _PlanPreflightState,
+        *,
+        commit: bool,
+        note: str,
+    ) -> list[VerifiedInsertedRow]:
+        if commit:
+            return write_fn(session_file, database, validated.ps_payload, commit=True, note=note)
+        return write_fn(session_file, database, validated.ps_payload, commit=False)
+
+    def _format_result(
+        *,
+        database: str,
+        bh: str,
+        validated: _ValidatedPlan,
+        state: _PlanPreflightState,
+        exec_result: list[VerifiedInsertedRow],
+        commit: bool,
+        preview_token: str | None,
+        note: str,
+        audit_warning: str | None,
+    ) -> dict[str, Any]:
+        _ = (note, audit_warning)
+        warnings = _build_warnings(validated, state, commit=commit)
+        total_qty = sum((ln.scsl for ln in validated.lines), Decimal("0"))
+        total_money = sum((ln.xs_money for ln in validated.lines), Decimal("0"))
+        input_man = exec_result[0].input_man if exec_result else ""
+        if not commit:
+            enriched_lines = [
+                {
+                    "item_no": ln.item_no,
+                    "item_name": state.item_map[ln.item_no].item_name,
+                    "xhgg": state.item_map[ln.item_no].xhgg,
+                    "item_source": state.item_map[ln.item_no].item_source,
+                    "unit": state.item_map[ln.item_no].unit,
+                    "item_status": state.item_map[ln.item_no].item_status,
+                    "scsl": _format_dec(ln.scsl),
+                    "price": _format_dec(ln.price),
+                    "xs_money": _format_dec(ln.xs_money),
+                    "remark": ln.remark,
+                    "order_mt": ln.order_mt,
+                }
+                for ln in validated.lines
+            ]
+            exp_ts = int(preview_token.split(".")[1]) if preview_token and "." in preview_token else 0
+            out: dict[str, Any] = {
+                "ok": True,
+                "action": "draft",
+                "mode": "dry_run",
+                "database": database,
+                "menu_cdbh": MENU_CDBH,
+                "operator_bh": bh,
+                "input_man": input_man,
+                "order_no": validated.order_no,
+                "jhrq": validated.jhrq,
+                "xsgj": validated.xsgj,
+                "client_no": validated.client_no,
+                "client_name": validated.client_name,
+                "scdw": validated.scdw,
+                "status": "新单",
+                "total_lines": len(validated.lines),
+                "total_qty": _format_dec(total_qty),
+                "total_money": _format_dec(total_money),
+                "items": enriched_lines,
+                "dry_run_verified": True,
+                "preview_token": preview_token,
+                "preview_expires_at": exp_ts,
+                "status_hint": (
+                    "预演通过（已完成 ERP 010601 权限核验、料号/重单校验及真实 SQL 试插回滚，未正式落库）。"
+                    "请向用户完整展示订单号、交货日期、国家、每行物料编号/品名/规格/数量与「新单」状态（以及已有同单号计划行/告警），"
+                    "等待用户在新一轮对话明确确认后再凭 preview_token + note 调用 commit=true 正式写入。"
+                ),
+            }
+            if state.exact_existing_lines:
+                out["existing_order_lines"] = [
+                    {
+                        "order_no": r.order_no,
+                        "item_no": r.item_no,
+                        "scsl": r.scsl,
+                        "jhrq": r.jhrq,
+                        "status": r.status,
+                    }
+                    for r in state.exact_existing_lines
+                ]
+            if state.similar_existing_lines:
+                out["similar_order_lines"] = [
+                    {
+                        "order_no": r.order_no,
+                        "item_no": r.item_no,
+                        "scsl": r.scsl,
+                        "jhrq": r.jhrq,
+                        "status": r.status,
+                    }
+                    for r in state.similar_existing_lines
+                ]
+            if warnings:
+                out["warnings"] = warnings
+            return out
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "action": "draft",
+            "mode": "committed",
+            "database": database,
+            "menu_cdbh": MENU_CDBH,
+            "operator_bh": bh,
+            "input_man": input_man,
+            "order_no": validated.order_no,
+            "jhrq": validated.jhrq,
+            "xsgj": validated.xsgj,
             "status": "新单",
-            "total_lines": len(lines),
+            "inserted_count": len(exec_result),
             "total_qty": _format_dec(total_qty),
             "total_money": _format_dec(total_money),
-            "items": enriched_lines,
-            "dry_run_verified": True,
-            "preview_token": preview_token,
-            "preview_expires_at": exp_ts,
+            "rows": [
+                {
+                    "order_no": r.order_no,
+                    "item_no": r.item_no,
+                    "item_source": r.item_source,
+                    "scsl": r.scsl,
+                    "jhrq": r.jhrq,
+                    "status": r.status,
+                    "input_man": r.input_man,
+                }
+                for r in exec_result
+            ],
             "status_hint": (
-                "预演通过（已完成 ERP 010601 权限核验、料号/重单校验及真实 SQL 试插回滚，未正式落库）。"
-                "请向用户完整展示订单号、交货日期、国家、每行物料编号/品名/规格/数量与「新单」状态（以及已有同单号计划行/告警），"
-                "等待用户在新一轮对话明确确认后再凭 preview_token + note 调用 commit=true 正式写入。"
+                f"已正式写入 ERP 计划录入（010601 / kc_ddjh）共 {len(exec_result)} 行，状态均为「新单」。"
+                "后续 010602 计划审核及 010604 物料需求计划编制请在 ERP 桌面端按既有流程处理。"
             ),
         }
-        if exact_existing_lines:
-            out["existing_order_lines"] = [
-                {
-                    "order_no": r.order_no,
-                    "item_no": r.item_no,
-                    "scsl": r.scsl,
-                    "jhrq": r.jhrq,
-                    "status": r.status,
-                }
-                for r in exact_existing_lines
-            ]
-        if similar_existing_lines:
-            out["similar_order_lines"] = [
-                {
-                    "order_no": r.order_no,
-                    "item_no": r.item_no,
-                    "scsl": r.scsl,
-                    "jhrq": r.jhrq,
-                    "status": r.status,
-                }
-                for r in similar_existing_lines
-            ]
         if warnings:
-            out["warnings"] = warnings
-        return out
+            res["warnings"] = warnings
+        return res
 
-    _shared_verify_and_consume_token(
-        token,
-        expected_prefix=PREVIEW_PREFIX,
-        known_prefixes=(PREVIEW_PREFIX,),
-        expected_digest=digest,
-        store_path=_used_token_store_path(),
+    return run_two_phase_transition(
+        spec,
+        args=args,
+        caller=caller,
+        validate_fn=_validate,
+        fetch_state_fn=_fetch_state,
+        build_digest_payload_fn=_build_digest,
+        exec_fn=_exec,
+        format_result_fn=_format_result,
+        ensure_session_fn=ensure_session_fn or ensure_session,
         now_ts=now_ts,
-        error_cls=AdapterError,
     )
-    verified_rows = write_fn(session_file, database, ps_payload, commit=True, note=note)
-    input_man = verified_rows[0].input_man if verified_rows else ""
-    res: dict[str, Any] = {
-        "ok": True,
-        "action": "draft",
-        "mode": "committed",
-        "database": database,
-        "menu_cdbh": MENU_CDBH,
-        "operator_bh": bh,
-        "input_man": input_man,
-        "order_no": order_no,
-        "jhrq": jhrq,
-        "xsgj": xsgj,
-        "status": "新单",
-        "inserted_count": len(verified_rows),
-        "total_qty": _format_dec(total_qty),
-        "total_money": _format_dec(total_money),
-        "rows": [
-            {
-                "order_no": r.order_no,
-                "item_no": r.item_no,
-                "item_source": r.item_source,
-                "scsl": r.scsl,
-                "jhrq": r.jhrq,
-                "status": r.status,
-                "input_man": r.input_man,
-            }
-            for r in verified_rows
-        ],
-        "status_hint": (
-            f"已正式写入 ERP 计划录入（010601 / kc_ddjh）共 {len(verified_rows)} 行，状态均为「新单」。"
-            "后续 010602 计划审核及 010604 物料需求计划编制请在 ERP 桌面端按既有流程处理。"
-        ),
-    }
-    if warnings:
-        res["warnings"] = warnings
-    return res
-
-
-def _configure_utf8_stdio() -> None:
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        reconf = getattr(stream, "reconfigure", None)
-        if callable(reconf):
-            try:
-                reconf(encoding="utf-8")
-            except Exception:
-                pass
 
 
 def main() -> int:
-    _configure_utf8_stdio()
-    if "--describe" in sys.argv[1:]:
-        print(json.dumps(describe_tools(), ensure_ascii=False))
-        return 0
-    raw = sys.stdin.read()
-    try:
-        req = json.loads(raw or "{}")
-        if not isinstance(req, dict):
-            raise AdapterError("INVALID_REQUEST", "Request payload must be a JSON object")
-        res = handle_request(req)
-        print(json.dumps(res, ensure_ascii=False))
-        return 0
-    except AdapterError as exc:
-        print(
-            json.dumps(
-                {"ok": False, "error_code": exc.code, "error": exc.message, "details": exc.details},
-                ensure_ascii=False,
-            )
-        )
-        return 1
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error_code": "INTERNAL_ERROR", "error": str(exc)}, ensure_ascii=False))
-        return 1
+    return run_exec_cli(describe_tools, handle_request)
 
 
 if __name__ == "__main__":

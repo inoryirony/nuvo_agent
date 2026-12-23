@@ -34,10 +34,12 @@ def _zhy_caller(chat_type: str = "direct") -> dict[str, Any]:
 def test_describe_tools_contract_with_locks_and_dry_run_when() -> None:
     desc = mod.describe_tools()
     tools = {t["name"]: t for t in desc["tools"]}
-    assert set(tools.keys()) == {"qms_patrol_lookup", "qms_patrol_create"}
+    assert set(tools.keys()) == {"qms_patrol_lookup", "qms_patrol_create", "qms_patrol_update_models"}
     assert tools["qms_patrol_lookup"]["lock"] == "qms_read"
     assert tools["qms_patrol_create"]["lock"] == "qms_patrol_write"
     assert tools["qms_patrol_create"]["dry_run_when"] == {"commit": False}
+    assert tools["qms_patrol_update_models"]["lock"] == "qms_patrol_write"
+    assert tools["qms_patrol_update_models"]["dry_run_when"] == {"commit": False}
     for name in tools:
         assert not name.startswith("mcp__")
 
@@ -49,10 +51,14 @@ def test_ps1_static_invariants() -> None:
     assert raw.startswith(b"\xef\xbb\xbf")
     assert not raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf")
     text = raw.decode("utf-8-sig")
-    # 2. Raw UTF-8 streams instead of fragile [Console]::InputEncoding
+    # 2. Raw UTF-8 streams + shared _qms_exec_common.ps1
     assert "OpenStandardInput()" in text
-    assert "OpenStandardOutput()" in text
+    assert "_qms_exec_common.ps1" in text
+    assert "Write-QmsUtf8Stdout" in text
     assert "[Console]::InputEncoding" not in text
+    common_text = (ps_path.parent / "_qms_exec_common.ps1").read_text(encoding="utf-8-sig")
+    assert "OpenStandardOutput()" in common_text
+    assert "GetTempPath" not in common_text
     # 3. SQL Server 2005+ compatibility: no inline DECLARE @x type = ...
     assert not re.search(r"DECLARE\s+@\w+\s+\w+\s*=", text, re.IGNORECASE)
     # 4. Post-commit guard: $committed = $true prevents deleting committed .xls
@@ -66,6 +72,9 @@ def test_ps1_static_invariants() -> None:
     assert "$ws.Cells.Item(7 + $i, 4 + $s).Value2" in text
     assert 'if ($action -eq "update_models")' in text
     assert "UNSAFE_LINK_NAME" in text
+    assert "Assert-QmsPathContained" in text
+    assert "Restore-PatrolXlsBytes" in text
+    assert "Test-QmsSqlDeadlock" in text
 
 
 def test_default_department_templates() -> None:
@@ -415,9 +424,23 @@ def test_update_models_two_phase_preview_commit_and_guards(monkeypatch: pytest.M
 
     monkeypatch.setattr(mod, "_invoke_ps", fake_invoke_ps)
 
+    # Hidden magic-string update routing on qms_patrol_create MUST be rejected
+    for bad_args in (
+        {"source_file": "update:XJ26120028", "models": "PA50", "commit": False},
+        {"update_patrol_no": "XJ26120028", "models": "PA50", "commit": False},
+    ):
+        with pytest.raises(mod.AdapterError) as ei_magic:
+            mod.handle_request({
+                "tool": "qms_patrol_create",
+                "arguments": bad_args,
+                "caller": _zhy_caller("dm"),
+            })
+        assert ei_magic.value.code == "INVALID_ARG"
+
+    # Explicit qms_patrol_update_models tool handles two-phase update
     dry = mod.handle_request({
-        "tool": "qms_patrol_create",
-        "arguments": {"source_file": "update:XJ26120028", "models": "PA50", "commit": False},
+        "tool": "qms_patrol_update_models",
+        "arguments": {"patrol_no": "XJ26120028", "models": "PA50", "commit": False},
         "caller": _zhy_caller("dm"),
     })
     assert dry["ok"] is True
@@ -429,33 +452,34 @@ def test_update_models_two_phase_preview_commit_and_guards(monkeypatch: pytest.M
     # Missing preview token blocked
     with pytest.raises(mod.AdapterError) as ei:
         mod.handle_request({
-            "tool": "qms_patrol_create",
-            "arguments": {"update_patrol_no": "XJ26120028", "models": "PA50", "commit": True, "note": "修正机型"},
+            "tool": "qms_patrol_update_models",
+            "arguments": {"patrol_no": "XJ26120028", "models": "PA50", "commit": True, "note": "修正机型"},
             "caller": _zhy_caller("dm"),
         })
     assert ei.value.code == "PREVIEW_REQUIRED"
 
-    # Group chat blocked
-    with pytest.raises(mod.AdapterError) as ei:
-        mod.handle_request({
-            "tool": "qms_patrol_create",
-            "arguments": {
-                "update_patrol_no": "XJ26120028",
-                "models": "PA50",
-                "commit": True,
-                "preview_token": token,
-                "note": "群聊修正尝试",
-            },
-            "caller": _zhy_caller("group"),
-        })
-    assert ei.value.code == "DM_ONLY"
+    # Group chat and empty chat_type both blocked (fail-closed DM_ONLY)
+    for bad_chat in ("group", ""):
+        with pytest.raises(mod.AdapterError) as ei:
+            mod.handle_request({
+                "tool": "qms_patrol_update_models",
+                "arguments": {
+                    "patrol_no": "XJ26120028",
+                    "models": "PA50",
+                    "commit": True,
+                    "preview_token": token,
+                    "note": "群聊或空chat_type修正尝试",
+                },
+                "caller": _zhy_caller(bad_chat),
+            })
+        assert ei.value.code == "DM_ONLY"
 
     # Tampered models rejected
     with pytest.raises(mod.AdapterError) as ei:
         mod.handle_request({
-            "tool": "qms_patrol_create",
+            "tool": "qms_patrol_update_models",
             "arguments": {
-                "update_patrol_no": "XJ26120028",
+                "patrol_no": "XJ26120028",
                 "models": "PA99",
                 "commit": True,
                 "preview_token": token,
@@ -467,9 +491,9 @@ def test_update_models_two_phase_preview_commit_and_guards(monkeypatch: pytest.M
 
     # Valid DM commit succeeds
     committed = mod.handle_request({
-        "tool": "qms_patrol_create",
+        "tool": "qms_patrol_update_models",
         "arguments": {
-            "update_patrol_no": "XJ26120028",
+            "patrol_no": "XJ26120028",
             "models": "PA50",
             "commit": True,
             "preview_token": token,
@@ -485,9 +509,9 @@ def test_update_models_two_phase_preview_commit_and_guards(monkeypatch: pytest.M
     # Replay rejected
     with pytest.raises(mod.AdapterError) as ei:
         mod.handle_request({
-            "tool": "qms_patrol_create",
+            "tool": "qms_patrol_update_models",
             "arguments": {
-                "update_patrol_no": "XJ26120028",
+                "patrol_no": "XJ26120028",
                 "models": "PA50",
                 "commit": True,
                 "preview_token": token,
@@ -496,3 +520,17 @@ def test_update_models_two_phase_preview_commit_and_guards(monkeypatch: pytest.M
             "caller": _zhy_caller("dm"),
         })
     assert ei.value.code == "PREVIEW_ALREADY_USED"
+
+
+def test_blank_mark_and_controlled_replay_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import tempfile
+
+    assert mod._normalize_mark("", allow_blank=True) == ""
+    with pytest.raises(mod.AdapterError):
+        mod._normalize_mark("")
+    monkeypatch.delenv("NUVO_QMS_PATROL_REPLAY_DB", raising=False)
+    monkeypatch.delenv("NUVO_QMS_ROOT", raising=False)
+    monkeypatch.setenv("NUVO_STATE_DIR", str(tmp_path / "state"))
+    replay_path = mod._replay_store_path()
+    assert str(replay_path).startswith(str(tmp_path / "state"))
+    assert str(replay_path) != str(Path(tempfile.gettempdir()) / replay_path.name)

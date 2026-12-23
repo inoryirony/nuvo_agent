@@ -27,32 +27,13 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "_qms_exec_common.ps1")
+
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $OutputEncoding = $Utf8NoBom
 
 $SentinelStart = "NUVO_PROC_JSON_START"
 $SentinelEnd   = "NUVO_PROC_JSON_END"
-
-function Test-SqlDeadlockException {
-    param([object]$ErrorRecordOrException)
-    $ex = $ErrorRecordOrException
-    if ($null -ne $ex -and $ex -is [System.Management.Automation.ErrorRecord]) {
-        $ex = $ex.Exception
-    }
-    $depth = 0
-    while ($null -ne $ex -and $depth -lt 10) {
-        if ($ex -is [System.Data.SqlClient.SqlException]) {
-            if ($ex.Number -eq 1205) { return $true }
-            foreach ($sqlErr in $ex.Errors) {
-                if ($sqlErr.Number -eq 1205) { return $true }
-            }
-            return $false
-        }
-        $ex = $ex.InnerException
-        $depth++
-    }
-    return $false
-}
 
 # Strict allowlist of readable columns from dbo.[过程失效]
 $AllowedSelectColumns = @(
@@ -192,10 +173,7 @@ $AllowedRepairColumns = [ordered]@{
 function Write-FramedJson {
     param([Parameter(Mandatory = $true)][hashtable]$Payload)
     $json = $Payload | ConvertTo-Json -Depth 12 -Compress
-    $stdoutStream = [Console]::OpenStandardOutput()
-    $bytes = $Utf8NoBom.GetBytes("${SentinelStart}${json}${SentinelEnd}`n")
-    $stdoutStream.Write($bytes, 0, $bytes.Length)
-    $stdoutStream.Flush()
+    Write-QmsUtf8Stdout -Text "${SentinelStart}${json}${SentinelEnd}"
 }
 
 function Fail-Json {
@@ -235,67 +213,6 @@ function Get-ObjProp {
     return $Default
 }
 
-function Unprotect-QmsPassword {
-    param([string]$Encrypted)
-    $sec = ConvertTo-SecureString -String $Encrypted
-    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    try {
-        return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    } finally {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-}
-
-function Get-ConnectionStringFromConfigFile {
-    param([string]$ConfigPath)
-    if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        Fail-Json -Code "QMS_DB_CONFIG_NOT_FOUND" -Message "QMS DB config not found: ${ConfigPath}"
-    }
-    $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-    $cfg = $raw | ConvertFrom-Json
-
-    $server = ""
-    foreach ($k in @("server", "host", "data_source")) {
-        $v = Get-ObjProp -Obj $cfg -Name $k
-        if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
-            $server = [string]$v
-            break
-        }
-    }
-    $user = ""
-    foreach ($k in @("user", "uid", "username")) {
-        $v = Get-ObjProp -Obj $cfg -Name $k
-        if ($null -ne $v -and -not [string]::IsNullOrWhiteSpace([string]$v)) {
-            $user = [string]$v
-            break
-        }
-    }
-    if (-not $server -or -not $user) {
-        Fail-Json -Code "QMS_DB_CONFIG_INVALID" -Message "QMS DB config missing server or user."
-    }
-
-    $pwd = ""
-    $pwdSec = Get-ObjProp -Obj $cfg -Name "pwd_secure"
-    $pwdPlain = Get-ObjProp -Obj $cfg -Name "password"
-    if ($null -ne $pwdSec -and -not [string]::IsNullOrWhiteSpace([string]$pwdSec)) {
-        $pwd = Unprotect-QmsPassword -Encrypted ([string]$pwdSec)
-    } elseif ($null -ne $pwdPlain -and -not [string]::IsNullOrWhiteSpace([string]$pwdPlain)) {
-        $pwd = [string]$pwdPlain
-    } else {
-        Fail-Json -Code "QMS_DB_CONFIG_INVALID" -Message "QMS DB config missing pwd_secure."
-    }
-
-    # Always target NUVOSQL (never inherit default DB from qms-db.json)
-    $db = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_SQL_DB)) { $env:NUVO_QMS_SQL_DB } else { "NUVOSQL" }
-    $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-    $csb["Data Source"] = $server
-    $csb["Initial Catalog"] = $db
-    $csb["User ID"] = $user
-    $csb["Password"] = $pwd
-    $csb["Connect Timeout"] = 15
-    return $csb.ConnectionString
-}
-
 function Resolve-ConnectionString {
     param(
         [string]$Explicit,
@@ -307,18 +224,11 @@ function Resolve-ConnectionString {
     if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_CONN_STR)) {
         return $env:NUVO_QMS_CONN_STR
     }
-    $resolvedCfg = $ConfigPath
-    if ([string]::IsNullOrWhiteSpace($resolvedCfg) -and -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_DB_CONFIG)) {
-        $resolvedCfg = $env:NUVO_QMS_DB_CONFIG
-    }
-    if ([string]::IsNullOrWhiteSpace($resolvedCfg) -and -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_ROOT)) {
-        $candidate = Join-Path $env:NUVO_QMS_ROOT "qms-db.json"
-        if (Test-Path -LiteralPath $candidate) {
-            $resolvedCfg = $candidate
+    if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -or -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_DB_CONFIG) -or -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_ROOT)) {
+        $cfgCandidate = Resolve-QmsDbConfigPath -ExplicitPath $ConfigPath
+        if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -or -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_DB_CONFIG) -or (Test-Path -LiteralPath $cfgCandidate)) {
+            return (Resolve-QmsConnectionString -ConfigPath $cfgCandidate -AppName "nuvo-qms-process")
         }
-    }
-    if (-not [string]::IsNullOrWhiteSpace($resolvedCfg)) {
-        return (Get-ConnectionStringFromConfigFile -ConfigPath $resolvedCfg)
     }
     $server = $env:NUVO_QMS_SQL_SERVER
     $db = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_SQL_DB)) { $env:NUVO_QMS_SQL_DB } else { "NUVOSQL" }
@@ -350,10 +260,7 @@ function Resolve-AuditLogPath {
     if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_AUDIT_LOG)) {
         return $env:NUVO_QMS_AUDIT_LOG
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_ROOT)) {
-        return (Join-Path (Join-Path (Join-Path $env:NUVO_QMS_ROOT "qmsquery") "_logs") "process-write-audit.jsonl")
-    }
-    return (Join-Path ([System.IO.Path]::GetTempPath()) "nuvo-qms-process-write-audit.jsonl")
+    return (Resolve-QmsAuditLogPath -FileName "process-write-audit.jsonl")
 }
 
 function Build-SelectColumnList {
@@ -504,19 +411,6 @@ function Read-ProcessRow {
     } finally {
         $reader.Close()
     }
-}
-
-function Append-AuditLog {
-    param(
-        [Parameter(Mandatory = $true)][string]$AuditPath,
-        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Entry
-    )
-    $auditDir = Split-Path -Parent $AuditPath
-    if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) {
-        New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-    }
-    $auditLine = ($Entry | ConvertTo-Json -Depth 12 -Compress) + [Environment]::NewLine
-    [System.IO.File]::AppendAllText($AuditPath, $auditLine, $Utf8NoBom)
 }
 
 function Invoke-Lookup {
@@ -712,33 +606,35 @@ function Invoke-Create {
             }
 
             $auditWarning = ""
+            $auditWritten = $false
             if ($doCommit) {
                 $tx.Commit()
                 $committed = $true
-                try {
-                    Append-AuditLog -AuditPath $AuditPath -Entry ([ordered]@{
-                        timestamp    = [DateTimeOffset]::UtcNow.ToString("o")
-                        action       = "qms_process_create"
-                        operator     = $operator
-                        caller       = $callerObj
-                        note         = $note
-                        process_ids  = @($insertedIds.ToArray())
-                        row_count    = $insertedIds.Count
-                        rows         = @($insertedRows.ToArray())
-                    })
-                } catch {
-                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+                $auditRes = Append-QmsAuditLog -AuditPath $AuditPath -Entry ([ordered]@{
+                    timestamp    = [DateTimeOffset]::UtcNow.ToString("o")
+                    action       = "qms_process_create"
+                    operator     = $operator
+                    caller       = $callerObj
+                    note         = $note
+                    process_ids  = @($insertedIds.ToArray())
+                    row_count    = $insertedIds.Count
+                    rows         = @($insertedRows.ToArray())
+                }) -Depth 12
+                $auditWritten = [bool]$auditRes.written
+                if (-not $auditWritten) {
+                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($auditRes.warning)"
                 }
             } else {
                 $tx.Rollback()
             }
 
             $outPayload = @{
-                ok          = $true
-                action      = "create"
-                mode        = if ($doCommit) { "commit" } else { "dry_run" }
-                committed   = $doCommit
-                process_ids = @($insertedIds.ToArray())
+                ok                = $true
+                action            = "create"
+                mode              = if ($doCommit) { "commit" } else { "dry_run" }
+                committed         = $doCommit
+                audit_log_written = $auditWritten
+                process_ids       = @($insertedIds.ToArray())
                 row_count   = $insertedIds.Count
                 rows        = @($insertedRows.ToArray())
                 audit_log   = if ($doCommit) { $AuditPath } else { "" }
@@ -757,7 +653,7 @@ function Invoke-Create {
             if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try { $tx.Rollback() } catch { }
             }
-            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
                 Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }
@@ -949,34 +845,36 @@ function Invoke-Repair {
             }
 
             $auditWarning = ""
+            $auditWritten = $false
             if ($doCommit) {
                 $tx.Commit()
                 $committed = $true
-                try {
-                    Append-AuditLog -AuditPath $AuditPath -Entry ([ordered]@{
-                        timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
-                        action          = "qms_process_repair"
-                        process_id      = $procId
-                        operator        = $operator
-                        caller          = $callerObj
-                        note            = $note
-                        changed_columns = @($updatePairs.Keys)
-                        before          = $beforeSubset
-                        after           = $afterSubset
-                    })
-                } catch {
-                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+                $auditRes = Append-QmsAuditLog -AuditPath $AuditPath -Entry ([ordered]@{
+                    timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
+                    action          = "qms_process_repair"
+                    process_id      = $procId
+                    operator        = $operator
+                    caller          = $callerObj
+                    note            = $note
+                    changed_columns = @($updatePairs.Keys)
+                    before          = $beforeSubset
+                    after           = $afterSubset
+                }) -Depth 12
+                $auditWritten = [bool]$auditRes.written
+                if (-not $auditWritten) {
+                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($auditRes.warning)"
                 }
             } else {
                 $tx.Rollback()
             }
 
             $outPayload = @{
-                ok         = $true
-                action     = "repair"
-                mode       = if ($doCommit) { "commit" } else { "dry_run" }
-                committed  = $doCommit
-                process_id = $procId
+                ok                = $true
+                action            = "repair"
+                mode              = if ($doCommit) { "commit" } else { "dry_run" }
+                committed         = $doCommit
+                audit_log_written = $auditWritten
+                process_id        = $procId
                 rowcount   = $affected
                 before     = $beforeSubset
                 after      = $afterSubset
@@ -999,7 +897,7 @@ function Invoke-Repair {
             if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try { $tx.Rollback() } catch { }
             }
-            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
                 Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }

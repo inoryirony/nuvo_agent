@@ -37,6 +37,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "_qms_exec_common.ps1")
+
 try {
     [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -47,27 +49,6 @@ try {
 
 $SentinelPrefix = "NUVO_QMS_JSON~"
 $SentinelSuffix = "~END"
-
-function Test-SqlDeadlockException {
-    param([object]$ErrorRecordOrException)
-    $ex = $ErrorRecordOrException
-    if ($null -ne $ex -and $ex -is [System.Management.Automation.ErrorRecord]) {
-        $ex = $ex.Exception
-    }
-    $depth = 0
-    while ($null -ne $ex -and $depth -lt 10) {
-        if ($ex -is [System.Data.SqlClient.SqlException]) {
-            if ($ex.Number -eq 1205) { return $true }
-            foreach ($sqlErr in $ex.Errors) {
-                if ($sqlErr.Number -eq 1205) { return $true }
-            }
-            return $false
-        }
-        $ex = $ex.InnerException
-        $depth++
-    }
-    return $false
-}
 
 # Strict allowlist of bottom-half columns and their SQL Server parameter types.
 # Header columns (ID, 跟踪单号, 物料编码, 型号规格, etc.) are intentionally excluded from write allowlist.
@@ -117,7 +98,7 @@ $HeaderColumns = @(
 function Write-FramedJson {
     param([Parameter(Mandatory = $true)][hashtable]$Payload)
     $json = $Payload | ConvertTo-Json -Depth 12 -Compress
-    [Console]::Out.WriteLine("$SentinelPrefix$json$SentinelSuffix")
+    Write-QmsUtf8Stdout -Text "$SentinelPrefix$json$SentinelSuffix"
 }
 
 function Fail-Json {
@@ -135,61 +116,6 @@ function Fail-Json {
     exit 1
 }
 
-function Unprotect-QmsPassword {
-    param([string]$Encrypted)
-    $sec = ConvertTo-SecureString -String $Encrypted
-    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    try {
-        return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    } finally {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-}
-
-function Get-ConnectionStringFromConfigFile {
-    param([string]$ConfigPath)
-    if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        Fail-Json -Code "QMS_DB_CONFIG_NOT_FOUND" -Message "QMS DB config not found: $ConfigPath"
-    }
-    $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-    $cfg = $raw | ConvertFrom-Json
-
-    $server = ""
-    foreach ($k in @("server", "host", "data_source")) {
-        if ($cfg.PSObject.Properties.Name -contains $k -and $cfg.$k) {
-            $server = [string]$cfg.$k
-            break
-        }
-    }
-    $user = ""
-    foreach ($k in @("user", "uid", "username")) {
-        if ($cfg.PSObject.Properties.Name -contains $k -and $cfg.$k) {
-            $user = [string]$cfg.$k
-            break
-        }
-    }
-    if (-not $server -or -not $user) {
-        Fail-Json -Code "QMS_DB_CONFIG_INVALID" -Message "QMS DB config missing server or user."
-    }
-    $pwd = ""
-    if ($cfg.PSObject.Properties.Name -contains "pwd_secure" -and $cfg.pwd_secure) {
-        $pwd = Unprotect-QmsPassword -Encrypted ([string]$cfg.pwd_secure)
-    } elseif ($cfg.PSObject.Properties.Name -contains "password" -and $cfg.password) {
-        $pwd = [string]$cfg.password
-    } else {
-        Fail-Json -Code "QMS_DB_CONFIG_INVALID" -Message "QMS DB config missing pwd_secure."
-    }
-
-    $db = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_SQL_DB)) { $env:NUVO_QMS_SQL_DB } else { "NUVOSQL" }
-    $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-    $csb["Data Source"] = $server
-    $csb["Initial Catalog"] = $db
-    $csb["User ID"] = $user
-    $csb["Password"] = $pwd
-    $csb["Connect Timeout"] = 15
-    return $csb.ConnectionString
-}
-
 function Resolve-ConnectionString {
     param(
         [string]$Explicit,
@@ -201,18 +127,11 @@ function Resolve-ConnectionString {
     if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_CONN_STR)) {
         return $env:NUVO_QMS_CONN_STR
     }
-    $resolvedCfg = $ConfigPath
-    if ([string]::IsNullOrWhiteSpace($resolvedCfg) -and -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_DB_CONFIG)) {
-        $resolvedCfg = $env:NUVO_QMS_DB_CONFIG
-    }
-    if ([string]::IsNullOrWhiteSpace($resolvedCfg) -and -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_ROOT)) {
-        $candidate = Join-Path $env:NUVO_QMS_ROOT "qms-db.json"
-        if (Test-Path -LiteralPath $candidate) {
-            $resolvedCfg = $candidate
+    if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -or -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_DB_CONFIG) -or -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_ROOT)) {
+        $cfgCandidate = Resolve-QmsDbConfigPath -ExplicitPath $ConfigPath
+        if (-not [string]::IsNullOrWhiteSpace($ConfigPath) -or -not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_DB_CONFIG) -or (Test-Path -LiteralPath $cfgCandidate)) {
+            return (Resolve-QmsConnectionString -ConfigPath $cfgCandidate -AppName "nuvo-qms-tracking")
         }
-    }
-    if (-not [string]::IsNullOrWhiteSpace($resolvedCfg)) {
-        return (Get-ConnectionStringFromConfigFile -ConfigPath $resolvedCfg)
     }
     $server = $env:NUVO_QMS_SQL_SERVER
     $db = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_SQL_DB)) { $env:NUVO_QMS_SQL_DB } else { "NUVOSQL" }
@@ -244,10 +163,7 @@ function Resolve-AuditLogPath {
     if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_AUDIT_LOG)) {
         return $env:NUVO_QMS_AUDIT_LOG
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_ROOT)) {
-        return (Join-Path (Join-Path (Join-Path $env:NUVO_QMS_ROOT "qmsquery") "_logs") "tracking-write-audit.jsonl")
-    }
-    return (Join-Path ([System.IO.Path]::GetTempPath()) "nuvo-qms-tracking-write-audit.jsonl")
+    return (Resolve-QmsAuditLogPath -FileName "tracking-write-audit.jsonl")
 }
 
 function Build-SelectColumnList {
@@ -297,25 +213,80 @@ function Convert-ReaderRow {
     return $row
 }
 
+function Get-TrackingColumnSchema {
+    param(
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlConnection]$Conn,
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlTransaction]$Tx
+    )
+    $schema = @{}
+    $cmd = $Conn.CreateCommand()
+    $cmd.Transaction = $Tx
+    $cmd.CommandText = "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'试用跟踪记录'"
+    try {
+        $rdr = $cmd.ExecuteReader()
+        try {
+            while ($rdr.Read()) {
+                $col = ([string]$rdr["COLUMN_NAME"]).Trim()
+                $dtype = ([string]$rdr["DATA_TYPE"]).Trim().ToLowerInvariant()
+                $maxLen = 0
+                if (-not $rdr.IsDBNull(2)) {
+                    $maxLen = [int]$rdr.GetValue(2)
+                }
+                $schema[$col] = @{
+                    data_type  = $dtype
+                    max_length = $maxLen
+                }
+            }
+        } finally {
+            $rdr.Close()
+        }
+    } finally {
+        $cmd.Dispose()
+    }
+    return $schema
+}
+
+function Normalize-CompareValue {
+    param([AllowNull()][object]$Val)
+    if ($null -eq $Val) { return "" }
+    return ([string]$Val).Trim()
+}
+
 function Add-TypedSqlParameter {
     param(
         [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlCommand]$Command,
         [Parameter(Mandatory = $true)][string]$ParamName,
         [Parameter(Mandatory = $true)][string]$ColumnType,
-        [AllowNull()][object]$Value
+        [AllowNull()][object]$Value,
+        [int]$MaxLength = 0
     )
+    $dtype = $ColumnType.Trim().ToLowerInvariant()
+    $sqlType = switch ($dtype) {
+        "smallint"      { [System.Data.SqlDbType]::SmallInt }
+        "int"           { [System.Data.SqlDbType]::Int }
+        "bigint"        { [System.Data.SqlDbType]::BigInt }
+        "tinyint"       { [System.Data.SqlDbType]::TinyInt }
+        "datetime"      { [System.Data.SqlDbType]::DateTime }
+        "smalldatetime" { [System.Data.SqlDbType]::SmallDateTime }
+        "varchar"       { [System.Data.SqlDbType]::VarChar }
+        "char"          { [System.Data.SqlDbType]::Char }
+        "nchar"         { [System.Data.SqlDbType]::NChar }
+        "ntext"         { [System.Data.SqlDbType]::NText }
+        "text"          { [System.Data.SqlDbType]::Text }
+        default         { [System.Data.SqlDbType]::NVarChar }
+    }
+    $isStringType = $dtype -in @("nvarchar", "varchar", "nchar", "char", "ntext", "text")
     if ($null -eq $Value) {
-        $sqlType = switch ($ColumnType) {
-            "smallint" { [System.Data.SqlDbType]::SmallInt }
-            "datetime" { [System.Data.SqlDbType]::DateTime }
-            default    { [System.Data.SqlDbType]::NVarChar }
+        if ($isStringType -and $MaxLength -gt 0 -and $dtype -notin @("ntext", "text")) {
+            $p = $Command.Parameters.Add($ParamName, $sqlType, $MaxLength)
+        } else {
+            $p = $Command.Parameters.Add($ParamName, $sqlType)
         }
-        $p = $Command.Parameters.Add($ParamName, $sqlType)
         $p.Value = [DBNull]::Value
         return
     }
 
-    switch ($ColumnType) {
+    switch ($dtype) {
         "smallint" {
             $parsed = [int16]0
             if (-not [int16]::TryParse([string]$Value, [ref]$parsed) -or $parsed -lt 0) {
@@ -324,18 +295,45 @@ function Add-TypedSqlParameter {
             $p = $Command.Parameters.Add($ParamName, [System.Data.SqlDbType]::SmallInt)
             $p.Value = $parsed
         }
-        "datetime" {
+        "int" {
+            $parsed = [int]0
+            if (-not [int]::TryParse([string]$Value, [ref]$parsed)) {
+                throw "Invalid int value '$Value' for parameter $ParamName"
+            }
+            $p = $Command.Parameters.Add($ParamName, [System.Data.SqlDbType]::Int)
+            $p.Value = $parsed
+        }
+        "tinyint" {
+            $parsed = [byte]0
+            if (-not [byte]::TryParse([string]$Value, [ref]$parsed)) {
+                throw "Invalid tinyint value '$Value' for parameter $ParamName"
+            }
+            $p = $Command.Parameters.Add($ParamName, [System.Data.SqlDbType]::TinyInt)
+            $p.Value = $parsed
+        }
+        { $_ -in @("datetime", "smalldatetime") } {
             $strVal = ([string]$Value).Trim().Replace(".", "-")
             $dt = [datetime]::MinValue
             if (-not [datetime]::TryParse($strVal, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) {
                 throw "Invalid datetime value '$Value' for parameter $ParamName"
             }
-            $p = $Command.Parameters.Add($ParamName, [System.Data.SqlDbType]::DateTime)
+            $p = $Command.Parameters.Add($ParamName, $sqlType)
             $p.Value = $dt
         }
         default {
             $strVal = [string]$Value
-            $p = $Command.Parameters.Add($ParamName, [System.Data.SqlDbType]::NVarChar, 500)
+            if ($MaxLength -gt 0 -and $strVal.Length -gt $MaxLength) {
+                throw "VALUE_TOO_LONG:Parameter $ParamName exceeds column max length ($($strVal.Length) > $MaxLength)"
+            }
+            if ($dtype -in @("ntext", "text")) {
+                $p = $Command.Parameters.Add($ParamName, $sqlType)
+            } elseif ($MaxLength -eq -1) {
+                $p = $Command.Parameters.Add($ParamName, $sqlType, -1)
+            } elseif ($MaxLength -gt 0) {
+                $p = $Command.Parameters.Add($ParamName, $sqlType, $MaxLength)
+            } else {
+                $p = $Command.Parameters.Add($ParamName, $sqlType, [Math]::Max(1, $strVal.Length))
+            }
             $p.Value = $strVal
         }
     }
@@ -486,7 +484,9 @@ function Invoke-Write {
                 }
             }
 
-            # Enforce overwrite protection inside Serializable transaction
+            # Enforce overwrite protection inside Serializable transaction (with UPDLOCK, HOLDLOCK)
+            $overwriteBeforeProp = $payload.PSObject.Properties["overwrite_before"]
+            $overwriteBeforeObj = if ($null -ne $overwriteBeforeProp) { $overwriteBeforeProp.Value } else { $null }
             if (-not $allowOverwrite) {
                 $conflicts = New-Object System.Collections.Generic.List[object]
                 foreach ($colName in $updatePairs.Keys) {
@@ -507,7 +507,42 @@ function Invoke-Write {
                         filled_columns = $conflicts
                     }
                 }
+            } else {
+                $mismatchList = New-Object System.Collections.Generic.List[object]
+                $hasNonEmptyTarget = $false
+                foreach ($colName in $updatePairs.Keys) {
+                    $actualNorm = Normalize-CompareValue $beforeRow["bottom_half"][$colName]
+                    if (-not [string]::IsNullOrEmpty($actualNorm)) {
+                        $hasNonEmptyTarget = $true
+                    }
+                    if ($null -ne $overwriteBeforeObj -and ($overwriteBeforeObj.PSObject.Properties.Name -contains $colName)) {
+                        $expectedNorm = Normalize-CompareValue $overwriteBeforeObj.$colName
+                        if ($expectedNorm -ne $actualNorm) {
+                            $mismatchList.Add(@{
+                                column   = $colName
+                                expected = $overwriteBeforeObj.$colName
+                                actual   = $beforeRow["bottom_half"][$colName]
+                            })
+                        }
+                    } elseif ($hasNonEmptyTarget -and -not [string]::IsNullOrEmpty($actualNorm)) {
+                        $mismatchList.Add(@{
+                            column   = $colName
+                            expected = $null
+                            actual   = $beforeRow["bottom_half"][$colName]
+                        })
+                    }
+                }
+                if ($mismatchList.Count -gt 0) {
+                    $tx.Rollback()
+                    Fail-Json -Code "OVERWRITE_CONFLICT" -Message "Concurrent modification or missing overwrite_before snapshot detected under UPDLOCK; re-preview before overwriting." -Details @{
+                        record_id   = $recId
+                        tracking_no = $trackNo
+                        mismatches  = $mismatchList
+                    }
+                }
             }
+
+            $columnSchema = Get-TrackingColumnSchema -Conn $conn -Tx $tx
 
             # Build strictly parameterized UPDATE from allowlisted column names only
             $setClauses = New-Object System.Collections.Generic.List[string]
@@ -528,9 +563,15 @@ function Invoke-Write {
                     $tx.Rollback()
                     Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '$colName' failed allowlist verification."
                 }
+                $colType = $AllowedWriteColumns[$canonicalCol]
+                $colMaxLen = 0
+                if ($columnSchema.ContainsKey($canonicalCol)) {
+                    $colType = $columnSchema[$canonicalCol]["data_type"]
+                    $colMaxLen = [int]$columnSchema[$canonicalCol]["max_length"]
+                }
                 $paramName = "@p$idx"
                 $setClauses.Add("[$canonicalCol] = $paramName")
-                Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedWriteColumns[$canonicalCol] -Value $updatePairs[$colName]
+                Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $colType -Value $updatePairs[$colName] -MaxLength $colMaxLen
                 $idx++
             }
 
@@ -572,35 +613,31 @@ function Invoke-Write {
             }
 
             $auditWarning = ""
+            $auditWritten = $false
             if ($DoCommit) {
                 $tx.Commit()
                 $committed = $true
 
-                try {
-                    $auditEntry = [ordered]@{
-                        timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
-                        action          = "qms_tracking_write"
-                        mode            = $mode
-                        oa_instance_id  = $oaInstanceId
-                        tracking_no     = $trackNo
-                        record_id       = $recId
-                        operator        = $operator
-                        caller          = $payload.caller
-                        note            = $note
-                        allow_overwrite = $allowOverwrite
-                        sections        = $payload.sections
-                        changed_columns = @($updatePairs.Keys)
-                        before          = $beforeSubset
-                        after           = $afterSubset
-                    }
-                    $auditDir = Split-Path -Parent $AuditPath
-                    if (-not [string]::IsNullOrWhiteSpace($auditDir) -and -not (Test-Path -LiteralPath $auditDir)) {
-                        New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-                    }
-                    $auditLine = ($auditEntry | ConvertTo-Json -Depth 12 -Compress) + [Environment]::NewLine
-                    [System.IO.File]::AppendAllText($AuditPath, $auditLine, [System.Text.UTF8Encoding]::new($false))
-                } catch {
-                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($_.Exception.Message)"
+                $auditEntry = [ordered]@{
+                    timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
+                    action          = "qms_tracking_write"
+                    mode            = $mode
+                    oa_instance_id  = $oaInstanceId
+                    tracking_no     = $trackNo
+                    record_id       = $recId
+                    operator        = $operator
+                    caller          = $payload.caller
+                    note            = $note
+                    allow_overwrite = $allowOverwrite
+                    sections        = $payload.sections
+                    changed_columns = @($updatePairs.Keys)
+                    before          = $beforeSubset
+                    after           = $afterSubset
+                }
+                $auditRes = Append-QmsAuditLog -AuditPath $AuditPath -Entry $auditEntry -Depth 12
+                $auditWritten = [bool]$auditRes.written
+                if (-not $auditWritten) {
+                    $auditWarning = "Committed to NUVOSQL successfully, but failed to append audit log: $($auditRes.warning)"
                 }
             } else {
                 # Default DRY-RUN: always roll back after reading before/after
@@ -608,11 +645,12 @@ function Invoke-Write {
             }
 
             $outPayload = @{
-                ok          = $true
-                action      = "write"
-                mode        = if ($DoCommit) { "commit" } else { "dry_run" }
-                committed   = $DoCommit
-                tracking_no = $trackNo
+                ok                = $true
+                action            = "write"
+                mode              = if ($DoCommit) { "commit" } else { "dry_run" }
+                committed         = $DoCommit
+                audit_log_written = $auditWritten
+                tracking_no       = $trackNo
                 record_id   = $recId
                 rowcount    = $affected
                 before      = $beforeSubset
@@ -636,7 +674,7 @@ function Invoke-Write {
             if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try { $tx.Rollback() } catch { }
             }
-            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
                 Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }
@@ -646,7 +684,7 @@ function Invoke-Write {
             if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch { } }
         }
         if ($shouldRetry) {
-            Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
+            Wait-QmsDeadlockBackoff -Attempt $attempt -DelaysMs $retryDelaysMs
         }
     }
 }

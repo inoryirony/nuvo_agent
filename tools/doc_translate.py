@@ -34,6 +34,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -235,11 +236,22 @@ def _split_allowed_dirs_env(raw: str) -> list[str]:
 def _get_allowed_roots() -> tuple[bool, list[Path], str, str]:
     """Return ``(enforced, resolved_roots, err_code, err_msg)`` for PULSAR_DOC_ALLOWED_DIRS.
 
-    When PULSAR_DOC_ALLOWED_DIRS is present in ``os.environ`` but empty/whitespace,
-    fails closed with ``CONFIG_ERROR`` rather than silently disabling allowlist checks.
+    Fail-closed policy (aligned with ``image_ops.py`` / ``eda_audit.py``):
+      - When PULSAR_DOC_ALLOWED_DIRS is present in ``os.environ`` but empty/whitespace,
+        fails closed with ``CONFIG_ERROR``.
+      - When PULSAR_DOC_ALLOWED_DIRS is absent, fails closed with ``CONFIG_ERROR``
+        unless ``PULSAR_DOC_ALLOW_UNRESTRICTED=1`` is explicitly set for local CLI use.
     """
     if "PULSAR_DOC_ALLOWED_DIRS" not in os.environ:
-        return False, [], "", ""
+        if str(os.environ.get("PULSAR_DOC_ALLOW_UNRESTRICTED") or "").strip() == "1":
+            return False, [], "", ""
+        return (
+            True,
+            [],
+            "CONFIG_ERROR",
+            "no allowed directories configured (fail-closed): set PULSAR_DOC_ALLOWED_DIRS "
+            "or PULSAR_DOC_ALLOW_UNRESTRICTED=1 for local CLI use",
+        )
     raw = os.environ.get("PULSAR_DOC_ALLOWED_DIRS", "")
     if not raw.strip():
         return (
@@ -745,6 +757,32 @@ def _count_pdf_pages(pdf_path: Path) -> int | None:
     return single_pages if single_pages > 0 else None
 
 
+def _kill_process_tree(pid: int) -> None:
+    """Terminate *pid* and its entire descendant process tree."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def _run_soffice_convert(
     soffice_bin: str,
     input_path: Path,
@@ -769,21 +807,32 @@ def _run_soffice_convert(
             str(staging_dir),
             str(input_path),
         ]
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
         try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=timeout_sec,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return None, f"LibreOffice conversion timed out after {timeout_sec}s"
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             return None, f"failed to execute LibreOffice ({soffice_bin}): {exc}"
+        try:
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc.pid)
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            return None, f"LibreOffice conversion timed out after {timeout_sec}s"
 
-        stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip()
-        stdout_txt = proc.stdout.decode("utf-8", errors="replace").strip()
+        stderr_txt = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+        stdout_txt = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:
             err_detail = stderr_txt or stdout_txt or f"exit code {proc.returncode}"
             return None, f"LibreOffice conversion failed (rc={proc.returncode}): {err_detail[:400]}"

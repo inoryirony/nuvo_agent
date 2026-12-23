@@ -12,7 +12,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adapters.erp import erp_stock_draft as mod
 
-CALLER = {"principal": "wh_op", "contact_id": "dws:uid_wh", "account": {"newnuvo": "zly"}}
+CALLER = {
+    "principal": "wh_op",
+    "contact_id": "dws:uid_wh",
+    "chat_type": "dm",
+    "run_id": "turn-1",
+    "account": {"newnuvo": "zly"},
+}
+
+
+def _caller_turn(base: dict[str, Any], run_id: str) -> dict[str, Any]:
+    return {**base, "chat_type": "dm", "run_id": run_id}
 
 
 def _setup_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -43,7 +53,7 @@ def test_describe_protocol_exposes_three_tools() -> None:
     assert names["check_stock"]["lock"] == "erp_read"
 
     assert names["stock_out_2001"]["action"] == "stock_out_2001"
-    assert names["stock_out_2001"]["lock"] == "erp_stock_out"
+    assert names["stock_out_2001"]["lock"] == "erp_stock_draft"
     assert names["stock_out_2001"]["dry_run_when"] == {"commit": False}
 
     draft = names["stock_draft"]
@@ -167,7 +177,7 @@ def test_inbound_receipt_skips_shortage_block_but_verifies_item_and_supports_po_
     commit_res = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": CALLER,
+            "caller": _caller_turn(CALLER, "turn-2"),
             "arguments": {**base_args, "commit": True, "preview_token": token, "note": "车间确认产成品入库"},
         }
     )
@@ -294,7 +304,7 @@ def test_preview_token_binds_event_no_and_po_no_and_blocks_cross_event_replay(
             mod.handle_request(
                 {
                     "action": "stock_draft",
-                    "caller": CALLER,
+                    "caller": _caller_turn(CALLER, "turn-2"),
                     "arguments": {
                         **base,
                         "event_no": target_event,
@@ -311,7 +321,7 @@ def test_preview_token_binds_event_no_and_po_no_and_blocks_cross_event_replay(
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": CALLER,
+                "caller": _caller_turn(CALLER, "turn-2"),
                 "arguments": {
                     **base,
                     "event_no": "1005",
@@ -329,7 +339,7 @@ def test_preview_token_binds_event_no_and_po_no_and_blocks_cross_event_replay(
         mod.handle_request(
             {
                 "action": "stock_out_2001",
-                "caller": CALLER,
+                "caller": _caller_turn(CALLER, "turn-2"),
                 "arguments": {
                     "database": "newnuvo",
                     "warehouse": "10",
@@ -348,7 +358,7 @@ def test_preview_token_binds_event_no_and_po_no_and_blocks_cross_event_replay(
     ok = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": CALLER,
+            "caller": _caller_turn(CALLER, "turn-2"),
             "arguments": {
                 **base,
                 "event_no": "1005",
@@ -367,7 +377,7 @@ def test_preview_token_binds_event_no_and_po_no_and_blocks_cross_event_replay(
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": CALLER,
+                "caller": _caller_turn(CALLER, "turn-3"),
                 "arguments": {
                     **base,
                     "event_no": "1005",
@@ -429,7 +439,8 @@ def test_run_stock_new_args_doc_prefix_and_fail_loud_error_lines(
 
     def _fake_ps(script: Path, args: list[str], *, timeout_sec: float = 25.0) -> tuple[int, str, str]:
         recorded_args.append(args)
-        return 0, "Created draft s2026000456 (status=新单)\n", ""
+        marker = "[committed]" if "-Commit" in args else "[dry-run] rolled back"
+        return 0, f"s2026000456~1013~s~新单~1~-~0~0~0~10\n{marker}\n", ""
 
     monkeypatch.setattr(mod, "run_powershell", _fake_ps)
 
@@ -452,6 +463,47 @@ def test_run_stock_new_args_doc_prefix_and_fail_loud_error_lines(
     assert "-DeptNo" not in ps_args
     assert "-PoNo" in ps_args and ps_args[ps_args.index("-PoNo") + 1] == "WW-2026-01"
     assert "-Commit" in ps_args
+
+    # Missing [committed] or mixed [dry-run] marker fails closed (ERP_WRITE_UNCONFIRMED)
+    for bad_out in ("Created draft s2026000456\n", "s2026000456~1013\n[dry-run] rolled back\n", "s2026000456\n[committed]\n[dry-run]\n"):
+        monkeypatch.setattr(mod, "run_powershell", lambda _s, _a, _o=bad_out, **_k: (0, _o, ""))
+        with pytest.raises(mod.AdapterError) as exc_unconf:
+            mod.run_stock_new(
+                event_no="1013",
+                session_file=session_file,
+                database="newnuvo",
+                warehouse="05",
+                dept_no="",
+                items_arg="ITEM01:10",
+                dj_no="",
+                by_man="",
+                po_no="",
+                commit=True,
+                note="外协退料确认",
+            )
+        assert exc_unconf.value.code == "ERP_WRITE_UNCONFIRMED"
+
+    # Embedded doc-like token in arbitrary text line must NOT be guessed as account_no
+    monkeypatch.setattr(
+        mod,
+        "run_powershell",
+        lambda _s, _a, **_k: (0, "note mentioned s2026999999 earlier\n[committed]\n", ""),
+    )
+    res_no_guess = mod.run_stock_new(
+        event_no="1013",
+        session_file=session_file,
+        database="newnuvo",
+        warehouse="05",
+        dept_no="",
+        items_arg="ITEM01:10",
+        dj_no="",
+        by_man="",
+        po_no="",
+        commit=True,
+        note="外协退料确认",
+    )
+    assert res_no_guess["account_no"] == ""
+    assert "account_no_warning" in res_no_guess
 
     # Fail-loud even if rc == 0 when output contains [deny / [reject / [err
     for err_line in ("[deny] xt_yhqx missing 011004", "[reject] bad warehouse", "[err] db failed"):
@@ -536,7 +588,7 @@ def test_all_four_inbound_events_succeed_with_expected_menu_and_prefix(
     commit = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": CALLER,
+            "caller": _caller_turn(CALLER, "turn-2"),
             "arguments": {
                 **args,
                 "commit": True,
@@ -685,7 +737,13 @@ def test_material_issue_events_support_dry_run_and_enforce_shortage(
         lambda **kw: {"raw_output": f"dry-run {kw['event_no']}", "account_no": None},
     )
 
-    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    caller_wxl = {
+        "principal": "WXL",
+        "contact_id": "dws:uid_wxl",
+        "chat_type": "dm",
+        "run_id": "wxl-turn-1",
+        "account": {"newnuvo": "wxl"},
+    }
     # Shortage blocked
     with pytest.raises(mod.AdapterError) as exc_short:
         mod.handle_request(
@@ -732,7 +790,7 @@ def test_material_issue_events_support_dry_run_and_enforce_shortage(
     commit_res = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": caller_wxl,
+            "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
             "arguments": {
                 "event_no": event_no,
                 "warehouse": "01",
@@ -746,14 +804,14 @@ def test_material_issue_events_support_dry_run_and_enforce_shortage(
     assert commit_res["ok"] is True
     assert commit_res["mode"] == "commit"
     assert commit_res["account_no"] == "f20261212001"
-    assert "姚虎" in commit_res["status_hint"]
+    assert "业务审批负责人" in commit_res["status_hint"]
 
     # Replay with same token blocked
     with pytest.raises(mod.AdapterError) as exc_replay:
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": caller_wxl,
+                "caller": _caller_turn(caller_wxl, "wxl-turn-3"),
                 "arguments": {
                     "event_no": event_no,
                     "warehouse": "01",
@@ -783,7 +841,13 @@ def test_stock_draft_propagates_account_no_warning(
         "run_stock_new",
         lambda **kw: {"raw_output": "committed without doc no", "account_no": None, "account_no_warning": "doc no missing"},
     )
-    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    caller_wxl = {
+        "principal": "WXL",
+        "contact_id": "dws:uid_wxl",
+        "chat_type": "dm",
+        "run_id": "wxl-turn-1",
+        "account": {"newnuvo": "wxl"},
+    }
     dry = mod.handle_request(
         {
             "action": "stock_draft",
@@ -794,7 +858,7 @@ def test_stock_draft_propagates_account_no_warning(
     res = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": caller_wxl,
+            "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
             "arguments": {
                 "event_no": "2003",
                 "warehouse": "01",
@@ -813,7 +877,13 @@ def test_picking_events_allow_shortage_two_phase_and_token_binding(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event_no: str
 ) -> None:
     _setup_env(monkeypatch, tmp_path)
-    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    caller_wxl = {
+        "principal": "WXL",
+        "contact_id": "dws:uid_wxl",
+        "chat_type": "dm",
+        "run_id": "wxl-turn-1",
+        "account": {"newnuvo": "wxl"},
+    }
     monkeypatch.setattr(
         mod,
         "query_stock",
@@ -879,7 +949,7 @@ def test_picking_events_allow_shortage_two_phase_and_token_binding(
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": caller_wxl,
+                "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
                 "arguments": {
                     "event_no": event_no,
                     "warehouse": "01",
@@ -897,7 +967,7 @@ def test_picking_events_allow_shortage_two_phase_and_token_binding(
     commit = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": caller_wxl,
+            "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
             "arguments": {
                 "event_no": event_no,
                 "warehouse": "01",
@@ -914,7 +984,7 @@ def test_picking_events_allow_shortage_two_phase_and_token_binding(
     assert commit["allow_shortage"] is True
     assert commit["stock_check"] == "warning_only_allow_shortage"
     assert len(commit["shortages"]) == 1
-    assert "姚虎" in commit["status_hint"]
+    assert "业务审批负责人" in commit["status_hint"]
     assert "含欠料项" in commit["status_hint"]
 
 
@@ -980,7 +1050,13 @@ def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _setup_env(monkeypatch, tmp_path)
-    caller_wxl = {"principal": "WXL", "contact_id": "dws:uid_wxl", "account": {"newnuvo": "wxl"}}
+    caller_wxl = {
+        "principal": "WXL",
+        "contact_id": "dws:uid_wxl",
+        "chat_type": "dm",
+        "run_id": "wxl-turn-1",
+        "account": {"newnuvo": "wxl"},
+    }
     captured_notes: list[str] = []
 
     def _fake_write(**kw: Any) -> dict[str, Any]:
@@ -1039,7 +1115,7 @@ def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": caller_wxl,
+                "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
                 "arguments": {
                     "event_no": "2002",
                     "warehouse": "01",
@@ -1058,7 +1134,7 @@ def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": caller_wxl,
+                "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
                 "arguments": {
                     "event_no": "2002",
                     "warehouse": "01",
@@ -1095,7 +1171,7 @@ def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
         mod.handle_request(
             {
                 "action": "stock_draft",
-                "caller": caller_wxl,
+                "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
                 "arguments": {
                     "event_no": "2002",
                     "warehouse": "01",
@@ -1118,7 +1194,7 @@ def test_allow_shortage_blocks_blank_check_toctou_escalation_and_ghost_sku(
     ok_commit = mod.handle_request(
         {
             "action": "stock_draft",
-            "caller": caller_wxl,
+            "caller": _caller_turn(caller_wxl, "wxl-turn-2"),
             "arguments": {
                 "event_no": "2002",
                 "warehouse": "01",
@@ -1212,7 +1288,7 @@ def test_duplicate_outbound_draft_is_blocked_across_accounts(
         )
     assert exc.value.code == "DUPLICATE_STOCK_DOC"
     assert exc.value.details["existing_docs"][0]["doc_id"] == "f202605791"
-    assert "姚虎" in exc.value.details["next_action"]
+    assert "业务审批负责人" in exc.value.details["next_action"]
     assert called_write is False
 
 
@@ -1235,7 +1311,7 @@ def test_duplicate_guard_ignores_older_or_resized_drafts(
         {"old": _dup_doc("old", days_ago=18, lines=lines)},
         {"old": _dup_doc("old", days_ago=3, lines=lines)},
     ):
-        monkeypatch.setattr(mod, "query_recent_docs", lambda *a, **k: docs)
+        monkeypatch.setattr(mod, "query_recent_docs", lambda *a, _docs=docs, **k: _docs)
         res = mod.handle_request(
             {
                 "action": "stock_draft",
@@ -1266,7 +1342,7 @@ def test_duplicate_guard_ignores_older_or_resized_drafts(
     assert res["duplicate_check"] == "clear"
 
 
-def test_duplicate_guard_fails_open_with_warning_and_skips_inbound(
+def test_duplicate_guard_fails_closed_and_skips_inbound(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _setup_env(monkeypatch, tmp_path)
@@ -1285,20 +1361,25 @@ def test_duplicate_guard_fails_open_with_warning_and_skips_inbound(
         raise mod.AdapterError("ERP_QUERY_ERROR", "ledger busy")
 
     monkeypatch.setattr(mod, "query_recent_docs", _err)
-    res = mod.handle_request(
-        {
-            "action": "stock_draft",
-            "caller": CALLER,
-            "arguments": {
-                "event_no": "2005",
-                "warehouse": "01",
-                "items": [{"item_no": "ITEM01", "qty": 2}],
-                "commit": False,
-            },
-        }
-    )
-    assert res["duplicate_check"] == "unavailable"
-    assert "ledger busy" in res["duplicate_check_warning"]
+    with pytest.raises(mod.AdapterError) as exc_dup_err:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "2005",
+                    "warehouse": "01",
+                    "items": [{"item_no": "ITEM01", "qty": 2}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_dup_err.value.code == "ERP_QUERY_ERROR"
+
+    # Truncated duplicate-check output also fails closed
+    with pytest.raises(mod.AdapterError) as exc_trunc:
+        mod.parse_recent_doc_rows("...[truncated]\n")
+    assert exc_trunc.value.code == "ERP_QUERY_INCOMPLETE"
 
     def _never(*_a: Any, **_k: Any) -> dict[str, Any]:
         raise AssertionError("inbound receipts must not run the repeat-draft check")
@@ -1319,10 +1400,11 @@ def test_duplicate_guard_fails_open_with_warning_and_skips_inbound(
     assert res["duplicate_check"] == "not_checked"
 
 
-def test_insufficient_stock_points_employee_to_yaohu(
+def test_insufficient_stock_uses_configurable_approver_label_without_hardcoded_name(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _setup_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("NUVO_STOCK_APPROVER_LABEL", raising=False)
     monkeypatch.setattr(
         mod,
         "query_stock",
@@ -1343,7 +1425,101 @@ def test_insufficient_stock_points_employee_to_yaohu(
                 }
             )
         assert exc.value.code == "INSUFFICIENT_STOCK"
-        assert "姚虎" in exc.value.details["next_action"]
+        assert "业务审批负责人" in exc.value.details["next_action"]
+
+    monkeypatch.setenv("NUVO_STOCK_APPROVER_LABEL", "仓储主管")
+    with pytest.raises(mod.AdapterError) as exc_custom:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "2005",
+                    "warehouse": "01",
+                    "items": [{"item_no": "ITEM01", "qty": 9}],
+                    "commit": False,
+                },
+            }
+        )
+    assert "仓储主管" in exc_custom.value.details["next_action"]
+    src = Path(mod.__file__).read_text(encoding="utf-8")
+    assert "姚虎" not in src
+
+
+def test_stock_draft_dm_only_same_turn_and_delimiter_cp936_guards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {i: mod.StockSnapshot(i, Decimal("100"), Decimal("0")) for i in items},
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_stock_new",
+        lambda **kw: {"account_no": "s2026000010" if kw["commit"] else "", "raw_output": "[dry-run]"},
+    )
+    dry = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": CALLER,
+            "arguments": {"event_no": "1005", "warehouse": "10", "items": [{"item_no": "ITEM01", "qty": 2}], "commit": False},
+        }
+    )
+
+    # Same-turn commit rejected before touching ERP
+    with pytest.raises(mod.AdapterError) as exc_same:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": CALLER,
+                "arguments": {
+                    "event_no": "1005",
+                    "warehouse": "10",
+                    "items": [{"item_no": "ITEM01", "qty": 2}],
+                    "commit": True,
+                    "preview_token": dry["preview_token"],
+                    "note": "同回合试图直接提交",
+                },
+            }
+        )
+    assert exc_same.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    # Group/synthetic commit rejected before touching ERP
+    for bad_caller in (
+        {**CALLER, "chat_type": "group", "run_id": "turn-2"},
+        {**CALLER, "synthetic": True, "run_id": "turn-2"},
+    ):
+        with pytest.raises(mod.AdapterError) as exc_dm:
+            mod.handle_request(
+                {
+                    "action": "stock_draft",
+                    "caller": bad_caller,
+                    "arguments": {
+                        "event_no": "1005",
+                        "warehouse": "10",
+                        "items": [{"item_no": "ITEM01", "qty": 2}],
+                        "commit": True,
+                        "preview_token": dry["preview_token"],
+                        "note": "群聊或合成尝试提交",
+                    },
+                }
+            )
+        assert exc_dm.value.code == "DM_ONLY"
+
+    # Comma, semicolon, and non-CP936 emoji rejected
+    for bad_val in ("A,B", "A;B", "A~B", "A--B"):
+        with pytest.raises(mod.AdapterError):
+            mod._validate_optional_text("dj_no", bad_val)
+    with pytest.raises(mod.AdapterError) as exc_enc:
+        mod._validate_optional_text("by_man", "测试✅")
+    assert exc_enc.value.code == "INVALID_ENCODING"
+
+    # None in account dict rejected strictly (no None -> "None")
+    with pytest.raises(mod.AdapterError) as exc_none:
+        mod.resolve_erp_bh({"principal": "dws:u1", "account": {"newnuvo": None}}, "newnuvo")
+    assert exc_none.value.code == "UNBOUND_ERP_ACCOUNT"
 
 
 def test_check_stock_skips_ensure_session_while_writes_keep_guardrail(

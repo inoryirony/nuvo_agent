@@ -3,8 +3,8 @@
 
 Centralizes:
 - Structured `AdapterError`
-- Cross-platform file locking (`msvcrt.locking` on Windows / `fcntl.flock` on POSIX)
-  and atomic JSON persistence (`mkstemp` + `fsync` + `os.replace`)
+- Cross-platform file locking (Win32 `LockFileEx` on Windows / `fcntl.flock` on POSIX)
+  and atomic JSON persistence (`mkstemp` + `fsync` + retry `os.replace`)
 - `TwoPhaseGuard` (delegating HMAC crypto to `adapters._common` -> Pulsar `preview_token`,
   adding locked `.minted.json` same-turn commit guard and fast-fail preflight checks)
 - `require_dm_only` (DM-only + non-synthetic guard)
@@ -68,45 +68,102 @@ def _build_error(
     return error_cls(code, message)
 
 
-def _lock_file(fp: Any) -> None:
-    if sys.platform == "win32":
-        import msvcrt
+def _win_lock_apis() -> tuple[Any, type[Any]]:
+    import ctypes
+    from ctypes import wintypes
 
-        fp.seek(0, os.SEEK_END)
-        if fp.tell() == 0:
-            fp.write(b"\x00")
-            fp.flush()
-        fp.seek(0)
-        msvcrt.locking(fp.fileno(), msvcrt.LK_LOCK, 1)
-    else:
-        import fcntl
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        raise RuntimeError("ctypes.WinDLL is unavailable on this platform")
+    k32 = win_dll("kernel32", use_last_error=True)
 
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    k32.LockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.LockFileEx.restype = wintypes.BOOL
+    k32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.UnlockFileEx.restype = wintypes.BOOL
+    return k32, _Overlapped
 
 
-def _unlock_file(fp: Any) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        fp.seek(0)
-        msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+def _replace_with_retry(src: str | Path, dst: Path) -> None:
+    """Replace `dst` with `src`, retrying transient Windows `PermissionError`."""
+    for attempt in range(1, 9):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= 8:
+                raise
+            time.sleep(0.02 * attempt)
 
 
 @contextmanager
 def file_lock(lock_path: Path) -> Generator[None, None, None]:
-    """Acquire an exclusive cross-platform advisory/mandatory lock on `lock_path`."""
+    """Acquire an exclusive cross-platform advisory lock (Win32 LockFileEx / POSIX flock)."""
     target = Path(lock_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a+b") as fp:
-        _lock_file(fp)
-        try:
-            yield
-        finally:
-            _unlock_file(fp)
+    fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    win_api: Any = None
+    win_handle: Any = None
+    win_ov: Any = None
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            import msvcrt
+
+            win_api, overlapped_cls = _win_lock_apis()
+            win_handle = msvcrt.get_osfhandle(fd)
+            win_ov = overlapped_cls()
+            if not win_api.LockFileEx(win_handle, 0x2, 0, 1, 0, ctypes.byref(win_ov)):
+                get_last_error = getattr(ctypes, "get_last_error", None)
+                win_error = getattr(ctypes, "WinError", None)
+                err_code = int(get_last_error()) if callable(get_last_error) else 0
+                if callable(win_error):
+                    raise win_error(err_code)
+                raise OSError(err_code, "LockFileEx failed")
+            acquired = True
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            acquired = True
+        yield
+    finally:
+        if acquired:
+            try:
+                if sys.platform == "win32" and win_api is not None and win_handle is not None and win_ov is not None:
+                    import ctypes
+
+                    win_api.UnlockFileEx(win_handle, 0, 1, 0, ctypes.byref(win_ov))
+                elif sys.platform != "win32":
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def load_json_dict(path: Path) -> dict[str, Any]:
@@ -175,7 +232,7 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             tmp_fp.write(payload_bytes)
             tmp_fp.flush()
             os.fsync(tmp_fp.fileno())
-        os.replace(tmp_name, target)
+        _replace_with_retry(tmp_name, target)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -226,17 +283,25 @@ class TwoPhaseGuard:
                 "PREVIEW_STORE_ERROR",
                 f"Cannot lock minted preview token store: {exc}",
             ) from exc
+        commit_run_id = str(caller.get("run_id") or "").strip()
+        if not commit_run_id:
+            raise _build_error(
+                self.error_cls,
+                "SAME_TURN_COMMIT_FORBIDDEN",
+                "Formal commit requires a non-empty caller run_id to verify it runs in a new turn after dry-run.",
+                details={"run_id": None},
+            )
         rec = existing.get(self.token_fingerprint(token))
         if isinstance(rec, dict):
             mint_run_id = str(rec.get("run_id") or "").strip()
-            commit_run_id = str(caller.get("run_id") or "").strip()
-            if mint_run_id and (not commit_run_id or commit_run_id == mint_run_id):
+            missing_mint_run = rec.get("missing_run_id") is True or not mint_run_id
+            if missing_mint_run or commit_run_id == mint_run_id:
                 raise _build_error(
                     self.error_cls,
                     "SAME_TURN_COMMIT_FORBIDDEN",
                     "Dry-run preview (commit=false) and formal commit (commit=true) cannot run in the same turn; "
                     "show the preview to the user and wait for explicit confirmation in a new turn.",
-                    details={"run_id": commit_run_id or None},
+                    details={"run_id": commit_run_id, "mint_run_id_missing": missing_mint_run},
                 )
 
     def _check_not_already_used(self, token: str) -> None:
@@ -309,43 +374,46 @@ class TwoPhaseGuard:
             error_cls=self.error_cls,
         )
         run_id = str(caller.get("run_id") or "").strip()
-        if run_id:
-            now = int(time.time()) if now_ts is None else int(now_ts)
-            cutoff = now - max(self.retention_sec, self.ttl_sec)
-            lock_path = self.minted_store_path.with_name(f"{self.minted_store_path.name}.lock")
-            try:
-                with file_lock(lock_path):
-                    existing = _load_store_strict(self.minted_store_path, error_cls=self.error_cls)
-                    cleaned: dict[str, Any] = {}
-                    for k, v in existing.items():
-                        if not isinstance(k, str) or not isinstance(v, dict):
-                            continue
-                        ts_val = v.get("ts")
-                        exp_val = v.get("exp")
-                        keep_by_ts = (
-                            isinstance(ts_val, (int, float))
-                            and not isinstance(ts_val, bool)
-                            and int(ts_val) >= cutoff
-                        )
-                        keep_by_exp = (
-                            isinstance(exp_val, (int, float))
-                            and not isinstance(exp_val, bool)
-                            and int(exp_val) + self.retention_sec >= now
-                        )
-                        if keep_by_ts or keep_by_exp:
-                            cleaned[k] = v
-                    cleaned[self.token_fingerprint(token)] = {
-                        "run_id": run_id,
-                        "ts": now,
-                        "exp": int(exp_ts),
-                    }
-                    atomic_write_json(self.minted_store_path, cleaned)
-            except OSError as exc:
-                raise _build_error(
-                    self.error_cls,
-                    "PREVIEW_STORE_ERROR",
-                    f"Cannot persist minted preview token metadata: {exc}",
-                ) from exc
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        cutoff = now - max(self.retention_sec, self.ttl_sec)
+        lock_path = self.minted_store_path.with_name(f"{self.minted_store_path.name}.lock")
+        try:
+            with file_lock(lock_path):
+                existing = _load_store_strict(self.minted_store_path, error_cls=self.error_cls)
+                cleaned: dict[str, Any] = {}
+                for k, v in existing.items():
+                    if not isinstance(k, str) or not isinstance(v, dict):
+                        continue
+                    ts_val = v.get("ts")
+                    exp_val = v.get("exp")
+                    keep_by_ts = (
+                        isinstance(ts_val, (int, float))
+                        and not isinstance(ts_val, bool)
+                        and int(ts_val) >= cutoff
+                    )
+                    keep_by_exp = (
+                        isinstance(exp_val, (int, float))
+                        and not isinstance(exp_val, bool)
+                        and int(exp_val) + self.retention_sec >= now
+                    )
+                    if keep_by_ts or keep_by_exp:
+                        cleaned[k] = v
+                entry: dict[str, Any] = {
+                    "run_id": run_id,
+                    "ts": now,
+                    "exp": int(exp_ts),
+                }
+                if not run_id:
+                    # Explicitly mark missing run_id so commit fails closed instead of allowing same-turn self-approval.
+                    entry["missing_run_id"] = True
+                cleaned[self.token_fingerprint(token)] = entry
+                atomic_write_json(self.minted_store_path, cleaned)
+        except OSError as exc:
+            raise _build_error(
+                self.error_cls,
+                "PREVIEW_STORE_ERROR",
+                f"Cannot persist minted preview token metadata: {exc}",
+            ) from exc
         return token
 
     def consume(

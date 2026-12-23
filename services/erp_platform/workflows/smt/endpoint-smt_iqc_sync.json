@@ -3,7 +3,7 @@
   "kind": "command",
   "command": [
     "D:\\work\\pulsar\\.venv\\Scripts\\python.exe",
-    "D:\\work\\erp-platform\\workflows\\smt\\probe_smt_iqc.py"
+    "D:\\work\\nuvo_agent\\services\\erp_platform\\workflows\\smt\\probe_smt_iqc.py"
   ],
   "env_passthrough": [
     "PATH",
@@ -17,7 +17,9 @@
     "USERPROFILE",
     "PSModulePath",
     "PYTHONUTF8",
+    "ERP_STATE_DIR",
     "SMT_STATE_DB",
+    "SMT_QMS_QUERY_PY",
     "SMT_QMS_ACCOUNT",
     "SMT_IQC_LOOKBACK_DAYS"
   ],

@@ -7,6 +7,9 @@ import json
 import struct
 import zipfile
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from tools import eda_audit
 
@@ -557,3 +560,85 @@ def test_qty_zero_filtered_repeated_header_biff5_tsv_xlsx_rph_and_bad_stdin(
     monkeypatch.setattr(sys, "stdout", out)  # type: ignore[attr-defined]
     assert eda_audit.main(["--invoke"]) == 0
     assert json.loads(out.getvalue())["code"] == "INVALID_PAYLOAD"
+
+
+def test_validate_input_path_blocks_symlink_and_junction_before_resolve(tmp_path: Path) -> None:
+    import os
+    import types
+
+    root = tmp_path / "allowed"
+    root.mkdir()
+    real_file = root / "board.SchDoc"
+    real_file.write_bytes(_build_synthetic_sch())
+
+    if hasattr(os, "symlink"):
+        link_in_root = root / "alias.SchDoc"
+        link_in_root.symlink_to(real_file)
+        try:
+            eda_audit._validate_input_path(str(link_in_root), [root.resolve()])
+            raise AssertionError("expected symlink inside allowed root to be rejected before resolve")
+        except eda_audit.EdaAuditError as exc:
+            assert "access denied" in str(exc)
+
+    # Simulated Windows junction reparse point on target path
+    def _fake_junction(_p: Path) -> Any:
+        return types.SimpleNamespace(
+            st_mode=0o100644,
+            st_file_attributes=0x0400,
+            st_reparse_tag=0xA0000003,
+        )
+
+    try:
+        eda_audit._validate_input_path(
+            str(real_file),
+            [root.resolve()],
+            lstat_fn=_fake_junction,
+            is_windows=True,
+        )
+        raise AssertionError("expected Windows junction reparse point to be rejected")
+    except eda_audit.EdaAuditError as exc:
+        assert "access denied" in str(exc)
+
+    # Simulated OneDrive cloud placeholder reparse tag must remain allowed
+    def _fake_onedrive(_p: Path) -> Any:
+        return types.SimpleNamespace(
+            st_mode=0o100644,
+            st_file_attributes=0x0400,
+            st_reparse_tag=0x9000001A,
+        )
+
+    ok_path = eda_audit._validate_input_path(
+        str(real_file),
+        [root.resolve()],
+        lstat_fn=_fake_onedrive,
+        is_windows=True,
+    )
+    assert ok_path == real_file.resolve()
+
+
+def test_code_pkg_regex_configurable_via_env_and_param(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        ["物料编码", "物料名称", "型号规格", "数量", "位号"],
+        ["ACME-RES-0603-10K", "贴片电阻", "1206-1/4W-10KΩ±5%", 1, "R1"],
+    ]
+
+    # Default NuVo pattern does not match ACME code
+    bom_default = eda_audit._parse_bom_table(rows)
+    assert bom_default["bom_code_package_hints"] == []
+
+    # Env var configures full SMD package capture group
+    monkeypatch.setenv("EDA_AUDIT_CODE_PKG_REGEX", r"ACME-RES-(0402|0603|0805|1206)-")
+    bom_env = eda_audit._parse_bom_table(rows)
+    assert [h["code_prefix_pkg"] for h in bom_env["bom_code_package_hints"]] == ["0603"]
+
+    # Explicit parameter overrides env var
+    bom_param = eda_audit._parse_bom_table(rows, code_pkg_regex=r"NO_MATCH_(0402)")
+    assert bom_param["bom_code_package_hints"] == []
+
+    # Invalid regex and missing capture group fail closed with CONFIG_ERROR
+    for bad_pat in (r"[unclosed", r"ACME-RES-0603"):
+        try:
+            eda_audit._parse_bom_table(rows, code_pkg_regex=bad_pat)
+            raise AssertionError(f"expected CONFIG_ERROR for {bad_pat!r}")
+        except eda_audit.EdaAuditError as exc:
+            assert "CONFIG_ERROR" in str(exc)

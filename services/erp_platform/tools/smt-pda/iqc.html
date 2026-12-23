@@ -162,9 +162,13 @@ textarea.note-input:focus{border-color:var(--brand)}
 
     <!-- Pending IQC List -->
     <div class="card">
-      <div class="row" style="margin-bottom:4px">
+      <div class="row" style="margin-bottom:4px;flex-wrap:wrap">
         <div class="title">待检清单 <span id="pendingCnt" class="pill pill-warn">0</span></div>
-        <span class="muted">每 15 秒自动同步</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="all" onclick="setScope('all')">全部电子仓</button>
+          <button type="button" class="btn btn-sm btn-ghost scope-btn" data-scope="smt" onclick="setScope('smt')">仅贴片</button>
+          <span class="muted">15s同步</span>
+        </div>
       </div>
       <div id="pendingList"><div class="muted" style="text-align:center;padding:16px 0">加载中...</div></div>
     </div>
@@ -191,6 +195,7 @@ const S = {
   inspector: localStorage.getItem('iqc_inspector') || '汪燕玲',
   inspectors: [{id:'wyl',name:'汪燕玲'},{id:'ssg',name:'沈曙光'}],
   mode: 'dry_run',
+  scope: localStorage.getItem('iqc_scope') === 'smt' ? 'smt' : 'all',
   tab: 'scan',
   histFilter: 'all',
   pending: [],
@@ -550,9 +555,22 @@ function renderHistory(){
   }
 }
 
+function renderScopeButtons(){
+  document.querySelectorAll('.scope-btn').forEach(b => {
+    const active = b.dataset.scope === S.scope;
+    b.classList.toggle('btn-brand', active);
+    b.classList.toggle('btn-ghost', !active);
+  });
+}
+function setScope(scope){
+  S.scope = scope === 'smt' ? 'smt' : 'all';
+  localStorage.setItem('iqc_scope', S.scope);
+  renderScopeButtons();
+  loadQueue();
+}
 async function loadQueue(){
   try{
-    const res = await api('/api/queue?days=14');
+    const res = await api('/api/queue?days=14&scope=' + encodeURIComponent(S.scope));
     if(!res.ok) return;
     S.pending = res.pending_iqc || [];
     S.recent = res.iqc_recent || [];
@@ -563,6 +581,7 @@ async function loadQueue(){
 
 async function init(){
   renderInspectors();
+  renderScopeButtons();
   try{
     const meta = await api('/api/iqc/meta');
     if(meta.ok){

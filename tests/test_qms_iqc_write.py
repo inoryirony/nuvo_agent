@@ -266,6 +266,64 @@ class QmsIqcWriteTest(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("未找到 QMS 来料检验试点白名单配置", buf.getvalue())
 
+    def test_single_source_of_truth_and_ps1_security(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        # Duplicate vendor/kustom-qms must be removed
+        self.assertFalse((repo_root / "vendor" / "kustom-qms").exists())
+
+        ps1_text = (repo_root / "services" / "kustom_qms" / "qms_iqc_write_exec.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn("@('汪艳玲'", ps1_text)
+        self.assertNotIn("@('汪燕玲'", ps1_text)
+        self.assertNotIn("@(2,3)", ps1_text)
+        self.assertIn("qms-iqc-pilot.json", ps1_text)
+        self.assertIn("audit_warning", ps1_text)
+        audit_idx = ps1_text.index("write-audit.jsonl")
+        self.assertIn("audit_log_written", ps1_text[audit_idx:])
+        audit_block = ps1_text.split("AppendAllText($AuditLog", 1)[-1].split("} else {", 1)[0]
+        self.assertIn("$auditWarning", audit_block)
+        self.assertNotIn("catch {}", audit_block)
+
+    def test_supplier_code_map_and_share_probe_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            map_file = Path(td) / "map.json"
+            map_file.write_text(
+                json.dumps({"erp_to_qms": {"SUP01": {"qms_code": "Q01", "qms_name": "测试厂"}}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            loaded = q._load_supplier_code_map(str(map_file))
+            self.assertEqual(loaded["SUP01"]["qms_code"], "Q01")
+            self.assertEqual(q._load_supplier_code_map(str(Path(td) / "missing.json")), {})
+
+        # Strict lookup returns missing_supplier_code / ambiguous_supplier_code fail-closed
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", return_value=[]),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="ABC", qty=10, supplier_code="BAD", supplier_code_map=""))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "missing_supplier_code")
+
+        with (
+            mock.patch.object(
+                q,
+                "run_qms_readonly_sql",
+                return_value=[{"id": 1, "code": "X", "name": "A"}, {"id": 2, "code": "X", "name": "B"}],
+            ),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="ABC", qty=10, supplier_code="X", supplier_code_map=""))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "ambiguous_supplier_code")
+
+        with mock.patch.object(Path, "is_dir", side_effect=OSError("SMB down")):
+            self.assertEqual(q._probe_template_shares(), (False, False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -840,3 +840,143 @@ def test_decode_ps_bytes_preserves_gbk_with_truncated_sql2000_byte():
     assert "艾睿（中国）电子贸易有限公司" in decoded_u8
     assert "采购员确认" in decoded_u8
     assert decoded_u8.count("\ufffd") == 1
+
+
+def test_two_phase_guard_missing_run_id_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-two-phase-secret-12345")
+    guard = tp.TwoPhaseGuard(prefix="ppo", used_store_path=tmp_path / ".used.json")
+    payload = {"doc_no": "PO20260099"}
+
+    token = guard.mint(payload, {"principal": "dws:1"}, now_ts=1_700_000_000)
+    fp = guard.token_fingerprint(token)
+    minted = tp.load_json_dict(guard.minted_store_path)
+    assert minted[fp]["missing_run_id"] is True
+    assert minted[fp]["run_id"] == ""
+
+    with pytest.raises(tp.AdapterError) as exc_pre:
+        guard.preflight_commit_guard(token, _caller(run_id="turn-2"), now_ts=1_700_000_010)
+    assert exc_pre.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    with pytest.raises(tp.AdapterError) as exc_con:
+        guard.consume(token, payload, _caller(run_id="turn-2"), now_ts=1_700_000_010)
+    assert exc_con.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    # Missing commit run_id fails closed even when token fingerprint is absent from minted store
+    tok_clean = guard.mint(payload, _caller(run_id="turn-1"), now_ts=1_700_000_000)
+    guard.minted_store_path.unlink()
+    with pytest.raises(tp.AdapterError) as exc_no_commit_run:
+        guard.preflight_commit_guard(tok_clean, {"principal": "dws:1"}, now_ts=1_700_000_010)
+    assert exc_no_commit_run.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+
+def test_replace_with_retry_and_wecom_map_bridge_schema_no_prefix_strip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "src.tmp"
+    dst = tmp_path / "dst.json"
+    src.write_text('{"ok": true}\n', encoding="utf-8")
+    attempts = 0
+    real_replace = tp.os.replace
+
+    def _flaky_replace(s: Any, d: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("simulated Windows sharing violation")
+        real_replace(s, d)
+
+    monkeypatch.setattr(tp.os, "replace", _flaky_replace)
+    monkeypatch.setattr(tp.time, "sleep", lambda _secs: None)
+    tp._replace_with_retry(src, dst)
+    assert attempts == 3
+    assert dst.read_text(encoding="utf-8") == '{"ok": true}\n'
+
+    # Bridge schema + no cross-channel prefix stripping
+    map_file = tmp_path / "erp-wecom-map.json"
+    map_file.write_text(
+        json.dumps(
+            {
+                "_doc": "erp-wecom-map",
+                "by_wecom_id": {
+                    "wob_abc12345": {"bh": "clj", "dbs": ["newnuvo"]},
+                    "wob_pending1": {"bh": "ask"},
+                },
+                "dws:exact1": {"newnuvo": "ygt"},
+                "bare1": {"newnuvo": "zly"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NUVO_ERP_WECOM_MAP", str(map_file))
+
+    assert erp_cli.resolve_erp_bh({"wecom_id": "wob_abc12345"}, "newnuvo") == "clj"
+    assert erp_cli.resolve_erp_bh({"principal": "wecom:wob_abc12345"}, "newnuvo") == "clj"
+    with pytest.raises(tp.AdapterError) as exc_db:
+        erp_cli.resolve_erp_bh({"wecom_id": "wob_abc12345"}, "hangka")
+    assert exc_db.value.code == "UNBOUND_ERP_ACCOUNT"
+    with pytest.raises(tp.AdapterError) as exc_ask:
+        erp_cli.resolve_erp_bh({"wecom_id": "wob_pending1"}, "newnuvo")
+    assert exc_ask.value.code == "UNBOUND_ERP_ACCOUNT"
+    # Cross-channel dws: caller MUST NOT strip prefix to hit by_wecom_id or bare legacy keys
+    for cross in (
+        {"principal": "dws:wob_abc12345"},
+        {"principal": "dws:bare1"},
+        {"principal": "wecom:exact1"},
+    ):
+        with pytest.raises(tp.AdapterError) as exc_cross:
+            erp_cli.resolve_erp_bh(cross, "newnuvo")
+        assert exc_cross.value.code == "UNBOUND_ERP_ACCOUNT"
+    assert erp_cli.resolve_erp_bh({"principal": "dws:exact1"}, "newnuvo") == "ygt"
+
+
+def test_ps1_hardening_invariants_and_encodings() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    erp_raw = (repo / "services" / "sksoft_erp" / "erp.ps1").read_bytes()
+    assert erp_raw.startswith(b"\xef\xbb\xbf") and b"\r\n" in erp_raw
+    erp_src = erp_raw[3:].decode("utf-8")
+
+    # Merged live drift preserved
+    assert "'smt-accept-batch' {" in erp_src
+    assert "NUVO_SMT_SPLIT~" in erp_src
+    # TDS EOM fail-closed + Show-Result 0xAA/0xAB + DONE=9
+    assert "$script:SawEom = $eom" in erp_src
+    assert "missing TDS EOM" in erp_src
+    assert "if($tok -eq 0xAA -and $sev -gt 10)" in erp_src
+    assert "$i += 9" in erp_src
+    # SQL guard hardened
+    assert "if($c -eq \"'\")" in erp_src
+    assert "if($c -eq \"'\" -or $c -eq '\"')" not in erp_src
+    assert "SYSXLOGINS|SYSLOGINS" in erp_src
+    assert "($u -eq 'SELECT' -and ($allowedAfter -contains $prev))" in erp_src
+    assert "Split-SqlStatementsRaw $Sql" in erp_src
+    # Test-Permit unified & atomic session write
+    assert "AND qx=1 AND ks=1" in erp_src
+    assert "Write-TextAtomic $SessionFile" in erp_src
+    # Locking & authoritative PO join & po-confirm verification & promote guard
+    assert "expected_line_count" in erp_src
+    assert "expected_total_amount" in erp_src
+    assert "expected_total_qty" in erp_src
+    assert "detail status already confirmed or closed" in erp_src
+    assert "promote=true requires non-empty iqc_inspector" in erp_src
+    assert "at most one split line is allowed" in erp_src
+    assert "Truncate-Cp936 ('少入:' + $qReason) 30" in erp_src
+    assert "if($r.has_price)" in erp_src
+    assert "ISNUMERIC(SUBSTRING(id, 6, 5)) = 1" in erp_src
+    assert "WHERE RTRIM(m.stock_no)=" not in erp_src
+    assert "WHERE RTRIM(d.plan_no)=" not in erp_src
+    assert "WHERE RTRIM(order_no)=" not in erp_src
+
+    bridge_raw = (repo / "services" / "sksoft_erp" / "erp-bridge.ps1").read_bytes()
+    assert bridge_raw.startswith(b"\xef\xbb\xbf") and b"\r\n" not in bridge_raw
+    bridge_src = bridge_raw[3:].decode("utf-8")
+    assert "$env:NUVO_POWERSHELL_BIN" in bridge_src
+    assert "if($cand -and \"$($cand.msgid)\" -eq $MsgId)" in bridge_src
+    resolve_block = bridge_src[bridge_src.index("'resolve' {") : bridge_src.index("'bind' {")]
+    assert resolve_block.count("Ensure-Host") == 1
+    assert resolve_block.index("Get-CachedResolve") < resolve_block.index("Ensure-Host")
+    assert "ConvertTo-Json -Depth 5 -Compress" in bridge_src
+    assert "ConvertTo-Json -Compress" in bridge_src

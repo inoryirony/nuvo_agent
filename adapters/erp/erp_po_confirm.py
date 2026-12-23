@@ -420,22 +420,24 @@ def _query_po_headers(
     if not include_empty:
         where.append("ISNULL(da.line_count, 0) > 0")
 
+    # Split across 5 columns so every varchar stays strictly below TDS 4.2's 255-byte single-column ceiling
+    # even in worst-case all-CJK (2 CP936 bytes per char).
     sql = (
-        "SELECT 'NUVO_PO_HDR~' + LTRIM(RTRIM(m.stock_no)) + '~' "
-        f"+ {_sql_clean_text('m.client_no', 20)} + '~' "
-        f"+ {_sql_clean_text('s.client_name', 80)} + '~' "
-        "+ ISNULL(CONVERT(varchar(10), m.stock_date, 120), '') + '~' "
+        "SELECT 'NUVO_PO_HDR~' + LEFT(LTRIM(RTRIM(m.stock_no)), 10) + '~' "
+        f"+ {_sql_clean_text('m.client_no', 20)} + '~' AS c1, "
+        f"{_sql_clean_text('s.client_name', 80)} + '~' AS c2, "
+        "ISNULL(CONVERT(varchar(10), m.stock_date, 120), '') + '~' "
         "+ ISNULL(CONVERT(varchar(10), m.delivery_date, 120), '') + '~' "
         f"+ {_sql_clean_text('m.stock_man', 20)} + '~' "
         f"+ {_sql_clean_text('m.make_man', 20)} + '~' "
         "+ ISNULL(CONVERT(varchar(19), m.make_date, 120), '') + '~' "
         f"+ {_sql_clean_text('m.ok_man', 20)} + '~' "
         "+ ISNULL(CONVERT(varchar(19), m.ok_date, 120), '') + '~' "
-        f"+ {_sql_clean_text('m.status', 16)} + '~' "
-        f"+ {_sql_clean_text('m.remark', 120)} + '~' "
-        "+ CAST(ISNULL(da.line_count, 0) AS varchar(16)) + '~' "
+        f"+ {_sql_clean_text('m.status', 16)} + '~' AS c3, "
+        f"{_sql_clean_text('m.remark', 120)} + '~' AS c4, "
+        "CAST(ISNULL(da.line_count, 0) AS varchar(16)) + '~' "
         "+ CAST(ISNULL(da.total_amount, 0) AS varchar(30)) + '~' "
-        "+ CAST(ISNULL(da.total_qty, 0) AS varchar(30)) + '~END' AS row_text "
+        "+ CAST(ISNULL(da.total_qty, 0) AS varchar(30)) + '~END' AS c5 "
         "FROM cg_stock_master m "
         "LEFT JOIN cg_supply_info s ON RTRIM(s.client_no) = RTRIM(m.client_no) "
         "LEFT JOIN ("
@@ -446,7 +448,7 @@ def _query_po_headers(
         "GROUP BY LTRIM(RTRIM(d.stock_no))"
         ") da ON da.stock_no = LTRIM(RTRIM(m.stock_no)) "
         f"WHERE {' AND '.join(where)} "
-        "UNION ALL SELECT 'NUVO_PO_HDR_DONE~END'"
+        "UNION ALL SELECT 'NUVO_PO_HDR_DONE~END', '', '', '', ''"
     )
     rows = _run_query_and_parse(
         query_fn,
@@ -503,23 +505,24 @@ def _query_po_lines(
     for offset in range(0, len(po_nos), _LINE_QUERY_CHUNK_SIZE):
         chunk = po_nos[offset : offset + _LINE_QUERY_CHUNK_SIZE]
         in_list = ", ".join(sql_ascii_expr(p) for p in chunk)
+        # Split across 4 columns so every varchar stays strictly below TDS 4.2's 255-byte single-column ceiling.
         sql = (
-            "SELECT 'NUVO_PO_LINE~' + LTRIM(RTRIM(d.stock_no)) + '~' "
+            "SELECT 'NUVO_PO_LINE~' + LEFT(LTRIM(RTRIM(d.stock_no)), 10) + '~' "
             "+ CAST(ISNULL(d.record, 0) AS varchar(12)) + '~' "
-            f"+ {_sql_clean_text('d.item_no', 32)} + '~' "
-            f"+ {_sql_clean_text('i.item_name', 80)} + '~' "
-            f"+ {_sql_clean_text('i.xhgg', 80)} + '~' "
-            f"+ {_sql_clean_text(unit_expr, 20)} + '~' "
+            f"+ {_sql_clean_text('d.item_no', 32)} + '~' AS c1, "
+            f"{_sql_clean_text('i.item_name', 80)} + '~' AS c2, "
+            f"{_sql_clean_text('i.xhgg', 80)} + '~' AS c3, "
+            f"{_sql_clean_text(unit_expr, 20)} + '~' "
             "+ CAST(ISNULL(d.amount, 0) AS varchar(30)) + '~' "
             "+ CAST(ISNULL(d.price, 0) AS varchar(30)) + '~' "
             "+ CAST(ISNULL(d.price_tax, 0) AS varchar(30)) + '~' "
             "+ CAST(COALESCE(d.sum_money, d.money, 0) AS varchar(30)) + '~' "
             "+ ISNULL(CONVERT(varchar(10), d.delivery_date, 120), '') + '~' "
-            f"+ {_sql_clean_text('d.status', 16)} + '~END' AS row_text "
+            f"+ {_sql_clean_text('d.status', 16)} + '~END' AS c4 "
             "FROM cg_stock_detail d "
             "LEFT JOIN jc_itemdata i ON RTRIM(i.item_no) = RTRIM(d.item_no) "
             f"WHERE LTRIM(RTRIM(d.stock_no)) IN ({in_list}) "
-            "UNION ALL SELECT 'NUVO_PO_LINE_DONE~END'"
+            "UNION ALL SELECT 'NUVO_PO_LINE_DONE~END', '', '', ''"
         )
         rows = _run_query_and_parse(
             query_fn,
@@ -976,9 +979,21 @@ def handle_po_confirm(
         note: str,
     ) -> list[PoConfirmRow]:
         _assert_preflight_eligible(validated, state)
+        expected_line_count = sum(state.headers_by_no[p].line_count for p in validated.po_nos)
+        expected_total_amount = sum(
+            (Decimal(state.headers_by_no[p].total_amount_str) for p in validated.po_nos),
+            Decimal("0.00"),
+        )
+        expected_total_qty = sum(
+            (Decimal(state.headers_by_no[p].total_qty_str) for p in validated.po_nos),
+            Decimal("0"),
+        )
         payload = {
             "stage": validated.stage_spec.stage,
             "po_nos": list(validated.po_nos),
+            "expected_line_count": expected_line_count,
+            "expected_total_amount": f"{expected_total_amount:.2f}",
+            "expected_total_qty": f"{expected_total_qty:.4f}",
             "note": note,
         }
         b64 = encode_json_b64(payload)

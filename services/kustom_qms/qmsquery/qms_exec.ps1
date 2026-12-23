@@ -4,64 +4,39 @@
   Input : -Job  job.json   = [ { "id": "name", "sql": "SELECT ..." }, ... ]
   Output: -Out  out.json   = [ { "id","ok","ms","cols":[..],"rows":[[..],..],"n","truncated" } | { "id","ok":false,"ms","error" } ]
   Only single SELECT / WITH statements run; anything else is refused by the guard below.
-  Credentials: qms-db.json next to the parent folder (DPAPI-encrypted pwd, current Windows user).
-  Fallback when the config is missing: parse Module1.bas of the installed QMS client (never prints the password).
+  Credentials: DPAPI-encrypted JSON config (no plaintext fallback). Resolution order:
+    1) -Config parameter
+    2) NUVO_QMS_RO_DB_CONFIG environment variable (preferred read-only account)
+    3) NUVO_QMS_DB_CONFIG environment variable
+    4) <NUVO_QMS_ROOT>\qms-db.json
+    5) ..\qms-db.json
 #>
 param(
   [string]$Job,
   [string]$Out,
   [int]$MaxRows = 20000,
   [int]$Timeout = 120,
-  [string]$Config,
-  [switch]$WriteConfig,
-  [string]$Source = 'D:\N-质量管理B版\Module1.bas'
+  [string]$Config
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $Config) {
-  if ($env:NUVO_QMS_DB_CONFIG) { $Config = $env:NUVO_QMS_DB_CONFIG }
+  if ($env:NUVO_QMS_RO_DB_CONFIG) { $Config = $env:NUVO_QMS_RO_DB_CONFIG }
+  elseif ($env:NUVO_QMS_DB_CONFIG) { $Config = $env:NUVO_QMS_DB_CONFIG }
   elseif ($env:NUVO_QMS_ROOT) { $Config = Join-Path $env:NUVO_QMS_ROOT 'qms-db.json' }
   else { $Config = Join-Path (Split-Path $PSScriptRoot -Parent) 'qms-db.json' }
 }
 
-function Get-ConnPartsFromSource {
-  param([string]$Path)
-  $lines = [IO.File]::ReadAllLines($Path, [Text.Encoding]::GetEncoding(936))
-  foreach ($l in $lines) {
-    if ($l -match '^CNNN\.Open "Driver=\{SQL Server\};Server=([^;]+);User ID=([^;]+);Database=([^;]+);Password=([^;"]+)"') {
-      return @{ server = $Matches[1]; user = $Matches[2]; database = $Matches[3]; pwd = $Matches[4] }
-    }
-  }
-  throw "connection string not found in $Path"
-}
-
 function Get-ConnString {
-  if (Test-Path $Config) {
-    $c = [IO.File]::ReadAllText($Config, [Text.Encoding]::UTF8) | ConvertFrom-Json
-    $sec = ConvertTo-SecureString $c.pwd_secure
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-    $srv = $c.server; $db = $c.database; $uid = $c.user
-  } else {
-    $p = Get-ConnPartsFromSource $Source
-    $srv = $p.server; $db = $p.database; $uid = $p.user; $plain = $p.pwd
+  if (-not (Test-Path -LiteralPath $Config)) {
+    throw "QMS DB config not found: $Config (set NUVO_QMS_RO_DB_CONFIG or NUVO_QMS_DB_CONFIG; plaintext fallback disabled)"
   }
+  $c = [IO.File]::ReadAllText($Config, [Text.Encoding]::UTF8) | ConvertFrom-Json
+  $sec = ConvertTo-SecureString $c.pwd_secure
+  $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+  try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+  $srv = $c.server; $db = $c.database; $uid = $c.user
   return "Server=$srv;Database=$db;User ID=$uid;Password=$plain;Connect Timeout=8;Encrypt=False;TrustServerCertificate=True;Application Name=qms-query"
-}
-
-if ($WriteConfig) {
-  $p = Get-ConnPartsFromSource $Source
-  $sec = ConvertTo-SecureString $p.pwd -AsPlainText -Force
-  $obj = [ordered]@{
-    _doc     = 'KUSTOM QMS (N质量管理系统) database login; pwd_secure is DPAPI-encrypted for the Windows user that ran -WriteConfig'
-    server   = $p.server
-    database = $p.database
-    user     = $p.user
-    pwd_secure = ConvertFrom-SecureString $sec
-  }
-  [IO.File]::WriteAllText($Config, ($obj | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $true))
-  Write-Output "config written: $Config (server=$($p.server) db=$($p.database) user=$($p.user))"
-  exit 0
 }
 
 if (-not $Job -or -not $Out) { Write-Error 'usage: qms_exec.ps1 -Job job.json -Out out.json'; exit 1 }
@@ -74,6 +49,8 @@ try {
   foreach ($j in @($jobs)) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $res = [ordered]@{ id = [string]$j.id; ok = $false }
+    $cmd = $null
+    $r = $null
     try {
       $sql = [string]$j.sql
       # Strip string literals and comments before applying read-only SQL guards so legitimate values
@@ -93,7 +70,6 @@ try {
       $cmd.CommandTimeout = $Timeout
       $r = $cmd.ExecuteReader()
       $cols = @()
-      # (reader is closed in the finally below; an error mid-read must not block the next job)
       for ($i = 0; $i -lt $r.FieldCount; $i++) { $cols += $r.GetName($i) }
       $rows = New-Object System.Collections.ArrayList
       $trunc = $false
@@ -121,7 +97,6 @@ try {
     } catch {
       $res.error = ("$($_.Exception.Message)" -replace '[\r\n\t]+', ' ')
     } finally {
-      # one failed statement must not leave a reader open (that would fail every later job with "已有打开的 DataReader")
       if ($r) { try { $r.Close() } catch {} }
       if ($cmd) { $cmd.Dispose() }
     }

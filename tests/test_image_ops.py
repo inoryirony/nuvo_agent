@@ -1360,3 +1360,25 @@ def test_image_cutout_explicitly_passes_u2net_session_when_available(tmp_path, m
     assert res["ok"] is True
     assert seen["model"] == "u2net"
     assert seen["session"] == "session:u2net"
+
+
+def test_image_ops_shared_reparse_and_fail_closed_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify image_ops fails closed when PULSAR_IMAGE_ALLOWED_DIRS is unset or empty."""
+    src_img = tmp_path / "sample.png"
+    Image.new("RGB", (16, 16), (255, 255, 255)).save(src_img)
+    monkeypatch.delenv("PULSAR_IMAGE_ALLOWED_DIRS", raising=False)
+    res_unset = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(src_img)},
+        env={},
+    )
+    assert res_unset["ok"] is False
+    assert res_unset["code"] == "CONFIG_ERROR"
+
+    res_empty = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(src_img)},
+        env={"PULSAR_IMAGE_ALLOWED_DIRS": "   "},
+    )
+    assert res_empty["ok"] is False
+    assert res_empty["code"] == "CONFIG_ERROR"

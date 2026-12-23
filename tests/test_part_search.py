@@ -1232,3 +1232,32 @@ def test_partial_provider_failure_keeps_healthy_provider_and_all_bom_failed_retu
     assert all_err_bom["items"][0]["status"] == "provider_error"
     assert all_err_bom["provider_status"]["mouser"]["status"] == "error"
 
+
+def test_part_search_compat_bool_and_no_redirect_guard() -> None:
+    """Verify _compat strict redirect block and RoHS boolean coercion."""
+    import io
+    import urllib.error
+    import urllib.request
+
+    from tools import _compat
+
+    handler = _compat.NoRedirectHandler()
+    req = urllib.request.Request("https://api.example.test/search")
+    assert handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://evil.example/leak") is None
+
+    err_handler = _compat.NoRedirectHandler(
+        error_factory=lambda r, fp, code, msg, hdrs, url: urllib.error.HTTPError(
+            r.full_url, code, msg, hdrs, fp
+        )
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        err_handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://evil.example/leak")
+    assert exc_info.value.code == 302
+    assert exc_info.value.url == "https://api.example.test/search"
+
+    assert _compat.parse_bool("true", default=False) is True
+    assert _compat.parse_bool("false", default=True) is False
+    unconf = ps.handle_part_search({"query": "LM358", "providers": ["mouser"]}, env={})
+    assert unconf["ok"] is True
+    assert unconf["provider_status"]["mouser"]["status"] == "unconfigured"
+

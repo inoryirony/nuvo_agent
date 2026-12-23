@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import subprocess
@@ -19,10 +20,14 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 _ERP_PLATFORM_ROOT = str(Path(__file__).resolve().parents[2])
 if _ERP_PLATFORM_ROOT not in sys.path:
@@ -482,46 +487,130 @@ def build_ezpl_label(
     return b"".join(chunks), qr_payload
 
 
-IQC_INSPECTORS: list[dict[str, str]] = [
+DEFAULT_IQC_INSPECTORS: list[dict[str, str]] = [
     {"id": "wyl", "name": "汪燕玲", "erp_bh": "n-iqc"},
     {"id": "ssg", "name": "沈曙光", "erp_bh": "ssg"},
 ]
+IQC_INSPECTORS: list[dict[str, str]] = list(DEFAULT_IQC_INSPECTORS)
 IQC_INSPECTOR_BY_KEY: dict[str, dict[str, str]] = {}
 for _ins in IQC_INSPECTORS:
     IQC_INSPECTOR_BY_KEY[_ins["id"].lower()] = _ins
     IQC_INSPECTOR_BY_KEY[_ins["name"]] = _ins
 
-
-DEFAULT_NOTIFY_TARGETS_FILE = os.environ.get(
-    "SMT_IQC_NOTIFY_TARGETS",
-    r"D:\work\erp-state\iqc-notify-targets.json",
-)
-DEFAULT_PILOT_ENV_FILE = os.environ.get(
-    "SMT_PILOT_ENV_FILE",
-    r"D:\work\erp-pilot\pilot-env.json",
-)
+DEFAULT_FALLBACK_BUYER = os.environ.get("SMT_FALLBACK_BUYER", "柯尚水")
+QMS_SYNC_LEASE_SEC = float(os.environ.get("SMT_QMS_SYNC_LEASE_SEC", "120"))
 
 
-def classify_material_group(item_no: str = "", item_name: str = "", item_type: str = "") -> str:
+def _default_notify_targets_file() -> str:
+    env = os.environ.get("SMT_IQC_NOTIFY_TARGETS", "").strip()
+    if env:
+        return env
+    if sys.platform == "win32":
+        return r"D:\work\erp-state\iqc-notify-targets.json"
+    return os.path.join(os.path.expanduser("~"), ".nuvo-erp-state", "iqc-notify-targets.json")
+
+
+def _default_pilot_env_file() -> str:
+    env = os.environ.get("SMT_PILOT_ENV_FILE", "").strip()
+    if env:
+        return env
+    if sys.platform == "win32":
+        return r"D:\work\erp-pilot\pilot-env.json"
+    return os.path.join(os.path.expanduser("~"), ".nuvo-erp-pilot", "pilot-env.json")
+
+
+DEFAULT_NOTIFY_TARGETS_FILE = _default_notify_targets_file()
+DEFAULT_PILOT_ENV_FILE = _default_pilot_env_file()
+
+DEFAULT_MATERIAL_GROUP_RULES: dict[str, list[str]] = {
+    "board_item_types": ["1", "11"],
+    "board_item_prefixes": ["N713", "713"],
+    "board_name_keywords": ["PCB", "线路板", "印制板", "基板"],
+    "board_untyped_prefixes": ["N1", "11", "1S", "1R", "1C", "1J", "1D", "1P", "1K"],
+    "board_untyped_keywords": ["贴片", "集成电路", "元器件"],
+}
+
+
+def load_iqc_inspectors(
+    *,
+    targets_cfg: dict[str, Any] | None = None,
+    pilot_file: str | None = None,
+) -> tuple[list[dict[str, str]], dict[str, dict[str, str]]]:
+    """Load inspector allowlist from iqc-notify-targets.json or qms-iqc-pilot.json, falling back to defaults."""
+    loaded: list[dict[str, str]] = []
+    if isinstance(targets_cfg, dict) and isinstance(targets_cfg.get("iqc_inspectors"), list):
+        for entry in targets_cfg["iqc_inspectors"]:
+            if not isinstance(entry, dict):
+                continue
+            ins_id = str(entry.get("id") or entry.get("qms_code") or "").strip()
+            ins_name = str(entry.get("name") or entry.get("qms_name") or entry.get("ding_name") or "").strip()
+            erp_bh = str(entry.get("erp_bh") or ins_id).strip()
+            if ins_id and ins_name:
+                loaded.append({"id": ins_id, "name": ins_name, "erp_bh": erp_bh})
+    if not loaded:
+        pf = (pilot_file or os.environ.get("QMS_IQC_PILOT_FILE", "") or (r"D:\work\kustom-qms\qms-iqc-pilot.json" if sys.platform == "win32" else "")).strip()
+        if pf and os.path.isfile(pf):
+            try:
+                with open(pf, encoding="utf-8-sig") as fh:
+                    pcfg = json.load(fh)
+                raw_map = pcfg.get("pilot_inspectors") if isinstance(pcfg, dict) else None
+                if isinstance(raw_map, dict):
+                    seen_ids: set[str] = set()
+                    for info in raw_map.values():
+                        if not isinstance(info, dict):
+                            continue
+                        ins_id = str(info.get("qms_code") or info.get("id") or "").strip()
+                        ins_name = str(info.get("qms_name") or info.get("ding_name") or info.get("name") or "").strip()
+                        erp_bh = str(info.get("erp_bh") or ("n-iqc" if ins_id.lower() == "wyl" else ins_id)).strip()
+                        if ins_id and ins_name and ins_id.lower() not in seen_ids:
+                            seen_ids.add(ins_id.lower())
+                            loaded.append({"id": ins_id, "name": ins_name, "erp_bh": erp_bh})
+            except Exception as exc:
+                _log.warning("Failed to load iqc inspectors from %s: %s", pf, exc)
+    inspectors = loaded or list(DEFAULT_IQC_INSPECTORS)
+    by_key: dict[str, dict[str, str]] = {}
+    for ins in inspectors:
+        by_key[ins["id"].lower()] = ins
+        by_key[ins["name"]] = ins
+        if ins.get("erp_bh"):
+            by_key.setdefault(ins["erp_bh"].lower(), ins)
+    return inspectors, by_key
+
+
+def classify_material_group(
+    item_no: str = "",
+    item_name: str = "",
+    item_type: str = "",
+    rules: dict[str, Any] | None = None,
+) -> str:
     """Classify an incoming material into 'board' (基板料) or 'assembly' (装配料).
 
-    Factory rule confirmed by Zhang Chunfeng (2026-12-21):
-      - board (基板料 -> 于小敏): 元器件 (item_type=1), 集成电路 (item_type=11), PCB板 (N713*/713* or PCB/线路板/印制板/基板)
-      - assembly (装配料 -> 杨金武): all other categories (紧固件/结构件/印刷/包装/木箱/非PCB外协件/辅料等)
+    Rules can be customized via `material_group_rules` in `iqc-notify-targets.json`;
+    falls back to verified factory defaults when omitted.
     """
+    eff = dict(DEFAULT_MATERIAL_GROUP_RULES)
+    if isinstance(rules, dict):
+        for k in eff:
+            if isinstance(rules.get(k), list):
+                eff[k] = [str(x).strip() for x in rules[k] if str(x).strip()]
+
     it = (item_type or "").strip().upper()
     ino = (item_no or "").strip().upper()
     nm = (item_name or "").strip()
     nm_u = nm.upper()
 
-    if it in {"1", "11"}:
+    board_types = {x.upper() for x in eff["board_item_types"]}
+    board_prefixes = tuple(x.upper() for x in eff["board_item_prefixes"])
+    board_kw = tuple(x.upper() for x in eff["board_name_keywords"])
+    untyped_prefixes = tuple(x.upper() for x in eff["board_untyped_prefixes"])
+    untyped_kw = tuple(eff["board_untyped_keywords"])
+
+    if it in board_types:
         return "board"
-    if ino.startswith(("N713", "713")) or any(k in nm_u for k in ("PCB", "线路板", "印制板", "基板")):
+    if (board_prefixes and ino.startswith(board_prefixes)) or any(k in nm_u for k in board_kw):
         return "board"
     if not it:
-        if ino.startswith(("N1", "11", "1S", "1R", "1C", "1J", "1D", "1P", "1K")) or any(
-            k in nm for k in ("贴片", "集成电路", "元器件")
-        ):
+        if (untyped_prefixes and ino.startswith(untyped_prefixes)) or any(k in nm for k in untyped_kw):
             return "board"
     return "assembly"
 
@@ -757,20 +846,23 @@ class DingTalkIqcNotifier:
         with self._lock:
             if self._token and now < self._token_exp - 60:
                 return self._token
-            req = urllib.request.Request(
-                self.TOKEN_URL,
-                data=json.dumps({"appKey": cid, "appSecret": csec}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            tok = str(data.get("accessToken") or "").strip()
-            if not tok:
-                raise RuntimeError(f"DingTalk token missing: {data}")
-            self._token = tok
-            self._token_exp = time.time() + float(data.get("expireIn") or 7200)
-            return tok
+        req = urllib.request.Request(
+            self.TOKEN_URL,
+            data=json.dumps({"appKey": cid, "appSecret": csec}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tok = str(data.get("accessToken") or "").strip()
+        if not tok:
+            raise RuntimeError(f"DingTalk token missing: {data}")
+        exp = time.time() + float(data.get("expireIn") or 7200)
+        with self._lock:
+            if not self._token or exp >= self._token_exp:
+                self._token = tok
+                self._token_exp = exp
+            return self._token
 
     def _send_markdown(
         self,
@@ -948,10 +1040,16 @@ class DingTalkIqcNotifier:
     def notify_pass(self, info: dict[str, Any]) -> dict[str, Any]:
         group = str(info.get("material_group") or "").strip().lower()
         if group not in ("board", "assembly"):
+            cfg_rules = None
+            try:
+                cfg_rules = self.load_targets().get("material_group_rules")
+            except Exception:
+                cfg_rules = None
             group = classify_material_group(
                 item_no=str(info.get("item_no") or ""),
                 item_name=str(info.get("item_name") or ""),
                 item_type=str(info.get("item_type") or ""),
+                rules=cfg_rules if isinstance(cfg_rules, dict) else None,
             )
         label = "基板料" if group == "board" else "装配料"
 
@@ -1079,7 +1177,7 @@ class DingTalkIqcNotifier:
             if not isinstance(groups, list) or not groups:
                 return {"sent": False, "reason": "no_exception_groups"}
             raw_buyer = str(info.get("buyer") or "").strip()
-            fallback_name = str(cfg.get("exception_fallback_buyer") or "柯尚水").strip()
+            fallback_name = str(cfg.get("exception_fallback_buyer") or DEFAULT_FALLBACK_BUYER).strip()
             buyer_entry = _lookup_buyer(cfg, raw_buyer) if raw_buyer else None
             if buyer_entry:
                 at_name = str(buyer_entry.get("name") or raw_buyer).strip()
@@ -1189,7 +1287,7 @@ class DingTalkIqcNotifier:
             if is_dry and not cfg.get("notify_on_dry_run", True):
                 return {"sent": False, "reason": "dry_run_muted"}
             raw_buyer = str(info.get("buyer") or "").strip()
-            fallback_name = str(cfg.get("exception_fallback_buyer") or "柯尚水").strip()
+            fallback_name = str(cfg.get("exception_fallback_buyer") or DEFAULT_FALLBACK_BUYER).strip()
             buyer_entry = _lookup_buyer(cfg, raw_buyer) if raw_buyer else None
             if buyer_entry:
                 target = buyer_entry
@@ -1291,6 +1389,17 @@ class DingTalkIqcNotifier:
 class SmtPdaApp:
     """Testable application logic decoupled from HTTP transport."""
 
+    _OUTBOX_PERMANENT_SKIPS = frozenset({
+        "disabled",
+        "dry_run_muted",
+        "no_recipients",
+        "no_pass_recipients",
+        "no_exception_groups",
+        "no_shortage_arrival_groups",
+        "not_shortage",
+        "buyer_not_found",
+    })
+
     def __init__(
         self,
         ops: SmtErpOps | None = None,
@@ -1307,9 +1416,176 @@ class SmtPdaApp:
         self.notifier = notifier if notifier is not None else DingTalkIqcNotifier()
         self.erp_iqc_sync = bool(erp_iqc_sync)
         self._flow_locks_guard = threading.Lock()
-        self._flow_locks: dict[tuple[str, int], threading.Lock] = {}
+        self._flow_locks: dict[tuple[str, int], list[Any]] = {}
         self._qms_share_lock = threading.Lock()
         self._qms_share_cache: tuple[float, dict[str, Any]] | None = None
+        self._outbox_guard = threading.Lock()
+        self._outbox_wake = threading.Event()
+        self._outbox_stop = threading.Event()
+        self._outbox_thread: threading.Thread | None = None
+        self._outbox_owner = f"pda-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        self._recover_startup_state()
+
+    def _recover_startup_state(self) -> None:
+        if hasattr(self.store, "reclaim_stale_qms_pending"):
+            try:
+                rec = self.store.reclaim_stale_qms_pending(default_lease_sec=QMS_SYNC_LEASE_SEC)
+                if rec:
+                    _log.warning("Recovered %d stale QMS pending sync record(s) on startup", rec)
+            except Exception as exc:
+                _log.warning("Failed to reclaim stale QMS pending rows on startup: %s", exc)
+        if hasattr(self.store, "reclaim_stale_outbox_events"):
+            try:
+                rec_ob = self.store.reclaim_stale_outbox_events()
+                if rec_ob:
+                    _log.warning("Recovered %d stale outbox event(s) on startup", rec_ob)
+            except Exception as exc:
+                _log.warning("Failed to reclaim stale outbox events on startup: %s", exc)
+
+    def _load_targets_safe(self) -> dict[str, Any]:
+        loader = getattr(self.notifier, "load_targets", None)
+        if not callable(loader):
+            return {}
+        try:
+            cfg = loader()
+            return cfg if isinstance(cfg, dict) else {}
+        except Exception as exc:
+            _log.warning("Failed to load notifier targets config: %s", exc)
+            return {}
+
+    def _get_inspectors(self) -> tuple[list[dict[str, str]], dict[str, dict[str, str]]]:
+        return load_iqc_inspectors(targets_cfg=self._load_targets_safe())
+
+    def _fallback_buyer(self) -> str:
+        cfg = self._load_targets_safe()
+        return str(cfg.get("exception_fallback_buyer") or DEFAULT_FALLBACK_BUYER).strip()
+
+    def _start_outbox_worker_if_needed(self) -> None:
+        if self._outbox_stop.is_set() or not hasattr(self.store, "claim_due_outbox_events"):
+            return
+        with self._outbox_guard:
+            if self._outbox_thread is not None and self._outbox_thread.is_alive():
+                self._outbox_wake.set()
+                return
+            th = threading.Thread(
+                target=self._run_outbox_loop,
+                daemon=True,
+                name="smt-pda-outbox",
+            )
+            self._outbox_thread = th
+            th.start()
+        self._outbox_wake.set()
+
+    def start_outbox_worker(self) -> None:
+        """Start the single persistent outbox consumer loop (idempotent)."""
+        self._outbox_stop.clear()
+        self._start_outbox_worker_if_needed()
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        """Signal the outbox consumer thread to stop cleanly."""
+        self._outbox_stop.set()
+        self._outbox_wake.set()
+        with self._outbox_guard:
+            th = self._outbox_thread
+            self._outbox_thread = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=timeout_s)
+
+    def _enqueue_outbox(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        dedup_key: str | None = None,
+        conn: Any = None,
+    ) -> dict[str, Any]:
+        if not hasattr(self.store, "enqueue_outbox_event"):
+            return {"queued": False, "error": "outbox_unsupported"}
+        try:
+            res = self.store.enqueue_outbox_event(
+                event_type,
+                payload,
+                dedup_key=dedup_key,
+                conn=conn,
+            )
+            return res
+        except Exception as exc:
+            _log.exception("Failed to enqueue outbox event %s", event_type)
+            return {"queued": False, "error": str(exc)}
+
+    def _dispatch_outbox_event(self, event_type: str, payload: dict[str, Any]) -> tuple[bool, str]:
+        """Deliver one outbox event; returns (done, error_message)."""
+        try:
+            if event_type == "receive_notify":
+                fn = getattr(self.notifier, "notify_receive", None)
+                if not callable(fn):
+                    return True, ""
+                res = fn(payload)
+            elif event_type == "shortage_check_notify":
+                fn = getattr(self.notifier, "notify_shortage_arrival", None)
+                if not callable(fn):
+                    return True, ""
+                sh_info = self.check_item_shortage(str(payload.get("item_no") or ""))
+                if not sh_info.get("shortage"):
+                    return True, ""
+                send_payload = dict(payload)
+                send_payload["shortage_gap"] = sh_info.get("total_gap", 0.0)
+                send_payload["shortage_rows"] = sh_info.get("row_cnt", 0)
+                send_payload["sample_order"] = sh_info.get("sample_order", "")
+                res = fn(send_payload)
+            elif event_type == "over_po_buyer_notify":
+                fn = getattr(self.notifier, "notify_over_po_buyer", None)
+                if not callable(fn):
+                    return True, ""
+                res = fn(payload)
+            elif event_type == "exception_notify":
+                fn = getattr(self.notifier, "notify_exception", None)
+                if not callable(fn):
+                    return True, ""
+                res = fn(payload)
+            elif event_type == "putaway_qty_change_notify":
+                fn = getattr(self.notifier, "notify_putaway_qty_change", None)
+                if not callable(fn):
+                    return True, ""
+                res = fn(payload)
+            else:
+                return True, f"unknown_event_type:{event_type}"
+            if isinstance(res, dict):
+                if res.get("sent") is True:
+                    return True, ""
+                if str(res.get("reason") or "") in self._OUTBOX_PERMANENT_SKIPS:
+                    return True, ""
+                err = str(res.get("error") or res.get("reason") or "send_failed")
+                return False, err
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def process_outbox_once(self, limit: int = 10) -> int:
+        if not hasattr(self.store, "claim_due_outbox_events"):
+            return 0
+        claimed = self.store.claim_due_outbox_events(limit=limit, lease_sec=60.0, owner=self._outbox_owner)
+        for ev in claimed:
+            eid = int(ev["id"])
+            ok, err = self._dispatch_outbox_event(str(ev.get("event_type") or ""), ev.get("payload") or {})
+            if ok:
+                self.store.complete_outbox_event(eid)
+            else:
+                _log.warning("Outbox event #%d (%s) failed (attempt=%s): %s", eid, ev.get("event_type"), ev.get("attempts"), err)
+                self.store.fail_outbox_event(eid, err)
+        return len(claimed)
+
+    def _run_outbox_loop(self) -> None:
+        while not self._outbox_stop.is_set():
+            try:
+                processed = self.process_outbox_once(limit=10)
+            except Exception:
+                _log.exception("Outbox consumer loop error")
+                processed = 0
+            if processed > 0:
+                continue
+            self._outbox_wake.wait(timeout=2.0)
+            self._outbox_wake.clear()
 
     @staticmethod
     def _parse_pos_int32(raw: Any) -> int | None:
@@ -1405,14 +1681,38 @@ class SmtPdaApp:
             return os.path.join(os.path.dirname(base), f"erp-{bh}-{m.group(2)}.json")
         return base
 
-    def _lock_for(self, accept_no: str, record: int) -> threading.Lock:
+    @contextmanager
+    def _flow_lock(self, accept_no: str, record: int):
+        """Reference-counted per-flow lock so self._flow_locks never grows unbounded."""
         key = ((accept_no or "").strip(), int(record or 1))
         with self._flow_locks_guard:
-            lk = self._flow_locks.get(key)
-            if lk is None:
-                lk = threading.Lock()
-                self._flow_locks[key] = lk
-            return lk
+            entry = self._flow_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._flow_locks[key] = entry
+            entry[1] += 1
+            lk = entry[0]
+        lk.acquire()
+        try:
+            yield lk
+        finally:
+            lk.release()
+            with self._flow_locks_guard:
+                cur = self._flow_locks.get(key)
+                if cur is entry:
+                    cur[1] -= 1
+                    if cur[1] <= 0:
+                        del self._flow_locks[key]
+
+    def _lock_for(self, accept_no: str, record: int) -> threading.Lock:
+        """Legacy helper returning a lock instance (prefer `_flow_lock` context manager)."""
+        key = ((accept_no or "").strip(), int(record or 1))
+        with self._flow_locks_guard:
+            entry = self._flow_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 1]
+                self._flow_locks[key] = entry
+            return entry[0]
 
     def health(self) -> dict[str, Any]:
         ping = self.ops.ping()
@@ -1421,8 +1721,15 @@ class SmtPdaApp:
         if hasattr(self.store, "count_pending_qms_sync"):
             try:
                 pending_cnt = int(self.store.count_pending_qms_sync(erp_mode="commit" if self.commit else "dry_run"))
-            except Exception:
+            except Exception as exc:
+                _log.warning("Failed to count pending QMS syncs: %s", exc)
                 pending_cnt = 0
+        outbox_counts: dict[str, int] = {}
+        if hasattr(self.store, "count_outbox_events"):
+            try:
+                outbox_counts = dict(self.store.count_outbox_events())
+            except Exception as exc:
+                _log.warning("Failed to count outbox events: %s", exc)
         return {
             "ok": True,
             "mode": "commit" if self.commit else "dry_run",
@@ -1431,6 +1738,7 @@ class SmtPdaApp:
             "qms_shares_ok": bool(shares.get("ok")),
             "qms_shares": shares,
             "qms_sync_pending_count": pending_cnt,
+            "outbox_counts": outbox_counts,
         }
 
     def operators(self) -> dict[str, Any]:
@@ -1824,17 +2132,23 @@ class SmtPdaApp:
         result: str,
         note: str,
     ) -> dict[str, Any]:
-        """Persist `pending` state and run QMS draft sync in a background daemon thread.
-        Caller must hold `self._lock_for(accept_no, record)`.
+        """Persist leased `pending` state and run QMS draft sync in a background daemon thread.
+        Caller must hold `self._flow_lock(accept_no, record)`.
         """
+        started_epoch = time.time()
         started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        attempt_id = uuid.uuid4().hex[:12]
+        lease_expires_at = started_epoch + QMS_SYNC_LEASE_SEC
         pending_state: dict[str, Any] = {
             "status": "pending",
             "synced": False,
             "reason": "pending",
             "message": "正在后台同步 QMS 草稿…",
             "inspector_id": str(inspector_id or "").strip(),
+            "attempt_id": attempt_id,
             "started_at": started_at,
+            "started_at_epoch": started_epoch,
+            "lease_expires_at": lease_expires_at,
         }
         if hasattr(self.store, "update_iqc_flow_qms_sync"):
             self.store.update_iqc_flow_qms_sync(accept_no, record, erp_mode, pending_state)
@@ -1860,6 +2174,7 @@ class SmtPdaApp:
                 elif out.get("status") not in ("skipped", "failed"):
                     out["status"] = "skipped" if out.get("reason") == "inspector_not_in_pilot" else "failed"
             except Exception as exc:
+                _log.exception("Background QMS sync failed for %s#%s (attempt=%s)", accept_no, record, attempt_id)
                 out = {
                     "synced": False,
                     "status": "failed",
@@ -1867,17 +2182,25 @@ class SmtPdaApp:
                     "message": f"QMS 后台同步异常：{exc}",
                 }
             out.setdefault("inspector_id", str(inspector_id or "").strip())
+            out["attempt_id"] = attempt_id
             out["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            if hasattr(self.store, "update_iqc_flow_qms_sync"):
+            if hasattr(self.store, "update_iqc_flow_qms_sync_if_attempt"):
+                try:
+                    wrote = self.store.update_iqc_flow_qms_sync_if_attempt(accept_no, record, erp_mode, attempt_id, out)
+                    if not wrote:
+                        _log.warning("QMS sync result dropped for %s#%s (attempt=%s superseded)", accept_no, record, attempt_id)
+                except Exception:
+                    _log.exception("CRITICAL: Failed to persist QMS sync result for %s#%s (attempt=%s)", accept_no, record, attempt_id)
+            elif hasattr(self.store, "update_iqc_flow_qms_sync"):
                 try:
                     self.store.update_iqc_flow_qms_sync(accept_no, record, erp_mode, out)
                 except Exception:
-                    pass
+                    _log.exception("CRITICAL: Failed to persist QMS sync result for %s#%s (attempt=%s)", accept_no, record, attempt_id)
 
         th = threading.Thread(
             target=_worker,
             daemon=True,
-            name=f"qms-sync-{accept_no}-{record}",
+            name=f"qms-sync-{accept_no}-{record}-{attempt_id[:6]}",
         )
         th.start()
         return pending_state
@@ -1905,7 +2228,12 @@ class SmtPdaApp:
                 return 400, {"ok": False, "code": "missing_target", "message": "请提供 accept_no/record 或 id"}
             erp_mode = str(body.get("erp_mode") or ("commit" if self.commit else "dry_run")).strip()
 
-        with self._lock_for(accept_no, record):
+        with self._flow_lock(accept_no, record):
+            if hasattr(self.store, "reclaim_stale_qms_pending"):
+                try:
+                    self.store.reclaim_stale_qms_pending(default_lease_sec=QMS_SYNC_LEASE_SEC, erp_mode=erp_mode)
+                except Exception as exc:
+                    _log.warning("Failed to reclaim stale QMS pending before retry: %s", exc)
             row = self.store.get_iqc_flow(accept_no, record=record, erp_mode=erp_mode)
             if not row:
                 return 404, {"ok": False, "code": "not_found", "message": f"未找到检验记录 {accept_no}#{record}"}
@@ -1936,7 +2264,8 @@ class SmtPdaApp:
                 or row.get("qc_inspector")
                 or ""
             ).strip()
-            ins = IQC_INSPECTOR_BY_KEY.get(raw_ins) or IQC_INSPECTOR_BY_KEY.get(raw_ins.lower())
+            _, ins_by_key = self._get_inspectors()
+            ins = ins_by_key.get(raw_ins) or ins_by_key.get(raw_ins.lower())
             inspector_id = ins["id"] if ins else raw_ins
             pending = self._start_qms_sync_async(
                 accept_no=accept_no,
@@ -1970,7 +2299,7 @@ class SmtPdaApp:
         flow_rec: dict[str, Any] | None = None,
         mode: str = "commit",
     ) -> dict[str, Any]:
-        """Auto-log over-PO block into smt_exceptions (short_over) and async-alert matching buyer."""
+        """Auto-log over-PO block into smt_exceptions and persist alerts in outbox_events atomically."""
         err = exc.to_dict()
         d = exc.detail or {}
         src = flow_rec or {}
@@ -1992,64 +2321,67 @@ class SmtPdaApp:
             requested_qty = 0.0
         detail_txt = f"[超订单余量拦截·{stage}] {exc.message}"
         dedup_key = f"over_po:{stage}:{po_no}:{po_xh}:{acc or deliv}:{requested_qty:g}"
-        ex_rec = self.store.create_exception(
-            ex_type="short_over",
-            detail=detail_txt,
-            operator_bh=operator_bh,
-            item_no=item_no,
-            item_name=item_name,
-            po_no=f"{po_no}#{po_xh}" if po_no and po_xh else po_no,
-            accept_no=acc,
-            delivery_no=deliv,
-            supplier_name=supplier_name,
-            buyer=buyer,
-            expected_qty=max_allowed,
-            actual_qty=requested_qty,
-            dedup_key=dedup_key,
-        )
-        ex_id = ex_rec.get("id")
+        fb_buyer = self._fallback_buyer()
+        outbox_ids: list[int] = []
+        enqueue_errors: list[str] = []
+        with self.store.transaction() as conn:
+            ex_rec = self.store.create_exception(
+                ex_type="short_over",
+                detail=detail_txt,
+                operator_bh=operator_bh,
+                item_no=item_no,
+                item_name=item_name,
+                po_no=f"{po_no}#{po_xh}" if po_no and po_xh else po_no,
+                accept_no=acc,
+                delivery_no=deliv,
+                supplier_name=supplier_name,
+                buyer=buyer,
+                expected_qty=max_allowed,
+                actual_qty=requested_qty,
+                dedup_key=dedup_key,
+                conn=conn,
+            )
+            ex_id = ex_rec.get("id")
+            payload = {
+                "mode": mode,
+                "stage": stage,
+                "exception_id": ex_id,
+                "ex_type": "short_over",
+                "po_no": po_no,
+                "po_xh": po_xh,
+                "item_no": item_no,
+                "item_name": item_name,
+                "supplier_name": supplier_name,
+                "accept_no": acc,
+                "delivery_no": deliv,
+                "buyer": buyer,
+                "expected_qty": max_allowed,
+                "actual_qty": requested_qty,
+                "max_allowed": max_allowed,
+                "requested_qty": requested_qty,
+                "detail": detail_txt,
+                "operator_bh": operator_bh,
+            }
+            if callable(getattr(self.notifier, "notify_over_po_buyer", None)):
+                ob1 = self._enqueue_outbox("over_po_buyer_notify", payload, dedup_key=f"ob:over_po_buyer:{dedup_key}", conn=conn)
+                if ob1.get("queued") and ob1.get("id") is not None:
+                    outbox_ids.append(int(ob1["id"]))
+                elif ob1.get("error"):
+                    enqueue_errors.append(str(ob1["error"]))
+            if callable(getattr(self.notifier, "notify_exception", None)):
+                ob2 = self._enqueue_outbox("exception_notify", payload, dedup_key=f"ob:over_po_ex:{dedup_key}", conn=conn)
+                if ob2.get("queued") and ob2.get("id") is not None:
+                    outbox_ids.append(int(ob2["id"]))
+                elif ob2.get("error"):
+                    enqueue_errors.append(str(ob2["error"]))
+        if outbox_ids:
+            self._start_outbox_worker_if_needed()
         err["exception_id"] = ex_id
-        err["notified_buyer"] = buyer or "柯尚水"
-        payload = {
-            "mode": mode,
-            "stage": stage,
-            "exception_id": ex_id,
-            "ex_type": "short_over",
-            "po_no": po_no,
-            "po_xh": po_xh,
-            "item_no": item_no,
-            "item_name": item_name,
-            "supplier_name": supplier_name,
-            "accept_no": acc,
-            "delivery_no": deliv,
-            "buyer": buyer,
-            "expected_qty": max_allowed,
-            "actual_qty": requested_qty,
-            "max_allowed": max_allowed,
-            "requested_qty": requested_qty,
-            "detail": detail_txt,
-            "operator_bh": operator_bh,
-        }
-        buyer_fn = getattr(self.notifier, "notify_over_po_buyer", None)
-        ex_fn = getattr(self.notifier, "notify_exception", None)
-        if callable(buyer_fn) or callable(ex_fn):
-            def _bg_over_po() -> None:
-                if callable(buyer_fn):
-                    try:
-                        buyer_fn(payload)
-                    except Exception:
-                        pass
-                if callable(ex_fn):
-                    try:
-                        ex_fn(payload)
-                    except Exception:
-                        pass
-
-            threading.Thread(
-                target=_bg_over_po,
-                name=f"smt-over-po-notify-{ex_id}",
-                daemon=True,
-            ).start()
+        err["notified_buyer"] = buyer or fb_buyer
+        err["notify_queued"] = bool(outbox_ids) and not enqueue_errors
+        err["outbox_ids"] = outbox_ids
+        if enqueue_errors:
+            err["notify_enqueue_errors"] = enqueue_errors
         return err
 
     def receive(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -2079,51 +2411,87 @@ class SmtPdaApp:
                 commit=do_commit,
                 session_file=self._resolve_session_file(operator_bh),
             )
-            # Optional auto-log short/over exception if requested
-            auto_ex_rec = None
-            if body.get("log_short_over") and body.get("expected_qty"):
-                auto_ex_rec = self.store.create_exception(
-                    ex_type="short_over",
-                    item_no=res.get("item_no", ""),
-                    item_name=res.get("item_name", ""),
-                    po_no=stock_no,
-                    accept_no=res.get("accept_no", ""),
-                    delivery_no=delivery_no,
-                    supplier_name=res.get("supplier_name", ""),
-                    expected_qty=float(body.get("expected_qty") or 0),
-                    actual_qty=qty,
-                    detail=f"收货差异: 应到{body.get('expected_qty')}, 实收{qty}",
-                    operator_bh=operator_bh,
-                )
             mode = res.get("mode", "dry_run")
-            flow_acc = res.get("accept_no", "")
-            if mode != "commit":
-                flow_acc = self.store.next_drill_accept_no()
-                res["drill_accept_no"] = flow_acc
             item_no_val = str(res.get("item_no") or body.get("item_no") or "")
             item_name_val = str(res.get("item_name") or body.get("item_name") or "")
             item_spec_val = str(res.get("item_spec") or body.get("item_spec") or "")
             supplier_val = str(res.get("supplier_name") or body.get("supplier_name") or "")
             client_no_val = str(res.get("client_no") or (res.get("smt_payload") or {}).get("client_no") or body.get("client_no") or "").strip()
-            flow_rec = self.store.upsert_iqc_flow_receive(
-                accept_no=flow_acc,
-                record=int(res.get("record") or 1),
-                item_no=item_no_val,
-                item_name=item_name_val,
-                item_spec=item_spec_val,
-                supplier_name=supplier_val,
-                client_no=client_no_val,
-                stock_no=stock_no,
-                stock_xh=stock_xh,
-                delivery_no=delivery_no,
-                qty=qty,
-                location=str(res.get("location") or body.get("location") or ""),
-                erp_mode=mode,
-                received_by=operator_bh,
-            )
-            buyer = self._resolve_buyer(body, res=res, flow_rec=flow_rec)
+            buyer = self._resolve_buyer(body, res=res)
             if buyer:
                 res["stock_man"] = buyer
+            auto_ex_rec = None
+            shortage_notify: dict[str, Any] | None = None
+            outbox_ids: list[int] = []
+            with self.store.transaction() as conn:
+                flow_acc = res.get("accept_no", "")
+                if mode != "commit":
+                    flow_acc = self.store.next_drill_accept_no(conn=conn)
+                    res["drill_accept_no"] = flow_acc
+                if body.get("log_short_over") and body.get("expected_qty"):
+                    auto_ex_rec = self.store.create_exception(
+                        ex_type="short_over",
+                        item_no=item_no_val,
+                        item_name=item_name_val,
+                        po_no=stock_no,
+                        accept_no=res.get("accept_no", ""),
+                        delivery_no=delivery_no,
+                        supplier_name=supplier_val,
+                        buyer=buyer,
+                        expected_qty=float(body.get("expected_qty") or 0),
+                        actual_qty=qty,
+                        detail=f"收货差异: 应到{body.get('expected_qty')}, 实收{qty}",
+                        operator_bh=operator_bh,
+                        conn=conn,
+                    )
+                flow_rec = self.store.upsert_iqc_flow_receive(
+                    accept_no=flow_acc,
+                    record=int(res.get("record") or 1),
+                    item_no=item_no_val,
+                    item_name=item_name_val,
+                    item_spec=item_spec_val,
+                    supplier_name=supplier_val,
+                    client_no=client_no_val,
+                    stock_no=stock_no,
+                    stock_xh=stock_xh,
+                    delivery_no=delivery_no,
+                    qty=qty,
+                    location=str(res.get("location") or body.get("location") or ""),
+                    erp_mode=mode,
+                    received_by=operator_bh,
+                    conn=conn,
+                )
+                if not buyer and flow_rec:
+                    buyer = str(flow_rec.get("stock_man") or "").strip()
+                sh_notify_fn = getattr(self.notifier, "notify_shortage_arrival", None)
+                if mode == "commit" and item_no_val and callable(sh_notify_fn) and bool(body.get("notify_dingtalk", True)):
+                    ob_sh = self._enqueue_outbox(
+                        "shortage_check_notify",
+                        {
+                            "mode": mode,
+                            "item_no": item_no_val,
+                            "item_name": item_name_val,
+                            "item_spec": item_spec_val,
+                            "qty": qty,
+                            "delivery_no": delivery_no,
+                            "accept_no": flow_acc,
+                            "record": int(res.get("record") or 1),
+                            "supplier_name": supplier_val,
+                            "buyer": buyer,
+                        },
+                        dedup_key=f"ob:recv_sh:{flow_acc}:{int(res.get('record') or 1)}",
+                        conn=conn,
+                    )
+                    shortage_notify = ob_sh
+                    if ob_sh.get("queued") and ob_sh.get("id") is not None:
+                        outbox_ids.append(int(ob_sh["id"]))
+                res["shortage_notify"] = shortage_notify
+                if auto_ex_rec is not None:
+                    res["auto_exception_id"] = auto_ex_rec.get("id")
+                self.store.record_audit("receive", operator_bh, mode, body, True, res, client_tx_id=tx_id, conn=conn)
+            if outbox_ids:
+                self._start_outbox_worker_if_needed()
+
             recv_notify: dict[str, Any] | None = None
             notify_fn = getattr(self.notifier, "notify_receive", None)
             if callable(notify_fn) and bool(body.get("notify_dingtalk", True)):
@@ -2166,32 +2534,11 @@ class SmtPdaApp:
                         })
                     except Exception as exc:
                         res["exception_notify"] = {"sent": False, "error": str(exc)}
-            shortage_notify: dict[str, Any] | None = None
-            sh_notify_fn = getattr(self.notifier, "notify_shortage_arrival", None)
-            if mode == "commit" and item_no_val and callable(sh_notify_fn) and bool(body.get("notify_dingtalk", True)):
-                sh_info = self.check_item_shortage(item_no_val)
-                res["shortage_check"] = sh_info
-                if sh_info.get("shortage"):
-                    try:
-                        shortage_notify = sh_notify_fn({
-                            "mode": mode,
-                            "item_no": item_no_val,
-                            "item_name": item_name_val,
-                            "item_spec": item_spec_val,
-                            "qty": qty,
-                            "shortage_gap": sh_info.get("total_gap", 0.0),
-                            "shortage_rows": sh_info.get("row_cnt", 0),
-                            "sample_order": sh_info.get("sample_order", ""),
-                            "delivery_no": delivery_no,
-                            "accept_no": flow_acc,
-                            "record": int(res.get("record") or 1),
-                            "supplier_name": supplier_val,
-                            "buyer": buyer,
-                        })
-                    except Exception as exc:
-                        shortage_notify = {"sent": False, "error": str(exc)}
-            res["shortage_notify"] = shortage_notify
-            self.store.record_audit("receive", operator_bh, mode, body, True, res, client_tx_id=tx_id)
+            if tx_id and hasattr(self.store, "update_audit_result"):
+                try:
+                    self.store.update_audit_result(tx_id, res)
+                except Exception as exc:
+                    _log.warning("Failed to update receive audit result for %s: %s", tx_id, exc)
             return {"ok": True, "result": res}
         except SmtOpsError as exc:
             if exc.code in ("over_delivery_blocked", "over_po_qty_blocked"):
@@ -2242,49 +2589,52 @@ class SmtPdaApp:
                 session_file=self._resolve_session_file(operator_bh),
             )
             mode = res.get("mode", "dry_run")
-            flow_acc = res.get("accept_no", "")
-            if mode != "commit":
-                flow_acc = self.store.next_drill_accept_no()
-                res["drill_accept_no"] = flow_acc
             client_no_val = str(res.get("client_no") or "").strip()
             line_results: list[dict[str, Any]] = []
             notify_enabled = bool(body.get("notify_dingtalk", True))
             notify_fn = getattr(self.notifier, "notify_receive", None)
             sh_notify_fn = getattr(self.notifier, "notify_shortage_arrival", None)
-            notify_jobs: list[dict[str, Any]] = []
+            outbox_ids: list[int] = []
+            enqueue_errors: list[str] = []
+            # Resolve buyer names before opening SQLite write transaction so ERP pipe reads never hold a DB lock.
+            buyers_by_rec: dict[int, str] = {}
             for rec in (res.get("records") or []):
                 rec_no = int(rec.get("record") or 1)
-                item_no_val = str(rec.get("item_no") or "")
-                item_name_val = str(rec.get("item_name") or "")
-                item_spec_val = str(rec.get("item_spec") or "")
-                supplier_val = str(rec.get("supplier_name") or res.get("supplier_name") or "")
-                qty_val = float(rec.get("qty") or 0)
-                reel_cnt_val = int(rec.get("reel_count") or 1)
-                stock_no = str(rec.get("stock_no") or "")
-                stock_xh = int(rec.get("stock_xh") or 0)
-                flow_rec = self.store.upsert_iqc_flow_receive(
-                    accept_no=flow_acc,
-                    record=rec_no,
-                    item_no=item_no_val,
-                    item_name=item_name_val,
-                    item_spec=item_spec_val,
-                    client_no=client_no_val,
-                    supplier_name=supplier_val,
-                    stock_no=stock_no,
-                    stock_xh=stock_xh,
-                    delivery_no=delivery_no,
-                    qty=qty_val,
-                    location="",
-                    erp_mode=mode,
-                    received_by=operator_bh,
-                )
-                buyer = self._resolve_buyer({}, res=rec, flow_rec=flow_rec)
-                do_recv_notify = bool(callable(notify_fn) and notify_enabled)
-                do_sh_check = bool(mode == "commit" and item_no_val and callable(sh_notify_fn) and notify_enabled)
-                if do_recv_notify or do_sh_check:
-                    notify_jobs.append({
-                        "do_recv_notify": do_recv_notify,
-                        "do_sh_check": do_sh_check,
+                buyers_by_rec[rec_no] = self._resolve_buyer({}, res=rec)
+            with self.store.transaction() as conn:
+                flow_acc = res.get("accept_no", "")
+                if mode != "commit":
+                    flow_acc = self.store.next_drill_accept_no(conn=conn)
+                    res["drill_accept_no"] = flow_acc
+                for rec in (res.get("records") or []):
+                    rec_no = int(rec.get("record") or 1)
+                    item_no_val = str(rec.get("item_no") or "")
+                    item_name_val = str(rec.get("item_name") or "")
+                    item_spec_val = str(rec.get("item_spec") or "")
+                    supplier_val = str(rec.get("supplier_name") or res.get("supplier_name") or "")
+                    qty_val = float(rec.get("qty") or 0)
+                    reel_cnt_val = int(rec.get("reel_count") or 1)
+                    stock_no = str(rec.get("stock_no") or "")
+                    stock_xh = int(rec.get("stock_xh") or 0)
+                    self.store.upsert_iqc_flow_receive(
+                        accept_no=flow_acc,
+                        record=rec_no,
+                        item_no=item_no_val,
+                        item_name=item_name_val,
+                        item_spec=item_spec_val,
+                        client_no=client_no_val,
+                        supplier_name=supplier_val,
+                        stock_no=stock_no,
+                        stock_xh=stock_xh,
+                        delivery_no=delivery_no,
+                        qty=qty_val,
+                        location="",
+                        erp_mode=mode,
+                        received_by=operator_bh,
+                        conn=conn,
+                    )
+                    buyer = buyers_by_rec.get(rec_no, "")
+                    base_payload = {
                         "mode": mode,
                         "operator": operator_bh,
                         "accept_no": flow_acc,
@@ -2298,72 +2648,51 @@ class SmtPdaApp:
                         "supplier_name": supplier_val,
                         "delivery_no": delivery_no,
                         "qty": qty_val,
+                    }
+                    recv_ob: dict[str, Any] | None = None
+                    if callable(notify_fn) and notify_enabled:
+                        recv_ob = self._enqueue_outbox(
+                            "receive_notify",
+                            base_payload,
+                            dedup_key=f"ob:batch_recv:{flow_acc}:{rec_no}",
+                            conn=conn,
+                        )
+                        if recv_ob.get("queued") and recv_ob.get("id") is not None:
+                            outbox_ids.append(int(recv_ob["id"]))
+                        elif recv_ob.get("error"):
+                            enqueue_errors.append(str(recv_ob["error"]))
+                    sh_ob: dict[str, Any] | None = None
+                    if mode == "commit" and item_no_val and callable(sh_notify_fn) and notify_enabled:
+                        sh_ob = self._enqueue_outbox(
+                            "shortage_check_notify",
+                            base_payload,
+                            dedup_key=f"ob:batch_sh:{flow_acc}:{rec_no}",
+                            conn=conn,
+                        )
+                        if sh_ob.get("queued") and sh_ob.get("id") is not None:
+                            outbox_ids.append(int(sh_ob["id"]))
+                        elif sh_ob.get("error"):
+                            enqueue_errors.append(str(sh_ob["error"]))
+                    line_results.append({
+                        "record": rec_no,
+                        "stock_no": stock_no,
+                        "stock_xh": stock_xh,
+                        "item_no": item_no_val,
+                        "qty": qty_val,
+                        "reel_count": reel_cnt_val,
+                        "remaining_after": rec.get("remaining_after"),
+                        "dingtalk_notify": ({"queued": True} if recv_ob.get("queued") else recv_ob) if recv_ob else None,
+                        "shortage_check": ({"queued": True} if sh_ob.get("queued") else sh_ob) if sh_ob else None,
+                        "shortage_notify": ({"queued": True} if sh_ob.get("queued") else sh_ob) if sh_ob else None,
                     })
-                line_results.append({
-                    "record": rec_no,
-                    "stock_no": stock_no,
-                    "stock_xh": stock_xh,
-                    "item_no": item_no_val,
-                    "qty": qty_val,
-                    "reel_count": reel_cnt_val,
-                    "remaining_after": rec.get("remaining_after"),
-                    "dingtalk_notify": {"queued": True} if do_recv_notify else None,
-                    "shortage_check": {"queued": True} if do_sh_check else None,
-                    "shortage_notify": {"queued": True} if do_sh_check else None,
-                })
-            res["line_results"] = line_results
-            res["notify_queued"] = bool(notify_jobs)
-            self.store.record_audit("receive_batch", operator_bh, mode, body, True, res, client_tx_id=tx_id)
-            if notify_jobs:
-                def _bg_notify(jobs: list[dict[str, Any]]) -> None:
-                    for jb in jobs:
-                        if jb["do_recv_notify"] and callable(notify_fn):
-                            try:
-                                notify_fn({
-                                    "mode": jb["mode"],
-                                    "operator": jb["operator"],
-                                    "accept_no": jb["accept_no"],
-                                    "record": jb["record"],
-                                    "stock_no": jb["stock_no"],
-                                    "stock_xh": jb["stock_xh"],
-                                    "buyer": jb["buyer"],
-                                    "item_no": jb["item_no"],
-                                    "item_name": jb["item_name"],
-                                    "item_spec": jb["item_spec"],
-                                    "supplier_name": jb["supplier_name"],
-                                    "delivery_no": jb["delivery_no"],
-                                    "qty": jb["qty"],
-                                })
-                            except Exception:
-                                pass
-                        if jb["do_sh_check"] and callable(sh_notify_fn):
-                            try:
-                                sh_info = self.check_item_shortage(jb["item_no"])
-                                if sh_info.get("shortage"):
-                                    sh_notify_fn({
-                                        "mode": jb["mode"],
-                                        "item_no": jb["item_no"],
-                                        "item_name": jb["item_name"],
-                                        "item_spec": jb["item_spec"],
-                                        "qty": jb["qty"],
-                                        "shortage_gap": sh_info.get("total_gap", 0.0),
-                                        "shortage_rows": sh_info.get("row_cnt", 0),
-                                        "sample_order": sh_info.get("sample_order", ""),
-                                        "delivery_no": jb["delivery_no"],
-                                        "accept_no": jb["accept_no"],
-                                        "record": jb["record"],
-                                        "supplier_name": jb["supplier_name"],
-                                        "buyer": jb["buyer"],
-                                    })
-                            except Exception:
-                                pass
-
-                threading.Thread(
-                    target=_bg_notify,
-                    args=(notify_jobs,),
-                    daemon=True,
-                    name=f"batch-notify-{flow_acc}",
-                ).start()
+                res["line_results"] = line_results
+                res["notify_queued"] = bool(outbox_ids) and not enqueue_errors
+                res["outbox_ids"] = outbox_ids
+                if enqueue_errors:
+                    res["notify_enqueue_errors"] = enqueue_errors
+                self.store.record_audit("receive_batch", operator_bh, mode, body, True, res, client_tx_id=tx_id, conn=conn)
+            if outbox_ids:
+                self._start_outbox_worker_if_needed()
             return {"ok": True, "result": res}
         except SmtOpsError as exc:
             if exc.code in ("over_delivery_blocked", "over_po_qty_blocked"):
@@ -2405,7 +2734,7 @@ class SmtPdaApp:
         delivery_no = str(body.get("delivery_no", "")).strip()
         do_commit = self.commit and bool(body.get("commit", True))
 
-        with self._lock_for(accept_no, rec_key):
+        with self._flow_lock(accept_no, rec_key):
             if tx_id:
                 prev = self.store.get_tx(tx_id)
                 if prev:
@@ -2433,7 +2762,6 @@ class SmtPdaApp:
                     }
                     self.store.record_audit("putaway", operator_bh, "error", body, False, err)
                     return err
-                self.store.mark_iqc_flow_completed(accept_no, record=rec_key, erp_mode="dry_run", require_pass=True)
                 orig_drill_qty = float(flow_rec.get("qty") or 0.0)
                 split_rem = round(max(0.0, orig_drill_qty - float(qty or orig_drill_qty)), 4) if qty_mode == "split" and qty is not None else 0.0
                 res = {
@@ -2450,7 +2778,9 @@ class SmtPdaApp:
                     "split_remainder": split_rem,
                     "split_record": None,
                 }
-                self.store.record_audit("putaway", operator_bh, "dry_run", body, True, res, client_tx_id=tx_id)
+                with self.store.transaction() as conn:
+                    self.store.mark_iqc_flow_completed(accept_no, record=rec_key, erp_mode="dry_run", require_pass=True, conn=conn)
+                    self.store.record_audit("putaway", operator_bh, "dry_run", body, True, res, client_tx_id=tx_id, conn=conn)
                 return {"ok": True, "result": res}
 
             local_iqc_pass = bool(flow_rec and flow_rec.get("qc_result") == "pass")
@@ -2477,76 +2807,86 @@ class SmtPdaApp:
             try:
                 res = self.ops.accept_to_1001(**putaway_kwargs)
                 erp_mode = res.get("mode", "dry_run")
-                self.store.mark_iqc_flow_completed(
-                    accept_no,
-                    record=rec_key,
-                    erp_mode=erp_mode,
-                    require_pass=local_iqc_pass,
-                )
                 split_rec = res.get("split_record")
                 split_rem = float(res.get("split_remainder") or 0.0)
-                if erp_mode == "commit" and split_rec and split_rem > 0:
-                    src = flow_rec or {}
-                    self.store.upsert_iqc_flow_receive(
-                        accept_no=accept_no,
-                        record=int(split_rec),
-                        stock_no=str(res.get("stock_no") or src.get("stock_no") or ""),
-                        stock_xh=int(res.get("stock_xh") or src.get("stock_xh") or 0),
-                        item_no=str(res.get("item_no") or src.get("item_no") or ""),
-                        item_name=str(src.get("item_name") or ""),
-                        item_spec=str(src.get("item_spec") or ""),
-                        client_no=str(res.get("client_no") or src.get("client_no") or ""),
-                        supplier_name=str(res.get("supplier_name") or src.get("supplier_name") or ""),
-                        delivery_no=str(res.get("delivery_no") or src.get("delivery_no") or delivery_no),
-                        qty=split_rem,
-                        location=location or str(src.get("location") or ""),
-                        erp_mode="commit",
-                        received_by=str(src.get("received_by") or operator_bh),
+                qty_ob_id: int | None = None
+                with self.store.transaction() as conn:
+                    self.store.mark_iqc_flow_completed(
+                        accept_no,
+                        record=rec_key,
+                        erp_mode=erp_mode,
+                        require_pass=local_iqc_pass,
+                        conn=conn,
                     )
-                    self.store.record_iqc_decision(
-                        accept_no=accept_no,
-                        record=int(split_rec),
-                        result="pass",
-                        inspector=str(src.get("qc_inspector") or putaway_kwargs.get("iqc_inspector") or "IQC"),
-                        item_no=str(res.get("item_no") or src.get("item_no") or ""),
-                        item_name=str(src.get("item_name") or ""),
-                        item_spec=str(src.get("item_spec") or ""),
-                        supplier_name=str(res.get("supplier_name") or src.get("supplier_name") or ""),
-                        client_no=str(res.get("client_no") or src.get("client_no") or ""),
-                        stock_no=str(res.get("stock_no") or src.get("stock_no") or ""),
-                        stock_xh=int(res.get("stock_xh") or src.get("stock_xh") or 0),
-                        delivery_no=str(res.get("delivery_no") or src.get("delivery_no") or delivery_no),
-                        qty=split_rem,
-                        location=location or str(src.get("location") or ""),
-                        note=f"分批上架拆自#{rec_key}(原{res.get('orig_amount')}余{split_rem})",
-                        erp_mode="commit",
-                    )
-                if res.get("qty_mode") == "adjust" and res.get("qty_changed"):
-                    notify_fn = getattr(self.notifier, "notify_putaway_qty_change", None)
-                    if callable(notify_fn):
-                        notify_payload = {
-                            "mode": erp_mode,
-                            "accept_no": accept_no,
-                            "record": rec_key,
-                            "rkd_id": res.get("rkd_id") or "",
-                            "item_no": res.get("item_no") or (flow_rec or {}).get("item_no") or "",
-                            "supplier_name": res.get("supplier_name") or (flow_rec or {}).get("supplier_name") or "",
-                            "stock_no": res.get("stock_no") or (flow_rec or {}).get("stock_no") or "",
-                            "stock_xh": res.get("stock_xh") or (flow_rec or {}).get("stock_xh") or 0,
-                            "buyer": res.get("stock_man") or "",
-                            "orig_status": res.get("orig_status") or "",
-                            "orig_amount": res.get("orig_amount"),
-                            "qty": res.get("qty"),
-                            "qty_reason": res.get("qty_reason") or qty_reason,
-                            "operator_bh": operator_bh,
-                        }
-                        threading.Thread(
-                            target=notify_fn,
-                            args=(notify_payload,),
-                            name="smt-pda-putaway-notify",
-                            daemon=True,
-                        ).start()
-                self.store.record_audit("putaway", operator_bh, erp_mode, body, True, res, client_tx_id=tx_id)
+                    if erp_mode == "commit" and split_rec and split_rem > 0:
+                        src = flow_rec or {}
+                        self.store.upsert_iqc_flow_receive(
+                            accept_no=accept_no,
+                            record=int(split_rec),
+                            stock_no=str(res.get("stock_no") or src.get("stock_no") or ""),
+                            stock_xh=int(res.get("stock_xh") or src.get("stock_xh") or 0),
+                            item_no=str(res.get("item_no") or src.get("item_no") or ""),
+                            item_name=str(src.get("item_name") or ""),
+                            item_spec=str(src.get("item_spec") or ""),
+                            client_no=str(res.get("client_no") or src.get("client_no") or ""),
+                            supplier_name=str(res.get("supplier_name") or src.get("supplier_name") or ""),
+                            delivery_no=str(res.get("delivery_no") or src.get("delivery_no") or delivery_no),
+                            qty=split_rem,
+                            location=location or str(src.get("location") or ""),
+                            erp_mode="commit",
+                            received_by=str(src.get("received_by") or operator_bh),
+                            conn=conn,
+                        )
+                        self.store.record_iqc_decision(
+                            accept_no=accept_no,
+                            record=int(split_rec),
+                            result="pass",
+                            inspector=str(src.get("qc_inspector") or putaway_kwargs.get("iqc_inspector") or "IQC"),
+                            item_no=str(res.get("item_no") or src.get("item_no") or ""),
+                            item_name=str(src.get("item_name") or ""),
+                            item_spec=str(src.get("item_spec") or ""),
+                            supplier_name=str(res.get("supplier_name") or src.get("supplier_name") or ""),
+                            client_no=str(res.get("client_no") or src.get("client_no") or ""),
+                            stock_no=str(res.get("stock_no") or src.get("stock_no") or ""),
+                            stock_xh=int(res.get("stock_xh") or src.get("stock_xh") or 0),
+                            delivery_no=str(res.get("delivery_no") or src.get("delivery_no") or delivery_no),
+                            qty=split_rem,
+                            location=location or str(src.get("location") or ""),
+                            note=f"分批上架拆自#{rec_key}(原{res.get('orig_amount')}余{split_rem})",
+                            erp_mode="commit",
+                            conn=conn,
+                        )
+                    if res.get("qty_mode") == "adjust" and res.get("qty_changed"):
+                        notify_fn = getattr(self.notifier, "notify_putaway_qty_change", None)
+                        if callable(notify_fn):
+                            notify_payload = {
+                                "mode": erp_mode,
+                                "accept_no": accept_no,
+                                "record": rec_key,
+                                "rkd_id": res.get("rkd_id") or "",
+                                "item_no": res.get("item_no") or (flow_rec or {}).get("item_no") or "",
+                                "supplier_name": res.get("supplier_name") or (flow_rec or {}).get("supplier_name") or "",
+                                "stock_no": res.get("stock_no") or (flow_rec or {}).get("stock_no") or "",
+                                "stock_xh": res.get("stock_xh") or (flow_rec or {}).get("stock_xh") or 0,
+                                "buyer": res.get("stock_man") or "",
+                                "orig_status": res.get("orig_status") or "",
+                                "orig_amount": res.get("orig_amount"),
+                                "qty": res.get("qty"),
+                                "qty_reason": res.get("qty_reason") or qty_reason,
+                                "operator_bh": operator_bh,
+                            }
+                            ob = self._enqueue_outbox(
+                                "putaway_qty_change_notify",
+                                notify_payload,
+                                dedup_key=f"ob:putaway_qty:{accept_no}:{rec_key}:{res.get('rkd_id') or ''}:{res.get('qty')}",
+                                conn=conn,
+                            )
+                            res["qty_change_notify"] = ob
+                            if ob.get("queued") and ob.get("id") is not None:
+                                qty_ob_id = int(ob["id"])
+                    self.store.record_audit("putaway", operator_bh, erp_mode, body, True, res, client_tx_id=tx_id, conn=conn)
+                if qty_ob_id is not None:
+                    self._start_outbox_worker_if_needed()
                 return {"ok": True, "result": res}
             except SmtOpsError as exc:
                 if exc.code in ("over_po_qty_blocked", "over_delivery_blocked"):
@@ -2598,21 +2938,15 @@ class SmtPdaApp:
             "qms_precheck": [],
         }
 
-    def queue(self, days: int = 14) -> dict[str, Any]:
-        extra_accept_nos: list[str] = []
-        if self.commit:
-            seen_acc: set[str] = set()
-            for fr in self.store.list_iqc_flow(erp_mode="commit", limit=200):
-                acc = str(fr.get("accept_no") or "").strip()
-                if acc and not acc.startswith("DRILL-") and acc not in seen_acc:
-                    seen_acc.add(acc)
-                    extra_accept_nos.append(acc)
+    def queue(self, days: int = 14, scope: str = "all") -> dict[str, Any]:
+        scope_norm = "smt" if (scope or "all").strip().lower() == "smt" else "all"
+        smt_only = scope_norm == "smt"
         try:
-            rows = self.ops.list_smt_queue(days=days, limit=200, extra_accept_nos=extra_accept_nos)
+            rows = self.ops.list_smt_queue(days=days, limit=200, smt_only=smt_only)
         except TypeError:
             rows = self.ops.list_smt_queue(days=days, limit=200)
         try:
-            unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100, extra_accept_nos=extra_accept_nos)
+            unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100, smt_only=smt_only)
         except TypeError:
             unaudited = self.ops.list_unaudited_1001_smt(days=days, limit=100)
         if self.commit and rows:
@@ -2674,6 +3008,7 @@ class SmtPdaApp:
         return {
             "ok": True,
             "mode": "commit" if self.commit else "dry_run",
+            "scope": scope_norm,
             "pending_iqc": pending_iqc,
             "ready_putaway": ready_putaway,
             "qc_rejected": qc_rejected,
@@ -2684,6 +3019,7 @@ class SmtPdaApp:
 
     def iqc_meta(self) -> dict[str, Any]:
         notify_summary = {"enabled": False, "recipients": []}
+        inspectors, _ = self._get_inspectors()
         if hasattr(self.notifier, "load_targets"):
             cfg = self.notifier.load_targets()
             reject_recs, _ = resolve_notify_targets(cfg, "reject")
@@ -2704,7 +3040,7 @@ class SmtPdaApp:
         return {
             "ok": True,
             "mode": "commit" if self.commit else "dry_run",
-            "inspectors": IQC_INSPECTORS,
+            "inspectors": inspectors,
             "reject_notify": notify_summary,
             "erp": self.ops.ping(),
         }
@@ -2718,7 +3054,7 @@ class SmtPdaApp:
         matched_item = scan_res.get("item") or scan_res.get("matched_item")
         item_no = (matched_item.get("item_no") if matched_item else "") or ""
         lot = str(parsed.get("lot") or "").strip()
-        q = self.queue(days=14)
+        q = self.queue(days=14, scope="all")
         pending = q.get("pending_iqc") or []
 
         raw_u = raw.upper()
@@ -2760,9 +3096,11 @@ class SmtPdaApp:
                 return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
 
         raw_ins = str(body.get("inspector") or body.get("operator_bh") or "").strip()
-        ins = IQC_INSPECTOR_BY_KEY.get(raw_ins) or IQC_INSPECTOR_BY_KEY.get(raw_ins.lower())
+        inspectors, ins_by_key = self._get_inspectors()
+        ins = ins_by_key.get(raw_ins) or ins_by_key.get(raw_ins.lower())
         if not ins:
-            return {"ok": False, "code": "invalid_inspector", "message": "仅限质量部检验员（汪燕玲 / 沈曙光）操作"}
+            allowed_names = " / ".join(x["name"] for x in inspectors)
+            return {"ok": False, "code": "invalid_inspector", "message": f"仅限质量部检验员（{allowed_names}）操作"}
 
         result = str(body.get("result") or "").strip().lower()
         if result not in ("pass", "reject"):
@@ -2828,7 +3166,7 @@ class SmtPdaApp:
         is_live = self.commit and req_commit and bool(accept_no) and not accept_no.startswith("DRILL-")
         eff_mode = "commit" if is_live else "dry_run"
         override_reject = bool(body.get("override_reject", False))
-        with self._lock_for(accept_no, record):
+        with self._flow_lock(accept_no, record):
             if tx_id:
                 prev = self.store.get_tx(tx_id)
                 if prev:
@@ -2880,57 +3218,82 @@ class SmtPdaApp:
                         self.store.record_audit("iqc_decide", ins["name"], "error", body, False, err)
                         return err
 
-            eff_accept_no = accept_no or self.store.next_drill_accept_no()
-            if result == "pass" and override_reject and eff_accept_no:
-                self.store.resolve_exceptions_by_dedup_prefix(
-                    f"iqc_reject:{eff_mode}:{eff_accept_no}:{record}",
-                    resolved_by=ins["name"],
-                    resolve_note=note or "IQC复判放行",
-                )
             eff_client_no = str(body.get("client_no") or (erp_res.get("client_no") if erp_res else "") or "").strip()
-            if not eff_client_no and eff_accept_no and not eff_accept_no.startswith("DRILL-"):
-                prev_fl = self.store.get_iqc_flow(eff_accept_no, record=record, erp_mode=eff_mode)
+            if not eff_client_no and accept_no and not accept_no.startswith("DRILL-"):
+                prev_fl = self.store.get_iqc_flow(accept_no, record=record, erp_mode=eff_mode)
                 eff_client_no = str((prev_fl or {}).get("client_no") or "").strip()
                 if not eff_client_no and hasattr(self.ops, "resolve_accept_client_no"):
-                    eff_client_no = str(self.ops.resolve_accept_client_no(eff_accept_no, record=record) or "").strip()
-            flow_rec = self.store.record_iqc_decision(
-                accept_no=eff_accept_no,
-                record=record,
-                result=result,
-                inspector=ins["name"],
-                item_no=item_no or (erp_res.get("item_no", "") if erp_res else ""),
-                item_name=item_name,
-                item_spec=item_spec,
-                client_no=eff_client_no,
-                supplier_name=supplier_name,
-                stock_no=stock_no,
-                stock_xh=stock_xh,
-                delivery_no=delivery_no,
-                qty=qty,
-                location=location,
-                note=note,
-                erp_mode=eff_mode,
-            )
+                    eff_client_no = str(self.ops.resolve_accept_client_no(accept_no, record=record) or "").strip()
 
-            ex_rec = None
-            if result == "reject":
-                detail = f"IQC不合格({ins['name']}) 待仓库人工确认：回用或退货"
-                if note:
-                    detail += f" | 原因：{note}"
-                ex_rec = self.store.create_exception(
-                    ex_type="qc_reject",
-                    item_no=flow_rec["item_no"],
-                    item_name=item_name,
-                    po_no=stock_no,
+            with self.store.transaction() as conn:
+                eff_accept_no = accept_no or self.store.next_drill_accept_no(conn=conn)
+                if result == "pass" and override_reject and eff_accept_no:
+                    self.store.resolve_exceptions_by_dedup_prefix(
+                        f"iqc_reject:{eff_mode}:{eff_accept_no}:{record}",
+                        resolved_by=ins["name"],
+                        resolve_note=note or "IQC复判放行",
+                        conn=conn,
+                    )
+                flow_rec = self.store.record_iqc_decision(
                     accept_no=eff_accept_no,
-                    delivery_no=delivery_no,
+                    record=record,
+                    result=result,
+                    inspector=ins["name"],
+                    item_no=item_no or (erp_res.get("item_no", "") if erp_res else ""),
+                    item_name=item_name,
+                    item_spec=item_spec,
+                    client_no=eff_client_no,
                     supplier_name=supplier_name,
-                    expected_qty=qty,
-                    actual_qty=0.0,
-                    detail=detail,
-                    operator_bh=ins["name"],
-                    dedup_key=f"iqc_reject:{eff_mode}:{eff_accept_no}:{record}",
+                    stock_no=stock_no,
+                    stock_xh=stock_xh,
+                    delivery_no=delivery_no,
+                    qty=qty,
+                    location=location,
+                    note=note,
+                    erp_mode=eff_mode,
+                    conn=conn,
                 )
+
+                ex_rec = None
+                if result == "reject":
+                    detail = f"IQC不合格({ins['name']}) 待仓库人工确认：回用或退货"
+                    if note:
+                        detail += f" | 原因：{note}"
+                    ex_rec = self.store.create_exception(
+                        ex_type="qc_reject",
+                        item_no=flow_rec["item_no"],
+                        item_name=item_name,
+                        po_no=stock_no,
+                        accept_no=eff_accept_no,
+                        delivery_no=delivery_no,
+                        supplier_name=supplier_name,
+                        expected_qty=qty,
+                        actual_qty=0.0,
+                        detail=detail,
+                        operator_bh=ins["name"],
+                        dedup_key=f"iqc_reject:{eff_mode}:{eff_accept_no}:{record}",
+                        conn=conn,
+                    )
+
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "mode": eff_mode,
+                    "result": result,
+                    "inspector": ins["name"],
+                    "accept_no": eff_accept_no,
+                    "record": record,
+                    "item_no": flow_rec["item_no"],
+                    "delivery_no": delivery_no,
+                    "qty": qty,
+                    "note": note,
+                    "warehouse_queue": "可上架" if result == "pass" else "不合格（待仓库人工确认：回用或退货）",
+                    "flow": flow_rec,
+                    "exception": ex_rec,
+                    "erp_result": erp_res,
+                    "dingtalk_notify": None,
+                    "qms_sync": None,
+                }
+                self.store.record_audit("iqc_decide", ins["name"], eff_mode, body, True, out, client_tx_id=tx_id, conn=conn)
 
             eff_item_name = item_name or str(flow_rec.get("item_name") or "")
             eff_item_spec = item_spec or str(flow_rec.get("item_spec") or "")
@@ -3007,25 +3370,13 @@ class SmtPdaApp:
                     flow_rec["qms_sync_json"] = json.dumps(qms_sync, ensure_ascii=False)
                     flow_rec["qms_sync"] = qms_sync
 
-            out: dict[str, Any] = {
-                "ok": True,
-                "mode": eff_mode,
-                "result": result,
-                "inspector": ins["name"],
-                "accept_no": eff_accept_no,
-                "record": record,
-                "item_no": flow_rec["item_no"],
-                "delivery_no": delivery_no,
-                "qty": qty,
-                "note": note,
-                "warehouse_queue": "可上架" if result == "pass" else "不合格（待仓库人工确认：回用或退货）",
-                "flow": flow_rec,
-                "exception": ex_rec,
-                "erp_result": erp_res,
-                "dingtalk_notify": dingtalk_notify,
-                "qms_sync": qms_sync,
-            }
-            self.store.record_audit("iqc_decide", ins["name"], eff_mode, body, True, out, client_tx_id=tx_id)
+            out["dingtalk_notify"] = dingtalk_notify
+            out["qms_sync"] = qms_sync
+            if tx_id and hasattr(self.store, "update_audit_result"):
+                try:
+                    self.store.update_audit_result(tx_id, out)
+                except Exception as exc:
+                    _log.warning("Failed to update iqc_decide audit result for %s: %s", tx_id, exc)
             return {"ok": True, "result": out}
 
     def offline_flush(self, items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3119,41 +3470,24 @@ class SmtPdaApp:
                 "bytes": len(ezpl_bytes),
             }
 
-        import subprocess
-        import tempfile
-        tmp_path = None
+        if any(ch in share for ch in ("\x00", "\r", "\n")):
+            return {"ok": False, "printer": share, "error": "非法打印机路径"}
         try:
-            with tempfile.NamedTemporaryFile(prefix="ezpl_", suffix=".txt", delete=False) as tf:
-                tf.write(ezpl_bytes)
-                tmp_path = tf.name
-            r = subprocess.run(
-                ["cmd", "/c", "copy", "/b", tmp_path, share],
-                capture_output=True,
-                encoding="mbcs",
-                errors="replace",
-                timeout=15,
-            )
-            if r.returncode != 0:
-                err_msg = (r.stderr or r.stdout or f"exit={r.returncode}").strip()
-                return {"ok": False, "printer": share, "error": f"打印失败: {err_msg} (spooler: {spool_msg})"}
+            with open(share, "wb") as pf:
+                pf.write(ezpl_bytes)
+                pf.flush()
             return {
                 "ok": True,
                 "dry_run": False,
                 "printer": share,
-                "transport": "smb_copy",
+                "transport": "direct_binary_write",
                 "qr_payload": qr_payload,
                 "copies": copies,
                 "label_size_mm": DEFAULT_LABEL_SIZE_MM,
                 "bytes": len(ezpl_bytes),
             }
-        except Exception as exc:
-            return {"ok": False, "printer": share, "error": f"打印异常: {exc} (spooler: {spool_msg})"}
-        finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        except OSError as exc:
+            return {"ok": False, "printer": share, "error": f"打印失败: {exc} (spooler: {spool_msg})"}
 
 
 def make_handler(app: SmtPdaApp):
@@ -3242,14 +3576,22 @@ def make_handler(app: SmtPdaApp):
                 if u.path == "/api/pos/open":
                     kw = (qs.get("q") or [""])[0].strip()
                     item_no = (qs.get("item_no") or [""])[0].strip()
-                    rows = app.ops.list_open_smt_pos(item_no=item_no, keyword=kw, limit=80)
+                    scope = (qs.get("scope") or ["all"])[0].strip().lower()
+                    smt_only = scope == "smt"
+                    try:
+                        rows = app.ops.list_open_smt_pos(item_no=item_no, keyword=kw, limit=80, smt_only=smt_only)
+                    except TypeError:
+                        rows = app.ops.list_open_smt_pos(item_no=item_no, keyword=kw, limit=80)
                     if not rows and kw and not item_no:
                         for cand in _strip_di_fallbacks([kw], allow_single_p=True):
-                            raw_rows = app.ops.list_open_smt_pos(item_no="", keyword=cand, limit=80)
+                            try:
+                                raw_rows = app.ops.list_open_smt_pos(item_no="", keyword=cand, limit=80, smt_only=smt_only)
+                            except TypeError:
+                                raw_rows = app.ops.list_open_smt_pos(item_no="", keyword=cand, limit=80)
                             rows = [r for r in raw_rows if _matches_word_boundary(cand, r)]
                             if rows:
                                 break
-                    return self._send_json({"ok": True, "rows": rows})
+                    return self._send_json({"ok": True, "scope": "smt" if smt_only else "all", "rows": rows})
                 if u.path == "/api/items/search":
                     kw = (qs.get("q") or [""])[0].strip()
                     rows: list[dict[str, Any]] = []
@@ -3264,10 +3606,17 @@ def make_handler(app: SmtPdaApp):
                     return self._send_json({"ok": True, "rows": rows})
                 if u.path == "/api/queue":
                     days = int((qs.get("days") or ["14"])[0])
-                    return self._send_json(app.queue(days=days))
+                    scope = (qs.get("scope") or ["all"])[0].strip().lower()
+                    return self._send_json(app.queue(days=days, scope=scope))
                 if u.path == "/api/picks":
                     days = int((qs.get("days") or ["14"])[0])
-                    return self._send_json({"ok": True, "rows": app.ops.list_smt_pick_slips(days=days, limit=50)})
+                    scope = (qs.get("scope") or ["all"])[0].strip().lower()
+                    smt_only = scope == "smt"
+                    try:
+                        rows = app.ops.list_smt_pick_slips(days=days, limit=50, smt_only=smt_only)
+                    except TypeError:
+                        rows = app.ops.list_smt_pick_slips(days=days, limit=50)
+                    return self._send_json({"ok": True, "scope": "smt" if smt_only else "all", "rows": rows})
                 if u.path.startswith("/api/picks/"):
                     slip_id = urllib.parse.unquote(u.path[len("/api/picks/"):]).strip()
                     return self._send_json(app.ops.get_pick_slip_by_location(slip_id))
@@ -3286,6 +3635,11 @@ def make_handler(app: SmtPdaApp):
                     self.end_headers()
                     self.wfile.write(csv_data)
                     return
+                if u.path == "/api/exceptions/arrival-diff/summary":
+                    date_str = (qs.get("date") or [None])[0]
+                    month = (qs.get("month") or [None])[0]
+                    summary = app.store.summarize_arrival_diff(date_str=date_str, month=month)
+                    return self._send_json({"ok": True, **summary})
                 if u.path == "/api/exceptions/arrival-diff.xlsx":
                     month = (qs.get("month") or [None])[0]
                     xlsx_bytes = app.store.export_arrival_diff_xlsx(month=month)
@@ -3337,6 +3691,7 @@ def make_handler(app: SmtPdaApp):
                     res = app.putaway(body)
                     return self._send_json(res, status=200 if res.get("ok") else 400)
                 if u.path == "/api/exceptions":
+                    buyer = app._resolve_buyer(body)
                     ex = app.store.create_exception(
                         ex_type=str(body.get("ex_type", "")),
                         detail=str(body.get("detail", "")),
@@ -3347,7 +3702,8 @@ def make_handler(app: SmtPdaApp):
                         accept_no=str(body.get("accept_no", "")),
                         delivery_no=str(body.get("delivery_no", "")),
                         supplier_name=str(body.get("supplier_name", "")),
-                        buyer=str(body.get("buyer", "")),
+                        buyer=buyer,
+                        followup_po=str(body.get("followup_po", "")),
                         expected_qty=float(body.get("expected_qty") or 0),
                         actual_qty=float(body.get("actual_qty") or 0),
                     )
@@ -3355,7 +3711,6 @@ def make_handler(app: SmtPdaApp):
                     ex_notify_fn = getattr(app.notifier, "notify_exception", None)
                     if callable(ex_notify_fn) and bool(body.get("notify_dingtalk", True)):
                         try:
-                            buyer = app._resolve_buyer(body, res=ex)
                             ex_notify = ex_notify_fn({
                                 "mode": "commit" if app.commit else "dry_run",
                                 "ex_type": str(body.get("ex_type", "")),
@@ -3373,12 +3728,28 @@ def make_handler(app: SmtPdaApp):
                         except Exception as exc:
                             ex_notify = {"sent": False, "error": str(exc)}
                     return self._send_json({"ok": True, "exception": ex, "exception_notify": ex_notify})
+                if u.path == "/api/exceptions/update" or (
+                    u.path.startswith("/api/exceptions/") and u.path.endswith("/update")
+                ):
+                    raw_id = body.get("id") if u.path == "/api/exceptions/update" else u.path.split("/")[3]
+                    ex_id = int(raw_id)
+                    ex = app.store.update_exception(
+                        ex_id,
+                        buyer=str(body["buyer"]) if "buyer" in body and body["buyer"] is not None else None,
+                        followup_po=str(body["followup_po"]) if "followup_po" in body and body["followup_po"] is not None else None,
+                        resolve_note=str(body["resolve_note"]) if "resolve_note" in body and body["resolve_note"] is not None else None,
+                        resolved_by=str(body["resolved_by"]) if "resolved_by" in body and body["resolved_by"] is not None else None,
+                        status=str(body["status"]) if body.get("status") else None,
+                    )
+                    return self._send_json({"ok": bool(ex), "exception": ex}, status=200 if ex else 404)
                 if u.path.startswith("/api/exceptions/") and u.path.endswith("/resolve"):
                     ex_id = int(u.path.split("/")[3])
                     ex = app.store.resolve_exception(
                         ex_id,
                         resolved_by=str(body.get("resolved_by", "")),
                         resolve_note=str(body.get("resolve_note", "")),
+                        followup_po=str(body["followup_po"]) if "followup_po" in body and body["followup_po"] is not None else None,
+                        buyer=str(body["buyer"]) if "buyer" in body and body["buyer"] is not None else None,
                     )
                     return self._send_json({"ok": bool(ex), "exception": ex})
                 if u.path == "/api/offline/flush":
@@ -3413,6 +3784,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     app = SmtPdaApp(commit=args.commit, session_file=args.session_file, erp_iqc_sync=args.erp_iqc_sync)
+    app.start_outbox_worker()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(app))
     mode = "COMMIT (LIVE ERP WRITE)" if args.commit else "DRY-RUN (SAFE PREVIEW)"
     print(f"[smt-pda] Listening on http://{args.host}:{args.port} | mode={mode}", flush=True)
@@ -3421,6 +3793,7 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        app.close()
         srv.server_close()
     return 0
 

@@ -53,19 +53,25 @@ def fetch_qms_smt_records(days: int = LOOKBACK_DAYS) -> list[dict[str, Any]]:
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
     ps_mod = env.get("PSModulePath") or ""
-    if "WindowsPowerShell" not in ps_mod:
+    if sys.platform == "win32" and "WindowsPowerShell" not in ps_mod:
         env["PSModulePath"] = r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules" + (";" + ps_mod if ps_mod else "")
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=25)
     if proc.returncode != 0:
-        print(f"[probe_smt_iqc] qms_query rc={proc.returncode}: {(proc.stderr or proc.stdout)[:300]}", file=sys.stderr)
-        return []
-    data = json.loads(proc.stdout)
+        err = (proc.stderr or proc.stdout)[:300]
+        raise RuntimeError(f"qms_query failed rc={proc.returncode}: {err}")
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"qms_query returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("qms_query response must be a JSON object")
     cols = data.get("cols") or []
     idx = {c: i for i, c in enumerate(cols)}
     need = ["送货日期", "物料编码", "物料名", "供应商名", "数量", "合格数", "不合格数",
             "检验结果", "不合格处理", "检验人员", "检验记录", "送货单号"]
-    if any(k not in idx for k in need):
-        return []
+    missing = [k for k in need if k not in idx]
+    if missing:
+        raise RuntimeError(f"qms_query missing required columns: {missing}")
     out: list[dict[str, Any]] = []
     for row in data.get("rows") or []:
         code = str(row[idx["物料编码"]] or "").strip()
@@ -93,6 +99,7 @@ def fetch_qms_smt_records(days: int = LOOKBACK_DAYS) -> list[dict[str, Any]]:
             "handle_note": str(row[idx["不合格处理"]] or "").strip(),
             "inspector": str(row[idx["检验人员"]] or "").strip(),
             "buyer": str(row[idx["采购"]] or "").strip() if "采购" in idx else "",
+            "supplier_code": str(row[idx["供应商编码"]] or "").strip() if "供应商编码" in idx else "",
         })
     return out
 
@@ -108,26 +115,46 @@ def build_events(
         if row.get("stage") == "pending_iqc":
             pending_by_item.setdefault(row["item_no"], []).append(row)
 
+    # Exact primary-key lookup by qms_record_no (no LIMIT 10 blind spot)
+    all_rec_nos = [str(r.get("qms_record_no") or "").strip() for r in qms_records if str(r.get("qms_record_no") or "").strip()]
+    if hasattr(store, "get_qms_precheck_by_nos"):
+        cached_nos = store.get_qms_precheck_by_nos(all_rec_nos)
+    else:
+        cached_nos = set()
+        for r in qms_records:
+            ino = str(r.get("item_no") or "").strip()
+            if ino:
+                for c in store.find_qms_precheck(ino, days=LOOKBACK_DAYS + 7):
+                    cached_nos.add(str(c.get("qms_record_no") or "").strip())
+
     events: list[dict[str, Any]] = []
+    seen_event_ids: set[str] = set()
     for rec in qms_records:
-        rec_no = rec["qms_record_no"]
-        item_no = rec["item_no"]
+        rec_no = str(rec.get("qms_record_no") or "").strip()
+        item_no = str(rec.get("item_no") or "").strip()
+        if not rec_no or not item_no:
+            continue
         candidates = pending_by_item.get(item_no, [])
-        cached = store.find_qms_precheck(item_no, days=LOOKBACK_DAYS + 7)
-        already_cached = any(c["qms_record_no"] == rec_no for c in cached)
+        already_cached = rec_no in cached_nos
 
         # Case A: there is an ERP pending_iqc row for this item -> always emit so worker matches & syncs
         if candidates:
-            events.append({
-                "event_id": f"smt-iqc-sync:{rec_no}:{candidates[0]['accept_no']}",
-                "payload": {"kind": "erp_sync", "qms": rec},
-            })
+            ev_id = f"smt-iqc-sync:{rec_no}:{candidates[0]['accept_no']}"
+            if ev_id not in seen_event_ids:
+                seen_event_ids.add(ev_id)
+                events.append({
+                    "event_id": ev_id,
+                    "payload": {"kind": "erp_sync", "qms": rec},
+                })
         # Case B: QMS inspected BEFORE dock arrival & not cached yet -> emit once to cache + flag reject
         elif not already_cached:
-            events.append({
-                "event_id": f"smt-iqc-precheck:{rec_no}",
-                "payload": {"kind": "precheck_cache", "qms": rec},
-            })
+            ev_id = f"smt-iqc-precheck:{rec_no}"
+            if ev_id not in seen_event_ids:
+                seen_event_ids.add(ev_id)
+                events.append({
+                    "event_id": ev_id,
+                    "payload": {"kind": "precheck_cache", "qms": rec},
+                })
     return events
 
 
@@ -144,10 +171,9 @@ def main() -> int:
         print(json.dumps({"events": events}, ensure_ascii=False))
         return 0
     except Exception as exc:
-        # Never crash Pulsar endpoint scanner; emit empty events + stderr diagnostic
         print(f"[probe_smt_iqc error] {exc}", file=sys.stderr)
-        print(json.dumps({"events": []}, ensure_ascii=False))
-        return 0
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

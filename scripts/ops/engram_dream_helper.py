@@ -20,11 +20,18 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -176,38 +183,84 @@ def validate_scope(cfg: dict[str, Any], scope: str, combined_text: str, *, for_w
     return None
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: pathlib.Path, timeout_sec: float = 10.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        deadline = time.monotonic() + timeout_sec
+        acquired = False
+        while True:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out acquiring state lock: {lock_path}") from exc
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if acquired:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+
 def load_state(cfg: dict[str, Any]) -> dict[str, Any]:
     p = pathlib.Path(cfg["state_file"]).expanduser()
+    if not p.exists():
+        return {"run_count": 0, "last_window_end": None, "daily_counts": {}, "current_run": {}}
     if not p.is_file():
-        return {"run_count": 0, "last_window_end": None, "daily_counts": {}, "current_run": {}}
+        raise RuntimeError(f"state_file_invalid_fail_closed: not a regular file: {p}")
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        data.setdefault("daily_counts", {})
-        data.setdefault("current_run", {})
-        return data
-    except Exception:
-        return {"run_count": 0, "last_window_end": None, "daily_counts": {}, "current_run": {}}
+        raw = p.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except Exception as exc:
+        raise RuntimeError(f"state_file_corrupt_or_unreadable_fail_closed: {p}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"state_file_corrupt_or_unreadable_fail_closed: expected JSON object in {p}")
+    dc = data.setdefault("daily_counts", {})
+    if not isinstance(dc, dict):
+        raise RuntimeError(f"state_file_corrupt_or_unreadable_fail_closed: daily_counts must be object in {p}")
+    cur = data.setdefault("current_run", {})
+    if not isinstance(cur, dict):
+        raise RuntimeError(f"state_file_corrupt_or_unreadable_fail_closed: current_run must be object in {p}")
+    return data
 
 
 def save_state(cfg: dict[str, Any], state: dict[str, Any]) -> None:
     p = pathlib.Path(cfg["state_file"]).expanduser()
     p.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = p.with_name(p.name + ".lock")
     # Keep only last 14 days of daily_counts
     dc = state.get("daily_counts")
     if isinstance(dc, dict) and len(dc) > 14:
         for k in sorted(dc.keys())[:-14]:
             dc.pop(k, None)
-    fd, tmp_name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp_name, p)
-    except Exception:
+    with _exclusive_file_lock(lock_path):
+        fd, tmp_name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, p)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def today_key() -> str:
@@ -446,28 +499,40 @@ def collect_engram_delta(cfg: dict[str, Any], since_utc: dt.datetime, now_dt: dt
                         toks,
                     ))
 
-        # Find high-overlap pairs within same scope (Jaccard >= 0.65)
+        # Find high-overlap pairs within same scope (Jaccard >= 0.65) across ALL items (no silent slice cap)
         seen_slugs: set[str] = set()
         clusters: list[list[dict[str, Any]]] = []
         for _sc, items in by_scope_tokens.items():
-            # Cap pairwise scan per scope to keep runtime tiny
-            subset = items[-250:]
-            n = len(subset)
+            # Use token inverted index so every item is scanned without quadratic blowup on disjoint titles
+            tok_index: dict[str, list[int]] = {}
+            for idx, (_meta, toks) in enumerate(items):
+                for tok in toks:
+                    tok_index.setdefault(tok, []).append(idx)
+            n = len(items)
             for i in range(n):
-                if subset[i][0]["slug"] in seen_slugs:
+                if items[i][0]["slug"] in seen_slugs:
                     continue
-                grp = [subset[i][0]]
-                ti = subset[i][1]
-                for j in range(i + 1, n):
-                    if subset[j][0]["slug"] in seen_slugs:
+                grp = [items[i][0]]
+                ti = items[i][1]
+                len_i = len(ti)
+                candidates: set[int] = set()
+                for tok in ti:
+                    for j in tok_index.get(tok, ()):
+                        if j > i:
+                            candidates.add(j)
+                for j in sorted(candidates):
+                    if items[j][0]["slug"] in seen_slugs:
                         continue
-                    tj = subset[j][1]
+                    tj = items[j][1]
+                    len_j = len(tj)
+                    if min(len_i, len_j) / max(len_i, len_j) < 0.65:
+                        continue
                     inter = len(ti & tj)
                     if inter == 0:
                         continue
-                    union = len(ti | tj)
+                    union = len_i + len_j - inter
                     if union > 0 and (inter / union) >= 0.65:
-                        grp.append(subset[j][0])
+                        grp.append(items[j][0])
                 if len(grp) >= 2:
                     for g in grp:
                         seen_slugs.add(g["slug"])
@@ -848,6 +913,7 @@ def cmd_retire(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         return 1
 
     warnings: list[str] = []
+    edge_failed = False
     if args.superseded_by:
         e_st, e_res = http_json(
             cfg["engram_url"],
@@ -857,6 +923,7 @@ def cmd_retire(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             admin_token=token,
         )
         if e_st not in (200, 201):
+            edge_failed = True
             warnings.append(f"edge_insert_status={e_st}: {e_res}")
 
     daily["retired"] += 1
@@ -865,8 +932,19 @@ def cmd_retire(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         "slug": args.slug,
         "superseded_by": args.superseded_by,
         "reason": args.reason,
+        "edge_failed": edge_failed,
     })
     save_state(cfg, state)
+    if edge_failed:
+        print(json.dumps({
+            "ok": False,
+            "error": "edge_insert_failed_after_lifecycle",
+            "slug": args.slug,
+            "lifecycle": args.lifecycle,
+            "superseded_by": args.superseded_by,
+            "warnings": warnings,
+        }, ensure_ascii=False))
+        return 1
     print(json.dumps({"ok": True, "slug": args.slug, "lifecycle": args.lifecycle, "warnings": warnings}, ensure_ascii=False))
     return 0
 
@@ -1033,8 +1111,19 @@ def cmd_write(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             "slug": slug,
             "scope": scope,
             "supersedes": supersedes,
+            "post_draft_errors": v5_warnings,
         })
         save_state(cfg, state)
+    if v5_warnings:
+        print(json.dumps({
+            "ok": False,
+            "error": "post_draft_supersedes_failed",
+            "dry_run": False,
+            "slug": slug,
+            "warnings": v5_warnings,
+            "result": res,
+        }, ensure_ascii=False))
+        return 1
     print(json.dumps({"ok": True, "dry_run": bool(args.dry_run), "slug": slug, "warnings": v5_warnings, "result": res}, ensure_ascii=False))
     return 0
 

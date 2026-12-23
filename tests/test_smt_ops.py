@@ -364,6 +364,95 @@ class TestSmtOps(unittest.TestCase):
         self.assertFalse(chk["editable"])
         self.assertEqual(chk["code"], "erp_query_failed")
 
+    def test_scope_queries_omit_smt_filter_by_default_and_honor_smt_only(self):
+        captured: list[str] = []
+
+        class _RecClient:
+            def query_dicts(self, sql, max_rows=200):
+                captured.append(sql)
+                return []
+
+            def query_batch(self, jobs):
+                for j in jobs:
+                    if j["id"] == "q":
+                        captured.append(j["sql"])
+                return {j["id"]: {"ok": True, "cols": [], "rows": []} for j in jobs}
+
+        ops = SmtErpOps(client=cast(Any, _RecClient()))
+        ops.lookup_item_by_code("523KPA50011Q")
+        ops.list_open_smt_pos(days=30)
+        ops.list_smt_queue(days=14)
+        ops.list_unaudited_1001_smt(days=14)
+        ops.list_smt_pick_slips(days=14)
+        for sql in captured:
+            self.assertNotIn("LIKE 'N1S%'", sql)
+        self.assertTrue(any("a.store_no" in s for s in captured))
+
+        captured.clear()
+        ops.lookup_item_by_code("N1S2FR10700BQ", smt_only=True)
+        ops.list_open_smt_pos(days=30, smt_only=True)
+        ops.list_smt_queue(days=14, smt_only=True)
+        ops.list_unaudited_1001_smt(days=14, smt_only=True)
+        ops.list_smt_pick_slips(days=14, smt_only=True)
+        for sql in captured:
+            self.assertIn("LIKE 'N1S%'", sql)
+
+    def test_list_smt_queue_error_key_and_links_failure_not_silent(self):
+        fake_q_err = FakePipeClient([
+            {"q": {"ok": False, "error": "sql_syntax_boom"}, "links": {"ok": True, "cols": [], "rows": []}}
+        ])
+        with self.assertRaises(SmtOpsError) as ctx_q:
+            _ops(fake_q_err).list_smt_queue(days=7)
+        self.assertEqual(ctx_q.exception.code, "erp_query_failed")
+        self.assertIn("sql_syntax_boom", ctx_q.exception.message)
+
+        fake_links_err = FakePipeClient([
+            {"q": {"ok": True, "cols": ["accept_no"], "rows": []}, "links": {"ok": False, "error": "links_timeout"}}
+        ])
+        with self.assertRaises(SmtOpsError) as ctx_l:
+            _ops(fake_links_err).list_smt_queue(days=7)
+        self.assertEqual(ctx_l.exception.code, "erp_query_failed")
+        self.assertIn("links_timeout", ctx_l.exception.message)
+
+    def test_default_erp_ps1_runner_refreshes_session_and_posix_state_dir(self):
+        from unittest.mock import MagicMock, patch
+
+        sess_file = os.path.join(self._td.name, "erp-wly-newnuvo.json")
+        with (
+            patch.object(_smt_ops, "_ensure_fresh_session") as mock_refresh,
+            patch("os.path.isfile", return_value=True),
+            patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="[committed]", stderr="")),
+        ):
+            res = _smt_ops.default_erp_ps1_runner("SELECT 1", "newnuvo", "审批通过测试", sess_file)
+        self.assertEqual(res["returncode"], 0)
+        mock_refresh.assert_called_once()
+
+        # Verify default state dir on POSIX never produces literal D:\work\erp-state
+        with patch("sys.platform", "darwin"), patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ERP_STATE_DIR", None)
+            self.assertNotIn("D:\\", _smt_ops._default_state_dir())
+
+        # Verify resolve_* log warnings on exception instead of silently swallowing
+        class _BoomClient:
+            def query_batch(self, jobs):
+                raise RuntimeError("pipe-down")
+
+            def query_dicts(self, sql, max_rows=200):
+                raise RuntimeError("pipe-down")
+
+        boom_ops = SmtErpOps(client=cast(Any, _BoomClient()))
+        with self.assertLogs(_smt_ops._log, level="WARNING") as cm:
+            self.assertEqual(boom_ops.resolve_buyer(stock_no="PO1"), "")
+            self.assertEqual(boom_ops.resolve_item_type("ITEM1"), "")
+            self.assertEqual(boom_ops.resolve_accept_client_no("2026000001", 1), "")
+        self.assertEqual(len(cm.output), 3)
+
+    def test_pipe_client_timeout_parameter(self):
+        client = _smt_ops.ErpPipeClient(pipe_path=os.path.join(self._td.name, "nonexistent.pipe"), timeout_s=0.15, retries=50)
+        with self.assertRaises(SmtOpsError) as ctx:
+            client.ping()
+        self.assertEqual(ctx.exception.code, "erp_pipe_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

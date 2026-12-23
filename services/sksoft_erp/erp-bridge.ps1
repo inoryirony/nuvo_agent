@@ -21,6 +21,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$psBin = if($env:NUVO_POWERSHELL_BIN){ $env:NUVO_POWERSHELL_BIN } else { 'powershell' }
 $erp = Join-Path $scriptDir 'erp.ps1'
 $sessDir = Join-Path $scriptDir 'sessions'
 if(-not $MapFile){ $MapFile = Join-Path $scriptDir 'erp-wecom-map.json' }
@@ -45,11 +46,13 @@ function Test-ApprovalEvidence([string]$TargetId, [string]$TargetBh, [string]$Ms
   if(-not $MsgId){ return @{ ok = $false; why = '-AdminApproved requires -ApprovalMsgId <msgid>: the admin approval message in inbox' } }
   $inbox = "$($cfg.paths.inbox)"; if(-not $inbox){ $inbox = Join-Path $scriptDir 'msgs-inbox.jsonl' }
   if(-not (Test-Path $inbox)){ return @{ ok = $false; why = 'inbox not found: ' + $inbox } }
-  $line = $null
-  foreach($l in [IO.File]::ReadLines($inbox)){ if($l -and $l.Contains($MsgId)){ $line = $l; break } }
-  if(-not $line){ return @{ ok = $false; why = ('approval message ' + $MsgId + ' not found in inbox') } }
-  try { $m = $line | ConvertFrom-Json } catch { return @{ ok = $false; why = 'approval message line is not JSON' } }
-  if("$($m.msgid)" -ne $MsgId){ return @{ ok = $false; why = ('approval message ' + $MsgId + ' not found in inbox') } }
+  $m = $null
+  foreach($l in [IO.File]::ReadLines($inbox)){
+    if(-not $l -or -not $l.Trim()){ continue }
+    try { $cand = $l | ConvertFrom-Json } catch { continue }
+    if($cand -and "$($cand.msgid)" -eq $MsgId){ $m = $cand; break }
+  }
+  if($null -eq $m){ return @{ ok = $false; why = ('approval message ' + $MsgId + ' not found in inbox') } }
   if($adminIds -notcontains "$($m.from_userid)"){ return @{ ok = $false; why = ('message ' + $MsgId + ' was not sent by the admin; approval rejected') } }
   $text = "$($m.text)"; if(-not $text -or $text -eq 'null'){ return @{ ok = $false; why = 'approval message has no text' } }
   $maxAge = 72; if($cfg.approval.max_age_hours){ $maxAge = [int]$cfg.approval.max_age_hours }
@@ -70,7 +73,7 @@ function Test-ApprovalEvidence([string]$TargetId, [string]$TargetBh, [string]$Ms
 function Erp-Whois([string]$By, [string]$ByName, [string]$QueryDb){
   $cla = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$erp,'whois','-Database',$QueryDb)
   if($ByName){ $cla += @('-Name',$ByName) } else { $cla += @('-User',$By) }
-  $out = & powershell @cla 2>&1
+  $out = & $psBin @cla 2>&1
   $rows = @()
   foreach($l in $out){ $s = "$l"; if($s -and $s -match '~' -and $s -notmatch '^\[err' -and $s -notmatch '^usage'){ $rows += $s } }
   return $rows
@@ -78,8 +81,8 @@ function Erp-Whois([string]$By, [string]$ByName, [string]$QueryDb){
 
 # 确保宿主会话有效 (读 xt_yh 用)
 function Ensure-Host(){
-  $w = & powershell -NoProfile -ExecutionPolicy Bypass -File $erp whoami 2>&1
-  if("$w" -match 'no session - run'){ & powershell -NoProfile -ExecutionPolicy Bypass -File $erp login | Out-Null }
+  $w = & $psBin -NoProfile -ExecutionPolicy Bypass -File $erp whoami 2>&1
+  if("$w" -match 'no session - run'){ & $psBin -NoProfile -ExecutionPolicy Bypass -File $erp login | Out-Null }
 }
 
 # 会话文件路径 (per 用户 per 库, 不碰宿主会话)
@@ -149,7 +152,6 @@ switch($Action.ToLower()){
   }
 
   'resolve' {
-    Ensure-Host
     $name = $(if($WecomName){ $WecomName } else { $Value })
     if(-not $name -and -not $WecomId){ Write-Host '{"error":"usage: resolve -WecomName <name> [-WecomId <id>]"}'; exit 1 }
     $result = [ordered]@{ input_name = $name; input_id = $WecomId; source = ''; confidence = ''; matches = @() }
@@ -159,7 +161,7 @@ switch($Action.ToLower()){
     $cached = Get-CachedResolve $cKey
     if($cached){
       $cached | Add-Member -MemberType NoteProperty -Name cached -Value $true -ErrorAction SilentlyContinue
-      $cached | ConvertTo-Json -Depth 5 | Write-Host
+      $cached | ConvertTo-Json -Depth 5 -Compress | Write-Host
       exit $(if($cached.confidence -eq 'exact'){ 0 } else { 2 })
     }
     Ensure-Host
@@ -191,7 +193,7 @@ switch($Action.ToLower()){
             Save-Cache $cKey $result
           }
         }
-        $result | ConvertTo-Json -Depth 5 | Write-Host
+        $result | ConvertTo-Json -Depth 5 -Compress | Write-Host
         exit 0
       }
     }
@@ -201,7 +203,7 @@ switch($Action.ToLower()){
     if(-not $AllowNameMatch -or -not $name){
       $result.source = $(if($name){ 'blocked-name-match' } else { 'no-binding' })
       $result.confidence = 'not-found'
-      $result | ConvertTo-Json -Depth 5 | Write-Host
+      $result | ConvertTo-Json -Depth 5 -Compress | Write-Host
       exit 2
     }
     $result.source = 'auto-name'
@@ -214,7 +216,7 @@ switch($Action.ToLower()){
     $distinctBh = @($result.matches | ForEach-Object { $_.bh } | Select-Object -Unique)
     $result.confidence = $(if($distinctBh.Count -eq 1){ 'exact' } elseif($result.matches.Count -eq 0){ 'not-found' } else { 'ambiguous' })
     if($result.confidence -ne 'ambiguous'){ Save-Cache $cKey $result }
-    $result | ConvertTo-Json -Depth 5 | Write-Host
+    $result | ConvertTo-Json -Depth 5 -Compress | Write-Host
     exit $(if($result.confidence -eq 'exact'){ 0 } else { 2 })
   }
 
@@ -229,7 +231,7 @@ switch($Action.ToLower()){
       $rows = Erp-Whois -By $Bh -QueryDb $db
       foreach($r in $rows){ $f = $r -split '~'; if($f.Count -ge 3){ $found++; if([int]$f[2] -gt $maxPerm){ $maxPerm = [int]$f[2] } } }
     }
-    if($found -eq 0){ Write-Host ('{"error":"no such operator ' + $Bh + ' in xt_yh"}'); exit 1 }
+    if($found -eq 0){ Write-Host (([ordered]@{ error = ('no such operator ' + $Bh + ' in xt_yh') }) | ConvertTo-Json -Compress); exit 1 }
     $map = Read-Map
     if(-not $map){ $map = [pscustomobject]@{ _doc = 'erp-wecom-map (auto-created by bind)'; by_wecom_id = [pscustomobject]@{}; by_wecom_name = [pscustomobject]@{} } }
     foreach($seg in 'by_wecom_id','by_wecom_name'){ if(-not $map.PSObject.Properties[$seg]){ $map | Add-Member -MemberType NoteProperty -Name $seg -Value ([pscustomobject]@{}) } }
@@ -240,7 +242,7 @@ switch($Action.ToLower()){
     $adminIds = @(); if($cfg){ $adminIds = @($cfg.admin.wecom_ids) }
     if($AdminApproved){
       $ev = Test-ApprovalEvidence -TargetId $WecomId -TargetBh $Bh -MsgId $ApprovalMsgId
-      if(-not $ev.ok){ Write-Host ('{"bound":false,"error":"approval rejected: ' + $ev.why + '","requires":"把批准命令发给管理员, 等管理员在聊天里回复同意后, 用那条回复的 msgid 重试"}'); exit 1 }
+      if(-not $ev.ok){ Write-Host (([ordered]@{ bound = $false; error = ('approval rejected: ' + $ev.why); requires = '把批准命令发给管理员, 等管理员在聊天里回复同意后, 用那条回复的 msgid 重试' }) | ConvertTo-Json -Compress); exit 1 }
       $by = $ApprovedBy; if(-not $by -and $cfg){ $by = "$($cfg.admin.bh)" }
       $val = [pscustomobject]@{ bh = $Bh; approved_by = $by; note = (($Note, ('[高危已批 by ' + $by + ' ' + $stamp + ', perms=' + $maxPerm + ', msg=' + $ApprovalMsgId + ']')) -ne '' -join ' ') }
     } elseif($maxPerm -ge $HighPermThreshold){
@@ -252,7 +254,7 @@ switch($Action.ToLower()){
     }
     if($map.by_wecom_id.PSObject.Properties[$WecomId]){ $map.by_wecom_id.$WecomId = $val } else { $map.by_wecom_id | Add-Member -MemberType NoteProperty -Name $WecomId -Value $val }
     [IO.File]::WriteAllText($MapFile, ($map | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($true))
-    Write-Host ('{"bound":' + $(if($bound){'true'}else{'false'}) + ',"wecom_id":"' + $WecomId + '","bh":"' + $Bh + '","max_perm":' + $maxPerm + ',"requires":"' + $why + '"}')
+    Write-Host (([ordered]@{ bound = [bool]$bound; wecom_id = $WecomId; bh = $Bh; max_perm = [int]$maxPerm; requires = $why }) | ConvertTo-Json -Compress)
     exit 0
   }
 
@@ -276,7 +278,7 @@ switch($Action.ToLower()){
     # holds it and nothing secret travels on a command line (PowerShell logs those in
     # the event log); erp.ps1 also refuses the protected operator (mll) here
     $sf = Sess-Path $Bh $Database
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $erp login -User $Bh -FromStore -Database $Database -SessionFile $sf
+    & $psBin -NoProfile -ExecutionPolicy Bypass -File $erp login -User $Bh -FromStore -Database $Database -SessionFile $sf
     exit $LASTEXITCODE
   }
 
@@ -290,13 +292,13 @@ switch($Action.ToLower()){
         if((Get-Date) -lt [DateTime]$s.expires -and $s.bh -eq $Bh -and $s.db -eq $Database){ $need = $false; Write-Host ('[ok] session valid: ' + $Bh + ' @ ' + $Database + ' expires ' + $s.expires) }
       } catch { }
     }
-    if($need){ & powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath login -Bh $Bh -Database $Database }
+    if($need){ & $psBin -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath login -Bh $Bh -Database $Database }
     exit $LASTEXITCODE
   }
 
   'perms' {
     if(-not $Bh -or -not $Database){ Write-Host '[usage] perms -Bh <bh> -Database <db>'; exit 1 }
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $erp perms -User $Bh -Database $Database
+    & $psBin -NoProfile -ExecutionPolicy Bypass -File $erp perms -User $Bh -Database $Database
     exit $LASTEXITCODE
   }
 

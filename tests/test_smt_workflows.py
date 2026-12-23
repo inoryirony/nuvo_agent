@@ -46,6 +46,10 @@ class TestSmtWorkflows(unittest.TestCase):
         self.assertEqual(classify_qms_result("免检", ""), "pass")
         self.assertEqual(classify_qms_result("不合格", "特采"), "pass")
         self.assertEqual(classify_qms_result("不合格", "退货"), "reject")
+        self.assertEqual(classify_qms_result("不合格", ""), "reject")
+        self.assertEqual(classify_qms_result("合格后判不良", ""), "reject")
+        self.assertEqual(classify_qms_result("判退", ""), "reject")
+        self.assertEqual(classify_qms_result("", ""), "reject")
 
     def test_exact_sync_and_ambiguous_block(self):
         pending = [
@@ -69,10 +73,14 @@ class TestSmtWorkflows(unittest.TestCase):
         self.assertEqual(len(ops.qc_calls), 1)
         self.assertIn("1-55-A1-1-05", res["notify_text"])
 
-        # Ambiguous: 2 identical pending rows -> MUST block & log exception
+        # Ambiguous: 2 identical pending rows -> dry-run MUST NOT write exception, commit=True writes exception
         pending2 = [pending[0], dict(pending[0], accept_no="2026005261")]
         ops2 = StubOps(pending=pending2)
-        res2 = process_iqc_event({"kind": "erp_sync", "qms": qms}, ops2, self.store, commit=False)
+        res2_dry = process_iqc_event({"kind": "erp_sync", "qms": qms}, ops2, self.store, commit=False)
+        self.assertEqual(res2_dry["action"], "ambiguous_blocked")
+        self.assertEqual(len(ops2.qc_calls), 0)
+        self.assertEqual(len(self.store.list_exceptions(status="open")), 0)
+        res2 = process_iqc_event({"kind": "erp_sync", "qms": qms}, ops2, self.store, commit=True)
         self.assertEqual(res2["action"], "ambiguous_blocked")
         self.assertEqual(len(ops2.qc_calls), 0)
         self.assertEqual(len(self.store.list_exceptions(status="open")), 1)
@@ -85,7 +93,16 @@ class TestSmtWorkflows(unittest.TestCase):
             "inspector": "于小敏",
         }
         ops = StubOps(pending=[])
-        res = process_iqc_event({"kind": "precheck_cache", "qms": qms_rej}, ops, self.store)
+        # Dry-run MUST NOT write formal DB tables
+        res_dry = process_iqc_event({"kind": "precheck_cache", "qms": qms_rej}, ops, self.store, commit=False)
+        self.assertEqual(res_dry["action"], "dry_run_would_cache")
+        self.assertTrue(res_dry["dry_run"])
+        self.assertIsNone(res_dry["exception_id"])
+        self.assertEqual(self.store.find_qms_precheck("1S3MBFJ112AQ"), [])
+        self.assertEqual(self.store.list_exceptions(status="open"), [])
+
+        # Commit writes cache & reject exception
+        res = process_iqc_event({"kind": "precheck_cache", "qms": qms_rej}, ops, self.store, commit=True)
         self.assertEqual(res["action"], "cached_precheck")
         self.assertIsNotNone(res["exception_id"])
         cached = self.store.find_qms_precheck("1S3MBFJ112AQ")
@@ -102,11 +119,81 @@ class TestSmtWorkflows(unittest.TestCase):
         self.assertEqual(dig["summary"]["open_exceptions"], 1)
         self.assertIn("s202605901", dig["markdown"])
 
-    def test_pulsar_json_schemas_valid(self):
+    def test_supplier_exact_normalized_matching_blocks_prefix_collision(self):
+        from services.erp_platform.workflows.smt.worker_smt_iqc import match_erp_accept_row
+
+        erp_pending = [
+            {
+                "accept_no": "2026009001", "record": 1, "accept_date": "2026-12-20",
+                "item_no": "N1S2FR10700BQ", "client_no": "1001",
+                "supplier_name": "深圳市甲电子科技有限公司", "delivery_no": "ERP-D1",
+                "should_amount": 500.0, "stage": "pending_iqc",
+            }
+        ]
+        # Same 4-char prefix "深圳市甲" vs "深圳市乙" MUST NOT collide (previously matched [:4]!)
+        qms_diff_sup = {
+            "item_no": "N1S2FR10700BQ", "inspect_date": "2026-12-20",
+            "supplier_name": "深圳市乙电子科技有限公司", "delivery_no": "QMS-D2", "qty": 500.0,
+        }
+        kind, cands = match_erp_accept_row(qms_diff_sup, erp_pending)
+        self.assertEqual((kind, cands), ("none", []))
+
+        # Exact normalized name (stripping region/suffix/parens) matches cleanly
+        qms_same_sup = {
+            "item_no": "N1S2FR10700BQ", "inspect_date": "2026-12-20",
+            "supplier_name": "甲电子（RoSH）*", "delivery_no": "QMS-D3", "qty": 500.0,
+        }
+        kind2, cands2 = match_erp_accept_row(qms_same_sup, erp_pending)
+        self.assertEqual(kind2, "exact")
+        self.assertEqual(cands2[0]["accept_no"], "2026009001")
+
+        # Supplier code mismatch blocks even with same normalized name
+        qms_bad_code = {
+            "item_no": "N1S2FR10700BQ", "inspect_date": "2026-12-20",
+            "supplier_code": "9999", "supplier_name": "深圳市甲电子科技有限公司",
+            "delivery_no": "QMS-D4", "qty": 500.0,
+        }
+        self.assertEqual(match_erp_accept_row(qms_bad_code, erp_pending), ("none", []))
+
+    def test_probe_fails_nonzero_and_dedups_by_pk_beyond_10(self):
+        from unittest.mock import MagicMock, patch
+
+        from services.erp_platform.workflows.smt import probe_smt_iqc as probe
+
+        # Upstream error MUST raise / exit non-zero
+        with patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="", stderr="boom")):
+            with self.assertRaises(RuntimeError):
+                probe.fetch_qms_smt_records(days=3)
+            self.assertEqual(probe.main(), 1)
+
+        # Missing required columns MUST raise
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps({"cols": ["物料编码"], "rows": []}), stderr="")):
+            with self.assertRaises(RuntimeError):
+                probe.fetch_qms_smt_records(days=3)
+
+        # Exact PK dedup works beyond LIMIT 10
+        recs = []
+        for i in range(15):
+            r = {
+                "qms_record_no": f"JY-PK-{i:03d}", "item_no": "N1S2FR10700BQ",
+                "item_name": "贴片二极管", "supplier_name": "云汉芯城",
+                "delivery_no": f"D-{i}", "inspect_date": "2026-12-20",
+                "qty": 100, "pass_qty": 100, "reject_qty": 0,
+                "qc_result": "合格", "handle_note": "", "inspector": "汪燕玲",
+            }
+            self.store.upsert_qms_precheck(r)
+            recs.append(r)
+        evs = probe.build_events(recs, [], self.store)
+        self.assertEqual(evs, [])
+
+    def test_pulsar_json_schemas_valid_and_paths_updated(self):
         base = str(Path(__file__).resolve().parents[1] / "services" / "erp_platform" / "workflows" / "smt")
         for fn in ["endpoint-smt_iqc_sync.json", "workflow-smt-iqc-sync.json", "workflow-smt-daily-digest.json"]:
-            with open(os.path.join(base, fn), encoding="utf-8") as fh:
-                doc = json.load(fh)
+            raw = Path(os.path.join(base, fn)).read_text(encoding="utf-8")
+            self.assertNotIn(r"D:\work\erp-platform", raw)
+            self.assertNotIn(r"D:\\work\\erp-platform", raw)
+            self.assertIn(r"nuvo_agent\\services\\erp_platform", raw)
+            doc = json.loads(raw)
             self.assertIsInstance(doc, dict)
 
 

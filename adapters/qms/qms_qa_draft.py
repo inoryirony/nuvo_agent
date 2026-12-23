@@ -2428,6 +2428,7 @@ def parse_draft_spec(
     *,
     template_aql: tuple[str | None, str | None, str | None] | None = None,
     strict_aql: bool = False,
+    _skip_aql_validation: bool = False,
 ) -> QaDraftSpec:
     # Block inspector spoofing via arguments
     raw_insp_arg = args.get("inspector")
@@ -2562,21 +2563,22 @@ def parse_draft_spec(
     else:
         allow_pass_note = "QA_DIRECT_SPEC_DEFAULT_RESULT"
 
-    try:
-        validate_inspection_invariants(
-            result=result,
-            sample_qty=base_qty if (strict_aql or explicit_result) else None,
-            pass_qty=pass_qty,
-            fail_qty=defect_qty,
-            extra_defect_counts=(cr_defects, maj_defects, min_defects),
-            allow_fail_on_pass_note=allow_pass_note,
-        )
-    except TemplateValidationError as exc:
-        raise AdapterError(
-            "INVALID_ARG",
-            exc.message,
-            details={**exc.details, "validation_code": exc.code},
-        ) from exc
+    if not _skip_aql_validation:
+        try:
+            validate_inspection_invariants(
+                result=result,
+                sample_qty=base_qty if (strict_aql or explicit_result) else None,
+                pass_qty=pass_qty,
+                fail_qty=defect_qty,
+                extra_defect_counts=(cr_defects, maj_defects, min_defects),
+                allow_fail_on_pass_note=allow_pass_note,
+            )
+        except TemplateValidationError as exc:
+            raise AdapterError(
+                "INVALID_ARG",
+                exc.message,
+                details={**exc.details, "validation_code": exc.code},
+            ) from exc
 
     return QaDraftSpec(
         qa_no=qa_no,
@@ -2776,13 +2778,20 @@ def run_powershell(script_path: Path, args: list[str], *, timeout_sec: float = 3
         str(script_path),
         *args,
     ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=timeout_sec,
-        shell=False,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout_sec,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AdapterError(
+            "QMS_EXEC_TIMEOUT",
+            f"{script_path.name} timed out after {timeout_sec:.0f}s.",
+            details={"script": script_path.name, "timeout_sec": timeout_sec},
+        ) from exc
     return proc.returncode, _decode_ps_bytes(proc.stdout), _decode_ps_bytes(proc.stderr)
 
 
@@ -2881,17 +2890,7 @@ def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str],
             origin = "historical_record"
         return tpl_name, tpl_path, tpl_lines, origin
 
-    # 1. Auto-match saved custom templates by exact/substring model_spec or item_no first
-    saved = list_saved_templates(model_spec=spec.model_spec)
-    if not saved and spec.item_no:
-        saved = list_saved_templates(item_no=spec.item_no)
-    if saved:
-        exact = [s for s in saved if s.get("model_spec", "").strip().lower() == spec.model_spec.strip().lower()]
-        chosen = exact[0] if exact else saved[0]
-        tpl_path, tpl_lines = load_template_lines(txt_dir, f"tpl:{chosen['template_name']}")
-        return f"tpl:{chosen['template_name']}", tpl_path, tpl_lines, "saved_template"
-
-    # 2. Auto-match official Technical Dept SKU template (\\ZLGL\技术资料\QA模板\<SKU>\<SKU>.txt)
+    # Priority: 1. Exact official SKU template > 2. Exact saved local template > 3. Fuzzy substring fallback
     if spec.item_no:
         opath = _find_official_sku_template(spec.item_no)
         if opath is not None:
@@ -2901,6 +2900,25 @@ def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str],
                 model_spec=spec.model_spec,
             )
             return f"official:{spec.item_no}", opath, list(parsed["lines"]), "official_sku_template"
+
+    saved_by_model = list_saved_templates(model_spec=spec.model_spec)
+    saved_by_item = list_saved_templates(item_no=spec.item_no) if spec.item_no else []
+    exact_saved = [
+        s
+        for s in [*saved_by_model, *saved_by_item]
+        if (spec.model_spec and s.get("model_spec", "").strip().lower() == spec.model_spec.strip().lower())
+        or (spec.item_no and s.get("item_no", "").strip().lower() == spec.item_no.strip().lower())
+    ]
+    if exact_saved:
+        chosen = exact_saved[0]
+        tpl_path, tpl_lines = load_template_lines(txt_dir, f"tpl:{chosen['template_name']}")
+        return f"tpl:{chosen['template_name']}", tpl_path, tpl_lines, "saved_template"
+
+    fuzzy_saved = saved_by_model or saved_by_item
+    if fuzzy_saved:
+        chosen = fuzzy_saved[0]
+        tpl_path, tpl_lines = load_template_lines(txt_dir, f"tpl:{chosen['template_name']}")
+        return f"tpl:{chosen['template_name']}", tpl_path, tpl_lines, "saved_template"
 
     # 3. Fallback to historical NUVOSQL lookup
     lookup_res = invoke_qms_exec(
@@ -3537,6 +3555,7 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
         "dest_country": _row_str(row, "销往国"),
         "voltage": _row_str(row, "工作电压"),
         "inspect_date": orig_inspect_date,
+        "month_int": int(orig_inspect_date[2:4] + orig_inspect_date[5:7]) if len(orig_inspect_date) >= 7 and orig_inspect_date[2:4].isdigit() and orig_inspect_date[5:7].isdigit() else None,
         "order_qty": orig_order_qty,
         "inspected_qty": orig_inspected_qty,
         "sample_qty": orig_sample_qty,
@@ -3760,6 +3779,11 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
         "dest_country": dest_country,
         "voltage": voltage,
         "inspect_date": inspect_date,
+        "month_int": (
+            int(inspect_date[2:4] + inspect_date[5:7])
+            if ("inspect_date" in updates or before_snapshot.get("month_int") is not None)
+            else None
+        ),
         "order_qty": order_qty,
         "inspected_qty": inspected_qty,
         "sample_qty": sample_qty,
@@ -3945,7 +3969,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             raise AdapterError("INVALID_ARG", "commit must be a boolean")
         commit = commit_raw
 
-        spec_initial = parse_draft_spec(args, inspector, strict_aql=True)
+        spec_initial = parse_draft_spec(args, inspector, _skip_aql_validation=True)
         tpl_name, tpl_path, raw_tpl_lines, tpl_origin = _resolve_template_for_spec(spec_initial)
         tpl_lines, override_changes = apply_item_overrides(raw_tpl_lines, spec_initial.item_overrides)
         tpl_aql = extract_template_aql(tpl_lines)

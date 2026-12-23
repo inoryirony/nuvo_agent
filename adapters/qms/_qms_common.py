@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 # Canonical short-code -> QMS Chinese operator name mapping shared by all QMS adapters.
@@ -66,3 +67,37 @@ def resolve_qms_operator(
         return "", ""
     canonical = mapping.get(raw_str.lower(), raw_str)
     return raw_str, canonical
+
+
+def require_dm_only(
+    caller: dict[str, Any],
+    *,
+    error_cls: type[Exception],
+    message: str = "Commit operations must be performed in a direct message (DM).",
+) -> None:
+    """Fail-closed DM check: empty/missing or non-DM chat_type is rejected."""
+    chat_type = str(caller.get("chat_type") or "").strip().lower()
+    if chat_type not in ("direct", "dm", "single", "private"):
+        raise error_cls("DM_ONLY", message)
+
+
+def resolve_qms_state_path(
+    filename: str,
+    *,
+    env_override: str = "",
+    subdir: str = "sessions",
+) -> Path:
+    """Resolve a controlled state path under NUVO_QMS_ROOT / NUVO_STATE_DIR (never %TEMP%)."""
+    import os
+
+    if env_override:
+        custom = str(os.environ.get(env_override) or "").strip()
+        if custom:
+            return Path(custom)
+    for root_env in ("NUVO_QMS_ROOT", "NUVO_STATE_DIR"):
+        root = str(os.environ.get(root_env) or "").strip()
+        if root:
+            base = Path(root)
+            return (base / subdir / filename) if subdir else (base / filename)
+    fallback_base = Path(__file__).resolve().parents[2] / "state"
+    return (fallback_base / subdir / filename) if subdir else (fallback_base / filename)

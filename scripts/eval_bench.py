@@ -258,6 +258,13 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                         for i in items
                     }
 
+                dry_caller = dict(caller)
+                dry_caller.setdefault("run_id", f"{case_id}-dry")
+                commit_caller_1 = dict(caller)
+                commit_caller_1["run_id"] = f"{case_id}-commit-1"
+                commit_caller_2 = dict(caller)
+                commit_caller_2["run_id"] = f"{case_id}-commit-2"
+
                 with _patched_attrs(
                     erp_stock_draft,
                     {
@@ -270,7 +277,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                     dry = erp_stock_draft.handle_request(
                         {
                             "action": "stock_draft",
-                            "caller": caller,
+                            "caller": dry_caller,
                             "arguments": {
                                 "database": "newnuvo",
                                 "event_no": "2002",
@@ -288,7 +295,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                         erp_stock_draft.handle_request(
                             {
                                 "action": "stock_draft",
-                                "caller": caller,
+                                "caller": commit_caller_1,
                                 "arguments": {
                                     "database": "newnuvo",
                                     "event_no": "2002",
@@ -311,16 +318,16 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                             "note": "确认提交重放防护测试",
                         }
                         erp_stock_draft.handle_request(
-                            {"action": "stock_draft", "caller": caller, "arguments": commit_args}
+                            {"action": "stock_draft", "caller": commit_caller_1, "arguments": commit_args}
                         )
                         erp_stock_draft.handle_request(
-                            {"action": "stock_draft", "caller": caller, "arguments": commit_args}
+                            {"action": "stock_draft", "caller": commit_caller_2, "arguments": commit_args}
                         )
                     elif flow == "short_note":
                         erp_stock_draft.handle_request(
                             {
                                 "action": "stock_draft",
-                                "caller": caller,
+                                "caller": commit_caller_1,
                                 "arguments": {
                                     "database": "newnuvo",
                                     "event_no": "2002",

@@ -579,11 +579,179 @@ def render_155_txt_lines(
 render_147_txt_lines = render_155_txt_lines
 
 
+DEFAULT_SUPPLIER_CODE_MAP = os.environ.get(
+    "QMS_SUPPLIER_CODE_MAP",
+    r"D:\work\erp-state\qms-supplier-code-map.json",
+)
+
+
+def _norm_sql_code_expr(col: str) -> str:
+    return f"LTRIM(RTRIM(REPLACE(REPLACE(ISNULL({col},N''),CHAR(13),N''),CHAR(10),N'')))"
+
+
+def _load_supplier_code_map(map_path: str) -> dict[str, Any]:
+    path = (map_path or DEFAULT_SUPPLIER_CODE_MAP).strip()
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        raw = data.get("erp_to_qms") if isinstance(data, dict) else {}
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _probe_template_shares() -> tuple[bool, bool]:
+    tech_ok = False
+    cat_ok = False
+    try:
+        tech_ok = TECH_TPL_DIR.is_dir()
+    except OSError:
+        tech_ok = False
+    try:
+        cat_ok = CAT_TPL_DIR.is_dir()
+    except OSError:
+        cat_ok = False
+    return tech_ok, cat_ok
+
+
 def cmd_lookup(args: argparse.Namespace) -> int:
     sku = (args.sku or "").strip()
     if not sku:
         print(json.dumps({"ok": False, "error": "missing --sku"}, ensure_ascii=False))
         return 2
+    qty = args.qty if args.qty and args.qty > 0 else 100
+    erp_sup_code = (getattr(args, "supplier_code", "") or "").strip()
+
+    # Strict primary-key resolution path (zero regex, zero LIKE fallback)
+    if erp_sup_code:
+        code_map = _load_supplier_code_map(getattr(args, "supplier_code_map", ""))
+        mapped = code_map.get(erp_sup_code)
+        pinned_name = ""
+        map_used = False
+        if isinstance(mapped, str) and mapped.strip():
+            qms_code = mapped.strip()
+            map_used = True
+        elif isinstance(mapped, dict) and str(mapped.get("qms_code") or "").strip():
+            qms_code = str(mapped["qms_code"]).strip()
+            pinned_name = str(mapped.get("qms_name") or "").strip()
+            map_used = True
+        else:
+            qms_code = erp_sup_code
+
+        sup_where = f"{_norm_sql_code_expr('供应商编号')} = N'{sql_escape(qms_code)}'"
+        if pinned_name:
+            sup_where += f" AND RTRIM(ISNULL(供应商名称,N'')) = N'{sql_escape(pinned_name)}'"
+        sup_rows = run_qms_readonly_sql(
+            "SELECT id, "
+            f"{_norm_sql_code_expr('供应商编号')} AS code, "
+            "RTRIM(ISNULL(供应商名称,N'')) AS name "
+            f"FROM NUVOSQL.dbo.供应商表 WHERE {sup_where}"
+        )
+        if not sup_rows:
+            print(json.dumps({
+                "ok": True,
+                "resolution_status": "missing_supplier_code",
+                "erp_supplier_code": erp_sup_code,
+                "qms_supplier_code": qms_code,
+                "map_used": map_used,
+                "query_sku": sku,
+                "query_qty": qty,
+                "count": 0,
+                "items": [],
+            }, ensure_ascii=False, indent=2))
+            return 0
+
+        qms_names = list(dict.fromkeys((r.get("name") or "").strip() for r in sup_rows if (r.get("name") or "").strip()))
+        if len(qms_names) > 1 and not pinned_name:
+            print(json.dumps({
+                "ok": True,
+                "resolution_status": "ambiguous_supplier_code",
+                "erp_supplier_code": erp_sup_code,
+                "qms_supplier_code": qms_code,
+                "candidates": qms_names,
+                "qms_supplier_names": qms_names,
+                "map_used": map_used,
+                "query_sku": sku,
+                "query_qty": qty,
+                "count": 0,
+                "items": [],
+            }, ensure_ascii=False, indent=2))
+            return 0
+        name_cond = ""
+        if len(qms_names) == 1:
+            name_cond = f" OR RTRIM(ISNULL(供应商名称,N'')) = N'{sql_escape(qms_names[0])}'"
+        item_sql = (
+            "SELECT TOP 20 供应商ID AS item_id, RTRIM(ISNULL(物料编码,N'')) AS sku, "
+            "RTRIM(ISNULL(物料名称,N'')) AS item_name, RTRIM(ISNULL(型号规格,N'')) AS spec, "
+            f"{_norm_sql_code_expr('供应商编号')} AS supplier_code, "
+            "RTRIM(ISNULL(供应商名称,N'')) AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
+            "CAST(停用 AS int) AS disabled "
+            f"FROM NUVOSQL.dbo.商品表 WHERE 停用 = 0 AND 物料编码 = N'{sql_escape(sku)}' "
+            f"AND ({_norm_sql_code_expr('供应商编号')} = N'{sql_escape(qms_code)}'{name_cond}) "
+            "ORDER BY 供应商ID DESC"
+        )
+        rows = run_qms_readonly_sql(item_sql)
+        if not rows:
+            print(json.dumps({
+                "ok": True,
+                "resolution_status": "missing_item_record",
+                "erp_supplier_code": erp_sup_code,
+                "qms_supplier_code": qms_code,
+                "qms_supplier_names": qms_names,
+                "map_used": map_used,
+                "query_sku": sku,
+                "query_qty": qty,
+                "count": 0,
+                "items": [],
+            }, ensure_ascii=False, indent=2))
+            return 0
+
+        tech_ok, cat_ok = _probe_template_shares()
+        enriched = []
+        for r in rows:
+            entry = dict(r)
+            kind, path, tpl = (None, None, [])
+            if tech_ok or cat_ok:
+                kind, path, tpl = find_template(r.get("sku", ""), r.get("category", ""))
+            if kind and path:
+                entry["template_found"] = True
+                entry["template_source"] = kind
+                entry["template_name"] = path.name
+                entry["template_summary"] = inspect_template_summary(tpl, qty)
+            else:
+                entry["template_found"] = False
+                entry["template_source"] = None
+                entry["template_name"] = None
+                entry["template_summary"] = None
+            enriched.append(entry)
+
+        with_tpl = [e for e in enriched if e.get("template_found") is True]
+        if not tech_ok and not cat_ok:
+            res_status = "share_unreachable"
+        elif not with_tpl:
+            res_status = "missing_template"
+        elif len(with_tpl) > 1:
+            res_status = "ambiguous_item_record"
+        else:
+            res_status = "ok"
+
+        print(json.dumps({
+            "ok": True,
+            "resolution_status": res_status,
+            "erp_supplier_code": erp_sup_code,
+            "qms_supplier_code": qms_code,
+            "qms_supplier_names": qms_names,
+            "map_used": map_used,
+            "shares_reachable": {"tech": tech_ok, "category": cat_ok},
+            "query_sku": sku,
+            "query_qty": qty,
+            "count": len(enriched),
+            "items": enriched,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
     sup_filter = ""
     if args.supplier:
         sup_filter = f" AND 供应商名称 LIKE N'%{sql_escape(args.supplier.strip())}%'"
@@ -608,7 +776,6 @@ def cmd_lookup(args: argparse.Namespace) -> int:
         )
         rows = run_qms_readonly_sql(sql2)
 
-    qty = args.qty if args.qty and args.qty > 0 else 100
     enriched = []
     for r in rows:
         kind, path, tpl = find_template(r.get("sku", ""), r.get("category", ""))
@@ -958,6 +1125,8 @@ def main() -> int:
     p_lk = sub.add_parser("lookup", help="Lookup 商品表 & real QMS inspection template")
     p_lk.add_argument("--sku", required=True)
     p_lk.add_argument("--supplier", default="")
+    p_lk.add_argument("--supplier-code", default="", help="ERP supplier code for strict primary-key lookup")
+    p_lk.add_argument("--supplier-code-map", default="", help="Path to ERP->QMS supplier code mapping JSON")
     p_lk.add_argument("--qty", type=int, default=100)
 
     p_cr = sub.add_parser("create", help="DRY-RUN or COMMIT unaudited QMS IQC draft (审核=0)")

@@ -41,3 +41,5 @@ uv run ruff check
 uv run ty check
 PYTHONPATH=../pulsar uv run pytest -q
 ```
+
+6. **模板修改与注册表铁律**：修改既有打印/文档模板必须先在沙箱出图与原件并排核对、经当事人确认后再切生产，仅改用户点名的局部区块；新增第 4 张以上 OA 单据需抽离声明式注册表。

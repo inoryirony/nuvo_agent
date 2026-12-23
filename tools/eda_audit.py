@@ -34,10 +34,11 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from tools._compat import reconfigure_utf8_stdio
+    from tools._compat import inspect_reparse_or_symlink, reconfigure_utf8_stdio
 except ImportError:  # Direct script execution: `python tools/eda_audit.py`
-    from _compat import (
-        reconfigure_utf8_stdio,  # type: ignore[import-not-found,no-redef]  # ty: ignore[unresolved-import]
+    from _compat import (  # type: ignore[import-not-found,no-redef]  # ty: ignore[unresolved-import]
+        inspect_reparse_or_symlink,
+        reconfigure_utf8_stdio,
     )
 
 MAX_INPUT_BYTES: int = 50 * 1024 * 1024
@@ -119,13 +120,105 @@ def _resolve_allowed_roots(
     )
 
 
-def _validate_input_path(raw_path: str, allowed_roots: list[Path] | None) -> Path:
+def _normalize_platform_path(path: Path) -> Path:
+    """Normalize macOS /tmp, /var, /etc mount symlinks without following user symlinks."""
+    abs_p = Path(os.path.abspath(str(path.expanduser())))
+    if sys.platform == "darwin":
+        s = str(abs_p)
+        for prefix in ("/tmp", "/var", "/etc"):  # noqa: S108 - macOS /private mount symlink
+            if s == prefix or s.startswith(prefix + "/"):
+                return Path("/private" + s)
+    return abs_p
+
+
+def _resolve_code_pkg_regex(
+    raw_pattern: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> re.Pattern[str]:
+    """Return compiled item-number-to-package regex (configurable via param or EDA_AUDIT_CODE_PKG_REGEX)."""
+    env_map = os.environ if env is None else env
+    pat_text = str(raw_pattern or "").strip() or str(env_map.get("EDA_AUDIT_CODE_PKG_REGEX") or "").strip()
+    if not pat_text:
+        return _CODE_PKG_RE
+    try:
+        compiled = re.compile(pat_text)
+    except re.error as exc:
+        raise EdaAuditError(f"CONFIG_ERROR: invalid EDA_AUDIT_CODE_PKG_REGEX: {exc}") from exc
+    if compiled.groups < 1:
+        raise EdaAuditError("CONFIG_ERROR: EDA_AUDIT_CODE_PKG_REGEX must contain at least one capturing group")
+    return compiled
+
+
+def _check_components_no_blocked_links(
+    target: Path,
+    *,
+    anchor_root: Path | None = None,
+    lstat_fn: Callable[[Path], Any] | None = None,
+    is_windows: bool | None = None,
+) -> None:
+    if anchor_root is not None:
+        rel = Path(os.path.relpath(str(target), str(anchor_root)))
+        if rel.parts and rel.parts[0] == "..":
+            raise EdaAuditError(f"access denied: path escapes allowed root: {target}")
+        nodes: list[Path] = [anchor_root]
+        cur = anchor_root
+        if str(rel) != ".":
+            for part in rel.parts:
+                cur = cur / part
+                nodes.append(cur)
+    else:
+        chain = [target, *target.parents]
+        nodes = [node for node in reversed(chain) if node != node.parent]
+
+    for node in nodes:
+        blocked, st, reason = inspect_reparse_or_symlink(
+            node, lstat_fn=lstat_fn, is_windows=is_windows
+        )
+        if blocked:
+            raise EdaAuditError(f"access denied: {reason}")
+        if st is None:
+            break
+
+
+def _validate_input_path(
+    raw_path: str,
+    allowed_roots: list[Path] | None,
+    *,
+    lstat_fn: Callable[[Path], Any] | None = None,
+    is_windows: bool | None = None,
+) -> Path:
     text = str(raw_path or "").strip()
     if not text or "\x00" in text:
         raise EdaAuditError("invalid or empty file path")
     if ".." in re.split(r"[\\/]+", text):
         raise EdaAuditError("path traversal ('..') is not permitted")
-    path = Path(text).expanduser().resolve()
+
+    norm_path = _normalize_platform_path(Path(text))
+    # Intercept symlinks / Windows junctions / reparse points BEFORE calling resolve().
+    anchor_root: Path | None = None
+    if allowed_roots is not None:
+        for root in allowed_roots:
+            root_norm = _normalize_platform_path(root)
+            if norm_path.is_relative_to(root_norm):
+                anchor_root = root_norm
+                break
+        if anchor_root is None:
+            blocked, _, reason = inspect_reparse_or_symlink(
+                norm_path, lstat_fn=lstat_fn, is_windows=is_windows
+            )
+            if blocked:
+                raise EdaAuditError(f"access denied: {reason}")
+            raise EdaAuditError("access denied: path is outside allowed directories")
+
+    _check_components_no_blocked_links(
+        norm_path,
+        anchor_root=anchor_root,
+        lstat_fn=lstat_fn,
+        is_windows=is_windows,
+    )
+
+    path = norm_path.resolve()
     if allowed_roots is not None:
         if not any(path.is_relative_to(root) for root in allowed_roots):
             raise EdaAuditError("access denied: path is outside allowed directories")
@@ -1105,7 +1198,12 @@ def _expand_designator_tokens(pos_str: str) -> tuple[list[tuple[str, bool]], lis
     return parsed, unparsed
 
 
-def _parse_bom_table(rows: list[list[Any]]) -> dict[str, Any]:
+def _parse_bom_table(
+    rows: list[list[Any]],
+    *,
+    code_pkg_regex: str | None = None,
+) -> dict[str, Any]:
+    active_code_pkg_re = _resolve_code_pkg_regex(code_pkg_regex)
     hdr_idx, cols = _detect_bom_columns(rows)
     des_col = cols["designator"]
     item_col = cols.get("item_no")
@@ -1183,10 +1281,11 @@ def _parse_bom_table(rows: list[list[Any]]) -> dict[str, Any]:
                     "designators": pos_str,
                 }
             )
-        m_code = _CODE_PKG_RE.search(item_no.upper())
+        m_code = active_code_pkg_re.search(item_no.upper())
         m_spec = _SMD_PKG_RE.search(spec.upper())
         if m_code and m_spec:
-            code_pkg = _PKG_SHORT_MAP.get(m_code.group(1), "")
+            tok = (m_code.group(1) or "").upper()
+            code_pkg = _PKG_SHORT_MAP.get(tok, tok if _PKG_TOKEN_RE.match(tok) else "")
             if code_pkg and code_pkg != m_spec.group(1):
                 code_pkg_hints.append(
                     {
@@ -1361,6 +1460,7 @@ def _check_bom_payload(
     pcb_raw: str | None = None,
     *,
     allowed_roots: list[Path] | None = None,
+    code_pkg_regex: str | None = None,
 ) -> dict[str, Any]:
     sch_path = _validate_input_path(sch_raw, allowed_roots)
     bom_path = _validate_input_path(bom_raw, allowed_roots)
@@ -1369,7 +1469,7 @@ def _check_bom_payload(
     sch_bytes, sch_name, pcb_bytes, pcb_name = _extract_sch_and_pcb_bytes(sch_path, pcb_path)
     sch = _parse_schdoc(sch_bytes)
     bom_rows, bom_meta = _load_bom_rows(bom_path)
-    bom = _parse_bom_table(bom_rows)
+    bom = _parse_bom_table(bom_rows, code_pkg_regex=code_pkg_regex)
     pcb_map, pcb_dups = _parse_pcbdoc(pcb_bytes) if pcb_bytes is not None else ({}, [])
 
     sch_map: dict[str, list[dict[str, Any]]] = sch["by_designator"]
@@ -1557,6 +1657,10 @@ def describe_tools() -> dict[str, Any]:
                     "properties": {
                         "sch_path": {"type": "string", "description": "Path to .SchDoc or .zip containing .SchDoc"},
                         "pcb_path": {"type": "string", "description": "Optional path to .PcbDoc"},
+                        "code_pkg_regex": {
+                            "type": "string",
+                            "description": "Optional regex with one capturing group matching item-number package code (overrides EDA_AUDIT_CODE_PKG_REGEX).",
+                        },
                     },
                     "required": ["sch_path"],
                     "additionalProperties": False,
@@ -1576,6 +1680,10 @@ def describe_tools() -> dict[str, Any]:
                         "sch_path": {"type": "string", "description": "Path to .SchDoc or .zip"},
                         "bom_path": {"type": "string", "description": "Path to .xls/.xlsx/.csv/.tsv BOM"},
                         "pcb_path": {"type": "string", "description": "Optional path to .PcbDoc"},
+                        "code_pkg_regex": {
+                            "type": "string",
+                            "description": "Optional regex with one capturing group matching item-number package code (overrides EDA_AUDIT_CODE_PKG_REGEX).",
+                        },
                     },
                     "required": ["sch_path", "bom_path"],
                     "additionalProperties": False,
@@ -1636,11 +1744,14 @@ def invoke_action(
                 allowed_roots=roots,
             )
         if norm == "eda_check_bom":
+            raw_code_pkg = args.get("code_pkg_regex")
+            code_pkg_val = str(raw_code_pkg) if raw_code_pkg is not None else None
             return _check_bom_payload(
                 str(args.get("sch_path") or ""),
                 str(args.get("bom_path") or ""),
                 str(args.get("pcb_path") or "") or None,
                 allowed_roots=roots,
+                code_pkg_regex=code_pkg_val,
             )
         if norm == "eda_inspect_apx":
             return _inspect_apx_payload(str(args.get("approjx_path") or ""), allowed_roots=roots)

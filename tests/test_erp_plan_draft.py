@@ -19,12 +19,16 @@ def _caller(
     contact_id: str = "130626685533395811",
     account: Any = None,
     run_id: str = "run-turn-1",
+    chat_type: str = "dm",
+    synthetic: bool = False,
 ) -> dict[str, Any]:
     return {
         "principal": principal,
         "contact_id": contact_id,
         "account": {"newnuvo": "clj", "hangka": "clj"} if account is None else account,
         "run_id": run_id,
+        "chat_type": chat_type,
+        "synthetic": synthetic,
     }
 
 
@@ -568,3 +572,84 @@ def test_similar_order_no_triggers_fuzzy_duplicate_warning(
     assert res2["ok"] is True
     assert res2["mode"] == "committed"
     assert any("疑似重单留痕" in w for w in res2.get("warnings", []))
+
+
+def test_dm_only_and_preflight_tds42_multicolumn_split(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-secret-plan-draft-123456")
+    monkeypatch.setenv("NUVO_PLAN_TOKEN_STORE", str(tmp_path / "used.json"))
+
+    # Group/synthetic commit rejected before touching ERP
+    dry = mod.handle_request(
+        {"action": "draft", "arguments": _base_args(), "caller": _caller(run_id="t1")},
+        ensure_session_fn=lambda bh, db: tmp_path / f"erp-{bh}-{db}.json",
+        query_preflight_fn=_fake_preflight(),
+        run_plan_new_fn=_fake_write(),
+        today_fn=lambda: date(2026, 12, 16),
+        now_ts=1_700_000_000,
+    )
+    for bad_caller in (
+        _caller(run_id="t2", chat_type="group"),
+        _caller(run_id="t2", synthetic=True),
+    ):
+        with pytest.raises(mod.AdapterError) as exc_dm:
+            mod.handle_request(
+                {
+                    "action": "draft",
+                    "arguments": {
+                        **_base_args(),
+                        "commit": True,
+                        "preview_token": dry["preview_token"],
+                        "note": "群聊或合成尝试提交",
+                    },
+                    "caller": bad_caller,
+                },
+                ensure_session_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("must not call ERP")),
+                query_preflight_fn=_fake_preflight(),
+                run_plan_new_fn=_fake_write(),
+                today_fn=lambda: date(2026, 12, 16),
+                now_ts=1_700_000_030,
+            )
+        assert exc_dm.value.code == "DM_ONLY"
+
+    # Pre-flight SQL splits into 3 columns each strictly < 255 worst-case CP936 bytes
+    sql = mod._build_preflight_sql("PO.P026A09009", ["02WB12V161AQ"])
+    assert "AS c1," in sql and "AS c2," in sql and "AS c3" in sql
+    branches = sql.split(" UNION ALL ")
+    assert len(branches) == 3
+    for br in branches[:2]:
+        sel = br.split(" FROM ", 1)[0].removeprefix("SELECT ")
+        cols = [c for c in re.split(r" AS c\d+(?:,\s*|\s*$)", sel) if c.strip()]
+        assert len(cols) == 3
+        for col in cols:
+            total = 0
+            for m in re.finditer(r"NUVO_PLAN_[A-Z]+~|~END|~", col):
+                total += len(m.group(0).encode("gbk"))
+            for m in re.finditer(r",\s*(\d+)\)", col):
+                if "CONVERT(varchar(" in col[max(0, m.start() - 25) : m.start()]:
+                    continue
+                total += int(m.group(1)) * 2
+            for m in re.finditer(r"varchar\((\d+)\)", col):
+                total += int(m.group(1))
+            if "UPPER(RTRIM(item_no))" in col:
+                total += 80
+            assert total < 255, f"preflight col worst-case CP936 bytes {total} >= 255: {col}"
+
+    # Tab-joined 3-column output parses cleanly; truncated output fails closed
+    tab_out = (
+        "c1\tc2\tc3\n"
+        "NUVO_PLAN_ITEM~02WB12V161AQ~功放板~\t12V~M~\t块~在生产~END\n"
+        "NUVO_PLAN_EXIST~PO.P026A09009~OTHER001~\t50.00~2027-01-11~\t新单~END\n"
+        "NUVO_PLAN_PREFLIGHT_DONE~END\t\t\n"
+    )
+    items, existing = mod.parse_preflight_output(tab_out, ["02WB12V161AQ"])
+    assert items["02WB12V161AQ"].item_name == "功放板"
+    assert items["02WB12V161AQ"].item_source == "M"
+    assert existing[0].item_no == "OTHER001"
+    with pytest.raises(mod.AdapterError) as exc_trunc:
+        mod.parse_preflight_output(tab_out + "...[truncated]\n", ["02WB12V161AQ"])
+    assert exc_trunc.value.code == "ERP_QUERY_INCOMPLETE"

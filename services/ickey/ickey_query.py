@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -61,12 +62,16 @@ class ApiError(Exception):
 
 # ---------- 身份 ----------
 
+def _admin_contact() -> str:
+    return os.environ.get("NUVO_ADMIN_CONTACT", "").strip() or "系统管理员"
+
+
 def load_map():
     try:
         with open(MAP_FILE, encoding="utf-8-sig") as f:
             return json.load(f)
     except (OSError, ValueError) as exc:
-        raise Deny("云汉芯城查询还没有配置好（白名单文件缺失），请联系马凌良（系统管理）。") from exc
+        raise Deny(f"云汉芯城查询还没有配置好（白名单文件缺失），请联系{_admin_contact()}。") from exc
 
 
 def session_contact():
@@ -84,28 +89,38 @@ def session_contact():
 
 
 def resolve_identity(a):
-    """谁在查：机器人调用带 --wecom-id（查白名单）；服务器手工执行带 --operator。两者都没带就不给查。
-    会话内（有联系人上下文）身份只能是会话本人：--operator 必须是本人登记的姓名，没带参数就按会话身份解析。"""
+    """谁在查：会话内（session_contact() 非空）强制锁死为 contact，禁止用 --wecom-id/--operator 冒充他人；
+    会话缺失时默认 fail-closed 拒绝裸 --operator 跳过白名单，除非显式设置 ICKEY_ALLOW_CLI_OPERATOR=1。"""
     if a.wecom_id and a.operator:
         raise Usage("--wecom-id 和 --operator 只能给一个。")
     contact = session_contact()
-    if a.operator and contact:
-        ent = load_map().get("by_wecom_id", {}).get(contact) or {}
-        if ent and not ent.get("disabled") and a.operator.strip() == str(ent.get("name") or "").strip():
-            return dict(via="wecom", wecom=contact, name=ent.get("name") or a.operator)
-        raise Deny("拒绝：会话内不能用 --operator 指定别人查询，只能用你本人登记的身份。")
-    if not a.wecom_id and not a.operator and contact:
-        a.wecom_id = contact
-    if a.wecom_id:
-        ent = load_map().get("by_wecom_id", {}).get(a.wecom_id)
-        if not ent:
-            raise Deny("你还没有开通云汉芯城查询。请告诉马凌良（系统管理）开通，开通后马上能用。")
-        if ent.get("disabled"):
-            raise Deny("你的云汉芯城查询已经停用，有事请联系马凌良（系统管理）。")
-        return dict(via="wecom", wecom=a.wecom_id, name=ent.get("name") or a.wecom_id)
-    if a.operator:
-        return dict(via="cli", wecom="", name=a.operator)
-    raise Usage("需要 --wecom-id 或 --operator 指明是谁在查。")
+    if contact:
+        if a.wecom_id and a.wecom_id.strip() != contact:
+            raise Deny("拒绝：会话内不能用 --wecom-id 覆盖为其他人的身份，只能使用当前会话本人。")
+        if a.operator:
+            ent = load_map().get("by_wecom_id", {}).get(contact) or {}
+            if ent and not ent.get("disabled") and a.operator.strip() == str(ent.get("name") or "").strip():
+                return dict(via="wecom", wecom=contact, name=ent.get("name") or contact)
+            raise Deny("拒绝：会话内不能用 --operator 指定别人查询，只能用你本人登记的身份。")
+        target_id = contact
+    elif a.wecom_id:
+        target_id = a.wecom_id.strip()
+    elif a.operator:
+        if os.environ.get("ICKEY_ALLOW_CLI_OPERATOR", "").strip() != "1":
+            raise Deny("拒绝：缺少会话上下文时禁止使用 --operator 跳过白名单（受控本地执行请显式设置 ICKEY_ALLOW_CLI_OPERATOR=1）。")
+        op_name = a.operator.strip()
+        if not op_name:
+            raise Usage("--operator 不能为空。")
+        return dict(via="cli", wecom="", name=op_name)
+    else:
+        raise Usage("需要 --wecom-id 或 --operator 指明是谁在查。")
+
+    ent = load_map().get("by_wecom_id", {}).get(target_id)
+    if not ent:
+        raise Deny(f"你还没有开通云汉芯城查询。请告诉{_admin_contact()}开通，开通后马上能用。")
+    if ent.get("disabled"):
+        raise Deny(f"你的云汉芯城查询已经停用，有事请联系{_admin_contact()}。")
+    return dict(via="wecom", wecom=target_id, name=ent.get("name") or target_id)
 
 
 # ---------- HTTP ----------
@@ -155,7 +170,7 @@ class Client:
         appid = os.environ.get("ICKEY_APPID", "")
         appkey = os.environ.get("ICKEY_APPKEY", "")
         if not (self.base and appid and appkey):
-            raise Usage("云汉芯城接口还没有配置好（缺少接口域名或 APP ID/KEY），请联系马凌良（系统管理）。")
+            raise Usage(f"云汉芯城接口还没有配置好（缺少接口域名或 APP ID/KEY），请联系{_admin_contact()}。")
         ts = str(int(time.time()))
         data = http("POST", self.base + "/v2/new-token/create",
                     {"_t": ts, "appid": appid, "sign": sign(ts, appid, appkey)}, as_json=True)
@@ -173,7 +188,7 @@ class Client:
             msg = str(data.get("message") or "") if isinstance(data, dict) else ""
             code = str(data.get("errorCode") or "") if isinstance(data, dict) else ""
             if code == "203001107" or "没有此接口权限" in msg:
-                raise ApiError("这个云汉芯城接口还没有开通，请联系马凌良（系统管理）补申请。")
+                raise ApiError(f"这个云汉芯城接口还没有开通，请联系{_admin_contact()}补申请。")
             raise ApiError("云汉芯城接口报错：{}{}".format(msg or "没有说明", f"（错误码 {code}）" if code else ""))
         return data.get("result")
 
@@ -209,22 +224,64 @@ def to_md(cols, rows):
     return "\n".join(out)
 
 
+def _sanitize_export_folder(who):
+    raw = str(who or "").strip()
+    if raw in (".", ".."):
+        raise Usage("非法的导出目录名（禁止 . 或 ..）。")
+    if not raw:
+        return "anon"
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", raw).strip("._")
+    if not cleaned or cleaned in (".", ".."):
+        raise Usage("非法的导出目录名（禁止 . 或 ..）。")
+    return cleaned
+
+
+def _validate_export_target(path):
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        raise Usage("导出路径不能为空或包含非法字符。")
+    if ".." in re.split(r"[\\/]+", raw):
+        raise Usage("导出路径禁止包含 '..'。")
+    target = Path(raw).resolve()
+    export_root = Path(EXPORT_DIR).resolve()
+    if not target.parent.is_relative_to(export_root) or not target.is_relative_to(export_root):
+        raise Usage("导出路径越界：必须位于导出根目录内。")
+    if target.suffix.lower() != ".xlsx":
+        raise Usage("导出后缀仅允许 .xlsx（拒绝 .csv/.json 等非 xlsx 后缀写出二进制工作簿）。")
+    return target
+
+
 def export_path(out, who):
-    base = os.path.basename(out.strip())
-    if not base.lower().endswith((".xlsx", ".csv", ".json")):
+    raw_out = str(out or "").strip()
+    if not raw_out or "\x00" in raw_out:
+        raise Usage("导出文件名不能为空。")
+    base = os.path.basename(raw_out)
+    if not base or base in (".", ".."):
+        raise Usage("非法的导出文件名。")
+    stem, ext = os.path.splitext(base)
+    if not stem or stem in (".", ".."):
+        raise Usage("非法的导出文件名。")
+    if not ext:
         base += ".xlsx"
-    folder = os.path.join(EXPORT_DIR, re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", who) or "anon")
-    return os.path.join(folder, base)
+    elif ext.lower() != ".xlsx":
+        raise Usage("导出后缀仅允许 .xlsx（拒绝 .csv/.json 等非 xlsx 后缀）。")
+    folder_name = _sanitize_export_folder(who)
+    export_root = Path(EXPORT_DIR).resolve()
+    folder = (export_root / folder_name).resolve()
+    if not folder.is_relative_to(export_root) or folder == export_root:
+        raise Usage("导出目录越界：必须位于导出根目录子目录内。")
+    return str(_validate_export_target(str(folder / base)))
 
 
 def write_export(path, title, cols, rows, notes, extra=None):
+    target = _validate_export_target(path)
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
         from openpyxl.utils import get_column_letter
     except ImportError as exc:
         raise Usage("导出 Excel 需要的库没装（openpyxl）。") from exc
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(target.parent, exist_ok=True)
     wb = Workbook()
     ws = wb.active
     ws.title = "Sheet1"
@@ -251,7 +308,7 @@ def write_export(path, title, cols, rows, notes, extra=None):
         for r, row in enumerate(extra[1], 2):
             for c, v in enumerate(row, 1):
                 ws2.cell(row=r, column=c, value=v)
-    wb.save(path)
+    wb.save(str(target))
 
 
 def _log(rec):
@@ -406,6 +463,10 @@ def cmd_quote(c, a):
             continue
         if not data:
             why = str(it.get("message") or "").strip() or "没有找到货源"
+            rows.append([i + 1, kw, maf, qty, "", "", "", "", "", "", "", why])
+            continue
+        if not isinstance(data, dict):
+            why = str(it.get("message") or "").strip() or "接口返回的报价数据格式异常"
             rows.append([i + 1, kw, maf, qty, "", "", "", "", "", "", "", why])
             continue
         with_stock += 1

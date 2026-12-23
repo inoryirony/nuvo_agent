@@ -24,6 +24,7 @@ from adapters.qms import qms_process_write as qpw  # noqa: E402
 CALLER_ZW: dict[str, Any] = {
     "principal": "u:zhangwei",
     "contact_id": "wxid_zhangwei",
+    "chat_type": "dm",
     "account": "zw",
     "accounts": {"qms": "张伟"},
 }
@@ -31,6 +32,7 @@ CALLER_ZW: dict[str, Any] = {
 CALLER_OTHER: dict[str, Any] = {
     "principal": "u:lisi",
     "contact_id": "wxid_lisi",
+    "chat_type": "dm",
     "account": "李四",
     "accounts": {"qms": "李四"},
 }
@@ -874,15 +876,19 @@ def test_ps1_file_invariants() -> None:
 
     text = raw_bytes.decode("utf-8-sig")
 
-    # Stdin JSON via StreamReader + raw UTF-8 Stream output + sentinel framing (never rely on SetConsoleCP)
+    # Stdin JSON via StreamReader + raw UTF-8 Stream output via shared _qms_exec_common.ps1
     assert "OpenStandardInput()" in text
-    assert "OpenStandardOutput()" in text
+    assert "_qms_exec_common.ps1" in text
+    assert "Write-QmsUtf8Stdout" in text
     assert "[Console]::InputEncoding" not in text
     assert "NUVO_PROC_JSON_START" in text
     assert "NUVO_PROC_JSON_END" in text
 
-    # Append-AuditLog must accept [System.Collections.IDictionary] (OrderedDictionary compatible!)
-    assert "[System.Collections.IDictionary]$Entry" in text
+    # Shared Append-QmsAuditLog must accept [System.Collections.IDictionary] (OrderedDictionary compatible!)
+    common_text = (PS1_PATH.parent / "_qms_exec_common.ps1").read_text(encoding="utf-8-sig")
+    assert "OpenStandardOutput()" in common_text
+    assert "[System.Collections.IDictionary]" in common_text or "[object]$Entry" in common_text
+    assert "GetTempPath" not in common_text
 
     # In-transaction TOCTOU check on expected_before
     assert "Normalize-SnapshotVal" in text
@@ -1011,20 +1017,60 @@ def test_strict_type_validation_and_duplicate_warnings_and_action_prefix() -> No
 
 def test_qms_executors_deadlock_retry_invariants() -> None:
     repo_root = Path(__file__).resolve().parent.parent
+    common_raw = (repo_root / "adapters/qms/_qms_exec_common.ps1").read_bytes()
+    assert common_raw.startswith(b"\xef\xbb\xbf")
+    common_txt = common_raw.decode("utf-8-sig")
+    assert "function Test-QmsSqlDeadlock" in common_txt
+    assert "$ex.Number -eq 1205" in common_txt
+    assert r"\b1205\b" not in common_txt
+    assert "150, 350, 750" in common_txt
+
     expected_calls = {
         "adapters/qms/qms_process_exec.ps1": 2,   # create, repair
         "adapters/qms/qms_qa_exec.ps1": 3,        # write, audit, update_draft
         "adapters/qms/qms_tracking_exec.ps1": 1,  # write
+        "adapters/qms/qms_patrol_exec.ps1": 2,    # update_models, create
     }
     unbraced_colon_var = re.compile(r'"[^"\n]*\$[A-Za-z_][A-Za-z0-9_]*:[^"\n]*"')
     for rel, expected_count in expected_calls.items():
         raw = (repo_root / rel).read_bytes()
         assert raw.startswith(b"\xef\xbb\xbf<#"), f"{rel} must have single UTF-8 BOM before <#"
         txt = raw.decode("utf-8-sig")
-        assert "function Test-SqlDeadlockException" in txt, f"{rel} missing Test-SqlDeadlockException"
-        assert "$ex.Number -eq 1205" in txt, f"{rel} missing SQL 1205 number check"
-        assert r"\b1205\b" not in txt, f"{rel} must not use loose 1205 regex matching"
-        assert txt.count("Test-SqlDeadlockException $caughtErr") == expected_count, rel
+        assert "_qms_exec_common.ps1" in txt, f"{rel} must dot-source _qms_exec_common.ps1"
+        assert txt.count("Test-QmsSqlDeadlock ") >= expected_count, rel
         assert "-not $committed -and $null -ne $tx -and $null -ne $tx.Connection" in txt, rel
-        assert "$retryDelaysMs = @(200, 500, 1100)" in txt, f"{rel} missing bounded retry backoff"
         assert not unbraced_colon_var.search(txt), f"{rel} contains unbraced $var: inside double quotes"
+
+
+def test_process_commit_requires_dm_only() -> None:
+    sample_row = {
+        "production_date": "2026-12-10",
+        "line": "二工段装配一",
+        "category": "电性能",
+        "model": "M1",
+        "produced_qty": 10,
+        "defect_qty": 0,
+        "inspector": "张春梅",
+    }
+    for bad_caller in (
+        {"principal": "u:zhangwei", "contact_id": "wxid_zw", "accounts": {"qms": "张伟"}},
+        {"principal": "u:zhangwei", "contact_id": "wxid_zw", "chat_type": "group", "accounts": {"qms": "张伟"}},
+    ):
+        with pytest.raises(qpw.AdapterError) as exc_create:
+            qpw.handle_request({"action": "create", "caller": bad_caller, "arguments": {"rows": [sample_row], "commit": True}})
+        assert exc_create.value.code == "DM_ONLY"
+        with pytest.raises(qpw.AdapterError) as exc_repair:
+            qpw.handle_request(
+                {
+                    "action": "repair",
+                    "caller": bad_caller,
+                    "arguments": {
+                        "process_id": 1001,
+                        "repaired_qty": 1,
+                        "fault_type": "贴片失效",
+                        "reason": "焊接不良",
+                        "commit": True,
+                    },
+                }
+            )
+        assert exc_repair.value.code == "DM_ONLY"

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Pure, zero-dependency Cloud Printer routing & clear-receipt resolver.
+r"""Pure, zero-dependency Cloud Printer routing & clear-receipt resolver.
 
 Resolves a target Windows printer from routing config in strict priority order:
-  1. Explicit `requested_printer` (exact Windows name OR case-insensitive match against `label` / `aliases`)
-  2. `by_contact_id` (matching both raw contact_id and `<prefix>:<id>` forms)
+  1. Explicit `requested_printer` (exact Windows name OR case-insensitive match against `label` / `aliases`;
+     unlisted printers are rejected fail-closed unless `allow_unlisted=true`, and UNC `\` paths are always refused)
+  2. `by_contact_id` (exact channel-prefixed match)
   3. `by_role` (first matching role in `roles`)
   4. `fallback_printer`
   5. `system_default`
@@ -21,7 +22,7 @@ import json
 import os
 import sys
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 ROUTE_SOURCE_LABELS: dict[str, str] = {
@@ -43,19 +44,11 @@ def load_routing_config(path: str | Path) -> dict[str, Any]:
     return data
 
 
-def _strip_contact_prefix(contact_id: str) -> str:
-    text = str(contact_id or "").strip()
-    if ":" in text:
-        return text.split(":", 1)[1].strip()
-    return text
-
-
 def _printer_meta(printers_map: dict[str, Any], printer_name: str) -> dict[str, Any]:
     if not printer_name:
         return {"label": "", "location": "", "department": "", "aliases": [], "allowed_contact_ids": None}
     raw = printers_map.get(printer_name)
     if not isinstance(raw, dict):
-        # Case-insensitive fallback lookup for Windows printer names
         low = printer_name.lower()
         for k, v in printers_map.items():
             if str(k).lower() == low and isinstance(v, dict):
@@ -71,7 +64,6 @@ def _printer_meta(printers_map: dict[str, Any], printer_name: str) -> dict[str, 
     elif isinstance(raw.get("allowed_contact_ids"), list):
         allowed_contact_ids = [str(x).strip() for x in raw["allowed_contact_ids"] if str(x).strip()]
     else:
-        # Malformed ACL fails closed rather than opening unrestricted access.
         allowed_contact_ids = []
     return {
         "label": str(raw.get("label") or "").strip(),
@@ -82,29 +74,23 @@ def _printer_meta(printers_map: dict[str, Any], printer_name: str) -> dict[str, 
     }
 
 
+def _is_registered_printer(printers_map: dict[str, Any], printer_name: str) -> bool:
+    if not printer_name:
+        return False
+    if printer_name in printers_map:
+        return True
+    low = printer_name.casefold()
+    return any(str(k).casefold() == low for k in printers_map)
+
+
 def _contact_id_allowed(allowed_contact_ids: list[str] | None, contact_id: str) -> bool:
-    """Return True if caller contact_id satisfies the printer's optional whitelist."""
+    """Return True if caller contact_id exactly matches the printer's optional whitelist (preserving channel prefix)."""
     if allowed_contact_ids is None:
         return True
     cid = str(contact_id or "").strip()
     if not cid:
         return False
-    cid_has_prefix = ":" in cid
-    stripped = _strip_contact_prefix(cid)
-    for raw_entry in allowed_contact_ids:
-        entry = str(raw_entry or "").strip()
-        if not entry:
-            continue
-        if entry == cid:
-            return True
-        entry_has_prefix = ":" in entry
-        # Allow prefixless match only when at least one side has no channel prefix
-        # (prevents cross-channel collision like wecom:123 matching dws:123).
-        if stripped and cid_has_prefix and not entry_has_prefix and entry == stripped:
-            return True
-        if stripped and not cid_has_prefix and _strip_contact_prefix(entry) == stripped:
-            return True
-    return False
+    return any(str(raw_entry or "").strip() == cid for raw_entry in allowed_contact_ids)
 
 
 def _allowed_alternative_printers(
@@ -130,9 +116,26 @@ def _allowed_alternative_printers(
     return out
 
 
-def _match_requested_printer(printers_map: dict[str, Any], requested: str) -> tuple[str, str, str]:
+def _validate_printer_name(name: str) -> None:
+    if (
+        len(name) > 128
+        or name.startswith("-")
+        or "\\" in name
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch in {"'", '"', "`", "$", ";", "|", "&", "\r", "\n"} for ch in name)
+    ):
+        raise ValueError(f"Invalid printer name: {name!r}")
+
+
+def _match_requested_printer(
+    printers_map: dict[str, Any],
+    requested: str,
+    *,
+    allow_unlisted: bool = False,
+) -> tuple[str, str, str]:
     """Match explicit requested_printer against exact name, case-insensitive name, label, or aliases."""
     req = requested.strip()
+    if "\\" in req:
+        raise ValueError(f"Invalid printer name (UNC/backslash paths are forbidden): {req!r}")
     if req in printers_map:
         return req, "explicit", f"requested:{req}"
 
@@ -156,41 +159,20 @@ def _match_requested_printer(printers_map: dict[str, Any], requested: str) -> tu
                 if alias_str and alias_str.casefold() == req_low:
                     return str(win_name), "explicit_alias", f"alias:{req}->{win_name}"
 
-    # Unlisted explicit Windows printer name: sanitize before pass-through
-    if (
-        len(req) > 128
-        or req.startswith("-")
-        or any(ord(ch) < 32 or ord(ch) == 127 or ch in {"'", '"', "`", "$", ";", "|", "&", "\r", "\n"} for ch in req)
-    ):
-        raise ValueError(f"Invalid printer name: {req!r}")
+    # Unlisted explicit Windows printer name: fail-closed unless allow_unlisted=true
+    _validate_printer_name(req)
+    if not allow_unlisted:
+        return "", "unlisted", f"unlisted:{req}"
     return req, "explicit", f"requested:{req}"
 
 
 def _match_contact_id(by_contact_id: dict[str, Any], contact_id: str) -> tuple[str, str]:
+    """Exact channel-prefixed match against by_contact_id (no prefix stripping)."""
     cid = contact_id.strip()
     if not cid or not by_contact_id:
         return "", ""
-
-    # 1. Exact key match (supports both raw and prefixed keys)
     if cid in by_contact_id and str(by_contact_id[cid] or "").strip():
         return str(by_contact_id[cid]).strip(), cid
-
-    # 2. Stripped suffix match ONLY when at least one side has no channel prefix
-    #    (avoids cross-channel UID collision such as wecom:12345 matching dws:12345)
-    cid_has_prefix = ":" in cid
-    stripped = _strip_contact_prefix(cid)
-    if stripped and cid_has_prefix and stripped in by_contact_id and str(by_contact_id[stripped] or "").strip():
-        return str(by_contact_id[stripped]).strip(), stripped
-
-    if stripped and not cid_has_prefix:
-        for cfg_key, printer_val in by_contact_id.items():
-            cfg_key_str = str(cfg_key or "").strip()
-            p_str = str(printer_val or "").strip()
-            if not cfg_key_str or not p_str:
-                continue
-            if _strip_contact_prefix(cfg_key_str) == stripped:
-                return p_str, cfg_key_str
-
     return "", ""
 
 
@@ -258,6 +240,7 @@ def resolve_printer(
     raw_by_role = cfg.get("by_role")
     by_role: dict[str, Any] = raw_by_role if isinstance(raw_by_role, dict) else {}
     fallback_printer = str(cfg.get("fallback_printer") or "").strip()
+    allow_unlisted = cfg.get("allow_unlisted") is True
 
     printer = ""
     route_source = "unresolved"
@@ -268,7 +251,30 @@ def resolve_printer(
     role_list = list(roles) if roles is not None else []
 
     if req_clean:
-        printer, route_source, matched_rule = _match_requested_printer(printers_map, req_clean)
+        printer, route_source, matched_rule = _match_requested_printer(
+            printers_map,
+            req_clean,
+            allow_unlisted=allow_unlisted,
+        )
+        if route_source == "unlisted":
+            alt_printers = _allowed_alternative_printers(printers_map, str(contact_id or ""), "")
+            return {
+                "ok": False,
+                "error": "PRINTER_NOT_REGISTERED",
+                "access_denied": False,
+                "printer": "",
+                "label": "",
+                "location": "",
+                "department": "",
+                "route_source": "unresolved",
+                "matched_rule": matched_rule,
+                "is_available": False,
+                "allowed_printers": alt_printers,
+                "receipt_notice": (
+                    f"拒绝路由：打印机【{req_clean}】未在路由配置中登记（默认 fail-closed）。"
+                    "请改选已登记打印机或在配置中显式设置 allow_unlisted=true。"
+                ),
+            }
     else:
         cid_printer, cid_key = _match_contact_id(by_contact_id, str(contact_id or ""))
         if cid_printer:
@@ -290,12 +296,66 @@ def resolve_printer(
                 route_source = "system_default"
                 matched_rule = "system_default"
 
+    if printer:
+        if "\\" in printer:
+            return {
+                "ok": False,
+                "error": "INVALID_PRINTER_NAME",
+                "access_denied": False,
+                "printer": "",
+                "label": "",
+                "location": "",
+                "department": "",
+                "route_source": "unresolved",
+                "matched_rule": matched_rule,
+                "is_available": False,
+                "receipt_notice": f"拒绝路由：打印机名称包含非法反斜杠/UNC 路径：{printer!r}。",
+            }
+        if not allow_unlisted and not _is_registered_printer(printers_map, printer):
+            alt_printers = _allowed_alternative_printers(printers_map, str(contact_id or ""), "")
+            return {
+                "ok": False,
+                "error": "PRINTER_NOT_REGISTERED",
+                "access_denied": False,
+                "printer": "",
+                "label": "",
+                "location": "",
+                "department": "",
+                "route_source": "unresolved",
+                "matched_rule": matched_rule,
+                "is_available": False,
+                "allowed_printers": alt_printers,
+                "receipt_notice": (
+                    f"拒绝路由：目标打印机【{printer}】未在路由配置中登记（默认 fail-closed）。"
+                ),
+            }
+
     meta = _printer_meta(printers_map, printer)
 
     is_available: bool | None = None
     if available_printers is not None:
         avail_lower = {str(p or "").strip().casefold() for p in available_printers if str(p or "").strip()}
         is_available = bool(printer) and (printer.casefold() in avail_lower)
+
+    if not printer or route_source == "unresolved":
+        return {
+            "ok": False,
+            "error": "PRINTER_UNRESOLVED",
+            "access_denied": False,
+            "printer": "",
+            "label": "",
+            "location": "",
+            "department": "",
+            "route_source": "unresolved",
+            "matched_rule": matched_rule,
+            "is_available": False if is_available is not None else None,
+            "receipt_notice": _build_receipt_notice(
+                printer="",
+                label="",
+                location="",
+                is_available=is_available,
+            ),
+        }
 
     if printer and not _contact_id_allowed(meta["allowed_contact_ids"], str(contact_id or "")):
         alt_printers = _allowed_alternative_printers(printers_map, str(contact_id or ""), printer)
@@ -368,12 +428,13 @@ def format_print_receipt(
 
     source_cn = ROUTE_SOURCE_LABELS.get(route_source, route_source or "未知来源")
     ok_flag = base.get("ok")
-    is_failed = ok_flag is False
+    is_failed = ok_flag is not True
 
     details_parts: list[str] = []
     file_name = str(base.get("file") or base.get("filename") or base.get("document") or "").strip()
     if file_name:
-        details_parts.append(f"文件：{Path(file_name).name}")
+        basename = PureWindowsPath(file_name).name if "\\" in file_name else Path(file_name).name
+        details_parts.append(f"文件：{basename}")
     copies = base.get("copies")
     if copies is not None and str(copies).strip() != "":
         details_parts.append(f"份数：{copies}")
@@ -462,7 +523,12 @@ def main(argv: list[str] | None = None) -> int:
                     or str(os.environ.get("PULSAR_PRINTER_ROUTING_CONFIG") or "").strip()
                     or str(os.environ.get("NUVO_PRINTER_ROUTING_CONFIG") or "").strip()
                 )
-                config = load_routing_config(cfg_path) if cfg_path else {}
+                if not cfg_path:
+                    raise ValueError(
+                        "Printer routing config path is required (--config, config_path, "
+                        "PULSAR_PRINTER_ROUTING_CONFIG, or NUVO_PRINTER_ROUTING_CONFIG)."
+                    )
+                config = load_routing_config(cfg_path)
 
             roles_raw = payload.get("roles")
             roles = roles_raw if isinstance(roles_raw, list) else ()
@@ -478,11 +544,11 @@ def main(argv: list[str] | None = None) -> int:
                 available_printers=avail,
             )
 
-            out: dict[str, Any] = {"ok": bool(route_info.get("ok", True)), **route_info}
+            out: dict[str, Any] = {"ok": bool(route_info.get("ok", False)), **route_info}
             if out["ok"] and isinstance(payload.get("raw_receipt"), dict):
                 out["receipt"] = format_print_receipt(payload["raw_receipt"], route_info)
             print(json.dumps(out, ensure_ascii=False))
-            return 0
+            return 0 if out["ok"] else 1
         except Exception as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 1

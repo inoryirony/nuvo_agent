@@ -547,6 +547,7 @@ class LanShareTest(unittest.TestCase):
                 fh.write(b"%PDF-1.4\nhello\n")
             cfg = {
                 "admins": {"admin1": "Admin"},
+                "export_root": out_dir,
                 "shares": {
                     "syq_ecn": {
                         "path": root,
@@ -570,6 +571,236 @@ class LanShareTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(exported))
             with open(exported, "rb") as fh:
                 self.assertEqual(fh.read(), b"%PDF-1.4\nhello\n")
+
+
+class LanShareSecurityTest(unittest.TestCase):
+    """Dependency-free security regression tests for lan_share.py, sync_depts.py, and sync_mirrors.ps1."""
+
+    def test_export_dir_allowlist_traversal_and_caller_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            share_root = Path(td) / "share"
+            export_root = Path(td) / "exports"
+            outside = Path(td) / "outside"
+            share_root.mkdir()
+            export_root.mkdir()
+            outside.mkdir()
+            sample = share_root / "notice.txt"
+            sample.write_text("hello", encoding="utf-8")
+
+            cfg = {
+                "admins": {"admin1": "Admin"},
+                "export_root": str(export_root),
+                "shares": {
+                    "s1": {
+                        "path": str(share_root),
+                        "allow_users": {"u1": "Alice", "..": "DotDot", ".": "Dot"},
+                        "allow_in_group": False,
+                    }
+                },
+            }
+
+            rc_out, msg_out = lan_share.action_export(
+                cfg, "u1", "s1", "notice.txt", export_dir=str(outside), is_group=False
+            )
+            self.assertEqual(rc_out, 1)
+            self.assertIn("EXPORT_DIR_DENIED", msg_out)
+
+            rc_trav, msg_trav = lan_share.action_export(
+                cfg, "u1", "s1", "notice.txt", export_dir=str(export_root / ".." / "outside"), is_group=False
+            )
+            self.assertEqual(rc_trav, 1)
+            self.assertIn("EXPORT_DIR_DENIED", msg_trav)
+
+            for bad_caller in (".", ".."):
+                rc_c, msg_c = lan_share.action_export(cfg, bad_caller, "s1", "notice.txt", is_group=False)
+                self.assertEqual(rc_c, 1)
+                self.assertIn("EXPORT_DIR_DENIED", msg_c)
+
+            if hasattr(os, "symlink"):
+                link_dir = export_root / "link_out"
+                link_dir.symlink_to(outside)
+                rc_sym, msg_sym = lan_share.action_export(
+                    cfg, "u1", "s1", "notice.txt", export_dir=str(link_dir), is_group=False
+                )
+                self.assertEqual(rc_sym, 1)
+                self.assertIn("EXPORT_DIR_DENIED", msg_sym)
+
+            # Default caller directory inside configured export_root works cleanly
+            rc_ok, msg_ok = lan_share.action_export(cfg, "u1", "s1", "notice.txt", is_group=False)
+            self.assertEqual(rc_ok, 0, msg_ok)
+            exported = Path(
+                [ln.split("EXPORT_PATH:", 1)[1].strip() for ln in msg_ok.splitlines() if ln.startswith("EXPORT_PATH:")][0]
+            ).resolve()
+            self.assertTrue(exported.is_relative_to(export_root.resolve()))
+            self.assertEqual(exported.parent, (export_root / "u1").resolve())
+
+    def test_wnet_connect_accepts_error_1219(self) -> None:
+        import types
+        from unittest import mock
+
+        class _FakeMpr:
+            def __init__(self, rc: int) -> None:
+                self._rc = rc
+
+            def WNetAddConnection2W(self, *_args: Any) -> int:
+                return self._rc
+
+        fake_ctypes = types.SimpleNamespace(
+            Structure=lan_share.ctypes.Structure,
+            c_uint32=lan_share.ctypes.c_uint32,
+            c_wchar_p=lan_share.ctypes.c_wchar_p,
+            byref=lan_share.ctypes.byref,
+            WinDLL=lambda _name: _FakeMpr(1219),
+        )
+        share_cfg = {"path": r"\\host\share", "username": "user", "password_env": "TEST_SMB_PW"}
+        with mock.patch.dict(os.environ, {"TEST_SMB_PW": "pw"}):
+            with mock.patch.object(lan_share.os, "name", "nt"):
+                with mock.patch.object(lan_share, "ctypes", fake_ctypes):
+                    ok, err = lan_share._try_wnet_connect(share_cfg)
+                    self.assertTrue(ok, err)
+                    self.assertEqual(err, "")
+
+                    fake_ctypes.WinDLL = lambda _name: _FakeMpr(5)
+                    ok2, err2 = lan_share._try_wnet_connect(share_cfg)
+                    self.assertFalse(ok2)
+                    self.assertIn("error=5", err2)
+
+    def test_ocr_png_windows_surfaces_error_markers(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            png = Path(td) / "page.png"
+            png.write_bytes(b"fake")
+            with mock.patch.object(lan_share.os, "name", "nt"):
+                with mock.patch.object(
+                    lan_share.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["powershell"], 1, "", "WinRT unavailable"),
+                ):
+                    out_rc = lan_share._ocr_png_windows(str(png))
+                    self.assertTrue(out_rc.startswith("[OCR_ERROR: rc=1"))
+                    self.assertIn("WinRT unavailable", out_rc)
+
+                with mock.patch.object(
+                    lan_share.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(["powershell"], 18),
+                ):
+                    out_to = lan_share._ocr_png_windows(str(png), timeout=18)
+                    self.assertEqual(out_to, "[OCR_ERROR: timeout after 18s]")
+
+                with mock.patch.object(
+                    lan_share.subprocess,
+                    "run",
+                    side_effect=OSError("powershell missing"),
+                ):
+                    out_exc = lan_share._ocr_png_windows(str(png))
+                    self.assertIn("[OCR_ERROR: OSError:", out_exc)
+
+    def test_effective_allow_users_merges_dept_and_manual_and_revoke_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "lan-shares.json"
+            cfg_data = {
+                "admins": {"adm1": "Admin"},
+                "shares": {
+                    "s1": {
+                        "path": td,
+                        "allow_users": {"u_manual": "ManualUser", "u_both": "ManualName"},
+                        "dept_users": {"u_dept": "DeptUser", "u_both": "DeptName"},
+                        "allow_in_group": False,
+                    }
+                },
+            }
+            cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding="utf-8")
+            loaded = lan_share.load_config(str(cfg_path))
+            sc = loaded["shares"]["s1"]
+
+            # load_config keeps allow_users and dept_users distinct in memory
+            self.assertEqual(set(sc["allow_users"].keys()), {"u_manual", "u_both"})
+            self.assertEqual(set(sc["dept_users"].keys()), {"u_dept", "u_both"})
+            self.assertTrue(lan_share.share_allows_caller(sc, "u_dept"))
+            self.assertTrue(lan_share.share_allows_caller(sc, "u_manual"))
+            self.assertEqual(lan_share.caller_name_from_cfg(loaded, "u_dept"), "DeptUser")
+            self.assertEqual(lan_share.caller_name_from_cfg(loaded, "u_both"), "ManualName")
+
+            # Revoking u_both removes manual entry, preserves dept_users, and warns clearly
+            rc, msg = lan_share.action_revoke(str(cfg_path), "adm1", "s1", "u_both", False)
+            self.assertEqual(rc, 0)
+            self.assertIn("dept_users", msg)
+            reloaded = lan_share.load_config(str(cfg_path))
+            self.assertNotIn("u_both", reloaded["shares"]["s1"]["allow_users"])
+            self.assertIn("u_both", reloaded["shares"]["s1"]["dept_users"])
+            self.assertIn("u_manual", reloaded["shares"]["s1"]["allow_users"])
+
+    def test_sync_depts_uses_lock_atomic_save_and_preserves_allow_users(self) -> None:
+        from unittest import mock
+
+        from services.lan_share import sync_depts
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "lan-shares.json"
+            env_path = Path(td) / "dummy.env"
+            env_path.write_text("", encoding="utf-8")
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "admins": ["adm1"],
+                        "shares": {
+                            "s1": {
+                                "path": td,
+                                "allow_depts": [100],
+                                "extra_users": {"u_extra": "Extra"},
+                                "allow_users": {"u_temp": "TempGrant"},
+                                "dept_users": {"u_old": "OldDept"},
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            lock_entered = False
+            orig_lock = sync_depts._ConfigFileLock
+
+            class _SpyLock(orig_lock):
+                def __enter__(self):
+                    nonlocal lock_entered
+                    lock_entered = True
+                    return super().__enter__()
+
+            with mock.patch.object(sync_depts, "_get_oapi_token", return_value="tok"):
+                with mock.patch.object(sync_depts, "fetch_dept_users", return_value={100: {"u_new": "NewDept"}}):
+                    with mock.patch.object(sync_depts, "_ConfigFileLock", _SpyLock):
+                        res = sync_depts.sync_shares(cfg_path, env_path, dry_run=False)
+
+            self.assertTrue(res["ok"])
+            self.assertTrue(lock_entered)
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+            sh = saved["shares"]["s1"]
+            # Manual allow_users untouched!
+            self.assertEqual(sh["allow_users"], {"u_temp": "TempGrant"})
+            # dept_users updated cleanly
+            self.assertEqual(sh["dept_users"], {"u_new": "NewDept", "u_extra": "Extra", "adm1": "管理员"})
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+    def test_sync_mirrors_ps1_hardening_contract(self) -> None:
+        ps_text = (Path(__file__).resolve().parents[1] / "services" / "lan_share" / "sync_mirrors.ps1").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(r"Global\NuVoLanShareMirrorSync", ps_text)
+        self.assertIn("AbandonedMutexException", ps_text)
+        self.assertIn("ReleaseMutex()", ps_text)
+        self.assertIn("fail-closed to protect circuit breaker", ps_text)
+        # Ensure the mirror-status.json block has no silent catch {}
+        status_block = ps_text.split("if (Test-Path -LiteralPath $StatusPath)", 1)[1].split("if ($exitCode -eq 0)", 1)[0]
+        self.assertNotIn("catch {}", status_block)
+        self.assertIn("throw \"mirror-status.json missing 'shares' object\"", status_block)
+        self.assertIn("$exitCode = 1", status_block)
+        self.assertIn("[System.IO.File]::Replace", ps_text)
+        self.assertIn("[guid]::NewGuid().ToString('N')", ps_text)
+        self.assertIn("$hasFailure = $true", ps_text)
+        self.assertIn("exit $exitCode", ps_text)
 
 
 if __name__ == "__main__":

@@ -244,9 +244,12 @@ def check_perm(db, account, d):
         raise RuntimeError((res[1].get("error") if len(res) >= 2 else None) or "权限总数查询失败")
     granted = res[0]["rows"][0][0] if res[0]["rows"] else 0
     total = res[1]["rows"][0][0] if res[1]["rows"] else 0
-    if granted or not total:
+    if granted:
         return who
     who_ = "%s（%s）" % (who["yhxm"], who["ksmc"]) if who["yhxm"] else account
+    if not total:
+        raise Deny("你的质量系统账号%s还没有配置任何菜单权限记录（fail-closed 默认拒绝）。请质量管理员在质量系统的权限设置里明确开通「%s」后再查。"
+                   % (who_, d["menu_name"] or d["name"]))
     raise Deny("你的质量系统账号%s里没有开通「%s」，所以这项暂时不能查。我去请质量管理员在质量系统的权限设置里给你勾上「%s」，开通后就能查了。"
                % (who_, d["menu_name"] or d["name"], d["menu_name"] or d["name"]))
 
@@ -410,7 +413,9 @@ def _rt_files(cols, rows):
     k = cols.index("试验日期")
     try:
         names = sorted(n for n in os.listdir(os.path.join(S.SHARE_ROOT, RT_DIRNAME)) if not n.startswith("~$"))
-    except OSError:
+    except OSError as exc:
+        for r in rows:
+            r[i] = "（共享盘不可达：%s）" % (exc.strerror or type(exc).__name__)
         return
     for r in rows:
         code = str(r[j] or "").strip()
@@ -472,6 +477,23 @@ def _sheet_export(a, who, rec, default_name, title, head, items, item_head, note
     return "已导出 %s：%s，共 %d 个检验项目。\n文件：%s" % (os.path.basename(path), title, len(items), path)
 
 
+def _probe_share_file(path):
+    """Return (exists, unreachable_error). Distinguishes SMB OSError from missing file."""
+    parent = os.path.dirname(path)
+    try:
+        if parent:
+            os.stat(parent)
+    except OSError as exc:
+        return False, str(exc)
+    try:
+        os.stat(path)
+        return True, None
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return False, str(exc)
+
+
 def sheet_iqc(a, who, rec):
     kw = (a.kw or "").strip()
     sel = ("检验记录, 送货日期, 物料编码, 物料名, 型号规格, 供应商名, 数量, 合格数, 不合格数, 检验结果, 检验人员, 不合格处理, "
@@ -490,13 +512,15 @@ def sheet_iqc(a, who, rec):
     first = rows[0]
     stem = str(first.get("检验记录") or "").strip()
     parts = []
-    if stem and os.path.exists(S.iqc_path(stem)):
-        info = S.parse_iqc(S.read_text(S.iqc_path(stem)))
+    iqc_file = S.iqc_path(stem) if stem else ""
+    iqc_exists, iqc_err = _probe_share_file(iqc_file) if iqc_file else (False, None)
+    if stem and iqc_exists:
+        info = S.parse_iqc(S.read_text(iqc_file))
         items = S.iqc_item_rows(info)
         if a.out:
             return _sheet_export(a, who, rec, "来料检验单_%s.xlsx" % stem, "来料检验单 %s" % stem, info["head"], items,
                                  S.IQC_ITEM_HEAD, info["notes"])
-        parts.append(S.markdown("来料检验单 %s" % stem, info["head"], items, S.IQC_ITEM_HEAD, info["notes"], S.iqc_path(stem)))
+        parts.append(S.markdown("来料检验单 %s" % stem, info["head"], items, S.IQC_ITEM_HEAD, info["notes"], iqc_file))
         extra = []
         for k, v in (("检验结果", first.get("检验结果")), ("不合格处理", first.get("不合格处理")), ("RoHS结论", first.get("RoHS结论")),
                      ("不合格内容", info["bad"] or first.get("不合格内容")), ("采购员", first.get("采购"))):
@@ -504,6 +528,12 @@ def sheet_iqc(a, who, rec):
                 extra.append("%s：%s" % (k, fmt_cell(v)))
         if extra:
             parts.append("系统登记：" + "，".join(extra))
+    elif iqc_err:
+        parts.append("系统里有这条来料检验记录，但共享盘不可达，暂时无法读取检验单原件（登记的文件编号：%s，错误：%s）。登记的信息是：%s %s，物料 %s %s，供应商 %s，"
+                     "数量 %s，合格 %s，不合格 %s，结果 %s，检验员 %s，不合格内容 %s" % (
+                         stem or "无", iqc_err, fmt_cell(first.get("送货日期"))[:10], first.get("物料编码"), first.get("物料名"),
+                         first.get("型号规格"), first.get("供应商名"), fmt_cell(first.get("数量")), fmt_cell(first.get("合格数")),
+                         fmt_cell(first.get("不合格数")), first.get("检验结果"), first.get("检验人员"), fmt_cell(first.get("不合格内容"))))
     else:
         parts.append("系统里有这条来料检验记录，但没有找到对应的检验单文件（登记的文件编号：%s）。登记的信息是：%s %s，物料 %s %s，供应商 %s，"
                      "数量 %s，合格 %s，不合格 %s，结果 %s，检验员 %s，不合格内容 %s" % (
@@ -532,12 +562,20 @@ def sheet_qa(a, who, rec):
     first = rows[0]
     stem = str(first.get("检验记录") or "").strip()
     parts = []
-    if stem and os.path.exists(S.qa_path(stem)):
-        info = S.parse_qa(S.read_text(S.qa_path(stem)))
+    qa_file = S.qa_path(stem) if stem else ""
+    qa_exists, qa_err = _probe_share_file(qa_file) if qa_file else (False, None)
+    if stem and qa_exists:
+        info = S.parse_qa(S.read_text(qa_file))
         if a.out:
             return _sheet_export(a, who, rec, "QA检验单_%s.xlsx" % stem, "QA检验单 %s" % stem, info["head"], info["items"],
                                  S.QA_ITEM_HEAD, None)
-        parts.append(S.markdown("QA检验单 %s" % stem, info["head"], info["items"], S.QA_ITEM_HEAD, None, S.qa_path(stem)))
+        parts.append(S.markdown("QA检验单 %s" % stem, info["head"], info["items"], S.QA_ITEM_HEAD, None, qa_file))
+    elif qa_err:
+        parts.append("系统里有这条 QA 检验记录，但共享盘不可达，暂时无法读取检验单原件（登记的文件编号：%s，错误：%s）。登记的信息是：%s，产品 %s %s，订单 %s，"
+                     "客户 %s，送检 %s，抽样 %s，不合格 %s，结果 %s，检验员 %s，审核人 %s" % (
+                         stem or "无", qa_err, fmt_cell(first.get("检验日期"))[:10], first.get("整机名称"), first.get("型号规格"),
+                         first.get("订单号"), first.get("客户名"), fmt_cell(first.get("送检数")), fmt_cell(first.get("抽样数")),
+                         fmt_cell(first.get("不合格数")), first.get("检验结果"), first.get("检验员"), first.get("审核人")))
     else:
         parts.append("系统里有这条 QA 检验记录，但没有找到对应的检验单文件（登记的文件编号：%s）。登记的信息是：%s，产品 %s %s，订单 %s，"
                      "客户 %s，送检 %s，抽样 %s，不合格 %s，结果 %s，检验员 %s，审核人 %s" % (

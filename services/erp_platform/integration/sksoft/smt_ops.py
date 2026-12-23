@@ -19,8 +19,10 @@ import argparse
 import base64
 import datetime as _dt
 import json
+import logging
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -28,11 +30,23 @@ import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
+_log = logging.getLogger(__name__)
+
+
+def _default_state_dir() -> str:
+    env = os.environ.get("ERP_STATE_DIR", "").strip()
+    if env:
+        return env
+    if sys.platform == "win32":
+        return r"D:\work\erp-state"
+    return os.path.join(os.path.expanduser("~"), ".nuvo-erp-state")
+
+
 PIPE_PATH = os.environ.get("ERP_EXEC_PIPE", r"\\.\pipe\erp-exec")
 ERP_PS1_PATH = os.environ.get("ERP_PS1_PATH", r"D:\work\sksoft-erp\erp.ps1")
 DEFAULT_DB = os.environ.get("SMT_ERP_DB", "newnuvo")
 DEFAULT_WAREHOUSE = os.environ.get("SMT_WAREHOUSE", "01")
-STATE_DIR = os.environ.get("ERP_STATE_DIR", r"D:\work\erp-state")
+STATE_DIR = _default_state_dir()
 WRITE_LOG_PATH = os.path.join(STATE_DIR, "smt-write-log.jsonl")
 
 # SMT item filter used across all queries (verified against live newnuvo jc_itemdata)
@@ -175,23 +189,72 @@ def _truncate_gbk(value: Any, max_gbk_bytes: int) -> str:
 
 
 def _append_write_log(entry: dict[str, Any]) -> None:
+    if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", WRITE_LOG_PATH):
+        _log.debug("Skipping Windows-style write log path on POSIX: %s", WRITE_LOG_PATH)
+        return
     try:
-        os.makedirs(os.path.dirname(WRITE_LOG_PATH), exist_ok=True)
+        parent = os.path.dirname(WRITE_LOG_PATH)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(WRITE_LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        _log.warning("Failed to append write log %s: %s", WRITE_LOG_PATH, exc)
+
+
+def _wait_pipe_readable(fh: Any, deadline: float, pipe_path: str) -> None:
+    """Wait until `fh` has readable bytes or raise SmtOpsError('erp_pipe_timeout') without spawning threads."""
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.windll.kernel32
+        avail = ctypes.c_ulong(0)
+        try:
+            handle = msvcrt.get_osfhandle(fh.fileno())
+        except (AttributeError, OSError, ValueError):
+            return
+        while True:
+            ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if not ok or avail.value > 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SmtOpsError("erp_pipe_timeout", f"ERP 管道读取超时: {pipe_path}")
+            time.sleep(min(0.02, remaining))
+    else:
+        try:
+            fd = fh.fileno()
+        except (AttributeError, OSError, ValueError):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SmtOpsError("erp_pipe_timeout", f"ERP 管道读取超时: {pipe_path}")
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            return
+        if not ready:
+            raise SmtOpsError("erp_pipe_timeout", f"ERP 管道读取超时: {pipe_path}")
 
 
 class ErpPipeClient:
     r"""Fast (~30ms) client for resident read-only `\\.\pipe\erp-exec`."""
 
-    def __init__(self, pipe_path: str = PIPE_PATH, db: str = DEFAULT_DB, retries: int = 40):
+    def __init__(
+        self,
+        pipe_path: str = PIPE_PATH,
+        db: str = DEFAULT_DB,
+        retries: int = 40,
+        timeout_s: float = 15.0,
+    ):
         self.pipe_path = pipe_path
         self.db = db
         self.retries = retries
+        self.timeout_s = max(0.1, float(timeout_s))
 
     def _call(self, payload: dict[str, Any]) -> dict[str, Any]:
+        deadline = time.monotonic() + self.timeout_s
         fh = None
         last_err: Exception | None = None
         for _ in range(self.retries):
@@ -200,6 +263,8 @@ class ErpPipeClient:
                 break
             except OSError as exc:
                 last_err = exc
+                if time.monotonic() >= deadline:
+                    break
                 time.sleep(0.025)
         if fh is None:
             raise SmtOpsError(
@@ -211,12 +276,15 @@ class ErpPipeClient:
             fh.flush()
             chunks: list[bytes] = []
             while True:
+                _wait_pipe_readable(fh, deadline, self.pipe_path)
                 ch = fh.read(65536)
                 if not ch:
                     break
                 chunks.append(ch)
                 if ch.endswith(b"\n"):
                     break
+                if time.monotonic() >= deadline:
+                    raise SmtOpsError("erp_pipe_timeout", f"ERP 管道读取超时: {self.pipe_path}")
             raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
             if not raw:
                 raise SmtOpsError("erp_pipe_empty", "ERP 管道返回空响应")
@@ -275,7 +343,13 @@ def default_erp_ps1_runner(
     ps1_path: str = ERP_PS1_PATH,
 ) -> dict[str, Any]:
     """Commit SQL via audited `erp.ps1 exec -Commit` inside interactive desktop session."""
-    if not session_file or not os.path.isfile(session_file):
+    if not session_file:
+        raise SmtOpsError(
+            "session_file_required",
+            "实写提交(-Commit)必须提供有效的个人操作员会话文件 (-SessionFile)，禁止用默认管理员会话写入",
+        )
+    _ensure_fresh_session(session_file, db=db, ps1_path=ps1_path)
+    if not os.path.isfile(session_file):
         raise SmtOpsError(
             "session_file_required",
             "实写提交(-Commit)必须提供有效的个人操作员会话文件 (-SessionFile)，禁止用默认管理员会话写入",
@@ -344,7 +418,7 @@ def _ensure_fresh_session(
                 if exp_dt.tzinfo is not None:
                     now_dt = _dt.datetime.now(exp_dt.tzinfo)
                 else:
-                    now_dt = _dt.datetime.now()
+                    now_dt = _dt.datetime.now().astimezone().replace(tzinfo=None)
                 if (exp_dt - now_dt).total_seconds() < min_remaining_sec:
                     needs_refresh = True
         except (OSError, ValueError, TypeError):
@@ -529,12 +603,13 @@ class SmtErpOps:
             for r in rows
         ]
 
-    def lookup_item_by_code(self, code: str) -> list[dict[str, Any]]:
-        """Lookup SMT item by exact ERP item_no, jc_itemdata.bar_code, or cg_supply_item_info.client_wlbh."""
+    def lookup_item_by_code(self, code: str, *, smt_only: bool = False) -> list[dict[str, Any]]:
+        """Lookup item by exact ERP item_no, jc_itemdata.bar_code, or cg_supply_item_info.client_wlbh."""
         c = _clean(code)
         if not c:
             return []
         lit = sql_lit(c, 60)
+        scope_cond = f"{SMT_ITEM_FILTER} AND " if smt_only else ""
         sql = f"""
             SELECT TOP 20
                 RTRIM(i.item_no) AS item_no,
@@ -551,8 +626,7 @@ class SmtErpOps:
                 END AS match_source
             FROM jc_itemdata i
             LEFT JOIN kc_kczz k ON i.item_no = k.item_no AND k.warehouse = {sql_lit(self.warehouse, 20)}
-            WHERE {SMT_ITEM_FILTER}
-              AND (
+            WHERE {scope_cond}(
                   RTRIM(i.item_no) = {lit}
                   OR RTRIM(ISNULL(i.bar_code,'')) = {lit}
                   OR EXISTS (
@@ -576,44 +650,20 @@ class SmtErpOps:
                     'erp_spec_fuzzy' AS match_source
                 FROM jc_itemdata i
                 LEFT JOIN kc_kczz k ON i.item_no = k.item_no AND k.warehouse = {sql_lit(self.warehouse, 20)}
-                WHERE {SMT_ITEM_FILTER}
-                  AND (RTRIM(ISNULL(i.xhgg,'')) LIKE {like_lit} OR RTRIM(i.item_no) LIKE {like_lit})
-                ORDER BY CASE WHEN RTRIM(ISNULL(i.xhgg,'')) LIKE {like_lit} THEN 0 ELSE 1 END, i.item_no
+                WHERE {scope_cond}(
+                    RTRIM(ISNULL(i.xhgg,'')) LIKE {like_lit}
+                    OR RTRIM(i.item_no) LIKE {like_lit}
+                    OR RTRIM(ISNULL(i.item_name,'')) LIKE {like_lit}
+                )
+                ORDER BY CASE WHEN RTRIM(i.item_no) = {lit} THEN 0 WHEN RTRIM(ISNULL(i.xhgg,'')) LIKE {like_lit} THEN 1 ELSE 2 END, i.item_no
             """
             rows = self.client.query_dicts(sql_fuzzy, max_rows=20)
-        if not rows:
-            sql_any = f"""
-                SELECT TOP 20
-                    RTRIM(i.item_no) AS item_no,
-                    RTRIM(ISNULL(i.item_name,'')) AS item_name,
-                    RTRIM(ISNULL(i.xhgg,'')) AS item_spec,
-                    RTRIM(ISNULL(i.unit,'')) AS unit,
-                    RTRIM(ISNULL(i.bar_code,'')) AS bar_code,
-                    RTRIM(ISNULL(k.location,'')) AS location,
-                    ISNULL(k.amount_now, 0) AS stock_now,
-                    CASE
-                        WHEN RTRIM(i.item_no) = {lit} THEN 'erp_item_no'
-                        WHEN RTRIM(ISNULL(i.bar_code,'')) = {lit} THEN 'erp_bar_code'
-                        ELSE 'erp_spec_fuzzy'
-                    END AS match_source
-                FROM jc_itemdata i
-                LEFT JOIN kc_kczz k ON i.item_no = k.item_no AND k.warehouse = {sql_lit(self.warehouse, 20)}
-                WHERE RTRIM(i.item_no) = {lit}
-                   OR RTRIM(ISNULL(i.bar_code,'')) = {lit}
-                   OR EXISTS (
-                       SELECT 1 FROM cg_supply_item_info si
-                       WHERE si.item_no = i.item_no AND RTRIM(ISNULL(si.client_wlbh,'')) = {lit}
-                   )
-                   OR ({len(c)} >= 4 AND (RTRIM(ISNULL(i.xhgg,'')) LIKE {sql_lit("%" + c + "%", 64)} OR RTRIM(i.item_no) LIKE {sql_lit("%" + c + "%", 64)} OR RTRIM(ISNULL(i.item_name,'')) LIKE {sql_lit("%" + c + "%", 64)}))
-                ORDER BY CASE WHEN RTRIM(i.item_no) = {lit} THEN 0 WHEN RTRIM(ISNULL(i.xhgg,'')) LIKE {sql_lit("%" + c + "%", 64)} THEN 1 ELSE 2 END, i.item_no
-            """
-            rows = self.client.query_dicts(sql_any, max_rows=20)
         for r in rows:
             r["stock_now"] = _to_float(r.get("stock_now"))
             r["is_dirty_loc"] = bool(r.get("location")) and not is_standard_location(r["location"])
         return rows
 
-    # ------------------------------------------------------------------ READ 1: Open SMT POs
+    # ------------------------------------------------------------------ READ 1: Open POs
     def list_open_smt_pos(
         self,
         item_no: str | None = None,
@@ -623,14 +673,16 @@ class SmtErpOps:
         include_unconfirmed: bool = False,
         days: int = 180,
         limit: int = 150,
+        smt_only: bool = False,
     ) -> list[dict[str, Any]]:
         since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)))).isoformat()
         where = [
             f"m.stock_date >= {sql_lit(since)}",
-            SMT_ITEM_FILTER,
             "ISNULL(d.amount, 0) > ISNULL(d.delivery_amount, 0)",
             "RTRIM(ISNULL(d.status, '')) NOT IN ('已完成', '已取消', '中止', '关闭')",
         ]
+        if smt_only:
+            where.append(SMT_ITEM_FILTER)
         if not include_unconfirmed:
             where.append("RTRIM(ISNULL(m.status, '')) = '已确认'")
         else:
@@ -693,10 +745,6 @@ class SmtErpOps:
             ORDER BY m.stock_date DESC, m.stock_no DESC, d.record ASC
         """
         rows = self.client.query_dicts(sql, max_rows=limit)
-        if not rows and (_clean(item_no) or _clean(po_no) or _clean(keyword)):
-            relaxed_where = [w for w in where if w != SMT_ITEM_FILTER]
-            sql_relaxed = sql.replace(f"WHERE {' AND '.join(where)}", f"WHERE {' AND '.join(relaxed_where)}", 1)
-            rows = self.client.query_dicts(sql_relaxed, max_rows=limit)
         out = []
         for r in rows:
             po_qty = _to_float(r.get("po_qty"))
@@ -731,41 +779,21 @@ class SmtErpOps:
             })
         return out
 
-    # ------------------------------------------------------------------ READ 2: SMT Receiving/IQC/Putaway Queue
-    @staticmethod
-    def _clean_extra_accept_nos(extra_accept_nos: Sequence[str] | None) -> list[str]:
-        if not extra_accept_nos:
-            return []
-        out: list[str] = []
-        seen: set[str] = set()
-        for raw in extra_accept_nos:
-            val = _clean(raw)
-            if not val or val.startswith("DRILL-") or val in seen:
-                continue
-            seen.add(val)
-            out.append(val)
-            if len(out) >= 200:
-                break
-        return out
-
+    # ------------------------------------------------------------------ READ 2: Warehouse Receiving/IQC/Putaway Queue
     def list_smt_queue(
         self,
         status_filter: Sequence[str] | None = None,
         days: int = 30,
         limit: int = 200,
-        extra_accept_nos: Sequence[str] | None = None,
+        smt_only: bool = False,
     ) -> list[dict[str, Any]]:
         since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)))).isoformat()
-        extras = self._clean_extra_accept_nos(extra_accept_nos)
-        if extras:
-            ext_lits = ",".join(sql_lit(x, 32) for x in extras)
-            item_cond = f"({SMT_ITEM_FILTER} OR RTRIM(a.accept_no) IN ({ext_lits}))"
-        else:
-            item_cond = SMT_ITEM_FILTER
         where = [
             f"a.accept_date >= {sql_lit(since)}",
-            item_cond,
+            f"(RTRIM(ISNULL(a.store_no,'')) = {sql_lit(self.warehouse, 10)} OR RTRIM(ISNULL(a.store_no,'')) = '')",
         ]
+        if smt_only:
+            where.append(SMT_ITEM_FILTER)
         if status_filter:
             lits = ",".join(sql_lit(s, 10) for s in status_filter)
             where.append(f"RTRIM(ISNULL(a.status,'')) IN ({lits})")
@@ -832,17 +860,24 @@ class SmtErpOps:
             {"id": "links", "sql": link_sql, "max_rows": 1000},
         ])
         if not batch["q"].get("ok"):
-            raise SmtOpsError("erp_query_failed", str(batch["q"].get("err") or "queue query failed"))
+            raise SmtOpsError(
+                "erp_query_failed",
+                str(batch["q"].get("error") or batch["q"].get("err") or "queue query failed"),
+            )
+        if not batch["links"].get("ok"):
+            raise SmtOpsError(
+                "erp_query_failed",
+                str(batch["links"].get("error") or batch["links"].get("err") or "links query failed"),
+            )
         q_cols = batch["q"].get("cols") or []
         rows = [dict(zip(q_cols, r, strict=False)) for r in (batch["q"].get("rows") or [])]
         link_map: dict[tuple[str, int], tuple[str, str]] = {}
-        if batch["links"].get("ok"):
-            l_cols = batch["links"].get("cols") or []
-            for lr in batch["links"].get("rows") or []:
-                ld = dict(zip(l_cols, lr, strict=False))
-                key = (_clean(ld.get("plan_no")), _to_int(ld.get("plan_xh")))
-                if key not in link_map:
-                    link_map[key] = (_clean(ld.get("linked_1001_id")), _clean(ld.get("linked_1001_status")))
+        l_cols = batch["links"].get("cols") or []
+        for lr in batch["links"].get("rows") or []:
+            ld = dict(zip(l_cols, lr, strict=False))
+            key = (_clean(ld.get("plan_no")), _to_int(ld.get("plan_xh")))
+            if key not in link_map:
+                link_map[key] = (_clean(ld.get("linked_1001_id")), _clean(ld.get("linked_1001_status")))
         out = []
         for r in rows:
             st = _clean(r.get("status"))
@@ -896,20 +931,22 @@ class SmtErpOps:
             })
         return out
 
-    # ------------------------------------------------------------------ READ 3: SMT Pick Slips sorted by location
+    # ------------------------------------------------------------------ READ 3: Pick Slips sorted by location
     def list_smt_pick_slips(
         self,
         status: str | None = "新单",
         days: int = 30,
         limit: int = 50,
+        smt_only: bool = False,
     ) -> list[dict[str, Any]]:
         since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)))).isoformat()
         where = [
             f"m.warehouse = {sql_lit(self.warehouse, 20)}",
             "m.event_no LIKE '2%'",
             f"m.h_date >= {sql_lit(since)}",
-            SMT_ITEM_FILTER,
         ]
+        if smt_only:
+            where.append(SMT_ITEM_FILTER)
         if _clean(status):
             where.append(f"RTRIM(ISNULL(m.status,'')) = {sql_lit(_clean(status), 10)}")
         sql = f"""
@@ -999,6 +1036,11 @@ class SmtErpOps:
         res = self.client.query_batch(jobs)
         if not res["hdr"].get("ok") or not res["hdr"].get("rows"):
             raise SmtOpsError("slip_not_found", f"未找到领料/出库单: {sid}")
+        if not res["lines"].get("ok"):
+            raise SmtOpsError(
+                "erp_query_failed",
+                str(res["lines"].get("error") or res["lines"].get("err") or "pick slip lines query failed"),
+            )
         hdr = dict(zip(res["hdr"]["cols"], res["hdr"]["rows"][0], strict=False))
         lines = []
         for row in res["lines"].get("rows") or []:
@@ -1036,15 +1078,17 @@ class SmtErpOps:
         self,
         days: int = 30,
         limit: int = 100,
-        extra_accept_nos: Sequence[str] | None = None,
+        smt_only: bool = False,
     ) -> list[dict[str, Any]]:
         since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)))).isoformat()
-        extras = self._clean_extra_accept_nos(extra_accept_nos)
-        if extras:
-            ext_lits = ",".join(sql_lit(x, 32) for x in extras)
-            item_cond = f"({SMT_ITEM_FILTER} OR RTRIM(ISNULL(d.plan_no,'')) IN ({ext_lits}))"
-        else:
-            item_cond = SMT_ITEM_FILTER
+        where = [
+            f"m.warehouse = {sql_lit(self.warehouse, 20)}",
+            "m.event_no = '1001'",
+            "RTRIM(ISNULL(m.status,'')) = '新单'",
+            f"m.h_date >= {sql_lit(since)}",
+        ]
+        if smt_only:
+            where.append(SMT_ITEM_FILTER)
         sql = f"""
             SELECT TOP {int(min(max(limit, 1), 200))}
                 RTRIM(m.id) AS id,
@@ -1060,11 +1104,7 @@ class SmtErpOps:
             JOIN kc_account_detail d ON m.id = d.id
             JOIN jc_itemdata i ON d.item_no = i.item_no
             LEFT JOIN cg_supply_info s ON m.client_no = s.client_no
-            WHERE m.warehouse = {sql_lit(self.warehouse, 20)}
-              AND m.event_no = '1001'
-              AND RTRIM(ISNULL(m.status,'')) = '新单'
-              AND m.h_date >= {sql_lit(since)}
-              AND {item_cond}
+            WHERE {' AND '.join(where)}
             GROUP BY m.id, m.dj_no, m.h_date, m.client_no, s.client_name, m.kd_man, m.remark
             ORDER BY m.h_date DESC, m.id DESC
         """
@@ -1128,10 +1168,14 @@ class SmtErpOps:
             return ""
         try:
             batch = self.client.query_batch(jobs)
-        except Exception:
+        except Exception as exc:
+            _log.warning("resolve_buyer failed (stock_no=%s accept_no=%s item_no=%s): %s", po_c, acc_c, item_c, exc)
             return ""
         for key in ("by_po", "by_acc", "by_item"):
             part = batch.get(key)
+            if part and not part.get("ok"):
+                _log.warning("resolve_buyer sub-query %s failed: %s", key, part.get("error") or part.get("err"))
+                continue
             if part and part.get("ok") and part.get("rows"):
                 val = _clean(part["rows"][0][0])
                 if val:
@@ -1139,7 +1183,7 @@ class SmtErpOps:
         return ""
 
     def resolve_item_type(self, item_no: str) -> str:
-        """Resolve jc_itemdata.item_type for an item_no (returns '' on miss/error)."""
+        """Resolve jc_itemdata.item_type for an item_no (returns '' on miss/error, logs warning on error)."""
         ino = _clean(item_no)
         if not ino:
             return ""
@@ -1151,7 +1195,8 @@ class SmtErpOps:
             )
             if rows and _clean(rows[0].get("item_type")):
                 return _clean(rows[0]["item_type"])
-        except Exception:
+        except Exception as exc:
+            _log.warning("resolve_item_type failed for %s: %s", ino, exc)
             return ""
         return ""
 
@@ -1412,7 +1457,8 @@ class SmtErpOps:
                 max_rows=1,
             )
             return _clean(rows[0].get("client_no")) if rows else ""
-        except Exception:
+        except Exception as exc:
+            _log.warning("resolve_accept_client_no failed for %s#%s: %s", acc_c, rec_i, exc)
             return ""
 
     def accept_batch(
@@ -2220,7 +2266,12 @@ class SmtErpOps:
         preview_id = f"s{yr}{next_seq:05d}"
 
         sql_stmts: list[str] = []
-        chk_man = _clean(iqc_inspector) or "IQC"
+        chk_man = _clean(iqc_inspector)
+        if promote_recs and not chk_man:
+            raise SmtOpsError(
+                "missing_iqc_inspector",
+                "本地 IQC 合格放行直通上架（promote=true）必须提供真实检验员姓名，禁止写入 'IQC' 占位符",
+            )
         chk_info_base = _clean(iqc_note) or "PDA-IQC合格放行"
         first_ln = prepared_lines[0]
         for ln in prepared_lines:
@@ -2463,15 +2514,18 @@ def _build_cli() -> argparse.ArgumentParser:
     p_op.add_argument("--include-unconfirmed", action="store_true")
     p_op.add_argument("--days", type=int, default=180)
     p_op.add_argument("--limit", type=int, default=50)
+    p_op.add_argument("--smt-only", action="store_true")
 
     p_q = sub.add_parser("queue")
     p_q.add_argument("--status", nargs="*")
     p_q.add_argument("--days", type=int, default=30)
     p_q.add_argument("--limit", type=int, default=100)
+    p_q.add_argument("--smt-only", action="store_true")
 
     p_ps = sub.add_parser("pick-slips")
     p_ps.add_argument("--status", default="新单")
     p_ps.add_argument("--days", type=int, default=30)
+    p_ps.add_argument("--smt-only", action="store_true")
 
     p_pl = sub.add_parser("pick-detail")
     p_pl.add_argument("slip_id")
@@ -2533,12 +2587,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     include_unconfirmed=args.include_unconfirmed,
                     days=args.days,
                     limit=args.limit,
+                    smt_only=args.smt_only,
                 ),
             }
         elif args.cmd == "queue":
-            out = {"ok": True, "rows": ops.list_smt_queue(args.status, args.days, args.limit)}
+            out = {"ok": True, "rows": ops.list_smt_queue(args.status, args.days, args.limit, smt_only=args.smt_only)}
         elif args.cmd == "pick-slips":
-            out = {"ok": True, "rows": ops.list_smt_pick_slips(args.status, args.days)}
+            out = {"ok": True, "rows": ops.list_smt_pick_slips(args.status, args.days, smt_only=args.smt_only)}
         elif args.cmd == "pick-detail":
             out = ops.get_pick_slip_by_location(args.slip_id)
         elif args.cmd == "accept-new":

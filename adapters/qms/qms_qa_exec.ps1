@@ -28,9 +28,9 @@ param(
     [ValidateSet("lookup", "write", "audit", "update_draft")]
     [string]$Action,
 
-    [string]$Config = "D:\work\kustom-qms\qms-db.json",
+    [string]$Config = "",
     [string]$TxtDir = "\\ZLGL\N-质量管理\QA检验记录",
-    [string]$AuditLog = "D:\work\kustom-qms\qmsquery\_logs\qa-write-audit.jsonl",
+    [string]$AuditLog = "",
     [string]$PayloadFile = "",
 
     [switch]$Commit,
@@ -47,6 +47,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. (Join-Path $PSScriptRoot "_qms_exec_common.ps1")
+
+$Config = Resolve-QmsDbConfigPath -ExplicitPath $Config
+$AuditLog = Resolve-QmsAuditLogPath -ExplicitPath $AuditLog -FileName "qa-write-audit.jsonl"
+
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::OutputEncoding = $Utf8NoBom
@@ -56,7 +61,7 @@ try {
 function Emit-JsonResult {
     param([hashtable]$Obj)
     $json = $Obj | ConvertTo-Json -Depth 8 -Compress
-    [Console]::Out.WriteLine($json)
+    Write-QmsUtf8Stdout -Text $json
 }
 
 function Fail-Json {
@@ -74,80 +79,9 @@ function Fail-Json {
     exit 1
 }
 
-function Test-SqlDeadlockException {
-    param([object]$ErrorRecordOrException)
-    $ex = $ErrorRecordOrException
-    if ($null -ne $ex -and $ex -is [System.Management.Automation.ErrorRecord]) {
-        $ex = $ex.Exception
-    }
-    $depth = 0
-    while ($null -ne $ex -and $depth -lt 10) {
-        if ($ex -is [System.Data.SqlClient.SqlException]) {
-            if ($ex.Number -eq 1205) { return $true }
-            foreach ($sqlErr in $ex.Errors) {
-                if ($sqlErr.Number -eq 1205) { return $true }
-            }
-            return $false
-        }
-        $ex = $ex.InnerException
-        $depth++
-    }
-    return $false
-}
-
-function Unprotect-QmsPassword {
-    param([string]$Encrypted)
-    $sec = ConvertTo-SecureString -String $Encrypted
-    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    try {
-        return [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    } finally {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-}
-
 function Get-DbConnectionString {
     param([string]$ConfigPath)
-    if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        throw "QMS DB config not found: $ConfigPath"
-    }
-    $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-    $cfg = $raw | ConvertFrom-Json
-
-    $server = ""
-    foreach ($k in @("server", "host", "data_source")) {
-        if ($cfg.PSObject.Properties.Name -contains $k -and $cfg.$k) {
-            $server = [string]$cfg.$k
-            break
-        }
-    }
-    $user = ""
-    foreach ($k in @("user", "uid", "username")) {
-        if ($cfg.PSObject.Properties.Name -contains $k -and $cfg.$k) {
-            $user = [string]$cfg.$k
-            break
-        }
-    }
-    if (-not $server -or -not $user) {
-        throw "QMS DB config missing server or user."
-    }
-
-    $pwd = ""
-    if ($cfg.PSObject.Properties.Name -contains "pwd_secure" -and $cfg.pwd_secure) {
-        $pwd = Unprotect-QmsPassword -Encrypted ([string]$cfg.pwd_secure)
-    } elseif ($cfg.PSObject.Properties.Name -contains "password" -and $cfg.password) {
-        $pwd = [string]$cfg.password
-    } else {
-        throw "QMS DB config missing pwd_secure."
-    }
-
-    $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-    $csb["Data Source"] = $server
-    $csb["Initial Catalog"] = "NUVOSQL"
-    $csb["User ID"] = $user
-    $csb["Password"] = $pwd
-    $csb["Connect Timeout"] = 15
-    return $csb.ConnectionString
+    return (Resolve-QmsConnectionString -ConfigPath $ConfigPath -AppName "nuvo-qms-qa" -ConnectTimeout 15)
 }
 
 function Add-SqlParam {
@@ -361,7 +295,7 @@ ORDER BY 序号 DESC
                 if ($recName -and $TxtDir) {
                     try {
                         $recFile = if ($recName.EndsWith(".txt", [System.StringComparison]::OrdinalIgnoreCase)) { $recName } else { $recName + ".txt" }
-                        $candidate = Join-Path $TxtDir $recFile
+                        $candidate = Assert-QmsPathContained -BaseDir $TxtDir -CandidatePath (Join-Path $TxtDir $recFile) -Label "qa_txt_lookup"
                         $txtExists = Test-Path -LiteralPath $candidate
                     } catch {
                         $txtExists = $false
@@ -529,7 +463,7 @@ WHERE 编号 >= @min_seq AND 编号 <= @max_seq
 
             $safeSpec = [string]$payload.safe_spec
             $recordName = Build-RecordName -QaNumber $qaNoFinal -SafeSpec $safeSpec
-            $targetTxtPath = Join-Path $TxtDir ($recordName + ".txt")
+            $targetTxtPath = Assert-QmsPathContained -BaseDir $TxtDir -CandidatePath (Join-Path $TxtDir ($recordName + ".txt")) -Label "qa_txt_write"
 
             # 3. Parameterized INSERT (NEVER includes IDENTITY column 序号; hardcodes unaudited columns)
             $sqlInsert = @'
@@ -706,48 +640,46 @@ WHERE 序号 = @id
             $tx.Commit()
             $committed = $true
 
-            # Append JSONL audit record (best-effort after commit, never fail committed tx)
-            try {
-                $auditDir = Split-Path -Parent $AuditLog
-                if ($auditDir -and -not (Test-Path -LiteralPath $auditDir)) {
-                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-                }
-                $auditEntry = [ordered]@{
-                    ts          = (Get-Date).ToString("o")
-                    action      = "qms_qa_draft"
-                    mode        = "commit"
-                    inserted_id = $insertedId
-                    seq_no      = $seqNo
-                    qa_no       = $qaNoFinal
-                    record_name = $recordName
-                    order_no    = $orderNo
-                    model_spec  = $modelSpecVal
-                    item_no     = [string]$payload.item_no
-                    inspector   = [string]$payload.inspector
-                    principal   = if ($payload.caller) { [string]$payload.caller.principal } else { "" }
-                    contact_id  = if ($payload.caller) { [string]$payload.caller.contact_id } else { "" }
-                    txt_path    = $targetTxtPath
-                    txt_bytes   = $txtBytes.Length
-                    txt_lines   = $lines.Count
-                    note        = $Note.Trim()
-                }
-                $auditLine = ($auditEntry | ConvertTo-Json -Depth 4 -Compress) + "`n"
-                [System.IO.File]::AppendAllText($AuditLog, $auditLine, $Utf8NoBom)
-            } catch {}
-
-            Emit-JsonResult @{
-                ok          = $true
+            # Append JSONL audit record (best-effort after commit, fail-visible via audit_warning)
+            $auditEntry = [ordered]@{
+                ts          = (Get-Date).ToString("o")
+                action      = "qms_qa_draft"
                 mode        = "commit"
                 inserted_id = $insertedId
                 seq_no      = $seqNo
                 qa_no       = $qaNoFinal
                 record_name = $recordName
+                order_no    = $orderNo
+                model_spec  = $modelSpecVal
+                item_no     = [string]$payload.item_no
+                inspector   = [string]$payload.inspector
+                principal   = if ($payload.caller) { [string]$payload.caller.principal } else { "" }
+                contact_id  = if ($payload.caller) { [string]$payload.caller.contact_id } else { "" }
                 txt_path    = $targetTxtPath
-                txt_bytes        = $txtBytes.Length
-                txt_lines        = $lines.Count
-                audit_log        = $AuditLog
-                deadlock_retries = ($attempt - 1)
+                txt_bytes   = $txtBytes.Length
+                txt_lines   = $lines.Count
+                note        = $Note.Trim()
             }
+            $auditRes = Append-QmsAuditLog -AuditPath $AuditLog -Entry $auditEntry -Depth 4
+            $auditLogWritten = [bool]$auditRes.written
+            $auditWarning = [string]$auditRes.warning
+
+            $outWrite = @{
+                ok                = $true
+                mode              = "commit"
+                inserted_id       = $insertedId
+                seq_no            = $seqNo
+                qa_no             = $qaNoFinal
+                record_name       = $recordName
+                txt_path          = $targetTxtPath
+                txt_bytes         = $txtBytes.Length
+                txt_lines         = $lines.Count
+                audit_log         = $AuditLog
+                audit_log_written = $auditLogWritten
+                deadlock_retries  = ($attempt - 1)
+            }
+            if ($auditWarning) { $outWrite["audit_warning"] = $auditWarning }
+            Emit-JsonResult $outWrite
             exit 0
         } catch {
             $caughtErr = $_
@@ -779,7 +711,7 @@ WHERE 序号 = @id
                     }
                 } catch {}
             }
-            if (-not $committed -and -not $cleanupFailed -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+            if (-not $committed -and -not $cleanupFailed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
                 Fail-Json -Code "QMS_WRITE_FAILED" -Message $errMsg -Details $failDetails
@@ -914,7 +846,7 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
             }
 
             $recFile = if ($dbRecordName.EndsWith(".txt", [System.StringComparison]::OrdinalIgnoreCase)) { $dbRecordName } else { $dbRecordName + ".txt" }
-            $targetTxtPath = if ($dbRecordName) { Join-Path $TxtDir $recFile } else { "" }
+            $targetTxtPath = if ($dbRecordName) { Assert-QmsPathContained -BaseDir $TxtDir -CandidatePath (Join-Path $TxtDir $recFile) -Label "qa_txt" } else { "" }
             $txtExists = if ($targetTxtPath) { Test-Path -LiteralPath $targetTxtPath } else { $false }
 
             # 3. Dry-run vs Commit
@@ -964,43 +896,36 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
             }
 
             $randSuffix = [Guid]::NewGuid().ToString("N").Substring(0, 8)
-            $tmpPath = Join-Path $TxtDir ($dbRecordName + "." + $randSuffix + ".tmp")
+            $tmpPath = Assert-QmsPathContained -BaseDir $TxtDir -CandidatePath (Join-Path $TxtDir ($dbRecordName + "." + $randSuffix + ".tmp")) -Label "qa_txt_tmp"
             $txtTouchAttempted = $true
             Replace-TxtFileAtomic -TmpPath $tmpPath -TargetPath $targetTxtPath -Bytes $txtBytes
 
             $tx.Commit()
             $committed = $true
 
-            # Append JSONL audit log (best-effort after commit)
-            $auditLogWritten = $false
-            try {
-                $auditDir = Split-Path -Parent $AuditLog
-                if ($auditDir -and -not (Test-Path -LiteralPath $auditDir)) {
-                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-                }
-                $callerObj = if ($payload.PSObject.Properties.Name -contains "caller") { $payload.caller } else { $null }
-                $auditEntry = [ordered]@{
-                    ts          = (Get-Date).ToString("o")
-                    action      = "audit"
-                    mode        = "commit"
-                    seq_id      = $seqId
-                    qa_no       = $qaNoVal
-                    record_name = $dbRecordName
-                    inspector   = $dbInspector
-                    auditor     = $auditorVal
-                    principal   = Get-PropStr $callerObj "principal"
-                    contact_id  = Get-PropStr $callerObj "contact_id"
-                    txt_path    = $targetTxtPath
-                    txt_bytes   = $txtBytes.Length
-                    txt_lines   = $lines.Count
-                    note        = $Note.Trim()
-                }
-                $auditLine = ($auditEntry | ConvertTo-Json -Depth 4 -Compress) + "`n"
-                [System.IO.File]::AppendAllText($AuditLog, $auditLine, $Utf8NoBom)
-                $auditLogWritten = $true
-            } catch {}
+            # Append JSONL audit log (fail-visible after commit)
+            $callerObj = if ($payload.PSObject.Properties.Name -contains "caller") { $payload.caller } else { $null }
+            $auditEntry = [ordered]@{
+                ts          = (Get-Date).ToString("o")
+                action      = "audit"
+                mode        = "commit"
+                seq_id      = $seqId
+                qa_no       = $qaNoVal
+                record_name = $dbRecordName
+                inspector   = $dbInspector
+                auditor     = $auditorVal
+                principal   = Get-PropStr $callerObj "principal"
+                contact_id  = Get-PropStr $callerObj "contact_id"
+                txt_path    = $targetTxtPath
+                txt_bytes   = $txtBytes.Length
+                txt_lines   = $lines.Count
+                note        = $Note.Trim()
+            }
+            $auditRes = Append-QmsAuditLog -AuditPath $AuditLog -Entry $auditEntry -Depth 4
+            $auditLogWritten = [bool]$auditRes.written
+            $auditWarning = [string]$auditRes.warning
 
-            Emit-JsonResult @{
+            $outAudit = @{
                 ok                = $true
                 action            = "audit"
                 mode              = "commit"
@@ -1017,6 +942,8 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
                 audit_log_written = $auditLogWritten
                 deadlock_retries  = ($attempt - 1)
             }
+            if ($auditWarning) { $outAudit["audit_warning"] = $auditWarning }
+            Emit-JsonResult $outAudit
             exit 0
         } catch {
             $caughtErr = $_
@@ -1052,7 +979,7 @@ WHERE 序号 = @seq_id AND 检验编号 = @qa_no AND ISNULL(审核, 0) = 0
                     }
                 } catch {}
             }
-            if (-not $committed -and -not $failDetails.ContainsKey("txt_restore_failed") -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+            if (-not $committed -and -not $failDetails.ContainsKey("txt_restore_failed") -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
                 Fail-Json -Code "QMS_AUDIT_FAILED" -Message $errMsg -Details $failDetails
@@ -1177,6 +1104,7 @@ SET 订单号 = @order_no,
     销往国 = @dest_country,
     工作电压 = @voltage,
     检验日期 = @inspect_date,
+    月份 = @month_int,
     订单数 = @order_qty,
     送检数 = @inspected_qty,
     抽样数 = @sample_qty,
@@ -1238,6 +1166,8 @@ WHERE 序号 = @seq_id
             Add-SqlParam $cmdUpd "@dest_country" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.dest_country) 60 | Out-Null
             Add-SqlParam $cmdUpd "@voltage" ([System.Data.SqlDbType]::NVarChar) ([string]$payload.voltage) 40 | Out-Null
             Add-SqlParam $cmdUpd "@inspect_date" ([System.Data.SqlDbType]::DateTime) $inspectDate | Out-Null
+            $monthInt = if (($payload.PSObject.Properties.Name -contains "month_int") -and $payload.month_int) { [int]$payload.month_int } else { [int]$inspectDate.ToString("yyMM") }
+            Add-SqlParam $cmdUpd "@month_int" ([System.Data.SqlDbType]::Int) $monthInt | Out-Null
             Add-SqlParam $cmdUpd "@order_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.order_qty) | Out-Null
             Add-SqlParam $cmdUpd "@inspected_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.inspected_qty) | Out-Null
             Add-SqlParam $cmdUpd "@sample_qty" ([System.Data.SqlDbType]::Int) ([int]$payload.sample_qty) | Out-Null
@@ -1287,7 +1217,7 @@ WHERE 序号 = @seq_id
             }
 
             $recFile = if ($dbRecordName.EndsWith(".txt", [System.StringComparison]::OrdinalIgnoreCase)) { $dbRecordName } else { $dbRecordName + ".txt" }
-            $targetTxtPath = if ($dbRecordName) { Join-Path $TxtDir $recFile } else { "" }
+            $targetTxtPath = if ($dbRecordName) { Assert-QmsPathContained -BaseDir $TxtDir -CandidatePath (Join-Path $TxtDir $recFile) -Label "qa_txt" } else { "" }
             $txtExists = if ($targetTxtPath) { Test-Path -LiteralPath $targetTxtPath } else { $false }
 
             # 3. Dry-run vs Commit
@@ -1335,45 +1265,38 @@ WHERE 序号 = @seq_id
             }
 
             $randSuffix = [Guid]::NewGuid().ToString("N").Substring(0, 8)
-            $tmpPath = Join-Path $TxtDir ($dbRecordName + "." + $randSuffix + ".tmp")
+            $tmpPath = Assert-QmsPathContained -BaseDir $TxtDir -CandidatePath (Join-Path $TxtDir ($dbRecordName + "." + $randSuffix + ".tmp")) -Label "qa_txt_tmp"
             $txtTouchAttempted = $true
             Replace-TxtFileAtomic -TmpPath $tmpPath -TargetPath $targetTxtPath -Bytes $txtBytes
 
             $tx.Commit()
             $committed = $true
 
-            # Append JSONL audit log (best-effort after commit)
-            $auditLogWritten = $false
-            try {
-                $auditDir = Split-Path -Parent $AuditLog
-                if ($auditDir -and -not (Test-Path -LiteralPath $auditDir)) {
-                    New-Item -ItemType Directory -Path $auditDir -Force | Out-Null
-                }
-                $callerObj = if ($payload.PSObject.Properties.Name -contains "caller") { $payload.caller } else { $null }
-                $changedFieldsVal = if ($payload.PSObject.Properties.Name -contains "changed_fields" -and $null -ne $payload.changed_fields) { @($payload.changed_fields) } else { @() }
-                $auditEntry = [ordered]@{
-                    ts             = (Get-Date).ToString("o")
-                    action         = "update_draft"
-                    mode           = "commit"
-                    seq_id         = $seqId
-                    qa_no          = $qaNoVal
-                    record_name    = $dbRecordName
-                    inspector      = $dbInspector
-                    editor         = $editorVal
-                    changed_fields = $changedFieldsVal
-                    principal      = Get-PropStr $callerObj "principal"
-                    contact_id     = Get-PropStr $callerObj "contact_id"
-                    txt_path       = $targetTxtPath
-                    txt_bytes      = $txtBytes.Length
-                    txt_lines      = $lines.Count
-                    note           = $Note.Trim()
-                }
-                $auditLine = ($auditEntry | ConvertTo-Json -Depth 4 -Compress) + "`n"
-                [System.IO.File]::AppendAllText($AuditLog, $auditLine, $Utf8NoBom)
-                $auditLogWritten = $true
-            } catch {}
+            # Append JSONL audit log (fail-visible after commit)
+            $callerObj = if ($payload.PSObject.Properties.Name -contains "caller") { $payload.caller } else { $null }
+            $changedFieldsVal = if ($payload.PSObject.Properties.Name -contains "changed_fields" -and $null -ne $payload.changed_fields) { @($payload.changed_fields) } else { @() }
+            $auditEntry = [ordered]@{
+                ts             = (Get-Date).ToString("o")
+                action         = "update_draft"
+                mode           = "commit"
+                seq_id         = $seqId
+                qa_no          = $qaNoVal
+                record_name    = $dbRecordName
+                inspector      = $dbInspector
+                editor         = $editorVal
+                changed_fields = $changedFieldsVal
+                principal      = Get-PropStr $callerObj "principal"
+                contact_id     = Get-PropStr $callerObj "contact_id"
+                txt_path       = $targetTxtPath
+                txt_bytes      = $txtBytes.Length
+                txt_lines      = $lines.Count
+                note           = $Note.Trim()
+            }
+            $auditRes = Append-QmsAuditLog -AuditPath $AuditLog -Entry $auditEntry -Depth 4
+            $auditLogWritten = [bool]$auditRes.written
+            $auditWarning = [string]$auditRes.warning
 
-            Emit-JsonResult @{
+            $outUpd = @{
                 ok                = $true
                 action            = "update_draft"
                 mode              = "commit"
@@ -1390,6 +1313,8 @@ WHERE 序号 = @seq_id
                 audit_log_written = $auditLogWritten
                 deadlock_retries  = ($attempt - 1)
             }
+            if ($auditWarning) { $outUpd["audit_warning"] = $auditWarning }
+            Emit-JsonResult $outUpd
             exit 0
         } catch {
             $caughtErr = $_
@@ -1425,7 +1350,7 @@ WHERE 序号 = @seq_id
                     }
                 } catch {}
             }
-            if (-not $committed -and -not $failDetails.ContainsKey("txt_restore_failed") -and $attempt -lt $maxDeadlockAttempts -and (Test-SqlDeadlockException $caughtErr)) {
+            if (-not $committed -and -not $failDetails.ContainsKey("txt_restore_failed") -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
                 Fail-Json -Code "QMS_UPDATE_DRAFT_FAILED" -Message $errMsg -Details $failDetails

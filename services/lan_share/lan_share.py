@@ -43,6 +43,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 DEFAULT_CONFIG_PATH = r"D:\work\lan-share\lan-shares.json"
 DEFAULT_AUDIT_PATH = r"D:\work\lan-share\audit.jsonl"
+DEFAULT_EXPORT_ROOT = r"D:\work\erp-exports"
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB per file read/grep
 MAX_OUTPUT_CHARS = 12000
 MAX_GREP_FILES = 250
@@ -122,11 +123,23 @@ def load_config(cfg_path: str) -> dict[str, Any]:
     data.setdefault("version", 1)
     data.setdefault("admins", [])
     data.setdefault("shares", {})
-    # Normalize allow_users in memory to canonical dict
+    # Normalize allow_users (and dept_users when present) in memory without merging them,
+    # so admin grant/revoke mutations on allow_users never clobber or bake in dept_users.
     for sc in data["shares"].values():
         if isinstance(sc, dict):
             sc["allow_users"] = _normalize_allow_users(sc.get("allow_users"))
+            if "dept_users" in sc:
+                sc["dept_users"] = _normalize_allow_users(sc.get("dept_users"))
     return data
+
+
+def effective_allow_users(share_cfg: dict[str, Any]) -> dict[str, str]:
+    """Return merged read-time ACL combining synced dept_users and manual allow_users."""
+    merged = _normalize_allow_users(share_cfg.get("dept_users"))
+    for uid, name in _normalize_allow_users(share_cfg.get("allow_users")).items():
+        if uid not in merged or name:
+            merged[uid] = name
+    return merged
 
 
 class _ConfigFileLock:
@@ -218,8 +231,8 @@ def caller_name_from_cfg(cfg: dict[str, Any], caller: str) -> str:
     for sc in (cfg.get("shares") or {}).values():
         if not isinstance(sc, dict):
             continue
-        allow = sc.get("allow_users")
-        if isinstance(allow, dict) and cid in allow and allow[cid]:
+        allow = effective_allow_users(sc)
+        if cid in allow and allow[cid]:
             return str(allow[cid])
     return ""
 
@@ -230,8 +243,7 @@ def share_allows_caller(share_cfg: dict[str, Any], caller: str) -> bool:
     cid = _normalize_id(caller)
     if not cid:
         return False
-    allow = share_cfg.get("allow_users") or {}
-    return isinstance(allow, dict) and cid in allow
+    return cid in effective_allow_users(share_cfg)
 
 
 def authorized_shares_for_caller(cfg: dict[str, Any], caller: str) -> dict[str, dict[str, Any]]:
@@ -384,8 +396,8 @@ def _try_wnet_connect(share_cfg: dict[str, Any]) -> tuple[bool, str]:
         nr.lpLocalName = None
         nr.lpRemoteName = remote_name
         rc = mpr.WNetAddConnection2W(ctypes.byref(nr), password, username, 0)
-        # 0 = NO_ERROR, 1219 = ERROR_SESSION_CREDENTIAL_CONFLICT (already connected)
-        if rc in (0, 85):
+        # 0 = NO_ERROR, 85 = ERROR_ALREADY_ASSIGNED, 1219 = ERROR_SESSION_CREDENTIAL_CONFLICT
+        if rc in (0, 85, 1219):
             return True, ""
         return False, f"WNetAddConnection2W error={rc}"
     except Exception as e:
@@ -800,14 +812,18 @@ Write-Output $res.Text
 
 
 def _ocr_png_windows(png_path: str, timeout: int = 18) -> str:
-    """Run built-in Windows WinRT zh-CN OCR on a rendered PDF page image."""
+    """Run built-in Windows WinRT zh-CN OCR on a rendered PDF page image.
+
+    Returns ``""`` on non-Windows hosts; returns an explicit ``[OCR_ERROR: ...]``
+    marker on Windows execution/timeout/nonzero-exit failures instead of swallowing them.
+    """
     if os.name != "nt":
         return ""
     ps_path = os.path.join(os.path.dirname(png_path), "_win_ocr.ps1")
-    if not os.path.exists(ps_path):
-        with open(ps_path, "w", encoding="utf-8") as f:
-            f.write(_WIN_OCR_PS)
     try:
+        if not os.path.exists(ps_path):
+            with open(ps_path, "w", encoding="utf-8") as f:
+                f.write(_WIN_OCR_PS)
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, png_path],
             capture_output=True,
@@ -819,9 +835,12 @@ def _ocr_png_windows(png_path: str, timeout: int = 18) -> str:
         )
         if r.returncode == 0:
             return (r.stdout or "").strip()
-    except Exception:
-        return ""
-    return ""
+        err_detail = " ".join((r.stderr or r.stdout or "").split())[:200]
+        return f"[OCR_ERROR: rc={r.returncode}{(' ' + err_detail) if err_detail else ''}]"
+    except subprocess.TimeoutExpired:
+        return f"[OCR_ERROR: timeout after {timeout}s]"
+    except Exception as exc:
+        return f"[OCR_ERROR: {type(exc).__name__}: {exc}]"
 
 
 def _open_pymupdf(data: bytes):
@@ -859,7 +878,9 @@ def read_pdf_bytes(data: bytes, *, page: int, max_pages: int) -> str:
                             pg.get_pixmap(dpi=150).save(png_path)
                             ocr_txt = _ocr_png_windows(png_path)
                             ocr_used += 1
-                            if ocr_txt:
+                            if ocr_txt.startswith("[OCR_ERROR:"):
+                                txt = f"[扫描件自动 OCR 失败]\n{ocr_txt}"
+                            elif ocr_txt:
                                 txt = f"[扫描件自动 OCR 识别]\n{ocr_txt}"
                             elif not txt:
                                 txt = "（本页为扫描件或纯图，未识别出有效文字）"
@@ -1489,7 +1510,7 @@ def action_admin_list(cfg: dict[str, Any], caller: str, is_group: bool) -> tuple
         f"共配置 {len(shares)} 个共享目录：",
     ]
     for sid, sc in shares.items():
-        allow = sc.get("allow_users") or {}
+        allow = effective_allow_users(sc)
         user_list = [f"{name}({uid})" if name else uid for uid, name in allow.items()]
         status = "启用" if sc.get("enabled", True) else "停用"
         grp = "允许群聊" if sc.get("allow_in_group", False) else "仅限私聊"
@@ -1540,15 +1561,41 @@ def action_revoke(
         if sid not in shares:
             return 1, f"未找到共享目录标识 `{sid}`。"
         allow = _normalize_allow_users(shares[sid].get("allow_users"))
+        dept_users = _normalize_allow_users(shares[sid].get("dept_users"))
         if uid not in allow:
+            if uid in dept_users:
+                return 0, f"用户 `{uid}` 不在个人授权名单 `allow_users` 中，但仍通过部门同步名单 `dept_users` 继承访问权限；如需禁用请调整部门规则。"
             return 0, f"用户 `{uid}` 本就不在 `{sid}` 的授权名单中，无需重复移除。"
         removed_name = allow.pop(uid, "")
         shares[sid]["allow_users"] = allow
         save_config_atomic(cfg_path, cfg)
     label = f"{removed_name}({uid})" if removed_name else uid
-    return 0, f"已收回 {label} 对共享目录 `{sid}` 的访问权限，立即生效。"
+    extra_note = "（注意：该用户仍在部门同步名单 dept_users 中，仍保有部门访问权限）" if uid in dept_users else ""
+    return 0, f"已收回 {label} 对共享目录 `{sid}` 的个人临时访问权限，立即生效。{extra_note}"
 
 
+
+
+def _allowed_export_roots(cfg: dict[str, Any]) -> list[Path]:
+    """Return configured allowlist root directories for action_export (fail-closed)."""
+    env_raw = (
+        os.environ.get("LAN_SHARE_EXPORT_ROOTS", "").strip()
+        or os.environ.get("LAN_SHARE_EXPORT_ROOT", "").strip()
+    )
+    if env_raw:
+        parts = env_raw.split(";") if os.name == "nt" else re.split(r"[;:]", env_raw)
+        roots = [Path(p.strip()).resolve() for p in parts if p.strip()]
+        if roots:
+            return roots
+    cfg_roots = cfg.get("export_roots")
+    if isinstance(cfg_roots, list):
+        roots = [Path(str(p).strip()).resolve() for p in cfg_roots if str(p).strip()]
+        if roots:
+            return roots
+    cfg_single = str(cfg.get("export_root") or "").strip()
+    if cfg_single:
+        return [Path(cfg_single).resolve()]
+    return [Path(DEFAULT_EXPORT_ROOT).resolve()]
 
 
 def action_export(
@@ -1586,14 +1633,40 @@ def action_export(
     max_export_bytes = 25 * 1024 * 1024
     if size <= 0 or size > max_export_bytes:
         return 1, f"文件大小超出私聊导出上限（{size} bytes，上限 25MB）。"
-    safe_caller = re.sub(r"[^A-Za-z0-9_.-]+", "_", caller or "user")
-    base_export = export_dir.strip() if export_dir and export_dir.strip() else os.path.join(r"D:\work\erp-exports", safe_caller)
-    os.makedirs(base_export, exist_ok=True)
+
+    raw_caller_id = _normalize_id(caller)
+    if raw_caller_id in ("", ".", ".."):
+        return 1, "EXPORT_DIR_DENIED: 非法的导出调用者标识。"
+    safe_caller = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_caller_id).strip("._")
+    if not safe_caller or safe_caller in (".", ".."):
+        return 1, "EXPORT_DIR_DENIED: 非法的导出调用者标识。"
+
+    allowed_roots = _allowed_export_roots(cfg)
+    req_export = (export_dir or "").strip()
+    if req_export:
+        if "\x00" in req_export or ".." in re.split(r"[\\/]+", req_export):
+            return 1, "EXPORT_DIR_DENIED: --export-dir 不允许包含 '..' 或非法字符。"
+        if os.path.lexists(req_export) and _is_symlink_or_junction(req_export):
+            return 1, "EXPORT_DIR_DENIED: --export-dir 禁止指向符号链接或目录联接点。"
+        cand_dir = Path(req_export).resolve()
+        if not any(cand_dir.is_relative_to(r) for r in allowed_roots):
+            return 1, "EXPORT_DIR_DENIED: --export-dir 不在受控导出根目录白名单内。"
+        base_export_path = cand_dir
+    else:
+        default_root = allowed_roots[0]
+        cand_dir = (default_root / safe_caller).resolve()
+        if not cand_dir.is_relative_to(default_root) or cand_dir == default_root:
+            return 1, "EXPORT_DIR_DENIED: 默认导出路径越界。"
+        base_export_path = cand_dir
+
+    os.makedirs(base_export_path, exist_ok=True)
     orig_name = os.path.basename(full_path)
     safe_name = re.sub(r'[<>:"/\\|?*]+', "_", orig_name).strip() or "exported_file"
     ts = time.strftime("%Y%m%d_%H%M%S")
-    dst_path = os.path.join(base_export, f"lan_share_{ts}_{safe_name}")
-    shutil.copy2(full_path, dst_path)
+    dst_path = (base_export_path / f"lan_share_{ts}_{safe_name}").resolve()
+    if not dst_path.is_relative_to(base_export_path):
+        return 1, "EXPORT_DIR_DENIED: 导出目标文件越界。"
+    shutil.copy2(full_path, str(dst_path))
     return 0, f"已导出私聊原件（{size} 字节）：\nEXPORT_PATH: {dst_path}\n（请调用 deliver_file 仅私发给当前对话人）"
 
 

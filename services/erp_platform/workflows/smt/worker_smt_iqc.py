@@ -16,6 +16,7 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -42,12 +43,43 @@ def _days_apart(d1: str, d2: str) -> int:
         return 999
 
 
+_REGION_PREFIX_RE = re.compile(
+    r"^(?:中国|广东省?|江苏省?|浙江省?|山东省?|福建省?|安徽省?|四川省?|湖北省?|湖南省?|河南省?|河北省?|江西省?|辽宁省?|上海市?|北京市?|天津市?|重庆市?|深圳市?|广州市?|东莞市?|佛山市?|中山市?|珠海市?|惠州市?|苏州市?|无锡市?|昆山市?|常州市?|南通市?|南京市?|杭州市?|宁波市?|温州市?|嘉兴市?|绍兴市?|台州市?|金华市?|厦门市?|泉州市?|福州市?|合肥市?|成都市?|武汉市?|长沙市?|西安市?|青岛市?)"
+)
+_PAREN_RE = re.compile(r"[（(][^）)]*[）)]")
+_CORP_SUFFIX_RE = re.compile(
+    r"(?:(?:科技|实业|贸易)?(?:股份|责任)?(?:有限公司|公司|集团|工厂|厂)|科技)$"
+)
+
+
+def _norm_supplier_name(name: str) -> str:
+    """Normalize supplier name by stripping trailing '*', parenthetical tags, region prefixes, and legal suffixes."""
+    s = (name or "").strip().rstrip("*")
+    if not s:
+        return ""
+    s = _PAREN_RE.sub("", s)
+    s = re.sub(r"\s+", "", s).upper()
+    prev = None
+    while prev != s and len(s) > 2:
+        prev = s
+        s = _REGION_PREFIX_RE.sub("", s)
+    prev = None
+    while prev != s and len(s) > 2:
+        prev = s
+        s = _CORP_SUFFIX_RE.sub("", s)
+    return s.strip()
+
+
 def classify_qms_result(qc_result: str, handle_note: str = "") -> str:
+    """Classify QMS result deterministically; reject checks are explicit and fail-closed."""
     r = (qc_result or "").strip()
     h = (handle_note or "").strip()
-    if any(k in r for k in ("不合格", "退货", "拒收")) and "特采" not in h and "让步" not in h:
-        return "reject"
-    if any(k in r for k in ("合格", "免检", "特采", "让步")) or "特采" in h:
+    has_concession = any(k in r or k in h for k in ("特采", "让步"))
+    has_reject = any(k in r for k in ("不合格", "退货", "拒收", "判退", "不良"))
+    if has_reject:
+        return "pass" if has_concession else "reject"
+    # Only evaluate positive keywords after ruling out explicit reject terms (e.g. '不合格' contains '合格').
+    if has_concession or any(k in r for k in ("合格", "免检")):
         return "pass"
     return "reject"
 
@@ -64,7 +96,8 @@ def match_erp_accept_row(
 
     q_deliv = _norm_deliv(str(qms.get("delivery_no") or ""))
     q_date = str(qms.get("inspect_date") or "")[:10]
-    q_sup = (qms.get("supplier_name") or "").strip().rstrip("*")
+    q_sup_code = str(qms.get("supplier_code") or qms.get("client_no") or "").strip()
+    q_sup_norm = _norm_supplier_name(str(qms.get("supplier_name") or ""))
     q_qty = float(qms.get("qty") or 0)
 
     # Tier 1: exact normalized delivery_no match within ±14 days (guards against QMS INT delivery_no reuse across years!)
@@ -79,11 +112,17 @@ def match_erp_accept_row(
         if len(t1) > 1:
             return ("ambiguous", t1)
 
-    # Tier 2: supplier prefix + ±3 days + exact qty match
+    # Tier 2: exact supplier code OR exact normalized supplier name + ±3 days + exact qty match
     t2 = []
     for r in same_item:
-        sup_r = (r.get("supplier_name") or "").strip().rstrip("*")
-        sup_ok = (not q_sup) or (q_sup[:4] in sup_r) or (sup_r[:4] in q_sup)
+        r_sup_code = str(r.get("client_no") or r.get("supplier_code") or "").strip()
+        if q_sup_code and r_sup_code:
+            sup_ok = q_sup_code == r_sup_code
+        elif q_sup_norm:
+            sup_r_norm = _norm_supplier_name(str(r.get("supplier_name") or ""))
+            sup_ok = bool(sup_r_norm) and (q_sup_norm == sup_r_norm)
+        else:
+            sup_ok = True
         date_ok = _days_apart(q_date, r.get("accept_date", "")) <= 3
         qty_ok = abs(float(r.get("should_amount") or 0) - q_qty) < 1e-3
         if sup_ok and date_ok and qty_ok:
@@ -114,28 +153,31 @@ def process_iqc_event(
     match_kind, cands = match_erp_accept_row(qms, erp_pending)
 
     if match_kind == "none":
-        store.upsert_qms_precheck(qms)
         ex = None
-        if outcome == "reject":
-            ex = store.create_exception(
-                ex_type="qc_reject",
-                item_no=item_no,
-                item_name=qms.get("item_name", ""),
-                delivery_no=str(qms.get("delivery_no", "")),
-                supplier_name=qms.get("supplier_name", ""),
-                expected_qty=float(qms.get("qty") or 0),
-                actual_qty=float(qms.get("reject_qty") or 0),
-                detail=f"QMS先检不合格({rec_no}): {qms.get('qc_result')} / {qms.get('handle_note')}",
-                operator_bh=qms.get("inspector", "QMS"),
-                dedup_key=f"qms-reject:{rec_no}",
-            )
+        if commit:
+            store.upsert_qms_precheck(qms)
+            if outcome == "reject":
+                ex = store.create_exception(
+                    ex_type="qc_reject",
+                    item_no=item_no,
+                    item_name=qms.get("item_name", ""),
+                    delivery_no=str(qms.get("delivery_no", "")),
+                    supplier_name=qms.get("supplier_name", ""),
+                    expected_qty=float(qms.get("qty") or 0),
+                    actual_qty=float(qms.get("reject_qty") or 0),
+                    detail=f"QMS先检不合格({rec_no}): {qms.get('qc_result')} / {qms.get('handle_note')}",
+                    operator_bh=qms.get("inspector", "QMS"),
+                    dedup_key=f"qms-reject:{rec_no}",
+                )
         return {
             "ok": True,
-            "action": "cached_precheck",
+            "action": "cached_precheck" if commit else "dry_run_would_cache",
+            "dry_run": not commit,
             "qms_record_no": rec_no,
             "item_no": item_no,
             "outcome": outcome,
             "exception_id": ex["id"] if ex else None,
+            "would_create_exception": (not commit and outcome == "reject"),
             "notify_text": (
                 f"[SMT-IQC不合格] {item_no} ({qms.get('item_name','')}) 供应商:{qms.get('supplier_name','')} "
                 f"检验单:{rec_no} 不合格数:{qms.get('reject_qty')}，尚未在ERP扫码收货，已记入异常台账"
@@ -144,23 +186,32 @@ def process_iqc_event(
         }
 
     if match_kind == "ambiguous":
-        ex = store.create_exception(
-            ex_type="loc_or_label",
-            item_no=item_no,
-            item_name=qms.get("item_name", ""),
-            delivery_no=str(qms.get("delivery_no", "")),
-            supplier_name=qms.get("supplier_name", ""),
-            detail=f"QMS检验单 {rec_no} 匹配到 {len(cands)} 条ERP待检收货单({[c['accept_no'] for c in cands]})，拒绝自动猜测，请人工核对放行",
-            operator_bh="pulsar-iqc",
-            dedup_key=f"qms-ambig:{rec_no}",
-        )
+        ex = None
+        if commit:
+            ex = store.create_exception(
+                ex_type="loc_or_label",
+                item_no=item_no,
+                item_name=qms.get("item_name", ""),
+                delivery_no=str(qms.get("delivery_no", "")),
+                supplier_name=qms.get("supplier_name", ""),
+                detail=f"QMS检验单 {rec_no} 匹配到 {len(cands)} 条ERP待检收货单({[c['accept_no'] for c in cands]})，拒绝自动猜测，请人工核对放行",
+                operator_bh="pulsar-iqc",
+                dedup_key=f"qms-ambig:{rec_no}",
+            )
+        ex_id = ex["id"] if ex else None
         return {
             "ok": True,
             "action": "ambiguous_blocked",
+            "dry_run": not commit,
             "qms_record_no": rec_no,
             "candidates": [f"{c['accept_no']}#{c['record']}" for c in cands],
-            "exception_id": ex["id"],
-            "notify_text": f"[SMT-IQC人工确认] {item_no} QMS单{rec_no} 匹配到多条待检收货单，已转异常#{ex['id']}",
+            "exception_id": ex_id,
+            "would_create_exception": not commit,
+            "notify_text": (
+                f"[SMT-IQC人工确认] {item_no} QMS单{rec_no} 匹配到多条待检收货单，已转异常#{ex_id}"
+                if ex_id is not None
+                else f"[SMT-IQC人工确认][DRY-RUN] {item_no} QMS单{rec_no} 匹配到多条待检收货单，未写入异常台账"
+            ),
         }
 
     # Unambiguous single ERP match -> idempotent writeback
@@ -186,25 +237,27 @@ def process_iqc_event(
         note=f"QMS自动联动:{rec_no}->{target['accept_no']}#{target['record']}",
         session_file=session_file,
     )
-    qms_copy = dict(qms)
-    qms_copy["synced_accept_no"] = f"{target['accept_no']}#{target['record']}"
-    store.upsert_qms_precheck(qms_copy)
+    if commit:
+        qms_copy = dict(qms)
+        qms_copy["synced_accept_no"] = f"{target['accept_no']}#{target['record']}"
+        store.upsert_qms_precheck(qms_copy)
 
     if outcome == "reject":
-        store.create_exception(
-            ex_type="qc_reject",
-            item_no=item_no,
-            item_name=target.get("item_name", ""),
-            po_no=target.get("stock_no", ""),
-            accept_no=target["accept_no"],
-            delivery_no=target.get("delivery_no", ""),
-            supplier_name=target.get("supplier_name", ""),
-            expected_qty=float(target.get("should_amount") or 0),
-            actual_qty=reject_qty,
-            detail=f"QMS检验不合格({rec_no}): {qms.get('qc_result')} {qms.get('handle_note')}",
-            operator_bh=qms.get("inspector", "QMS"),
-            dedup_key=f"qms-reject:{rec_no}",
-        )
+        if commit:
+            store.create_exception(
+                ex_type="qc_reject",
+                item_no=item_no,
+                item_name=target.get("item_name", ""),
+                po_no=target.get("stock_no", ""),
+                accept_no=target["accept_no"],
+                delivery_no=target.get("delivery_no", ""),
+                supplier_name=target.get("supplier_name", ""),
+                expected_qty=float(target.get("should_amount") or 0),
+                actual_qty=reject_qty,
+                detail=f"QMS检验不合格({rec_no}): {qms.get('qc_result')} {qms.get('handle_note')}",
+                operator_bh=qms.get("inspector", "QMS"),
+                dedup_key=f"qms-reject:{rec_no}",
+            )
         notify = (
             f"[SMT-IQC退货] 收货单 {target['accept_no']}#{target['record']} | {item_no} | "
             f"供应商:{target.get('supplier_name','')} | 拒收:{reject_qty} | QMS:{rec_no}，请采购跟进退换货"

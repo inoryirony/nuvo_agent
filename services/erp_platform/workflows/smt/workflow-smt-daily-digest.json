@@ -26,15 +26,16 @@
       "node_id": "digest",
       "kind": "worker",
       "adapter_id": "command.v1",
-      "cwd": "D:\\work\\erp-platform",
+      "cwd": "D:\\work\\nuvo_agent\\services\\erp_platform",
       "command": [
         "D:\\work\\pulsar\\.venv\\Scripts\\python.exe",
-        "D:\\work\\erp-platform\\workflows\\smt\\worker_smt_digest.py"
+        "D:\\work\\nuvo_agent\\services\\erp_platform\\workflows\\smt\\worker_smt_digest.py"
       ],
       "env_passthrough": [
         "PATH",
         "SYSTEMROOT",
         "PYTHONUTF8",
+        "ERP_STATE_DIR",
         "SMT_STATE_DB"
       ],
       "next_nodes": [],
@@ -45,6 +46,7 @@
     }
   },
   "on_triggers": [],
+  "_deliver_note": "默认 noop（仅输出 JSON/Markdown 日清摘要）。启用钉钉推送时将 kind 改为渠道插件并在 env 配置 ERP_STATE_DIR / SMT_STATE_DB；到货差异每日 09:00 推送见 scripts/ops/push_arrival_diff_daily.py。",
   "deliver": {
     "kind": "noop",
     "config": {}

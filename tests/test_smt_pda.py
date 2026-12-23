@@ -1675,7 +1675,9 @@ def test_sync_iqc_to_qms_primary_key_and_fail_closed_messages(tmp_path: Path) ->
 
 def test_accept_batch_and_receive_batch_under_one_accept_no(tmp_path: Path) -> None:
     from unittest.mock import MagicMock
+
     import pytest
+
     from services.erp_platform.integration.sksoft import smt_ops as _smt_ops
 
     def fake_query_batch(jobs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1776,7 +1778,8 @@ def test_accept_batch_and_receive_batch_under_one_accept_no(tmp_path: Path) -> N
 
         def notify_shortage_arrival(self, payload: dict[str, Any]) -> dict[str, Any]:
             shortage_calls.append(payload)
-            notify_done.set()
+            if len(notify_calls) >= 2 and len(shortage_calls) >= 2:
+                notify_done.set()
             return {"sent": True}
 
     fake_client.query_dicts.return_value = [{"row_cnt": 1, "total_gap": 100.0, "sample_order": "MO-1"}]
@@ -1832,6 +1835,7 @@ def test_accept_batch_and_receive_batch_under_one_accept_no(tmp_path: Path) -> N
 def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> None:
     import importlib.util
     from unittest.mock import patch
+
     import pytest
     qms_path = Path(__file__).resolve().parent / "qms_iqc_write.py"
     if not qms_path.exists():
@@ -1852,7 +1856,9 @@ def test_qms_iqc_write_primary_key_lookup_and_disambiguation(tmp_path: Path) -> 
     }), encoding="utf-8")
 
     # 1. Code mapping + disambiguated dict entry (using real SQL column aliases `code`/`name`)
-    import io, contextlib, argparse
+    import argparse
+    import contextlib
+    import io
     with patch.object(mod, "run_qms_readonly_sql", side_effect=[
         [{"id": 1, "code": "11177", "name": "浙江纳睿科技有限公司"}],
         [{"item_id": 777, "sku": "SKU-X", "item_name": "X", "spec": "", "supplier": "浙江纳睿科技有限公司", "supplier_code": "11177", "category": "集成电路", "disabled": 0}],
@@ -1964,7 +1970,9 @@ def test_sync_iqc_delivery_no_fallback_and_int32_guard(tmp_path: Path) -> None:
 
 
 def test_async_iqc_qms_sync_retry_endpoint_and_health(tmp_path: Path) -> None:
-    import time, urllib.error, urllib.request
+    import time
+    import urllib.error
+    import urllib.request
     from unittest.mock import MagicMock, patch
     store = SmtStore(tmp_path / "async.db")
     ops = MagicMock()
@@ -2086,7 +2094,7 @@ def test_async_iqc_qms_sync_retry_endpoint_and_health(tmp_path: Path) -> None:
             srv.server_close()
 
 
-def test_list_smt_queue_and_1001_include_extra_accept_nos() -> None:
+def test_list_smt_queue_and_1001_scope_all_vs_smt() -> None:
     from services.erp_platform.integration.sksoft.smt_ops import SmtErpOps
 
     captured_sqls: list[str] = []
@@ -2103,13 +2111,18 @@ def test_list_smt_queue_and_1001_include_extra_accept_nos() -> None:
             return {j["id"]: {"ok": True, "columns": [], "rows": []} for j in jobs}
 
     ops = SmtErpOps(client=_RecordingClient())  # type: ignore[arg-type]
-    ops.list_smt_queue(days=14, extra_accept_nos=["2026005492", "DRILL-1223-001", "2026005492", ""])
-    ops.list_unaudited_1001_smt(days=14, extra_accept_nos=["2026005492", "DRILL-1223-002"])
+    ops.list_smt_queue(days=14)
+    ops.list_unaudited_1001_smt(days=14)
     assert len(captured_sqls) == 2
-    assert "OR RTRIM(a.accept_no) IN ('2026005492')" in captured_sqls[0]
-    assert "DRILL-" not in captured_sqls[0]
-    assert "OR RTRIM(ISNULL(d.plan_no,'')) IN ('2026005492')" in captured_sqls[1]
-    assert "DRILL-" not in captured_sqls[1]
+    assert "LIKE 'N1S%'" not in captured_sqls[0]
+    assert "LIKE 'N1S%'" not in captured_sqls[1]
+    assert "a.store_no" in captured_sqls[0]
+
+    captured_sqls.clear()
+    ops.list_smt_queue(days=14, smt_only=True)
+    ops.list_unaudited_1001_smt(days=14, smt_only=True)
+    assert "LIKE 'N1S%'" in captured_sqls[0]
+    assert "LIKE 'N1S%'" in captured_sqls[1]
 
 
 def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> None:
@@ -2131,42 +2144,42 @@ def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> 
     class _NonSmtQueueOps(StubOps):
         def __init__(self) -> None:
             super().__init__()
-            self.last_extra_accept_nos: list[str] = []
+            self.last_smt_only: bool | None = None
 
         def list_smt_queue(
             self,
             status_filter: Any = None,
             days: int = 30,
             limit: int = 200,
-            extra_accept_nos: Any = None,
+            smt_only: bool = False,
         ) -> list[dict[str, Any]]:
-            self.last_extra_accept_nos = list(extra_accept_nos or [])
-            if "2026005492" in self.last_extra_accept_nos:
-                return [
-                    {
-                        "accept_no": "2026005492",
-                        "record": 1,
-                        "item_no": "N1J204M1620AQ",
-                        "item_name": "二极管(内置双二极管)",
-                        "item_spec": "MUR1620CTRG",
-                        "client_no": "22373",
-                        "supplier_name": "云汉芯城（上海）电子科技有限公司*",
-                        "stock_no": "2026003446",
-                        "stock_xh": 5,
-                        "delivery_no": "2600003",
-                        "amount": 2000,
-                        "should_amount": 2000,
-                        "status": "新单",
-                        "stage": "pending_iqc",
-                    }
-                ]
-            return []
+            self.last_smt_only = smt_only
+            if smt_only:
+                return []
+            return [
+                {
+                    "accept_no": "2026005492",
+                    "record": 1,
+                    "item_no": "N1J204M1620AQ",
+                    "item_name": "二极管(内置双二极管)",
+                    "item_spec": "MUR1620CTRG",
+                    "client_no": "22373",
+                    "supplier_name": "云汉芯城（上海）电子科技有限公司*",
+                    "stock_no": "2026003446",
+                    "stock_xh": 5,
+                    "delivery_no": "2600003",
+                    "amount": 2000,
+                    "should_amount": 2000,
+                    "status": "新单",
+                    "stage": "pending_iqc",
+                }
+            ]
 
         def list_unaudited_1001_smt(
             self,
             days: int = 30,
             limit: int = 100,
-            extra_accept_nos: Any = None,
+            smt_only: bool = False,
         ) -> list[dict[str, Any]]:
             return []
 
@@ -2174,10 +2187,16 @@ def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> 
     app = SmtPdaApp(ops=ops, store=store, commit=True, erp_iqc_sync=False)
     app.notifier.enabled = False
 
-    # 1. queue() forwards commit accept_nos so non-SMT item appears in pending_iqc
+    # 1. queue() defaults to scope='all' (smt_only=False) so non-SMT item appears natively without extra_accept_nos patch
     q = app.queue(days=14)
-    assert "2026005492" in ops.last_extra_accept_nos
+    assert q["scope"] == "all"
+    assert ops.last_smt_only is False
     assert any(r["accept_no"] == "2026005492" and r["item_no"] == "N1J204M1620AQ" for r in q["pending_iqc"])
+
+    q_smt = app.queue(days=14, scope="smt")
+    assert q_smt["scope"] == "smt"
+    assert ops.last_smt_only is True
+    assert q_smt["pending_iqc"] == []
 
     # 2. Missing accept_no with 0 pending matches fails closed (no DRILL- row created)
     miss = app.iqc_decide({"inspector": "wyl", "result": "pass", "accept_no": "", "item_no": "UNKNOWN-NONSMT", "qty": 10})
@@ -2198,7 +2217,7 @@ def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> 
 
 def test_putaway_qty_exact_adjust_split_and_po_cap(tmp_path: Path) -> None:
     import time
-    from unittest.mock import patch
+
     from services.erp_platform.integration.sksoft.smt_ops import SmtErpOps, SmtOpsError
 
     def _make_ops(
@@ -2432,6 +2451,7 @@ def test_over_po_block_auto_logs_exception_and_notifies_buyer(tmp_path: Path) ->
 
 def test_arrival_diff_xlsx_and_csv_match_zly_template(tmp_path: Path) -> None:
     import io
+
     import openpyxl
 
     store = SmtStore(tmp_path / "diff.db")
@@ -2485,6 +2505,301 @@ def test_arrival_diff_xlsx_and_csv_match_zly_template(tmp_path: Path) -> None:
     csv_txt = store.export_arrival_diff_csv()
     assert csv_txt.startswith("\ufeff日期,单据号,订单号,物料编号,物料名称,采购员,到货数量,订单差异数,后续订单,采购员处理意见")
     assert "2026003285,N1RX2110332AQ,线绕电阻,杨建芳,600,100,,退厂家" in csv_txt
+
+
+def test_qms_pending_lease_recovery_and_attempt_guard(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import MagicMock, patch
+
+    store = SmtStore(tmp_path / "lease.db")
+    store.upsert_iqc_flow_receive(
+        accept_no="2026009100", record=1, item_no="N1S2FR10700BQ",
+        client_no="22373", supplier_name="云汉芯城", stock_no="PO9100",
+        stock_xh=1, delivery_no="DN9100", qty=50, erp_mode="commit", received_by="zly",
+    )
+    store.record_iqc_decision(
+        accept_no="2026009100", record=1, result="pass", inspector="汪燕玲",
+        item_no="N1S2FR10700BQ", qty=50, erp_mode="commit",
+    )
+    # Simulate deadlocked pending record whose lease already expired
+    store.update_iqc_flow_qms_sync("2026009100", 1, "commit", {
+        "status": "pending",
+        "synced": False,
+        "attempt_id": "old-attempt",
+        "started_at": "2026-01-01T00:00:00",
+        "lease_expires_at": time.time() - 10,
+    })
+    assert store.count_pending_qms_sync("commit") == 1
+
+    # Stale attempt MUST NOT overwrite newer attempt
+    store.update_iqc_flow_qms_sync("2026009100", 1, "commit", {
+        "status": "pending",
+        "synced": False,
+        "attempt_id": "new-attempt",
+        "lease_expires_at": time.time() - 5,
+    })
+    wrote = store.update_iqc_flow_qms_sync_if_attempt(
+        "2026009100", 1, "commit", "old-attempt", {"status": "synced", "synced": True}
+    )
+    assert wrote is False
+
+    # Startup automatically recovers expired pending row (breaks restart deadlock)
+    ops = MagicMock()
+    ops.ping.return_value = {"ok": True, "ms": 1}
+    app = SmtPdaApp(ops=ops, store=store, commit=True)
+    try:
+        assert store.count_pending_qms_sync("commit") == 0
+        row = store.get_iqc_flow("2026009100", 1, "commit")
+        assert row is not None and json.loads(row["qms_sync_json"])["reason"] == "lease_expired_recovered"
+
+        # retry_iqc_qms also recovers expired lease directly on demand
+        store.update_iqc_flow_qms_sync("2026009100", 1, "commit", {
+            "status": "pending",
+            "synced": False,
+            "attempt_id": "expired-2",
+            "lease_expires_at": time.time() - 1,
+        })
+        with patch.object(app, "sync_iqc_to_qms", return_value={"synced": True, "status": "synced", "message": "ok"}):
+            code, body = app.retry_iqc_qms({"accept_no": "2026009100", "record": 1})
+            assert code == 200 and body["ok"] is True
+            assert body["qms_sync"]["attempt_id"] != "expired-2"
+            assert body["qms_sync"]["lease_expires_at"] > time.time()
+            for _ in range(40):
+                r2 = store.get_iqc_flow("2026009100", 1, "commit")
+                if r2 and r2["qms_sync_status"] == "synced":
+                    break
+                time.sleep(0.05)
+            r2 = store.get_iqc_flow("2026009100", 1, "commit")
+            assert r2 is not None and r2["qms_sync_status"] == "synced"
+    finally:
+        app.close()
+
+
+def test_store_concurrency_wal_once_readonly_barcode_prefix_and_csv(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "conc.db"
+    store = SmtStore(str(db_path))
+
+    # 1. find_barcode is pure read-only (no hit_count increment)
+    store.learn_barcode("RAW-ABC", "ITEM-1", item_name="Test")
+    b1 = store.find_barcode("RAW-ABC")
+    b2 = store.find_barcode("RAW-ABC")
+    assert b1 is not None and b2 is not None
+    assert b1["hit_count"] == 1 and b2["hit_count"] == 1
+
+    # 2. create_exception concurrent dedup raises zero IntegrityError
+    def _mk_ex(_: int) -> int:
+        return int(store.create_exception(ex_type="no_po", detail="dup", dedup_key="dk-race-1")["id"])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        ids = list(pool.map(_mk_ex, range(12)))
+    assert len(set(ids)) == 1
+
+    # 3. next_drill_accept_no concurrent generation produces strictly unique sequence numbers
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        drill_nos = list(pool.map(lambda _: store.next_drill_accept_no(), range(12)))
+    assert len(set(drill_nos)) == 12
+
+    # 4. resolve_exceptions_by_dedup_prefix does true escaped prefix match
+    store.create_exception(ex_type="qc_reject", detail="a", dedup_key="pref_x:1")
+    store.create_exception(ex_type="qc_reject", detail="b", dedup_key="pref_x:2")
+    store.create_exception(ex_type="qc_reject", detail="c", dedup_key="prefAx:3")  # '_' must NOT act as wildcard!
+    n_res = store.resolve_exceptions_by_dedup_prefix("pref_x:", "汪燕玲", "批量复判")
+    assert n_res == 2
+    open_keys = [e["dedup_key"] for e in store.list_exceptions(status="open")]
+    assert "prefAx:3" in open_keys and "pref_x:1" not in open_keys
+
+    # 5. export_exceptions_csv paginates cleanly with zero silent truncation
+    for i in range(6):
+        store.create_exception(ex_type="loc_or_label", detail=f"row-{i}")
+    csv_txt = store.export_exceptions_csv(batch_size=2)
+    lines = [ln for ln in csv_txt.splitlines() if ln.strip()]
+    # 1 header + 1 (dedup race) + 3 (prefix) + 6 = 11 rows
+    assert len(lines) == 11
+    assert "采购员" in lines[0] and "后续订单" in lines[0]
+
+    # 6. _conn() does not re-run PRAGMA journal_mode=WAL
+    import inspect
+
+    assert "journal_mode" not in inspect.getsource(SmtStore._conn)
+    assert "journal_mode=WAL" in inspect.getsource(SmtStore._init_schema)
+
+
+def test_outbox_backoff_retry_and_dead_letter(tmp_path: Path) -> None:
+    import time
+
+    store = SmtStore(str(tmp_path / "ob.db"))
+    attempts = {"n": 0}
+
+    class _FlakyNotifier:
+        def notify_putaway_qty_change(self, payload: dict[str, Any]) -> dict[str, Any]:
+            attempts["n"] += 1
+            if attempts["n"] < 2:
+                return {"sent": False, "error": "temporary_503"}
+            return {"sent": True}
+
+    app = SmtPdaApp(ops=StubOps(), store=store, commit=False, notifier=_FlakyNotifier())
+    try:
+        ev = store.enqueue_outbox_event("putaway_qty_change_notify", {"item_no": "X1"}, max_attempts=3)
+        assert ev["queued"] is True and ev["id"] is not None
+        assert app.process_outbox_once() == 1
+        st1 = store.list_outbox_events()[0]
+        assert st1["status"] == "pending" and st1["attempts"] == 1 and "temporary_503" in st1["last_error"]
+        # Force retry due immediately
+        with store.transaction() as conn:
+            conn.execute("UPDATE outbox_events SET next_retry_at = ? WHERE id = ?", (time.time() - 1, ev["id"]))
+        assert app.process_outbox_once() == 1
+        st2 = store.list_outbox_events()[0]
+        assert st2["status"] == "sent" and st2["attempts"] == 2
+
+        # Exhausted max_attempts moves event to dead
+        ev2 = store.enqueue_outbox_event("receive_notify", {"item_no": "DEAD"}, max_attempts=1)
+        class _AlwaysFail:
+            def notify_receive(self, payload: dict[str, Any]) -> dict[str, Any]:
+                raise RuntimeError("boom-perm")
+        app2 = SmtPdaApp(ops=StubOps(), store=store, commit=False, notifier=_AlwaysFail())
+        try:
+            assert app2.process_outbox_once() == 1
+            dead = [e for e in store.list_outbox_events() if e["id"] == ev2["id"]][0]
+            assert dead["status"] == "dead" and "boom-perm" in dead["last_error"]
+        finally:
+            app2.close()
+    finally:
+        app.close()
+
+
+def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path: Path) -> None:
+    import io
+    import subprocess
+    import sys
+
+    import openpyxl
+
+    store = SmtStore(str(tmp_path / "loop.db"))
+
+    class _BuyerOps(StubOps):
+        def resolve_buyer(self, stock_no="", accept_no="", record=1, item_no=""):
+            return "叶贵桃"
+
+    app = SmtPdaApp(ops=_BuyerOps(), store=store, commit=False)
+    try:
+        # 1. receive() with log_short_over=True resolves and persists buyer
+        r_recv = app.receive({
+            "client_tx_id": "tx-so-buyer",
+            "operator_bh": "zly",
+            "stock_no": "2026003198",
+            "stock_xh": 1,
+            "qty": 900,
+            "expected_qty": 1000,
+            "log_short_over": True,
+            "delivery_no": "DN-SO-1",
+            "notify_dingtalk": False,
+        })
+        assert r_recv["ok"] is True
+        exs = store.list_exceptions(ex_type="short_over")
+        assert len(exs) == 1 and exs[0]["buyer"] == "叶贵桃"
+        ex_id = exs[0]["id"]
+
+        # 2. HTTP /api/exceptions/update + /summary + followup_po in XLSX/CSV
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/exceptions/update",
+                data=json.dumps({
+                    "id": ex_id,
+                    "buyer": "杨建芳",
+                    "followup_po": "PO20269999",
+                    "resolve_note": "已下补单",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                upd = json.loads(resp.read().decode("utf-8"))
+            assert upd["ok"] is True and upd["exception"]["followup_po"] == "PO20269999"
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/exceptions/arrival-diff/summary") as resp:
+                summ = json.loads(resp.read().decode("utf-8"))
+            assert summ["ok"] is True and summ["today_count"] == 1 and summ["month_count"] == 1
+            assert summ["today_rows"][0]["followup_po"] == "PO20269999"
+            assert summ["month_by_buyer"]["杨建芳"] == 1
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/exceptions/arrival-diff.xlsx") as resp:
+                wb = openpyxl.load_workbook(io.BytesIO(resp.read()))
+            ws = wb[wb.sheetnames[0]]
+            assert ws.cell(3, 9).value == "PO20269999"
+            assert ws.cell(3, 10).value == "已下补单"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. scripts/ops/push_arrival_diff_daily.py --dry-run
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "push_arrival_diff_daily.py"
+        out_dir = tmp_path / "reports"
+        proc = subprocess.run(
+            [
+                sys.executable, str(script_path),
+                "--db", str(tmp_path / "loop.db"),
+                "--output-dir", str(out_dir),
+                "--dry-run",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is True and payload["dry_run"] is True
+        assert payload["target"] == "D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj"
+        assert payload["target_flag"] == "--open-dingtalk-id"
+        assert Path(payload["xlsx_path"]).is_file() and payload["xlsx_bytes"] > 0
+        assert "PO20269999" in payload["markdown"]
+        assert payload["dws_commands"][0][:6] == [payload["dws_bin"] or "dws", "chat", "message", "send", "--open-dingtalk-id", "D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj"]
+    finally:
+        app.close()
+
+
+def test_print_label_direct_binary_write_and_flow_lock_cleanup(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    store = SmtStore(tmp_path / "sec.db")
+    app = SmtPdaApp(ops=StubOps(), store=store, commit=False)
+    try:
+        # Flow lock dict returns to empty after context exit (no unbounded growth)
+        with app._flow_lock("2026000001", 1):
+            assert len(app._flow_locks) == 1
+        assert len(app._flow_locks) == 0
+
+        # Dynamic inspectors loaded from config with safe fallback
+        pilot = tmp_path / "pilot.json"
+        pilot.write_text(json.dumps({
+            "pilot_inspectors": {"u1": {"qms_code": "qa1", "qms_name": "测试检验员", "erp_bh": "qa1"}}
+        }, ensure_ascii=False), encoding="utf-8")
+        ins_list, _ = _pda_server.load_iqc_inspectors(pilot_file=str(pilot))
+        assert ins_list == [{"id": "qa1", "name": "测试检验员", "erp_bh": "qa1"}]
+
+        # Custom material group rules override defaults
+        assert _pda_server.classify_material_group("X999", "外壳", "9", rules={"board_item_types": ["9"]}) == "board"
+
+        # print_label writes raw bytes directly (ZERO cmd /c copy invocation)
+        out_bin = tmp_path / "printer_out.ezpl"
+        with (
+            patch.dict(os.environ, {"SMT_PDA_LABEL_SHARE": str(out_bin)}, clear=False),
+            patch("subprocess.run") as mock_sub,
+        ):
+            res = app.print_label({"item_no": "N1S2BAS16LTAQ", "qty": 100})
+        assert res["ok"] is True and res["transport"] == "direct_binary_write"
+        assert mock_sub.call_count == 0
+        assert out_bin.is_file() and b"N1S2BAS16LTAQ" in out_bin.read_bytes()
+
+        # Control chars in printer share rejected immediately
+        with patch.dict(os.environ, {"SMT_PDA_LABEL_SHARE": "bad\npath"}, clear=False):
+            bad_res = app.print_label({"item_no": "N1S2BAS16LTAQ", "qty": 100})
+        assert bad_res["ok"] is False
+    finally:
+        app.close()
 
 
 

@@ -84,21 +84,50 @@ def test_resolution_priority_order_all_tiers() -> None:
     assert r_label["route_source"] == "explicit_alias"
     assert r_label["location"] == "一楼来料检验区"
 
-    # 1c. Unlisted explicit printer passes through verbatim
+    # 1c. Unlisted explicit printer fails closed by default; allowed only with allow_unlisted=True
     r_unlisted = mod.resolve_printer(cfg, requested_printer="AD_HOC_PRN", available_printers=["HPC01803AAD1FF"])
-    assert r_unlisted["printer"] == "AD_HOC_PRN"
-    assert r_unlisted["route_source"] == "explicit"
-    assert r_unlisted["is_available"] is False
-    assert "未检测到该打印机" in r_unlisted["receipt_notice"]
+    assert r_unlisted["ok"] is False
+    assert r_unlisted["error"] == "PRINTER_NOT_REGISTERED"
+    assert r_unlisted["printer"] == ""
+    assert r_unlisted["route_source"] == "unresolved"
 
-    # 2. by_contact_id accepts BOTH raw and prefixed ("dws:...") forms in either config or caller
-    r_cid_prefixed_in = mod.resolve_printer(cfg, contact_id="dws:076151525524150210", roles=("iqc",))
-    assert r_cid_prefixed_in["printer"] == "EPSON_QA_L3250"
-    assert r_cid_prefixed_in["route_source"] == "contact_default"
+    cfg_allow_unlisted = {**cfg, "allow_unlisted": True}
+    r_unlisted_ok = mod.resolve_printer(
+        cfg_allow_unlisted,
+        requested_printer="AD_HOC_PRN",
+        available_printers=["HPC01803AAD1FF"],
+    )
+    assert r_unlisted_ok["ok"] is True
+    assert r_unlisted_ok["printer"] == "AD_HOC_PRN"
+    assert r_unlisted_ok["route_source"] == "explicit"
+    assert r_unlisted_ok["is_available"] is False
+    assert "未检测到该打印机" in r_unlisted_ok["receipt_notice"]
 
-    r_cid_raw_in = mod.resolve_printer(cfg, contact_id="998877665544332211", roles=("qa",))
-    assert r_cid_raw_in["printer"] == "ZEBRA_IQC_LABEL"
-    assert r_cid_raw_in["route_source"] == "contact_default"
+    # UNC backslash paths are ALWAYS rejected even when allow_unlisted=True
+    try:
+        mod.resolve_printer(cfg_allow_unlisted, requested_printer=r"\\evil-server\share")
+        raise AssertionError("expected ValueError for UNC path")
+    except ValueError:
+        pass
+    cfg_unc_fallback = {**cfg_allow_unlisted, "fallback_printer": r"\\evil-server\share"}
+    r_unc_fb = mod.resolve_printer(cfg_unc_fallback)
+    assert r_unc_fb["ok"] is False
+    assert r_unc_fb["error"] == "INVALID_PRINTER_NAME"
+
+    # 2. by_contact_id requires EXACT channel-prefixed match (no stripping / cross-channel collision)
+    r_cid_exact_raw = mod.resolve_printer(cfg, contact_id="076151525524150210", roles=("iqc",))
+    assert r_cid_exact_raw["printer"] == "EPSON_QA_L3250"
+    assert r_cid_exact_raw["route_source"] == "contact_default"
+
+    r_cid_exact_prefixed = mod.resolve_printer(cfg, contact_id="dws:998877665544332211", roles=("qa",))
+    assert r_cid_exact_prefixed["printer"] == "ZEBRA_IQC_LABEL"
+    assert r_cid_exact_prefixed["route_source"] == "contact_default"
+
+    r_cid_prefix_mismatch = mod.resolve_printer(cfg, contact_id="dws:076151525524150210", roles=("iqc",))
+    assert r_cid_prefix_mismatch["route_source"] == "role_default"  # did NOT match unprefixed key
+
+    r_cid_bare_no_match = mod.resolve_printer(cfg, contact_id="998877665544332211", roles=("qa",))
+    assert r_cid_bare_no_match["route_source"] == "role_default"  # did NOT strip dws: prefix
 
     # 3. by_role picks first matching role in order
     r_role = mod.resolve_printer(cfg, contact_id="dws:unknown_user", roles=("sales", "IQC", "qa"))
@@ -118,8 +147,10 @@ def test_resolution_priority_order_all_tiers() -> None:
     assert r_sys["route_source"] == "system_default"
     assert r_sys["label"] == "品管部爱普生彩喷"
 
-    # 6. Unresolved when nothing matches
+    # 6. Unresolved when nothing matches -> ok: False
     r_none = mod.resolve_printer(cfg_no_fb, available_printers=["HPC01803AAD1FF"])
+    assert r_none["ok"] is False
+    assert r_none["error"] == "PRINTER_UNRESOLVED"
     assert r_none["printer"] == ""
     assert r_none["route_source"] == "unresolved"
     assert r_none["is_available"] is False
@@ -129,7 +160,7 @@ def test_format_print_receipt_enriches_without_mutating_input() -> None:
     cfg = _sample_config()
     route_info = mod.resolve_printer(
         cfg,
-        contact_id="dws:076151525524150210",
+        contact_id="076151525524150210",
         available_printers=["EPSON_QA_L3250"],
     )
     raw = {
@@ -151,15 +182,21 @@ def test_format_print_receipt_enriches_without_mutating_input() -> None:
     assert "三楼品管办公室" in enriched["human_summary"]
     assert "EPSON_QA_L3250" in enriched["human_summary"]
     assert "JOB-20261211-01" in enriched["human_summary"]
+    # POSIX must strip Windows backslash prefix so host path never leaks
+    assert "NG20260904.pdf" in enriched["human_summary"]
+    assert "D:\\work" not in enriched["human_summary"]
 
-    # Failure receipt clearly indicates failure reason + physical printer
-    failed = mod.format_print_receipt(
+    # Positive check: anything other than ok is True renders as failure
+    for bad_receipt in (
         {"ok": False, "error": "Spooler offline", "file": "label.pdf"},
-        route_info,
-    )
-    assert "打印失败" in failed["human_summary"]
-    assert "Spooler offline" in failed["human_summary"]
-    assert "品管部爱普生彩喷" in failed["human_summary"]
+        {},
+        {"ok": None, "file": "label.pdf"},
+        {"ok": "true", "file": "label.pdf"},
+        {"ok": 1, "file": "label.pdf"},
+    ):
+        failed = mod.format_print_receipt(bad_receipt, route_info)
+        assert "打印失败" in failed["human_summary"]
+        assert "品管部爱普生彩喷" in failed["human_summary"]
 
 
 def test_cli_resolve_and_format_receipt_stdin_stdout() -> None:
@@ -262,7 +299,7 @@ def test_printer_allowed_contact_ids_whitelist_enforced_and_fail_closed(tmp_path
         "dws:1635134918788739",
     ]
 
-    # Allowed caller (exact prefixed match & raw suffix match)
+    # Allowed caller (exact channel-prefixed match ONLY)
     ok_exact = mod.resolve_printer(
         cfg,
         requested_printer="HPC01803AAD1FF",
@@ -272,13 +309,14 @@ def test_printer_allowed_contact_ids_whitelist_enforced_and_fail_closed(tmp_path
     assert ok_exact["access_denied"] is False
     assert ok_exact["printer"] == "HPC01803AAD1FF"
 
-    ok_raw = mod.resolve_printer(
+    # Bare contact_id without channel prefix MUST be denied when whitelist uses channel prefix
+    denied_bare = mod.resolve_printer(
         cfg,
         requested_printer="办公室HP",
         contact_id="1635134918788739",
     )
-    assert ok_raw["ok"] is True
-    assert ok_raw["access_denied"] is False
+    assert denied_bare["ok"] is False
+    assert denied_bare["error"] == "PRINTER_ACCESS_DENIED"
 
     # Disallowed caller via explicit name, alias, fallback, empty caller, and cross-channel collision
     for kwargs in (
@@ -314,7 +352,7 @@ def test_printer_allowed_contact_ids_whitelist_enforced_and_fail_closed(tmp_path
     cfg_bad["printers"]["HPC01803AAD1FF"]["allowed_contact_ids"] = "dws:176625000629264569"
     assert mod.resolve_printer(cfg_bad, requested_printer="HPC01803AAD1FF", contact_id="dws:176625000629264569")["ok"] is False
 
-    # CLI --resolve returns ok:false + PRINTER_ACCESS_DENIED with rc=0
+    # CLI --resolve returns ok:false + PRINTER_ACCESS_DENIED with non-zero rc
     cfg_file = tmp_path / "routing.json"
     cfg_file.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     proc = subprocess.run(
@@ -323,9 +361,46 @@ def test_printer_allowed_contact_ids_whitelist_enforced_and_fail_closed(tmp_path
         capture_output=True,
         text=True,
         encoding="utf-8",
-        check=True,
+        check=False,
     )
+    assert proc.returncode == 1
     out = json.loads(proc.stdout)
     assert out["ok"] is False
     assert out["error"] == "PRINTER_ACCESS_DENIED"
+
+    # CLI --resolve with missing config path errors explicitly (no silent {})
+    import os
+
+    clean_env = dict(os.environ)
+    clean_env.pop("PULSAR_PRINTER_ROUTING_CONFIG", None)
+    clean_env.pop("NUVO_PRINTER_ROUTING_CONFIG", None)
+    proc_nocfg = subprocess.run(
+        [sys.executable, str(Path(mod.__file__).resolve()), "--resolve"],
+        input=json.dumps({}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=clean_env,
+        check=False,
+    )
+    assert proc_nocfg.returncode == 1
+    nocfg_out = json.loads(proc_nocfg.stdout)
+    assert nocfg_out["ok"] is False
+    assert "config path is required" in nocfg_out["error"]
+
+    # CLI --resolve with unresolved printer returns ok:false and rc=1
+    empty_cfg_file = tmp_path / "empty-routing.json"
+    empty_cfg_file.write_text(json.dumps({"printers": {}}, ensure_ascii=False), encoding="utf-8")
+    proc_unres = subprocess.run(
+        [sys.executable, str(Path(mod.__file__).resolve()), "--resolve", "--config", str(empty_cfg_file)],
+        input=json.dumps({}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_unres.returncode == 1
+    unres_out = json.loads(proc_unres.stdout)
+    assert unres_out["ok"] is False
+    assert unres_out["error"] == "PRINTER_UNRESOLVED"
 

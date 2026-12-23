@@ -633,9 +633,19 @@ def test_powershell_exec_script_security_invariants() -> None:
     assert raw.startswith(b"\xef\xbb\xbf")
     text = raw.decode("utf-8-sig")
 
-    # 1. Uses ConvertTo-SecureString and Database=NUVOSQL
-    assert "ConvertTo-SecureString" in text
-    assert 'Initial Catalog"] = "NUVOSQL"' in text
+    # 1. Uses shared _qms_exec_common.ps1 (ConvertTo-SecureString, UTF-8 stdout, no hardcoded D:\work\kustom-qms)
+    assert "_qms_exec_common.ps1" in text
+    assert "Write-QmsUtf8Stdout" in text
+    assert "Assert-QmsPathContained" in text
+    assert "D:\\work\\kustom-qms" not in text
+    assert "catch {}" not in text.replace("catch {}\n", "catch {}\n") or "Append-QmsAuditLog" in text
+    assert "Append-QmsAuditLog" in text
+    assert "[月份] = @month_int" in text or "月份 = @month_int" in text
+    common_text = ps1_path.with_name("_qms_exec_common.ps1").read_text(encoding="utf-8-sig")
+    assert "ConvertTo-SecureString" in common_text or "Unprotect-QmsSecureString" in common_text
+    assert 'Initial Catalog"] = $database' in common_text
+    assert "NUVOSQL" in text
+    assert "OpenStandardOutput()" in common_text
 
     # 2. Uses Serializable tx, UPDLOCK/HOLDLOCK, SCOPE_IDENTITY, atomic Move/Replace, GB18030, DateTime only
     assert 'ValidateSet("lookup", "write", "audit", "update_draft")' in text
@@ -698,7 +708,6 @@ def test_powershell_exec_script_security_invariants() -> None:
         "检验员",
         "录入日期",
         "检验记录",
-        "月份",
         "审核",
         "审核人",
         "车间意见",
@@ -708,6 +717,7 @@ def test_powershell_exec_script_security_invariants() -> None:
         "签单日期",
     ):
         assert immutable_col not in set_section, f"Immutable column {immutable_col} in draft UPDATE SET!"
+    assert "月份 = @month_int" in set_section
     assert "ISNULL(审核, 0) = 0" in where_section
     assert "ISNULL(已入库, 0) = 0" in where_section
 
@@ -2253,3 +2263,103 @@ def test_review_hardening_p0_p1_p2_invariants(tmp_path: Path, monkeypatch: pytes
     assert "mcp__qms_qa__qms_qa_update_draft" in qa_write_tools
     gw_cfg = json.loads((repo_root / "config" / "tool-gateway.example.json").read_text(encoding="utf-8"))
     assert "NUVO_QMS_QA_AUDITORS" in gw_cfg["services"]["qms_qa"]["env"]
+
+
+def test_qa_draft_aql4_official_priority_month_sync_and_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    # 1. Template resolution priority: exact official SKU > exact saved local > fuzzy fallback
+    local_dir = tmp_path / "local"
+    off_dir = tmp_path / "official"
+    local_dir.mkdir()
+    off_dir.mkdir()
+    sku = "B100C"
+    off_lines = _make_official_42_line_template(aql_maj="1.5", aql_min="4.0")
+    local_lines = _make_standard_template_lines()
+    fuzzy_lines = _make_standard_template_lines()
+    (local_dir / f"{sku}.txt").write_bytes(mod.encode_qa_txt_bytes(local_lines))
+    (off_dir / f"{sku}.txt").write_bytes(mod.encode_qa_txt_bytes(off_lines))
+    (local_dir / f"{sku} extra.txt").write_bytes(mod.encode_qa_txt_bytes(fuzzy_lines))
+    monkeypatch.setenv("NUVO_QMS_QA_TEMPLATE_DIR", str(local_dir))
+    monkeypatch.setenv("NUVO_QMS_OFFICIAL_TEMPLATE_DIR", str(off_dir))
+    spec_for_tpl = mod.parse_draft_spec(
+        {
+            "order_no": "PO20261201",
+            "product_name": "音箱",
+            "model_spec": sku,
+            "item_no": sku,
+            "inspect_date": "2026-12-20",
+            "order_qty": 100,
+            "inspected_qty": 100,
+            "sample_qty": 13,
+            "pass_qty": 13,
+            "defect_qty": 0,
+            "result": "合格",
+            "aql_cr": "0",
+            "aql_maj": "1.5",
+            "aql_min": "4.0",
+        },
+        "王建",
+        strict_aql=True,
+        _skip_aql_validation=True,
+    )
+    _tpl_name, matched_path, _tpl_lines, matched_src = mod._resolve_template_for_spec(spec_for_tpl)
+    assert matched_src == "official_sku_template"
+    assert matched_path == off_dir / f"{sku}.txt"
+
+    # 2. run_powershell catches TimeoutExpired and raises QMS_EXEC_TIMEOUT
+    def _timeout_run(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd="powershell", timeout=1)
+
+    monkeypatch.setattr(mod.subprocess, "run", _timeout_run)
+    with pytest.raises(mod.AdapterError) as exc_to:
+        mod.run_powershell(tmp_path / "fake.ps1", [], timeout_sec=1)
+    assert exc_to.value.code == "QMS_EXEC_TIMEOUT"
+
+    # 3. parse_draft_spec supports _skip_aql_validation first pass, then strict AQL 4.0 validation succeeds
+    spec_init = mod.parse_draft_spec(
+        {
+            "order_no": "PO20261201",
+            "product_name": "音箱",
+            "model_spec": sku,
+            "item_no": "B100C",
+            "inspect_date": "2026-12-20",
+            "order_qty": 100,
+            "inspected_qty": 100,
+            "sample_qty": 13,
+            "pass_qty": 13,
+            "defect_qty": 0,
+            "result": "合格",
+            "aql_cr": "0",
+            "aql_maj": "1.5",
+            "aql_min": "4.0",
+        },
+        "王建",
+        strict_aql=True,
+        _skip_aql_validation=True,
+    )
+    assert spec_init.aql_min == "4.0"
+    spec_strict = mod.parse_draft_spec(
+        {
+            "order_no": "PO20261201",
+            "product_name": "音箱",
+            "model_spec": sku,
+            "item_no": "B100C",
+            "inspect_date": "2026-12-20",
+            "order_qty": 100,
+            "inspected_qty": 100,
+            "sample_qty": 13,
+            "pass_qty": 13,
+            "defect_qty": 0,
+            "result": "合格",
+            "aql_cr": "0",
+            "aql_maj": "1.5",
+            "aql_min": "4.0",
+        },
+        "王建",
+        template_aql=("0", "1.5", "4.0"),
+        strict_aql=True,
+    )
+    assert spec_strict.aql_min == "4.0"

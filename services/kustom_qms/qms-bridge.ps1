@@ -23,7 +23,7 @@ $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exec = Join-Path $scriptDir 'qmsquery\qms_exec.ps1'
 if(-not $MapFile){ $MapFile = Join-Path $scriptDir 'qms-wecom-map.json' }
-if(-not (Test-Path $exec)){ Write-Host ('{"error":"executor not found: ' + $exec + '"}'); exit 1 }
+if(-not (Test-Path $exec)){ Write-Host (@{ error = "executor not found: $exec" } | ConvertTo-Json -Compress); exit 1 }
 
 $DbName  = @{ nuvo = 'NUVOSQL'; kustom = 'KUSTOMSQL' }
 $DbLabel = @{ nuvo = '质量系统'; kustom = '车间检验' }
@@ -85,9 +85,10 @@ function Get-Account([string]$db, [string]$name){
   $row = $r.rows[0]
   return @{ db=$db; yxq=$row[0]; name=$row[1]; yhxm=$row[2]; ksmc=$row[3]; qx=[int]$row[4]; lastlogin=$row[5]; perms=[int]$row[6]; permrows=[int]$row[7] }
 }
-function Test-HighPerm($acct){ return ($acct.qx -eq -1 -or $acct.perms -ge $HighPermThreshold) }
+function Test-HighPerm($acct){ return ($acct.qx -eq -1 -or $acct.perms -ge $HighPermThreshold -or $acct.permrows -eq 0) }
 function HighPerm-Why($acct){
   if($acct.qx -eq -1){ return $acct.db + ':admin(QX=-1)' }
+  if($acct.permrows -eq 0){ return $acct.db + ':default-open(0-rows)' }
   return ($acct.db + ':high-perm(' + $acct.perms + ')')
 }
 function Acct-Json($acct){
@@ -104,8 +105,8 @@ function Read-Map(){
 function Write-Map($map){
   [IO.File]::WriteAllText($MapFile, ($map | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($true))
 }
-function Out-Json($obj){ $obj | ConvertTo-Json -Depth 6 | Write-Host }
-function Usage-Bind(){ Write-Host '{"error":"usage: bind -WecomId <wob_...> -Account <登录账号> [-Database both|nuvo|kustom] [-Note x] [-Force] | 两边账号名不同: -AccountNuvo <a> -AccountKustom <b> | 高危批准: ... -AdminApproved -ApprovedBy <批准人> -Force"}' }
+function Out-Json($obj){ $obj | ConvertTo-Json -Depth 6 -Compress | Write-Host }
+function Usage-Bind(){ Write-Host (@{ error = 'usage: bind -WecomId <wob_...> -Account <登录账号> [-Database both|nuvo|kustom] [-Note x] [-Force] | 两边账号名不同: -AccountNuvo <a> -AccountKustom <b> | 高危批准: ... -AdminApproved -ApprovedBy <批准人> -Force' } | ConvertTo-Json -Compress) }
 
 switch($Action.ToLower()){
 
@@ -129,7 +130,7 @@ switch($Action.ToLower()){
       if($Value){ $w = ' WHERE yhxm LIKE ' + (SqlLit ('%' + $Value + '%')) + ' OR NAME LIKE ' + (SqlLit ('%' + $Value + '%')) + ' OR CAST(YXQ AS varchar) = ' + (SqlLit $Value) }
       $r = Qms-Query ('SELECT YXQ, NAME, yhxm, ksmc, QX, CONVERT(varchar(10), lastlogintime, 120), (SELECT COUNT(*) FROM ' + $D + '.dbo.sys002 x WHERE x.userid = CAST(s.YXQ AS varchar) AND x.qx = ''1''), (SELECT COUNT(*) FROM ' + $D + '.dbo.sys002 x WHERE x.userid = CAST(s.YXQ AS varchar)) FROM ' + $D + '.dbo.system s' + $w + ' ORDER BY lastlogintime DESC')
       foreach($row in $r.rows){
-        $high = ([int]$row[4] -eq -1 -or [int]$row[6] -ge $HighPermThreshold)
+        $high = ([int]$row[4] -eq -1 -or [int]$row[6] -ge $HighPermThreshold -or [int]$row[7] -eq 0)
         $rows += [ordered]@{ db=$db; db_label=$DbLabel[$db]; yxq=$row[0]; name=$row[1]; yhxm=$row[2]; ksmc=$row[3]; qx=[int]$row[4]; lastlogin=$row[5]; perms=[int]$row[6]; permrows=[int]$row[7]; high=$high }
       }
     }
@@ -138,7 +139,7 @@ switch($Action.ToLower()){
 
   'resolve' {
     $name = $(if($WecomName){ $WecomName } else { $Value })
-    if(-not $name -and -not $WecomId){ Write-Host '{"error":"usage: resolve -WecomId <wob_...> [-WecomName <name> -AllowNameMatch]"}'; exit 1 }
+    if(-not $name -and -not $WecomId){ Write-Host (@{ error = 'usage: resolve -WecomId <wob_...> [-WecomName <name> -AllowNameMatch]' } | ConvertTo-Json -Compress); exit 1 }
     $result = [ordered]@{ input_name = $name; input_id = $WecomId; source = ''; confidence = ''; accounts = @() }
 
     # 1) 映射表优先 (唯一可信来源)
@@ -191,9 +192,9 @@ switch($Action.ToLower()){
     $result.source = 'auto-name'
     foreach($db in (Get-Dbs $Database)){
       $D = $DbName[$db]
-      $r = Qms-Query ('SELECT YXQ, NAME, yhxm, ksmc, QX, CONVERT(varchar(10), lastlogintime, 120), (SELECT COUNT(*) FROM ' + $D + '.dbo.sys002 x WHERE x.userid = CAST(s.YXQ AS varchar) AND x.qx = ''1'') FROM ' + $D + '.dbo.system s WITH (NOLOCK) WHERE yhxm = ' + (SqlLit $name) + ' OR NAME = ' + (SqlLit $name))
+      $r = Qms-Query ('SELECT YXQ, NAME, yhxm, ksmc, QX, CONVERT(varchar(10), lastlogintime, 120), (SELECT COUNT(*) FROM ' + $D + '.dbo.sys002 x WHERE x.userid = CAST(s.YXQ AS varchar) AND x.qx = ''1''), (SELECT COUNT(*) FROM ' + $D + '.dbo.sys002 x WHERE x.userid = CAST(s.YXQ AS varchar)) FROM ' + $D + '.dbo.system s WITH (NOLOCK) WHERE yhxm = ' + (SqlLit $name) + ' OR NAME = ' + (SqlLit $name))
       foreach($row in $r.rows){
-        $result.accounts += [ordered]@{ db=$db; db_label=$DbLabel[$db]; yxq=$row[0]; account=$row[1]; yhxm=$row[2]; ksmc=$row[3]; qx=[int]$row[4]; lastlogin=$row[5]; perms=[int]$row[6]; high=([int]$row[4] -eq -1 -or [int]$row[6] -ge $HighPermThreshold); from='auto' }
+        $result.accounts += [ordered]@{ db=$db; db_label=$DbLabel[$db]; yxq=$row[0]; account=$row[1]; yhxm=$row[2]; ksmc=$row[3]; qx=[int]$row[4]; lastlogin=$row[5]; perms=[int]$row[6]; permrows=[int]$row[7]; high=([int]$row[4] -eq -1 -or [int]$row[6] -ge $HighPermThreshold -or [int]$row[7] -eq 0); from='auto' }
       }
     }
     $result.confidence = $(if($result.accounts.Count -eq 1){ 'exact' } elseif($result.accounts.Count -eq 0){ 'not-found' } else { 'ambiguous' })
@@ -204,7 +205,7 @@ switch($Action.ToLower()){
   'bind' {
     # 绑定唯一写入路径 (代码强制): 高危未批自动落 pending 并拒绝放行; 防绕过手改/自述直绑
     if(-not $WecomId){ Usage-Bind; exit 1 }
-    if($WecomId -notmatch '^wob_[A-Za-z0-9_-]{8,64}$'){ Write-Host '{"error":"bad wecom id"}'; exit 1 }
+    if($WecomId -notmatch '^wob_[A-Za-z0-9_-]{8,64}$'){ Write-Host (@{ error = 'bad wecom id' } | ConvertTo-Json -Compress); exit 1 }
     $targets = @{}
     if($AccountNuvo){ $targets['nuvo'] = $AccountNuvo }
     if($AccountKustom){ $targets['kustom'] = $AccountKustom }
@@ -216,11 +217,11 @@ switch($Action.ToLower()){
       $a = Get-Account $db $targets[$db]
       if($a){ $accts += $a } else { $missing += ($DbLabel[$db] + ' ' + $targets[$db]) }
     }
-    if($missing.Count -gt 0){ Write-Host ('{"error":"质量系统里没有这些登录账号: ' + ($missing -join ', ') + '"}'); exit 1 }
+    if($missing.Count -gt 0){ Write-Host (@{ error = ('质量系统里没有这些登录账号: ' + ($missing -join ', ')) } | ConvertTo-Json -Compress); exit 1 }
     $map = Read-Map
     if(-not $map){ $map = [pscustomobject]@{ _doc = 'qms-wecom-map: 企微 userid → 质量系统登录账号 (system.NAME, 按库). 只由 qms-bridge.ps1 bind/unbind 写入. by_wecom_id[wob_id] = { name, yhxm, ksmc, accounts: { nuvo?, kustom? }, note, approved_by? | pending }'; by_wecom_id = [pscustomobject]@{} } }
     if(-not $map.PSObject.Properties['by_wecom_id']){ $map | Add-Member -MemberType NoteProperty -Name by_wecom_id -Value ([pscustomobject]@{}) }
-    if($map.by_wecom_id.PSObject.Properties[$WecomId] -and -not $Force){ Write-Host '{"error":"already bound, use -Force to overwrite"}'; exit 1 }
+    if($map.by_wecom_id.PSObject.Properties[$WecomId] -and -not $Force){ Write-Host (@{ error = 'already bound, use -Force to overwrite' } | ConvertTo-Json -Compress); exit 1 }
     $stamp = Get-Date -Format 'yyyy-MM-dd'
     $primary = $accts[0]
     $accObj = [ordered]@{}
@@ -228,7 +229,7 @@ switch($Action.ToLower()){
     $high = @($accts | Where-Object { Test-HighPerm $_ })
     $bound = $true; $why = ''
     if($AdminApproved){
-      if(-not $ApprovedBy){ Write-Host '{"error":"-AdminApproved requires -ApprovedBy <批准人>"}'; exit 1 }
+      if(-not $ApprovedBy){ Write-Host (@{ error = '-AdminApproved requires -ApprovedBy <批准人>' } | ConvertTo-Json -Compress); exit 1 }
       $hwhy = (@($high | ForEach-Object { HighPerm-Why $_ }) -join '; ')
       $val = [pscustomobject]@{ name = $primary.name; yhxm = $primary.yhxm; ksmc = $primary.ksmc; accounts = [pscustomobject]$accObj; approved_by = $ApprovedBy; note = ((@($Note, ('[高危已批 by ' + $ApprovedBy + ' ' + $stamp + ', ' + $hwhy + ']')) -ne '') -join ' ') }
     } elseif($high.Count -gt 0){
@@ -240,20 +241,20 @@ switch($Action.ToLower()){
     }
     if($map.by_wecom_id.PSObject.Properties[$WecomId]){ $map.by_wecom_id.$WecomId = $val } else { $map.by_wecom_id | Add-Member -MemberType NoteProperty -Name $WecomId -Value $val }
     Write-Map $map
-    $acctOut = @($accts | ForEach-Object { [ordered]@{ db=$_.db; account=$_.name; yhxm=$_.yhxm; ksmc=$_.ksmc; qx=$_.qx; perms=$_.perms } })
-    Write-Host ('{"bound":' + $(if($bound){'true'}else{'false'}) + ',"wecom_id":"' + $WecomId + '","name":"' + $primary.yhxm + '","accounts":' + (ConvertTo-Json -InputObject $acctOut -Compress) + ',"requires":"' + $why + '"}')
+    $acctOut = @($accts | ForEach-Object { [ordered]@{ db=$_.db; account=$_.name; yhxm=$_.yhxm; ksmc=$_.ksmc; qx=$_.qx; perms=$_.perms; permrows=$_.permrows } })
+    Write-Host (([ordered]@{ bound = $bound; wecom_id = $WecomId; name = $primary.yhxm; accounts = $acctOut; requires = $why }) | ConvertTo-Json -Depth 6 -Compress)
     exit 0
   }
 
   'unbind' {
-    if(-not $WecomId){ Write-Host '{"error":"usage: unbind -WecomId <wob_...>"}'; exit 1 }
+    if(-not $WecomId){ Write-Host (@{ error = 'usage: unbind -WecomId <wob_...>' } | ConvertTo-Json -Compress); exit 1 }
     $map = Read-Map
     if($map -and $map.by_wecom_id -and $map.by_wecom_id.PSObject.Properties[$WecomId]){
       $map.by_wecom_id.PSObject.Properties.Remove($WecomId)
       Write-Map $map
-      Write-Host '{"unbound":true}'; exit 0
+      Write-Host (@{ unbound = $true } | ConvertTo-Json -Compress); exit 0
     }
-    Write-Host '{"unbound":false,"error":"no such binding"}'; exit 1
+    Write-Host (@{ unbound = $false; error = 'no such binding' } | ConvertTo-Json -Compress); exit 1
   }
 
   'list' {
@@ -279,7 +280,7 @@ switch($Action.ToLower()){
         continue
       }
       if($acct.permrows -eq 0){
-        Write-Host ('[' + $DbLabel[$db] + '] ' + $acct.name + ' (' + $acct.yhxm + ' ' + $acct.ksmc + ') 从没设置过权限 — 客户端默认菜单全开, 机器人各项都能查')
+        Write-Host ('[' + $DbLabel[$db] + '] ' + $acct.name + ' (' + $acct.yhxm + ' ' + $acct.ksmc + ') 从没设置过权限（sys002 0 条记录）— 已视为高危需管理员审批，且查询端默认 fail-closed 拒绝，请在客户端明确配置权限')
         continue
       }
       $r = Qms-Query ('SELECT s.qxh, ISNULL(m.MC, '''') FROM ' + $D + '.dbo.sys002 s LEFT JOIN ' + $D + '.dbo.sys001 m ON m.BH = SUBSTRING(s.qxh, 3, 3) WHERE s.userid = ' + (SqlLit "$($acct.yxq)") + ' AND s.qx = ''1'' ORDER BY s.qxh')

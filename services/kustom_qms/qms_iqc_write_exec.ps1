@@ -90,8 +90,37 @@ if ($deliveryNo -le 0) { throw 'invalid delivery_no (must be positive int)' }
 if ($shipDateStr -notmatch '^\d{4}-\d{2}-\d{2}$') { throw 'invalid ship_date (expect YYYY-MM-DD)' }
 if ($qty -le 0) { throw 'invalid qty (must be > 0)' }
 if ($result -notin @('合格', '不合格')) { throw "invalid result: $result (must be 合格 or 不合格)" }
-if ($inspector -notin @('汪艳玲', '沈曙光')) { throw "inspector not in pilot allowlist: $inspector" }
-if ($inspectorNum -notin @(2, 3)) { throw "invalid inspector_num: $inspectorNum" }
+if ($inspectorNum -le 0) { throw "invalid inspector_num: $inspectorNum" }
+# Validate inspector against qms-iqc-pilot.json (no hardcoded names/numbers)
+$pilotPath = if ($env:NUVO_QMS_IQC_PILOT_FILE) {
+  $env:NUVO_QMS_IQC_PILOT_FILE
+} elseif ($env:NUVO_QMS_ROOT) {
+  Join-Path $env:NUVO_QMS_ROOT 'qms-iqc-pilot.json'
+} else {
+  Join-Path $PSScriptRoot 'qms-iqc-pilot.json'
+}
+if (-not (Test-Path -LiteralPath $pilotPath)) {
+  throw "pilot inspector config not found: $pilotPath"
+}
+$pilotCfg = [IO.File]::ReadAllText($pilotPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+if ($null -eq $pilotCfg -or $null -eq $pilotCfg.pilot_inspectors) {
+  throw "invalid pilot inspector config (missing pilot_inspectors): $pilotPath"
+}
+$pilotMatched = $false
+foreach ($prop in $pilotCfg.pilot_inspectors.PSObject.Properties) {
+  $entry = $prop.Value
+  if ($null -eq $entry) { continue }
+  $entryName = [string]$entry.qms_name
+  $entryNum = 0
+  try { $entryNum = [int]$entry.inspector_num } catch { $entryNum = 0 }
+  if ($entryName -eq $inspector -and $entryNum -eq $inspectorNum) {
+    $pilotMatched = $true
+    break
+  }
+}
+if (-not $pilotMatched) {
+  throw "inspector ($inspector, #$inspectorNum) not in pilot allowlist ($pilotPath)"
+}
 if ($result -eq '不合格' -and [string]::IsNullOrWhiteSpace($defectDesc)) { throw '不合格 record requires non-empty defect_desc' }
 if ($result -eq '不合格' -and $defectQty -le 0) { throw '不合格 record requires defect_qty > 0' }
 if ($result -eq '合格' -and $defectQty -ne 0) { throw '合格 record in pilot requires defect_qty == 0' }
@@ -325,7 +354,11 @@ SELECT CAST(SCOPE_IDENTITY() AS int);
         note = $Note
       }
       [IO.File]::AppendAllText($AuditLog, (($audit | ConvertTo-Json -Compress) + "`n"), [Text.Encoding]::UTF8)
-    } catch {}
+      $auditWritten = $true
+    } catch {
+      $auditWarning = "Failed to append audit log ($AuditLog): $($_.Exception.Message)"
+      [Console]::Error.WriteLine("[WARN] $auditWarning")
+    }
   } else {
     $tx.Rollback()
   }
@@ -343,6 +376,8 @@ SELECT CAST(SCOPE_IDENTITY() AS int);
     po_no = $poNo50
     item_id = $itemId
     sku = $sku50
+    audit_log_written = $auditWritten
+    audit_warning = $auditWarning
     item_name = $itemName50
     spec = $spec50
     supplier = $supplier50

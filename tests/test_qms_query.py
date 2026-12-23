@@ -283,3 +283,48 @@ def test_standalone_script_and_package_import_safety():
     )
     assert proc.returncode == 0, proc.stderr
     assert "iqc_records" in proc.stdout
+
+
+def test_sys002_zero_rows_fail_closed_and_smb_probe(monkeypatch):
+    # 0 permission rows in sys002 must NOT default-open without approval
+    monkeypatch.setattr(M, "run_sql", lambda queries, max_rows=50: [{"ok": True, "rows": [[0]]}, {"ok": True, "rows": [[0]]}])
+    monkeypatch.setattr(M, "fetch", lambda sql, max_rows=5: (["YXQ", "NAME", "yhxm", "ksmc", "QX"], [[1, "tester", "测试", "品管", 0]]))
+    with pytest.raises(M.Deny):
+        M.check_perm("nuvo", "tester", {"menu": "10", "menu_name": "来料检验", "name": "iqc_records"})
+
+    # SMB share OSError must be distinguished from missing file
+    real_stat = M.os.stat
+
+    def _boom_stat(path, *args, **kwargs):
+        if str(path).startswith("/fake/share"):
+            raise OSError(53, "Network path was not found")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(M.os, "stat", _boom_stat)
+    exists, err = M._probe_share_file("/fake/share/file.txt")
+    assert exists is False
+    assert err and "Network path" in err
+
+    # Missing file on reachable dir reports (False, None)
+    def _dir_ok_file_missing(path, *args, **kwargs):
+        if str(path).startswith("/fake/share"):
+            if str(path).endswith("file.txt"):
+                raise FileNotFoundError(2, "No such file")
+            return object()
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(M.os, "stat", _dir_ok_file_missing)
+    exists2, err2 = M._probe_share_file("/fake/share/file.txt")
+    assert exists2 is False
+    assert err2 is None
+
+    # qms_exec.ps1 removes plaintext Module1.bas sa password fallback & honors NUVO_QMS_RO_DB_CONFIG
+    exec_ps1 = (QMSQUERY_DIR / "qms_exec.ps1").read_text(encoding="utf-8-sig")
+    assert "Module1.bas" not in exec_ps1
+    assert "Get-ConnPartsFromSource" not in exec_ps1
+    assert "NUVO_QMS_RO_DB_CONFIG" in exec_ps1
+
+    # qms-bridge.ps1 marks permrows -eq 0 as high-perm and uses ConvertTo-Json -Compress
+    bridge_ps1 = (QMSQUERY_DIR.parent / "qms-bridge.ps1").read_text(encoding="utf-8-sig")
+    assert "permrows -eq 0" in bridge_ps1
+    assert "ConvertTo-Json -Compress" in bridge_ps1

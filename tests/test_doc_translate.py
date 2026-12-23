@@ -179,10 +179,12 @@ def _make_pptx_fixture(path: Path) -> None:
         zf.writestr("ppt/slides/slide1.xml", slide1.encode("utf-8"))
 
 
-def _subproc_env() -> dict[str, str]:
+def _subproc_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(REPO_ROOT) + (os.pathsep + existing if existing else "")
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -239,7 +241,7 @@ def test_describe_and_invoke_cli_roundtrip(tmp_path: Path) -> None:
     inv_proc = subprocess.run(
         [sys.executable, "-m", "tools.doc_translate", "--invoke"],
         cwd=str(REPO_ROOT),
-        env=_subproc_env(),
+        env=_subproc_env({"PULSAR_DOC_ALLOWED_DIRS": str(tmp_path)}),
         input=req_json,
         capture_output=True,
         text=True,
@@ -309,6 +311,7 @@ def test_tool_gateway_discovers_and_invokes_doc_translate(
 def test_docx_extract_apply_preserves_layout_and_scales_fonts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src = tmp_path / "spec.docx"
     out = tmp_path / "spec_en.docx"
     expected_logo = _make_docx_fixture(src)
@@ -429,7 +432,10 @@ def test_docx_extract_apply_preserves_layout_and_scales_fonts(
 # ---------------------------------------------------------------------------
 
 
-def test_xlsx_extract_apply_preserves_formulas_and_removes_stale_rph(tmp_path: Path) -> None:
+def test_xlsx_extract_apply_preserves_formulas_and_removes_stale_rph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src = tmp_path / "bom.xlsx"
     out = tmp_path / "bom_en.xlsx"
     _make_xlsx_fixture(src)
@@ -486,7 +492,10 @@ def test_xlsx_extract_apply_preserves_formulas_and_removes_stale_rph(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def test_pptx_extract_apply_roundtrip(tmp_path: Path) -> None:
+def test_pptx_extract_apply_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src = tmp_path / "deck.pptx"
     out = tmp_path / "deck_en.pptx"
     _make_pptx_fixture(src)
@@ -540,6 +549,7 @@ def test_pptx_extract_apply_roundtrip(tmp_path: Path) -> None:
 def test_doc_normalize_isolated_profile_and_missing_soffice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     legacy = tmp_path / "old_report.doc"
     legacy.write_bytes(b"FAKE_OLE2_DOC")
 
@@ -560,27 +570,35 @@ def test_doc_normalize_isolated_profile_and_missing_soffice(
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     monkeypatch.setenv("PULSAR_SOFFICE_BIN", str(fake_bin))
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-        captured_cmds.append(list(cmd))
-        env_arg = next(a for a in cmd if a.startswith("-env:UserInstallation="))
-        uri = env_arg.split("=", 1)[1]
-        parsed_uri = urllib.parse.urlparse(uri)
-        assert parsed_uri.scheme == "file"
-        prof_path = Path(urllib.request.url2pathname(parsed_uri.path))
-        assert prof_path.is_dir()
-        captured_profile_dirs.append(prof_path)
+    class _FakePopen:
+        pid = 42424
 
-        outdir = Path(cmd[cmd.index("--outdir") + 1])
-        fmt = cmd[cmd.index("--convert-to") + 1]
-        in_file = Path(cmd[-1])
-        out_file = outdir / f"{in_file.stem}.{fmt}"
-        if fmt == "pdf":
-            out_file.write_bytes(_make_pdf_bytes(3))
-        else:
-            _make_docx_fixture(out_file)
-        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self._cmd = list(cmd)
+            self.returncode = 0
+            captured_cmds.append(list(cmd))
+            env_arg = next(a for a in cmd if a.startswith("-env:UserInstallation="))
+            uri = env_arg.split("=", 1)[1]
+            parsed_uri = urllib.parse.urlparse(uri)
+            assert parsed_uri.scheme == "file"
+            prof_path = Path(urllib.request.url2pathname(parsed_uri.path))
+            assert prof_path.is_dir()
+            captured_profile_dirs.append(prof_path)
+            if os.name != "nt":
+                assert kwargs.get("start_new_session") is True
 
-    monkeypatch.setattr(doc_translate.subprocess, "run", fake_run)
+        def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+            outdir = Path(self._cmd[self._cmd.index("--outdir") + 1])
+            fmt = self._cmd[self._cmd.index("--convert-to") + 1]
+            in_file = Path(self._cmd[-1])
+            out_file = outdir / f"{in_file.stem}.{fmt}"
+            if fmt == "pdf":
+                out_file.write_bytes(_make_pdf_bytes(3))
+            else:
+                _make_docx_fixture(out_file)
+            return b"", b""
+
+    monkeypatch.setattr(doc_translate.subprocess, "Popen", _FakePopen)
 
     res_docx = doc_translate.doc_normalize({"input_path": str(legacy)})
     assert res_docx["ok"] is True
@@ -601,10 +619,16 @@ def test_doc_normalize_isolated_profile_and_missing_soffice(
     assert not captured_profile_dirs[-1].exists()
 
     # P2: soffice exits 0 with no output -> error includes truncated stderr diagnostic
-    def fake_run_empty(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.CompletedProcess(cmd, 0, b"", b"Error: source document password protected")
+    class _FakeEmptyPopen:
+        pid = 42425
 
-    monkeypatch.setattr(doc_translate.subprocess, "run", fake_run_empty)
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.returncode = 0
+
+        def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+            return b"", b"Error: source document password protected"
+
+    monkeypatch.setattr(doc_translate.subprocess, "Popen", _FakeEmptyPopen)
     empty_res = doc_translate.doc_normalize(
         {"input_path": str(legacy), "target_format": "pdf", "output_path": str(tmp_path / "empty.pdf")}
     )
@@ -613,7 +637,10 @@ def test_doc_normalize_isolated_profile_and_missing_soffice(
     assert "password protected" in empty_res["error"]
 
 
-def test_doc_normalize_rejects_disallowed_extensions_and_blank_output_dir(tmp_path: Path) -> None:
+def test_doc_normalize_rejects_disallowed_extensions_and_blank_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     # P0-3: .env, .py, .txt rejected with UNSUPPORTED_FORMAT
     for bad_name in ("secrets.env", "script.py", "notes.txt"):
         p = tmp_path / bad_name
@@ -638,6 +665,7 @@ def test_doc_normalize_rejects_disallowed_extensions_and_blank_output_dir(tmp_pa
 def test_ooxml_translate_missing_key_and_mocked_api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src = tmp_path / "doc.docx"
     out = tmp_path / "doc_th.docx"
     _make_docx_fixture(src)
@@ -774,6 +802,7 @@ def test_ooxml_translate_missing_key_and_mocked_api(
 def test_http_transport_hardening_scheme_redirect_and_response_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src = tmp_path / "h.docx"
     out = tmp_path / "h_out.docx"
     _make_docx_fixture(src)
@@ -817,6 +846,7 @@ def test_http_transport_hardening_scheme_redirect_and_response_cap(
 def test_doc_translate_pdf_env_only_key_and_mocked_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src_pdf = tmp_path / "manual.pdf"
     out_pdf = tmp_path / "manual_en.pdf"
     src_pdf.write_bytes(_make_pdf_bytes(4))
@@ -903,6 +933,7 @@ def test_select_pdf_output_monolith_mono_vs_dual(tmp_path: Path) -> None:
 def test_pdf2zh_dual_mode_parity_and_redact_before_truncate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src_pdf = tmp_path / "brochure.pdf"
     out_pdf = tmp_path / "brochure_dual.pdf"
     src_pdf.write_bytes(_make_pdf_bytes(2))
@@ -954,6 +985,7 @@ def test_pdf2zh_dual_mode_parity_and_redact_before_truncate(
 def test_ooxml_zip_safety_duplicate_traversal_bomb_and_deep_xml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     # Duplicate zip member rejected
     dup_docx = tmp_path / "dup.docx"
     with zipfile.ZipFile(dup_docx, "w") as zf:
@@ -1090,12 +1122,25 @@ def test_allowed_dirs_fail_closed_empty_traversal_symlink_and_overwrite_protecti
     _make_docx_fixture(in_doc)
     _make_docx_fixture(outside_secret)
 
-    # P0-3: Empty / whitespace PULSAR_DOC_ALLOWED_DIRS fails closed with CONFIG_ERROR
+    # Unset PULSAR_DOC_ALLOWED_DIRS (without PULSAR_DOC_ALLOW_UNRESTRICTED=1) fails closed
+    monkeypatch.delenv("PULSAR_DOC_ALLOWED_DIRS", raising=False)
+    monkeypatch.delenv("PULSAR_DOC_ALLOW_UNRESTRICTED", raising=False)
+    res_unset = doc_translate.doc_translate_ooxml({"action": "extract", "input_path": str(in_doc)})
+    assert res_unset["ok"] is False
+    assert res_unset["code"] == "CONFIG_ERROR"
+
+    # Explicit PULSAR_DOC_ALLOW_UNRESTRICTED=1 allows local CLI use when env var is absent
+    monkeypatch.setenv("PULSAR_DOC_ALLOW_UNRESTRICTED", "1")
+    res_unrest = doc_translate.doc_translate_ooxml({"action": "extract", "input_path": str(in_doc)})
+    assert res_unrest["ok"] is True
+
+    # P0-3: Empty / whitespace PULSAR_DOC_ALLOWED_DIRS fails closed even if unrestricted flag is set
     for empty_val in ("", "   ", ";;;"):
         monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", empty_val)
         res_cfg = doc_translate.doc_translate_ooxml({"action": "extract", "input_path": str(in_doc)})
         assert res_cfg["ok"] is False
         assert res_cfg["code"] == "CONFIG_ERROR"
+    monkeypatch.delenv("PULSAR_DOC_ALLOW_UNRESTRICTED", raising=False)
 
     # Semicolon-separated allowlist
     monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", f"{allowed};{allowed2}")
@@ -1197,7 +1242,10 @@ def test_windows_reparse_tag_distinguishes_symlink_junction_and_onedrive(
         assert doc_translate._shared_is_reparse_or_symlink(dummy) is False
 
 
-def test_lang_flag_injection_and_non_finite_numeric_args_rejected(tmp_path: Path) -> None:
+def test_lang_flag_injection_and_non_finite_numeric_args_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     pdf = tmp_path / "doc.pdf"
     pdf_out = tmp_path / "doc_out.pdf"
     pdf.write_bytes(_make_pdf_bytes(1))
@@ -1269,6 +1317,7 @@ def test_lang_flag_injection_and_non_finite_numeric_args_rejected(tmp_path: Path
 def test_verify_layout_gracefully_skips_when_soffice_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path))
     src = tmp_path / "plain.docx"
     out = tmp_path / "plain_out.docx"
     _make_docx_fixture(src)
@@ -1363,3 +1412,59 @@ def test_is_reparse_or_symlink_windows_reparse_tags(
     )
     monkeypatch.setattr(doc_translate.os, "lstat", lambda _p: fake_stat)
     assert doc_translate._shared_is_reparse_or_symlink(target) is expected_blocked
+
+
+def test_run_soffice_convert_timeout_kills_process_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_file = tmp_path / "slow.doc"
+    in_file.write_bytes(b"OLE2")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    killed: list[tuple[str, Any]] = []
+
+    class _HangingProc:
+        pid = 54321
+        returncode = None
+
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.calls = 0
+
+        def communicate(self, timeout: int | None = None) -> tuple[bytes, bytes]:
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired(cmd="soffice", timeout=timeout or 1)
+            return b"", b""
+
+        def kill(self) -> None:
+            killed.append(("kill", self.pid))
+
+    monkeypatch.setattr(doc_translate.subprocess, "Popen", _HangingProc)
+
+    # POSIX path: killpg(pid, SIGKILL)
+    monkeypatch.setattr(doc_translate.os, "name", "posix")
+    monkeypatch.setattr(
+        doc_translate.os,
+        "killpg",
+        lambda pid, sig: killed.append(("killpg", (pid, sig))),
+        raising=False,
+    )
+    out_p, err = doc_translate._run_soffice_convert(
+        "/fake/soffice", in_file, "pdf", stage, timeout_sec=3
+    )
+    assert out_p is None
+    assert "timed out after 3s" in err
+    assert ("killpg", (54321, doc_translate.signal.SIGKILL)) in killed
+
+    # Windows path: _kill_process_tree invokes taskkill /PID <pid> /T /F
+    killed.clear()
+    monkeypatch.setattr(doc_translate.os, "name", "nt")
+    monkeypatch.setattr(
+        doc_translate.subprocess,
+        "run",
+        lambda cmd, **kwargs: killed.append(("run", cmd)),
+    )
+    doc_translate._kill_process_tree(54321)
+    assert ("run", ["taskkill", "/PID", "54321", "/T", "/F"]) in killed

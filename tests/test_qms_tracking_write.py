@@ -428,6 +428,18 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
 
     monkeypatch.setattr(mod, "execute_tracking_write", _fake_exec)
 
+    def _fake_oa_fetcher(oa_id: str) -> dict[str, Any]:
+        return {
+            "status": "COMPLETED",
+            "processInstanceResult": "agree",
+            "operationRecords": [
+                {"userName": "沈曙光", "showName": "部品审核", "operationType": "EXECUTE_TASK_NORMAL", "operationResult": "AGREE"},
+                {"userName": "蔡谓明", "showName": "副总审批", "operationType": "EXECUTE_TASK_NORMAL", "operationResult": "AGREE"},
+            ],
+        }
+
+    monkeypatch.setattr(mod, "fetch_oa_instance", _fake_oa_fetcher)
+
     caller = {"principal": "qa_lead", "contact_id": "dws:uid_zhy", "account": "庄海燕"}
 
     # 1. Overwrite protection blocks writing non-empty column when allow_overwrite=False
@@ -471,6 +483,7 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     )
     assert ov_dry["ok"] is True
     assert ov_dry["preview_token"].startswith("ptrk.")
+    assert captured[-1]["overwrite_before"] == {"副总审批": "旧意见 蔡谓明 2026.11.01"}
 
     # 3. Full two-phase closure on empty row ID=1315 (IQC + 质量总监批准; not all 6 signed -> no auto print)
     base_args = {
@@ -910,17 +923,22 @@ def test_no_duplicate_archive_hint_after_final_signoff_and_toctou_binding(
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-p0-reprint")
     monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
 
-    # Row ALREADY has all 6 required sections signed
+    # Row ALREADY has all 6 required sections signed (signer + date)
     row_done = _make_row(
         1314,
         "NG20261106",
         "N1J3NT1P110AQ",
         "on 三极管",
         发料员="赵利燕",
+        仓库日期="2026.12.10",
         车间负责人="韩建波",
+        制造日期="2026.12.10",
         部品部="沈曙光",
+        部品日期="2026.12.11",
         质管部="庄海燕",
+        质管日期="2026.12.11",
         技术部="杨洪",
+        技术日期="2026.12.11",
         副总审批="同意 蔡谓明 2026.12.12",
     )
     current_rows = [row_done]
@@ -972,9 +990,13 @@ def test_no_duplicate_archive_hint_after_final_signoff_and_toctou_binding(
         "N1J3NT1P110AQ",
         "on 三极管",
         发料员="赵利燕",
+        仓库日期="2026.12.10",
         车间负责人="韩建波",
+        制造日期="2026.12.10",
         部品部="沈曙光",
+        部品日期="2026.12.11",
         质管部="庄海燕",
+        质管日期="2026.12.11",
     )
     current_rows[:] = [row_four]
     cwm = {"principal": "CWM", "contact_id": "dws:076151470233889596", "accounts": {"qms": "cwm"}}
@@ -1047,3 +1069,63 @@ def test_parse_oa_outsource_guard_and_draft_lookup_pdf(
     assert "草稿预览 — 会签未完成" in rendered_htmls[0]
     assert "不可用于正式 ISO 归档" in rendered_htmls[0]
     assert "替代纸质手签用于 ISO 质量体系归档" not in rendered_htmls[0]
+
+
+def test_tracking_hardening_oa_verify_node_route_is_done_timeout_and_ps1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    # 1. Signer alone without date does NOT count as done
+    partial = _make_row(1314, "NG20261106", "SKU", "desc", 发料员="赵利燕")
+    relay = mod.compute_relay_status(partial)
+    assert "warehouse_issue" not in relay["completed_sections"]
+    full_wh = _make_row(1314, "NG20261106", "SKU", "desc", 发料员="赵利燕", 仓库日期="2026.12.12")
+    assert "warehouse_issue" in mod.compute_relay_status(full_wh)["completed_sections"]
+
+    # 2. parse_oa_records prefers OA node activityId/showName over signer-only guess
+    parsed = mod.parse_oa_records(
+        oa_instance_id="OA-NODE-1",
+        form_values={"跟踪单号": "NG20261106"},
+        operation_records=[
+            {
+                "userName": "未知代签人",
+                "showName": "质管部验证",
+                "activityId": "qa_verify_node",
+                "operationType": "AGREE",
+                "remark": "验证合格",
+                "date": "2026-12-12T10:00:00+08:00",
+            }
+        ],
+    )
+    assert "qa_verify" in parsed["matched_sections"]
+
+    # 3. oa_sync fails closed on unapproved OA instance
+    monkeypatch.setattr(
+        mod,
+        "fetch_oa_instance",
+        lambda oa_id: {"status": "RUNNING", "processInstanceResult": "", "operationRecords": []},
+    )
+    with pytest.raises(mod.AdapterError) as exc_oa:
+        mod.verify_oa_sync_instance(
+            "OA-FAKE",
+            [{"section": "iqc_review", "signer_name": "沈曙光"}],
+            signers_map=mod.get_section_signers(),
+        )
+    assert exc_oa.value.code == "OA_INSTANCE_NOT_APPROVED"
+
+    # 4. run_powershell catches TimeoutExpired
+    def _boom_to(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd="powershell", timeout=2)
+
+    monkeypatch.setattr(mod.subprocess, "run", _boom_to)
+    with pytest.raises(mod.AdapterError) as exc_to:
+        mod.run_powershell(tmp_path / "fake.ps1", [], timeout_sec=2)
+    assert exc_to.value.code == "QMS_EXEC_TIMEOUT"
+
+    # 5. qms_tracking_exec.ps1 enforces real SQL column schema and overwrite_before
+    ps1_txt = (Path(mod.__file__).resolve().with_name("qms_tracking_exec.ps1")).read_text(encoding="utf-8-sig")
+    assert "Get-TrackingColumnSchema" in ps1_txt
+    assert "OVERWRITE_CONFLICT" in ps1_txt
+    assert "overwrite_before" in ps1_txt
+    assert "VALUE_TOO_LONG" in ps1_txt

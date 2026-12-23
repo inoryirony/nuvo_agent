@@ -16,11 +16,13 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -36,7 +38,7 @@ SERVICE_NAME = "oa_voucher"
 TOOL_NAME = "oa_payment_voucher_render"
 LOCK_NAME = "oa_voucher"
 
-DEFAULT_DWS_BIN = r"C:\Users\pc\Application Data\npm\dws.exe"
+DEFAULT_DWS_BIN = "dws"
 DEFAULT_EDGE_BIN = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 PAYMENT_PROCESS_CODE = "PROC-BDCED8E0-28F9-4B75-9AFA-82B6D7C4B59E"
 REIMBURSEMENT_PROCESS_CODE = "PROC-EF6YCS6WO2-YRG623TSO3NA36GI5NRP1-U7P1SGII-M3"
@@ -59,7 +61,10 @@ DwsRunner = Callable[[list[str], float], tuple[int, str, str]]
 
 
 def _dws_bin() -> str:
-    return (os.environ.get("NUVO_DWS_BIN") or DEFAULT_DWS_BIN).strip() or DEFAULT_DWS_BIN
+    explicit = (os.environ.get("NUVO_DWS_BIN") or "").strip()
+    if explicit:
+        return explicit
+    return shutil.which("dws") or DEFAULT_DWS_BIN
 
 
 def _edge_bin() -> str:
@@ -231,8 +236,7 @@ def _make_name_resolver(
             return ""
         if key in mem_cache:
             return mem_cache[key]
-        name = key
-        resolved = False
+        name = ""
         try:
             payload = _run_dws_json(
                 ["contact", "user", "get", "--user-id", key],
@@ -244,16 +248,22 @@ def _make_name_resolver(
                 emp = res[0].get("orgEmployeeModel")
                 if isinstance(emp, dict):
                     cand = str(emp.get("orgUserName") or "").strip()
-                    if cand:
+                    if cand and not (cand == key and key.isdigit()):
                         name = cand
-                        resolved = True
-        except AdapterError:
-            name = key
+        except AdapterError as exc:
+            raise AdapterError(
+                "USER_NAME_UNRESOLVED",
+                f"无法解析钉钉用户姓名（uid={key}）：{exc.message}",
+            ) from exc
+        if not name:
+            raise AdapterError(
+                "USER_NAME_UNRESOLVED",
+                f"无法解析钉钉用户姓名（uid={key}），拒绝将数字 UID 写入正式凭证。",
+            )
         mem_cache[key] = name
-        if resolved:
-            now = clock()
-            disk_cache[key] = {"name": name, "ts": now}
-            _save_user_name_cache(target_path, disk_cache, now)
+        now = clock()
+        disk_cache[key] = {"name": name, "ts": now}
+        _save_user_name_cache(target_path, disk_cache, now)
         return name
 
     return _resolve
@@ -374,10 +384,15 @@ def _format_amount(raw_val: Any, ext_raw: Any) -> tuple[str, str]:
     return formatted, upper
 
 
-def _extract_approval_slots(
-    detail: dict[str, Any],
-    resolve_name: Callable[[str], str],
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+_OP_STATUS_LABELS = {
+    "AGREE": "已同意",
+    "REFUSE": "已拒绝",
+    "REDIRECT": "已转交",
+    "NONE": "已处理",
+}
+
+
+def _dedup_execute_ops(detail: dict[str, Any]) -> list[dict[str, Any]]:
     raw_ops = [
         op
         for op in (detail.get("operationRecords") or ())
@@ -386,7 +401,6 @@ def _extract_approval_slots(
         and str(op.get("userId") or "").strip()
     ]
     raw_ops.sort(key=lambda op: int(op.get("date") or 0))
-
     # Deduplicate trailing EXECUTE_TASK_AUTO emitted milliseconds after EXECUTE_TASK_NORMAL
     ops: list[dict[str, Any]] = []
     for op in raw_ops:
@@ -404,33 +418,36 @@ def _extract_approval_slots(
             ):
                 continue
         ops.append(op)
+    return ops
 
-    def _fmt_entry(op: dict[str, Any]) -> dict[str, str]:
-        res = str(op.get("result") or "").strip().upper()
-        status_label = {
-            "AGREE": "已同意",
-            "REFUSE": "已拒绝",
-            "REDIRECT": "已转交",
-            "NONE": "已处理",
-        }.get(res, res or "已处理")
-        name = resolve_name(str(op.get("userId") or ""))
-        dt_str = _format_ts(op.get("date"), date_only=False)
-        remark = str(op.get("remark") or "").strip()
-        meta = f"{dt_str} · {remark}" if (dt_str and remark) else (dt_str or remark)
-        return {"status": status_label, "name": name, "meta": meta}
 
-    slots: list[list[dict[str, str]]] = [[], [], []]
+def _format_approval_entry(op: dict[str, Any], resolve_name: Callable[[str], str]) -> dict[str, str]:
+    res = str(op.get("result") or "").strip().upper()
+    status_label = _OP_STATUS_LABELS.get(res, res or "已处理")
+    name = resolve_name(str(op.get("userId") or ""))
+    dt_str = _format_ts(op.get("date"), date_only=False)
+    remark = str(op.get("remark") or "").strip()
+    meta = f"{dt_str} · {remark}" if (dt_str and remark) else (dt_str or remark)
+    return {"status": status_label, "name": name, "meta": meta}
+
+
+def _extract_routed_approval_slots(
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+    slot_matchers: tuple[Callable[[str], bool], ...],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    slots: list[list[dict[str, str]]] = [[] for _ in slot_matchers]
     extra_approvals: list[dict[str, str]] = []
-    for op in ops:
+    for op in _dedup_execute_ops(detail):
         show_name = str(op.get("showName") or "").strip()
-        entry = _fmt_entry(op)
-        if "部门主管" in show_name or "直接主管" in show_name:
-            slots[0].append(entry)
-        elif "财务主管" in show_name or "会计主管" in show_name:
-            slots[1].append(entry)
-        elif "总经理" in show_name and "副总经理" not in show_name:
-            slots[2].append(entry)
-        else:
+        entry = _format_approval_entry(op, resolve_name)
+        placed = False
+        for idx, matcher in enumerate(slot_matchers):
+            if matcher(show_name):
+                slots[idx].append(entry)
+                placed = True
+                break
+        if not placed:
             extra_approvals.append({"role": show_name, **entry})
 
     rendered: list[dict[str, str]] = []
@@ -448,6 +465,21 @@ def _extract_approval_slots(
                 }
             )
     return rendered, extra_approvals
+
+
+def _extract_approval_slots(
+    detail: dict[str, Any],
+    resolve_name: Callable[[str], str],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    return _extract_routed_approval_slots(
+        detail,
+        resolve_name,
+        (
+            lambda sn: "部门主管" in sn or "直接主管" in sn,
+            lambda sn: "财务主管" in sn or "会计主管" in sn,
+            lambda sn: "总经理" in sn and "副总经理" not in sn,
+        ),
+    )
 
 
 def extract_voucher_data(
@@ -510,7 +542,7 @@ def render_voucher_html(data: dict[str, Any]) -> str:
     esc = html.escape
     labels = ("部门主管", "会计主管", "总经理")
     sign_cells: list[str] = []
-    for label, slot in zip(labels, data["slots"]):
+    for label, slot in zip(labels, data["slots"], strict=False):
         if slot.get("status") or slot.get("name"):
             meta_html = (
                 f'<span class="meta">{esc(slot["meta"])}</span>' if slot.get("meta") else ""
@@ -1019,79 +1051,18 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
 """
 
 
-def _dedup_execute_ops(detail: dict[str, Any]) -> list[dict[str, Any]]:
-    raw_ops = [
-        op
-        for op in (detail.get("operationRecords") or ())
-        if isinstance(op, dict)
-        and str(op.get("type") or "").strip() in ("EXECUTE_TASK_NORMAL", "EXECUTE_TASK_AUTO")
-        and str(op.get("userId") or "").strip()
-    ]
-    raw_ops.sort(key=lambda op: int(op.get("date") or 0))
-    ops: list[dict[str, Any]] = []
-    for op in raw_ops:
-        op_type = str(op.get("type") or "").strip()
-        uid = str(op.get("userId") or "").strip()
-        res = str(op.get("result") or "").strip().upper()
-        ts = int(op.get("date") or 0)
-        if ops and op_type == "EXECUTE_TASK_AUTO":
-            prev = ops[-1]
-            if (
-                str(prev.get("type") or "").strip() == "EXECUTE_TASK_NORMAL"
-                and str(prev.get("userId") or "").strip() == uid
-                and str(prev.get("result") or "").strip().upper() == res
-                and abs(ts - int(prev.get("date") or 0)) <= 5000
-            ):
-                continue
-        ops.append(op)
-    return ops
-
-
 def _extract_material_issue_slots(
     detail: dict[str, Any],
     resolve_name: Callable[[str], str],
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    def _fmt_entry(op: dict[str, Any]) -> dict[str, str]:
-        res = str(op.get("result") or "").strip().upper()
-        status_label = {
-            "AGREE": "已同意",
-            "REFUSE": "已拒绝",
-            "REDIRECT": "已转交",
-            "NONE": "已处理",
-        }.get(res, res or "已处理")
-        name = resolve_name(str(op.get("userId") or ""))
-        dt_str = _format_ts(op.get("date"), date_only=False)
-        remark = str(op.get("remark") or "").strip()
-        meta = f"{dt_str} · {remark}" if (dt_str and remark) else (dt_str or remark)
-        return {"status": status_label, "name": name, "meta": meta}
-
-    slots: list[list[dict[str, str]]] = [[], []]
-    extra_approvals: list[dict[str, str]] = []
-    for op in _dedup_execute_ops(detail):
-        show_name = str(op.get("showName") or "").strip()
-        entry = _fmt_entry(op)
-        if "部门主管" in show_name or "直接主管" in show_name:
-            slots[0].append(entry)
-        elif "仓管员" in show_name or "仓库" in show_name:
-            slots[1].append(entry)
-        else:
-            extra_approvals.append({"role": show_name, **entry})
-
-    rendered: list[dict[str, str]] = []
-    for bucket in slots:
-        if not bucket:
-            rendered.append({"status": "", "name": "", "meta": ""})
-        elif len(bucket) == 1:
-            rendered.append(bucket[0])
-        else:
-            rendered.append(
-                {
-                    "status": bucket[-1]["status"],
-                    "name": " / ".join(x["name"] for x in bucket if x["name"]),
-                    "meta": bucket[-1]["meta"],
-                }
-            )
-    return rendered, extra_approvals
+    return _extract_routed_approval_slots(
+        detail,
+        resolve_name,
+        (
+            lambda sn: "部门主管" in sn or "直接主管" in sn,
+            lambda sn: "仓管员" in sn or "仓库" in sn,
+        ),
+    )
 
 
 def extract_material_issue_data(
@@ -1380,13 +1351,145 @@ def render_material_issue_html(data: dict[str, Any]) -> str:
 """
 
 
-def _default_render_pdf_and_png(html_doc: str, pdf_path: Path, png_path: Path) -> int:
+@dataclass(frozen=True)
+class VoucherSpec:
+    voucher_type: str
+    title: str
+    extractor: Callable[[dict[str, Any], Callable[[str], str]], dict[str, Any]]
+    renderer: Callable[[dict[str, Any]], str]
+    summary_builder: Callable[[dict[str, Any]], dict[str, Any]]
+
+
+def _build_material_issue_summary(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "voucher_type": "material_issue",
+        "title": "领料单",
+        "apply_date": data["apply_date"],
+        "applicant": data["applicant"],
+        "dept": data["dept"],
+        "items": data["items"],
+        "status": data["status"],
+        "process_result": data["process_result"],
+        "approvals": data["slots"],
+        "extra_approvals": data["extra_approvals"],
+    }
+
+
+def _build_reimbursement_summary(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "voucher_type": "reimbursement",
+        "title": "费用报销单",
+        "apply_date": data["apply_date"],
+        "dept": data["dept"],
+        "applicant": data["applicant"],
+        "items": data["items"],
+        "amount_num": data["amount_num"],
+        "amount_upper": data["amount_upper"],
+        "photo_count": data["photo_count"],
+        "attach_count": data["attach_count"],
+        "status": data["status"],
+        "process_result": data["process_result"],
+        "approvals": data["slots"],
+        "extra_approvals": data["extra_approvals"],
+    }
+
+
+def _build_payment_summary(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "voucher_type": "payment",
+        "title": "用款申请单",
+        "apply_date": data["apply_date"],
+        "dept": data["dept"],
+        "applicant": data["applicant"],
+        "payee": data["payee"],
+        "account": data["account"],
+        "bank": data["bank"],
+        "amount_num": data["amount_num"],
+        "amount_upper": data["amount_upper"],
+        "purpose": data["purpose"],
+        "status": data["status"],
+        "process_result": data["process_result"],
+        "approvals": data["slots"],
+        "extra_approvals": data["extra_approvals"],
+    }
+
+
+VOUCHER_REGISTRY: dict[str, VoucherSpec] = {
+    PAYMENT_PROCESS_CODE: VoucherSpec(
+        voucher_type="payment",
+        title="用款申请单",
+        extractor=extract_voucher_data,
+        renderer=render_voucher_html,
+        summary_builder=_build_payment_summary,
+    ),
+    REIMBURSEMENT_PROCESS_CODE: VoucherSpec(
+        voucher_type="reimbursement",
+        title="费用报销单",
+        extractor=extract_reimbursement_data,
+        renderer=render_reimbursement_html,
+        summary_builder=_build_reimbursement_summary,
+    ),
+    MATERIAL_ISSUE_PROCESS_CODE: VoucherSpec(
+        voucher_type="material_issue",
+        title="领料单",
+        extractor=extract_material_issue_data,
+        renderer=render_material_issue_html,
+        summary_builder=_build_material_issue_summary,
+    ),
+}
+
+
+def _validate_rendered_pdf(pdf_path: Path, png_path: Path, *, expected_business_id: str = "") -> int:
+    """Verify rendered PDF has pages > 0, non-empty text, and contains expected business_id."""
+    full_text = ""
+    pages = 0
+    try:
+        import pymupdf
+
+        with pymupdf.open(str(pdf_path)) as doc:
+            pages = len(doc)
+            if pages < 1:
+                raise AdapterError("PDF_RENDER_FAILED", "生成的 PDF 页数为 0。")
+            full_text = "\n".join(page.get_text("text") or "" for page in doc)
+            doc[0].get_pixmap(dpi=150).save(str(png_path))
+    except ImportError:
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
+            raise AdapterError(
+                "PDF_VALIDATION_UNAVAILABLE",
+                "缺少 pymupdf 与 pypdf，无法校验生成的 PDF 内容。",
+            ) from exc
+        reader = PdfReader(str(pdf_path))
+        pages = len(reader.pages)
+        if pages < 1:
+            raise AdapterError("PDF_RENDER_FAILED", "生成的 PDF 页数为 0。") from None
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+
+    if not full_text.strip():
+        raise AdapterError("PDF_RENDER_FAILED", "生成的 PDF 文本为空，拒绝作为正式凭证输出。")
+    if expected_business_id and expected_business_id not in full_text:
+        raise AdapterError(
+            "PDF_RENDER_FAILED",
+            f"生成的 PDF 缺少审批单号 {expected_business_id}，拒绝输出。",
+        )
+    return pages
+
+
+def _default_render_pdf_and_png(
+    html_doc: str,
+    pdf_path: Path,
+    png_path: Path,
+    *,
+    expected_business_id: str = "",
+) -> int:
     edge = _edge_bin()
     if not Path(edge).exists():
         raise AdapterError("EDGE_NOT_FOUND", f"未找到无头渲染浏览器：{edge}")
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_html_str = tempfile.mkstemp(prefix="voucher_", suffix=".html", dir=str(pdf_path.parent))
     tmp_html = Path(tmp_html_str)
+    edge_profile_dir = Path(tempfile.mkdtemp(prefix="nuvo_edge_voucher_"))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(html_doc)
@@ -1395,6 +1498,7 @@ def _default_render_pdf_and_png(html_doc: str, pdf_path: Path, png_path: Path) -
             "--headless=new",
             "--disable-gpu",
             "--no-pdf-header-footer",
+            f"--user-data-dir={edge_profile_dir}",
             f"--print-to-pdf={pdf_path}",
             tmp_html.resolve().as_uri(),
         ]
@@ -1415,15 +1519,9 @@ def _default_render_pdf_and_png(html_doc: str, pdf_path: Path, png_path: Path) -
             )
     finally:
         tmp_html.unlink(missing_ok=True)
+        shutil.rmtree(edge_profile_dir, ignore_errors=True)
 
-    import pymupdf
-
-    with pymupdf.open(str(pdf_path)) as doc:
-        pages = len(doc)
-        if pages < 1:
-            raise AdapterError("PDF_RENDER_FAILED", "生成的 PDF 页数为 0。")
-        doc[0].get_pixmap(dpi=150).save(str(png_path))
-    return pages
+    return _validate_rendered_pdf(pdf_path, png_path, expected_business_id=expected_business_id)
 
 
 def handle_render(
@@ -1446,10 +1544,11 @@ def handle_render(
 
     process_code = str(detail.get("processCode") or "").strip()
     allowed_codes = _allowed_process_codes()
-    if not process_code or process_code not in allowed_codes:
+    spec = VOUCHER_REGISTRY.get(process_code)
+    if not process_code or process_code not in allowed_codes or spec is None:
         raise AdapterError(
             "PROCESS_CODE_NOT_ALLOWED",
-            "该审批模板不在允许套打的白名单内，已拒绝读取。",
+            "该审批模板不在已注册的套打白名单内，已拒绝读取。",
         )
 
     participants = _collect_participants(detail)
@@ -1459,64 +1558,25 @@ def handle_render(
             "你不是该审批单的发起人、审批人或抄送人，无权读取并打印该单据。",
         )
 
+    status = str(detail.get("status") or "").strip().upper()
+    proc_result = str(detail.get("processInstanceResult") or "").strip().lower()
+    if status != "COMPLETED" or proc_result != "agree":
+        raise AdapterError(
+            "OA_INSTANCE_NOT_APPROVED",
+            f"仅已审批通过（COMPLETED + agree）的审批单允许套打正式凭证（当前状态：{status or 'UNKNOWN'} / {proc_result or 'UNKNOWN'}）。",
+        )
+
     resolve_name = _make_name_resolver(runner)
-    if process_code == MATERIAL_ISSUE_PROCESS_CODE:
-        data = extract_material_issue_data(detail, resolve_name)
-        html_doc = render_material_issue_html(data)
-        doc_title = "领料单"
-        summary: dict[str, Any] = {
-            "voucher_type": "material_issue",
-            "title": doc_title,
-            "apply_date": data["apply_date"],
-            "applicant": data["applicant"],
-            "dept": data["dept"],
-            "items": data["items"],
-            "status": data["status"],
-            "process_result": data["process_result"],
-            "approvals": data["slots"],
-            "extra_approvals": data["extra_approvals"],
-        }
-    elif process_code == REIMBURSEMENT_PROCESS_CODE:
-        data = extract_reimbursement_data(detail, resolve_name)
-        html_doc = render_reimbursement_html(data)
-        doc_title = "费用报销单"
-        summary = {
-            "voucher_type": "reimbursement",
-            "title": doc_title,
-            "apply_date": data["apply_date"],
-            "dept": data["dept"],
-            "applicant": data["applicant"],
-            "items": data["items"],
-            "amount_num": data["amount_num"],
-            "amount_upper": data["amount_upper"],
-            "photo_count": data["photo_count"],
-            "attach_count": data["attach_count"],
-            "status": data["status"],
-            "process_result": data["process_result"],
-            "approvals": data["slots"],
-            "extra_approvals": data["extra_approvals"],
-        }
-    else:
-        data = extract_voucher_data(detail, resolve_name)
-        html_doc = render_voucher_html(data)
-        doc_title = "用款申请单"
-        summary = {
-            "voucher_type": "payment",
-            "title": doc_title,
-            "apply_date": data["apply_date"],
-            "dept": data["dept"],
-            "applicant": data["applicant"],
-            "payee": data["payee"],
-            "account": data["account"],
-            "bank": data["bank"],
-            "amount_num": data["amount_num"],
-            "amount_upper": data["amount_upper"],
-            "purpose": data["purpose"],
-            "status": data["status"],
-            "process_result": data["process_result"],
-            "approvals": data["slots"],
-            "extra_approvals": data["extra_approvals"],
-        }
+    data = spec.extractor(detail, resolve_name)
+    missing_warnings = list(data.get("warnings") or ())
+    if missing_warnings:
+        raise AdapterError(
+            "REQUIRED_FIELDS_MISSING",
+            f"{spec.title}缺少必填核心字段，拒绝生成正式凭证：{'；'.join(missing_warnings)}",
+        )
+    html_doc = spec.renderer(data)
+    doc_title = spec.title
+    summary = spec.summary_builder(data)
 
     safe_uid = _safe_segment(caller_uid, "user")
     safe_biz = _safe_segment(data["business_id"], "voucher")
@@ -1524,8 +1584,15 @@ def handle_render(
     pdf_path = out_dir / f"{doc_title}_{safe_biz}.pdf"
     png_path = out_dir / f"{doc_title}_{safe_biz}.png"
 
-    renderer = pdf_renderer or _default_render_pdf_and_png
-    pages = renderer(html_doc, pdf_path, png_path)
+    if pdf_renderer is not None:
+        pages = pdf_renderer(html_doc, pdf_path, png_path)
+    else:
+        pages = _default_render_pdf_and_png(
+            html_doc,
+            pdf_path,
+            png_path,
+            expected_business_id=data["business_id"],
+        )
 
     return {
         "ok": True,
@@ -1534,7 +1601,7 @@ def handle_render(
         "pdf_path": str(pdf_path),
         "preview_png_path": str(png_path),
         "pages": pages,
-        "warnings": list(data.get("warnings") or ()),
+        "warnings": [],
         "summary": summary,
     }
 

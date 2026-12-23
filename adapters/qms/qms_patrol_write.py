@@ -22,7 +22,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,7 +39,9 @@ from adapters._common import (  # noqa: E402
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
 from adapters.qms._qms_common import (  # noqa: E402
+    require_dm_only as _shared_require_dm_only,
     resolve_qms_operator as _shared_resolve_qms_operator,
+    resolve_qms_state_path as _shared_resolve_qms_state_path,
 )
 from adapters.qms._template_validator import (  # noqa: E402
     TemplateValidationError,
@@ -186,10 +187,10 @@ def _allowed_source_dirs() -> tuple[str, ...]:
 
 
 def _replay_store_path() -> Path:
-    explicit = str(os.environ.get("NUVO_QMS_PATROL_REPLAY_DB") or "").strip()
-    if explicit:
-        return Path(explicit)
-    return Path(tempfile.gettempdir()) / "nuvo_qms_patrol_used_tokens.sqlite3"
+    return _shared_resolve_qms_state_path(
+        "nuvo_qms_patrol_used_tokens.sqlite3",
+        env_override="NUVO_QMS_PATROL_REPLAY_DB",
+    )
 
 
 def resolve_qms_inspector_name(caller: dict[str, Any]) -> str:
@@ -469,15 +470,19 @@ def _parse_excel_date_cell(val: Any, datemode: int = 0, *, field_name: str = "da
     return _validate_ymd(field_name, s, required=False)
 
 
-def _normalize_mark(raw: Any) -> str:
+def _normalize_mark(raw: Any, *, allow_blank: bool = False) -> str:
     s = str(raw or "").strip()
+    if s == "":
+        if allow_blank:
+            return ""
+        raise AdapterError("INVALID_STATUS_MARK", "Blank inspection mark is not allowed; expected one of √, ×, ○.")
     if s in ALLOWED_STATUS_MARKS:
         return s
     if s in {"✓", "✔", "V", "v", "OK", "ok"}:
         return "√"
     if s in {"X", "x", "✗", "✘", "NG", "ng"}:
         return "×"
-    if s in {"", "/", "-", "O", "o", "0", "N/A", "n/a", "不适用"}:
+    if s in {"/", "-", "O", "o", "0", "N/A", "n/a", "不适用"}:
         return "○"
     raise AdapterError("INVALID_STATUS_MARK", f"Unsupported inspection mark {raw!r}; expected one of √, ×, ○.")
 
@@ -585,7 +590,7 @@ def _extract_patrol_cells(cell_fn: Any, nrows: int, ncols: int, datemode: int) -
     items: list[dict[str, Any]] = []
     for idx in range(20):
         row_idx = 6 + idx
-        results = [_normalize_mark(cell_fn(row_idx, 3 + s)) for s in range(4)]
+        results = [_normalize_mark(cell_fn(row_idx, 3 + s), allow_blank=True) for s in range(4)]
         note_raw = _validate_clean_text(f"source.items[{idx + 1}].note", cell_fn(row_idx, 7), required=False, max_len=500, default="/")
         items.append({
             "index": idx + 1,
@@ -1060,6 +1065,35 @@ def describe_tools() -> dict[str, Any]:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "qms_patrol_update_models",
+                "action": "update_models",
+                "lock": "qms_patrol_write",
+                "dry_run_when": {"commit": False},
+                "description": (
+                    "修正已录入的 QMS 生产现场巡检记录机型（同步更新 NUVOSQL.dbo.质量巡检记录 的 机型1..4 "
+                    "与共享盘对应 .xls 的 D6:G6）。仅限私聊、两段式提交：先 commit=false 预演取 preview_token，"
+                    "再带 preview_token + note 调 commit=true 正式提交。"
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "patrol_no": {"type": "string", "description": "巡检单号名（如 XJ26120028），必填"},
+                        "models": {
+                            "description": "新机型：传 1 个字符串（填满 4 个时段）或精确 4 元素数组",
+                            "oneOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4},
+                            ],
+                        },
+                        "commit": {"type": "boolean", "description": "false=干跑预演（默认）；true=正式修改"},
+                        "preview_token": {"type": "string", "description": "commit=true 必填：干跑预演返回的 ppat.* 一次性令牌"},
+                        "note": {"type": "string", "description": "commit=true 必填：审计备注（4~200 字符）"},
+                    },
+                    "required": ["patrol_no", "models"],
+                    "additionalProperties": False,
+                },
+            },
         ]
     }
 
@@ -1074,6 +1108,7 @@ def _resolve_action(req: dict[str, Any]) -> str:
     return {
         "qms_patrol_lookup": "lookup",
         "qms_patrol_create": "create",
+        "qms_patrol_update_models": "update_models",
     }.get(tool, "")
 
 
@@ -1143,78 +1178,87 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                     out["first_row_xls_warning"] = f"无法解析 {link_name}: {exc.code}: {exc.message}"
         return out
 
-    if action == "create":
+    if action == "update_models":
         inspector = resolve_qms_inspector_name(caller)
         _check_inspector_allowed(inspector)
 
-        update_no = _validate_clean_text("update_patrol_no", args.get("update_patrol_no"), max_len=50)
-        raw_src_hint = str(args.get("source_file") or "").strip()
-        if not update_no and raw_src_hint:
-            m_upd = re.fullmatch(r"(?:update:)?(XJ\d{8})", raw_src_hint, flags=re.IGNORECASE)
-            if m_upd:
-                update_no = m_upd.group(1).upper()
-        if update_no:
-            if not re.fullmatch(r"XJ\d{8}", update_no, flags=re.IGNORECASE):
-                raise AdapterError("INVALID_ARG", f"Invalid update_patrol_no {update_no!r}; expected XJ followed by 8 digits.")
-            update_no = update_no.upper()
-            models = _normalize_models(args.get("models"))
-            if not models[0]:
-                raise AdapterError("INVALID_ARG", "models is required when correcting an existing patrol record.")
-            commit = _validate_bool("commit", args.get("commit"), default=False)
-            if commit:
-                chat_type = str(caller.get("chat_type") or "").strip().lower()
-                if chat_type and chat_type not in ("direct", "dm", "single", "private"):
-                    raise AdapterError("DM_ONLY", "正式修改生产现场巡检记录仅允许在私聊中进行，群聊不可提交。")
-                note = _validate_note(args.get("note"))
-                token = str(args.get("preview_token") or "").strip()
-                _verify_preview_header(token)
-            else:
-                note = _validate_clean_text("note", args.get("note"), max_len=200)
-                token = ""
+        update_no = _validate_clean_text("patrol_no", args.get("patrol_no") or args.get("update_patrol_no"), max_len=50)
+        if not update_no or not re.fullmatch(r"XJ\d{8}", update_no, flags=re.IGNORECASE):
+            raise AdapterError("INVALID_ARG", f"Invalid patrol_no {update_no!r}; expected XJ followed by 8 digits.")
+        update_no = update_no.upper()
+        models = _normalize_models(args.get("models"))
+        if not models[0]:
+            raise AdapterError("INVALID_ARG", "models is required when correcting an existing patrol record.")
+        commit = _validate_bool("commit", args.get("commit"), default=False)
+        if commit:
+            _shared_require_dm_only(
+                caller,
+                error_cls=AdapterError,
+                message="正式修改生产现场巡检记录仅允许在私聊中进行，群聊或缺失会话类型不可提交。",
+            )
+            note = _validate_note(args.get("note"))
+            token = str(args.get("preview_token") or "").strip()
+            _verify_preview_header(token)
+        else:
+            note = _validate_clean_text("note", args.get("note"), max_len=200)
+            token = ""
 
-            upd_token_payload = {
-                "op": "update_models",
-                "patrol_no": update_no,
-                "inspector": inspector,
-                "models": models,
-            }
-            ps_upd_payload = {
-                "action": "update_models",
-                "patrol_no": update_no,
-                "inspector": inspector,
-                "models": models,
-                "commit": commit,
-                "note": note,
-            }
-            if not commit:
-                dry_res = _invoke_ps(ps_upd_payload, timeout_sec=60.0)
-                preview_token, exp_ts = _mint_preview_token(
-                    caller=caller,
-                    inspector=inspector,
-                    payload=upd_token_payload,
-                )
-                dry_res["inspector"] = inspector
-                dry_res["preview_token"] = preview_token
-                dry_res["preview_expires_at"] = exp_ts
-                return dry_res
-
-            _verify_and_consume_preview_token(
-                token,
+        upd_token_payload = {
+            "op": "update_models",
+            "patrol_no": update_no,
+            "inspector": inspector,
+            "models": models,
+        }
+        ps_upd_payload = {
+            "action": "update_models",
+            "patrol_no": update_no,
+            "inspector": inspector,
+            "models": models,
+            "commit": commit,
+            "note": note,
+        }
+        if not commit:
+            dry_res = _invoke_ps(ps_upd_payload, timeout_sec=60.0)
+            preview_token, exp_ts = _mint_preview_token(
                 caller=caller,
                 inspector=inspector,
                 payload=upd_token_payload,
             )
-            res = _invoke_ps(ps_upd_payload, timeout_sec=120.0)
-            res["inspector"] = inspector
-            return res
+            dry_res["inspector"] = inspector
+            dry_res["preview_token"] = preview_token
+            dry_res["preview_expires_at"] = exp_ts
+            return dry_res
+
+        _verify_and_consume_preview_token(
+            token,
+            caller=caller,
+            inspector=inspector,
+            payload=upd_token_payload,
+        )
+        res = _invoke_ps(ps_upd_payload, timeout_sec=120.0)
+        res["inspector"] = inspector
+        return res
+
+    if action == "create":
+        inspector = resolve_qms_inspector_name(caller)
+        _check_inspector_allowed(inspector)
+
+        raw_src_hint = str(args.get("source_file") or "").strip()
+        if args.get("update_patrol_no") or re.fullmatch(r"update:XJ\d{8}", raw_src_hint, flags=re.IGNORECASE):
+            raise AdapterError(
+                "INVALID_ARG",
+                "Hidden update routing via source_file='update:...' or update_patrol_no is forbidden on qms_patrol_create; use qms_patrol_update_models instead.",
+            )
 
         commit = _validate_bool("commit", args.get("commit"), default=False)
         allow_duplicate = _validate_bool("allow_duplicate", args.get("allow_duplicate"), default=False)
 
         if commit:
-            chat_type = str(caller.get("chat_type") or "").strip().lower()
-            if chat_type and chat_type not in ("direct", "dm", "single", "private"):
-                raise AdapterError("DM_ONLY", "正式录入生产现场巡检记录仅允许在私聊中进行，群聊不可提交。")
+            _shared_require_dm_only(
+                caller,
+                error_cls=AdapterError,
+                message="正式录入生产现场巡检记录仅允许在私聊中进行，群聊或缺失会话类型不可提交。",
+            )
             note = _validate_note(args.get("note"))
             token = str(args.get("preview_token") or "").strip()
             _verify_preview_header(token)

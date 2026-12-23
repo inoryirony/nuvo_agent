@@ -452,7 +452,14 @@ def test_tc03_tc04_single_po_dry_run_and_stage1_commit(env_setup: Path) -> None:
     )
     assert erp.exec_calls[0]["commit"] is False
     assert "-Commit" not in erp.exec_calls[0]["args"]
-    assert erp.exec_calls[0]["payload"] == {"stage": "buyer_confirm", "po_nos": ["2026003341"], "note": ""}
+    assert erp.exec_calls[0]["payload"] == {
+        "stage": "buyer_confirm",
+        "po_nos": ["2026003341"],
+        "expected_line_count": 1,
+        "expected_total_amount": "40680.00",
+        "expected_total_qty": "5000.0000",
+        "note": "",
+    }
 
     # Second turn commit
     committed = mod.handle_request(
@@ -1558,3 +1565,78 @@ def test_p2_missing_done_sentinel_raises_incomplete_without_leak(env_setup: Path
         )
     assert exc.value.code == "ERP_QUERY_INCOMPLETE"
     assert "NUVO_PO_HDR_DONE" not in exc.value.message
+
+
+def test_tds42_multicolumn_split_under_255_gbk_bytes_and_tab_joined_parse(env_setup: Path) -> None:
+    """Every projected varchar column in _query_po_headers/_query_po_lines stays strictly < 255 CP936 bytes."""
+    import re
+
+    captured_sqls: list[str] = []
+
+    def _capture_query(_sf: Path | None, _db: str, sql: str) -> str:
+        captured_sqls.append(sql)
+        if "NUVO_PO_HDR~" in sql:
+            return (
+                "NUVO_PO_HDR~2026003341~C001~\t苏州示例电子有限公司~\t"
+                "2026-12-15~2027-02-01~姚虎~姚虎~2026-12-15 09:00:00~~~新单~\t"
+                "超长备注测试~\t1~40680.00~5000~END\n"
+                "NUVO_PO_HDR_DONE~END\t\t\t\t"
+            )
+        return (
+            "NUVO_PO_LINE~2026003341~1~10203040~\t精密连接器~\tNV-5000~\t"
+            "PCS~5000~7.20~8.136~40680.00~2027-02-01~新单~END\n"
+            "NUVO_PO_LINE_DONE~END\t\t\t"
+        )
+
+    hdrs = mod._query_po_headers(None, "newnuvo", po_nos=("2026003341",), query_fn=_capture_query)
+    assert len(hdrs) == 1
+    assert hdrs[0].supplier_name == "苏州示例电子有限公司"
+    assert hdrs[0].remark == "超长备注测试"
+    assert hdrs[0].total_amount_str == "40680.00"
+
+    lines = mod._query_po_lines(None, "newnuvo", ("2026003341",), query_fn=_capture_query)
+    assert len(lines["2026003341"]) == 1
+    assert lines["2026003341"][0].item_name == "精密连接器"
+    assert lines["2026003341"][0].xhgg == "NV-5000"
+
+    hdr_sql, line_sql = captured_sqls
+    assert "AS c1," in hdr_sql and "AS c5 " in hdr_sql
+    assert "AS c1," in line_sql and "AS c4 " in line_sql
+
+    def _max_col_gbk_bytes(expr: str) -> int:
+        total = 0
+        for m in re.finditer(r"NUVO_PO_[A-Z_]+~|~END|~", expr):
+            total += len(m.group(0).encode("gbk"))
+        for m in re.finditer(r"LEFT\(", expr):
+            # Find matching closing paren for LEFT(..., N)
+            depth = 0
+            pos = m.end() - 1
+            while pos < len(expr):
+                if expr[pos] == "(":
+                    depth += 1
+                elif expr[pos] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        inner = expr[m.end() : pos]
+                        num_m = re.search(r",\s*(\d+)\s*$", inner)
+                        assert num_m is not None
+                        total += int(num_m.group(1)) * 2
+                        break
+                pos += 1
+        for m in re.finditer(r"varchar\((\d+)\)", expr):
+            total += int(m.group(1))
+        return total
+
+    hdr_select = hdr_sql.split(" FROM cg_stock_master ", 1)[0].removeprefix("SELECT ")
+    hdr_cols = [c for c in re.split(r" AS c\d+(?:,\s*|\s*$)", hdr_select) if c.strip()]
+    assert len(hdr_cols) == 5
+    for idx, col in enumerate(hdr_cols, 1):
+        bound = _max_col_gbk_bytes(col)
+        assert bound < 255, f"hdr c{idx} worst-case CP936 bytes {bound} >= 255: {col}"
+
+    line_select = line_sql.split(" FROM cg_stock_detail ", 1)[0].removeprefix("SELECT ")
+    line_cols = [c for c in re.split(r" AS c\d+(?:,\s*|\s*$)", line_select) if c.strip()]
+    assert len(line_cols) == 4
+    for idx, col in enumerate(line_cols, 1):
+        bound = _max_col_gbk_bytes(col)
+        assert bound < 255, f"line c{idx} worst-case CP936 bytes {bound} >= 255: {col}"
