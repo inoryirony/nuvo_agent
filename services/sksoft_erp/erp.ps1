@@ -62,7 +62,8 @@ param(
   [string]$PlanJsonB64 = '',
   [string]$PoJsonB64 = '',
   [string]$SmtJsonB64 = '',
-  [string]$MrpJsonB64 = ''
+  [string]$MrpJsonB64 = '',
+  [string]$CgPlanJsonB64 = ''
 )
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -1780,6 +1781,148 @@ switch($Command.ToLower()){
     $mrpWhere  = ($mrpPreds -join ' OR ')
     $verifySql = 'SELECT ''NUVO_MRP_COMPILE_ROW~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(d.order_no)),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(d.item_no)),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(d.status,''''))),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + CAST(ISNULL(ma.mrp_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.max_lvl,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.m_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.w_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.x_cnt,0) AS varchar(16)) + ''~'' + CAST(CAST(ISNULL(ma.sum_xqsl,0) AS decimal(38,4)) AS varchar(40)) + ''~'' + CAST(ISNULL(ma.rkbj_n_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.client_no_cnt,0) AS varchar(16)) + ''~'' + CAST(ISNULL(ma.custom2_yes_cnt,0) AS varchar(16)) + ''~END'' FROM kc_ddjh d LEFT JOIN (SELECT LTRIM(RTRIM(m.order_no)) AS order_no, LTRIM(RTRIM(m.m_item_no)) AS m_item_no, COUNT(*) AS mrp_cnt, MAX(CAST(ISNULL(m.custom5,0) AS int)) AS max_lvl, SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(m.item_source,''''))))=''M'' THEN 1 ELSE 0 END) AS m_cnt, SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(m.item_source,''''))))=''W'' THEN 1 ELSE 0 END) AS w_cnt, SUM(CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(m.item_source,''''))))=''X'' THEN 1 ELSE 0 END) AS x_cnt, SUM(ISNULL(m.xqsl,0)) AS sum_xqsl, SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(m.rkbj,''''))))=''n'' THEN 1 ELSE 0 END) AS rkbj_n_cnt, SUM(CASE WHEN LTRIM(RTRIM(ISNULL(m.client_no,'''')))<>'''' THEN 1 ELSE 0 END) AS client_no_cnt, SUM(CASE WHEN LTRIM(RTRIM(ISNULL(m.custom2,'''')))=''是'' THEN 1 ELSE 0 END) AS custom2_yes_cnt FROM kc_mrp m WHERE ' + $mrpWhere + ' GROUP BY LTRIM(RTRIM(m.order_no)), LTRIM(RTRIM(m.m_item_no))) ma ON ma.order_no = LTRIM(RTRIM(d.order_no)) AND ma.m_item_no = LTRIM(RTRIM(d.item_no)) WHERE ' + $ddjhWhere + ' ORDER BY LTRIM(RTRIM(d.order_no)), LTRIM(RTRIM(d.item_no))'
     Invoke-ErpWrite $stmts $verifySql '010604' $Database
+  }
+
+  'cg-plan-new' {   # 010611/010701 采购计划录入 (cg_plan_account) Draft-Only batch insert
+    $sess1 = Require-Session
+    if($Database -and $Database.Trim().ToLower() -ne $sess1.db.Trim().ToLower()){ Write-Host ('[reject] write commands are bound to the session database (' + $sess1.db + ')'); exit 3 }
+    if(-not $Database){ $Database = $sess1.db }
+    if([string]::IsNullOrWhiteSpace([string]$sess1.yhmc)){ Write-Host ('[reject] session yhmc is empty for operator ' + $sess1.bh); exit 1 }
+    $permRows = Invoke-ErpQuery ('SELECT cdbh FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $sess1.bh) + ' AND cdbh IN (''010701'',''010611'') AND qx=1 AND ks=1 ORDER BY cdbh') $sess1.db 10
+    $hitMenus = @($permRows | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -eq '010701' -or $_ -eq '010611' })
+    if($hitMenus.Count -eq 0){ Write-Host ('[denied] operator ' + $sess1.bh + ' lacks visible permit (qx=1, ks=1) for menu 010701/010611 (live check)'); exit 3 }
+    $rzCdbh = $(if($hitMenus -contains '010701'){ '010701' } else { '010611' })
+    if(-not $CgPlanJsonB64){ Write-Host 'usage: erp.ps1 cg-plan-new -CgPlanJsonB64 <base64-utf8-json> [-Database hangka] -SessionFile <sf> [-Commit -Note "..."]'; exit 1 }
+    if($CgPlanJsonB64.Length -gt 48000){ Write-Host '[reject] CgPlanJsonB64 exceeds max size (48000 chars)'; exit 1 }
+    try {
+      $cgJsonText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($CgPlanJsonB64))
+      $cgReq = $cgJsonText | ConvertFrom-Json
+    } catch {
+      Write-Host ('[reject] invalid -CgPlanJsonB64: ' + $_.Exception.Message); exit 1
+    }
+    $rawItems = @($cgReq.items)
+    if($rawItems.Count -lt 1 -or $rawItems.Count -gt 50){ Write-Host '[reject] items must have 1..50 entries'; exit 1 }
+    $groupByBuyer = $true
+    if($null -ne $cgReq.PSObject.Properties['group_by_buyer'] -and $null -ne $cgReq.group_by_buyer){ $groupByBuyer = [bool]$cgReq.group_by_buyer }
+    $xqStart = $(if($null -ne $cgReq.xqstardate){ ([string]$cgReq.xqstardate).Trim() } else { '' })
+    $xqEnd   = $(if($null -ne $cgReq.xqenddate){ ([string]$cgReq.xqenddate).Trim() } else { '' })
+    if($xqStart){ try { $null = [DateTime]::ParseExact($xqStart, 'yyyy-MM-dd', $null) } catch { Write-Host '[reject] xqstardate must be yyyy-MM-dd'; exit 1 } }
+    if($xqEnd){ try { $null = [DateTime]::ParseExact($xqEnd, 'yyyy-MM-dd', $null) } catch { Write-Host '[reject] xqenddate must be yyyy-MM-dd'; exit 1 } }
+    if(-not $Note -and $null -ne $cgReq.note){ $Note = ([string]$cgReq.note).Trim() }
+    if($Note){ Test-Cp936Field 'note' $Note 200 }
+    $invCult = [Globalization.CultureInfo]::InvariantCulture
+    $decStyles = [Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint
+    $seenItems = @{}
+    $cleanItems = @()
+    $supSet = @{}
+    $rowIdx = 0
+    foreach($it in $rawItems){
+      $rowIdx++
+      $ino = $(if($null -ne $it.item_no){ ([string]$it.item_no).Trim().ToUpper() } else { '' })
+      if(-not $ino -or $ino -notmatch '^[A-Za-z0-9][A-Za-z0-9_./-]{0,39}$'){ Write-Host ('[reject] invalid item_no: ' + $ino); exit 1 }
+      if($seenItems.ContainsKey($ino)){ Write-Host ('[reject] duplicate item_no in batch: ' + $ino); exit 1 }
+      $seenItems[$ino] = $true
+      Test-Cp936Field 'item_no' $ino 40
+      $cNo = $(if($null -ne $it.client_no){ ([string]$it.client_no).Trim() } else { '' })
+      if($cNo -and ($cNo -match '[\x00-\x1f\x7f''"`$\\;~]' -or $cNo -match '(--|/\*|\*/)')){ Write-Host ('[reject] forbidden character in client_no: ' + $cNo); exit 1 }
+      Test-Cp936Field 'client_no' $cNo 20
+      if($cNo){ $supSet[$cNo] = $true }
+      $cgy = $(if($null -ne $it.cgy){ ([string]$it.cgy).Trim() } else { '' })
+      if($cgy -and ($cgy -match '[\x00-\x1f\x7f''"`$\\;~]' -or $cgy -match '(--|/\*|\*/)')){ Write-Host ('[reject] forbidden character in cgy: ' + $cgy); exit 1 }
+      Test-Cp936Field 'cgy' $cgy 10
+      $yqStr = $(if($null -ne $it.yqdhrq){ ([string]$it.yqdhrq).Trim() } else { '' })
+      if(-not $yqStr){ Write-Host ('[reject] yqdhrq is required for ' + $ino); exit 1 }
+      try { $null = [DateTime]::ParseExact($yqStr, 'yyyy-MM-dd', $null) } catch { Write-Host ('[reject] yqdhrq must be yyyy-MM-dd for ' + $ino); exit 1 }
+      $jhsl = [decimal]0
+      if(-not [decimal]::TryParse(([string]$it.jhsl).Trim(), $decStyles, $invCult, [ref]$jhsl) -or $jhsl -le 0){ Write-Host ('[reject] invalid jhsl for ' + $ino); exit 1 }
+      $ptax = [decimal]0
+      if($null -ne $it.price_tax -and ([string]$it.price_tax).Trim() -ne ''){
+        if(-not [decimal]::TryParse(([string]$it.price_tax).Trim(), $decStyles, $invCult, [ref]$ptax) -or $ptax -lt 0){ Write-Host ('[reject] invalid price_tax for ' + $ino); exit 1 }
+      }
+      $xqsl = [decimal]0; $jhrkc = [decimal]0; $ztsl = [decimal]0; $qlsl = [decimal]0
+      if($null -ne $it.xqsl -and ([string]$it.xqsl).Trim() -ne ''){ if(-not [decimal]::TryParse(([string]$it.xqsl).Trim(), $decStyles, $invCult, [ref]$xqsl) -or $xqsl -lt 0){ Write-Host ('[reject] invalid xqsl for ' + $ino); exit 1 } }
+      if($null -ne $it.jhrkcsl -and ([string]$it.jhrkcsl).Trim() -ne ''){ if(-not [decimal]::TryParse(([string]$it.jhrkcsl).Trim(), $decStyles, $invCult, [ref]$jhrkc) -or $jhrkc -lt 0){ Write-Host ('[reject] invalid jhrkcsl for ' + $ino); exit 1 } }
+      if($null -ne $it.ztsl -and ([string]$it.ztsl).Trim() -ne ''){ if(-not [decimal]::TryParse(([string]$it.ztsl).Trim(), $decStyles, $invCult, [ref]$ztsl) -or $ztsl -lt 0){ Write-Host ('[reject] invalid ztsl for ' + $ino); exit 1 } }
+      if($null -ne $it.qlsl -and ([string]$it.qlsl).Trim() -ne ''){ if(-not [decimal]::TryParse(([string]$it.qlsl).Trim(), $decStyles, $invCult, [ref]$qlsl)){ Write-Host ('[reject] invalid qlsl for ' + $ino); exit 1 } }
+      $rmk = $(if($null -ne $it.remark){ ([string]$it.remark).Trim() } else { '' })
+      if($rmk -and ($rmk -match '[\x00-\x1f\x7f''"`$\\;~]' -or $rmk -match '(--|/\*|\*/)')){ Write-Host ('[reject] forbidden character in remark for ' + $ino); exit 1 }
+      Test-Cp936Field 'remark' $rmk 100
+      $gkey = $(if($groupByBuyer){ $cgy } else { '__ALL__' })
+      $cleanItems += [pscustomobject]@{
+        idx = $rowIdx; item_no = $ino; client_no = $cNo; cgy = $cgy; yqdhrq = $yqStr
+        jhsl = [Math]::Round($jhsl, 2); price_tax = [Math]::Round($ptax, 4)
+        xqsl = [Math]::Round($xqsl, 2); jhrkcsl = [Math]::Round($jhrkc, 2)
+        ztsl = [Math]::Round($ztsl, 2); qlsl = [Math]::Round($qlsl, 2)
+        remark = $rmk; group_key = $gkey
+      }
+    }
+    $itemInList = (($cleanItems | ForEach-Object { SqlLit $_.item_no }) -join ',')
+    $foundItems = @{}
+    $iOut = Invoke-ErpQuery ('SELECT UPPER(RTRIM(item_no)) FROM jc_itemdata WHERE item_no IN (' + $itemInList + ')') $sess1.db 200
+    foreach($ln in $iOut){ $t = ([string]$ln).Trim().ToUpper(); if($t -and $t -notmatch '^\['){ $foundItems[$t] = $true } }
+    foreach($ci in $cleanItems){
+      if(-not $foundItems.ContainsKey($ci.item_no)){ Write-Host ('[reject] unknown item_no in jc_itemdata: ' + $ci.item_no); exit 1 }
+    }
+    if($supSet.Count -gt 0){
+      $supInList = (($supSet.Keys | Sort-Object | ForEach-Object { SqlLit $_ }) -join ',')
+      $foundSups = @{}
+      $sOut = Invoke-ErpQuery ('SELECT RTRIM(client_no) FROM cg_supply_info WHERE client_no IN (' + $supInList + ')') $sess1.db 200
+      foreach($ln in $sOut){ $t = ([string]$ln).Trim(); if($t -and $t -notmatch '^\['){ $foundSups[$t] = $true } }
+      foreach($sc in $supSet.Keys){
+        if(-not $foundSups.ContainsKey($sc)){ Write-Host ('[reject] unknown client_no in cg_supply_info: ' + $sc); exit 1 }
+      }
+    }
+    $groupOrder = @()
+    $groupIdxMap = @{}
+    foreach($ci in ($cleanItems | Sort-Object @{Expression={$_.group_key}}, @{Expression={$_.idx}})){
+      if(-not $groupIdxMap.ContainsKey($ci.group_key)){
+        $groupIdxMap[$ci.group_key] = $groupOrder.Count
+        $groupOrder += $ci.group_key
+      }
+    }
+    $groupCount = $groupOrder.Count
+    if($groupCount -gt 50){ Write-Host '[reject] too many buyer groups (max 50)'; exit 1 }
+    $Target = ($cleanItems.Count.ToString() + ' items/' + $groupCount.ToString() + ' plan(s)')
+    $manLit = SqlLit ([string]$sess1.yhmc).Trim()
+    $xqStartLit = $(if($xqStart){ SqlLit $xqStart } else { 'NULL' })
+    $xqEndLit   = $(if($xqEnd){ SqlLit $xqEnd } else { 'NULL' })
+    $stmts = @()
+    $stmts += 'SET NOCOUNT ON'
+    $stmts += 'DECLARE @today8 char(8)'
+    $stmts += 'SET @today8 = CONVERT(char(8), GETDATE(), 112)'
+    $stmts += 'DECLARE @bzrq datetime'
+    $stmts += 'SET @bzrq = CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120))'
+    $stmts += 'DECLARE @max_no varchar(20)'
+    $stmts += 'DECLARE @seq int'
+    $stmts += 'SELECT @max_no = MAX(RTRIM(plan_no)) FROM cg_plan_account WITH (UPDLOCK, HOLDLOCK) WHERE LEFT(plan_no, 8) = @today8 AND LEN(RTRIM(plan_no)) = 10 AND ISNUMERIC(SUBSTRING(plan_no, 9, 2)) = 1'
+    $stmts += 'IF @max_no IS NULL OR LEN(@max_no) < 10 SET @seq = 1 ELSE SET @seq = CAST(SUBSTRING(@max_no, 9, 2) AS int) + 1'
+    $stmts += ('IF (@seq + ' + ($groupCount - 1) + ') > 99 BEGIN RAISERROR(''cg-plan-new failed: daily plan_no sequence exhausted (>99)'', 16, 1); ROLLBACK TRAN; RETURN END')
+    $pnoVars = @()
+    for($g = 0; $g -lt $groupCount; $g++){
+      $pv = '@pno_' + $g
+      $pnoVars += $pv
+      $stmts += ('DECLARE ' + $pv + ' char(10)')
+      $stmts += ('SET ' + $pv + ' = @today8 + RIGHT(''00'' + CAST(@seq + ' + $g + ' AS varchar(4)), 2)')
+      $stmts += ('IF EXISTS (SELECT 1 FROM cg_plan_account WITH (UPDLOCK, HOLDLOCK) WHERE plan_no = ' + $pv + ') BEGIN RAISERROR(''cg-plan-new failed: plan_no collision'', 16, 1); ROLLBACK TRAN; RETURN END')
+    }
+    foreach($ci in $cleanItems){
+      $g = [int]$groupIdxMap[$ci.group_key]
+      $pv = '@pno_' + $g
+      $cNoLit = $(if($ci.client_no){ SqlLit $ci.client_no } else { 'NULL' })
+      $cgyLit = $(if($ci.cgy){ SqlLit $ci.cgy } else { 'NULL' })
+      $rmkLit = $(if($ci.remark){ SqlLit $ci.remark } else { 'NULL' })
+      $jhslLit = $ci.jhsl.ToString('0.00', $invCult)
+      $ptaxLit = $ci.price_tax.ToString('0.0000', $invCult)
+      $xqslLit = $ci.xqsl.ToString('0.00', $invCult)
+      $jhrkLit = $ci.jhrkcsl.ToString('0.00', $invCult)
+      $ztslLit = $ci.ztsl.ToString('0.00', $invCult)
+      $qlslLit = $ci.qlsl.ToString('0.00', $invCult)
+      $stmts += ('INSERT cg_plan_account(plan_no, item_no, client_no, price_tax, jhsl, ylsl, cgbmsl, xqsl, jhrkcsl, ztsl, qlsl, xzqyjxqsl, cgy, yqdhrq, jhy, bzrq, xqstardate, xqenddate, state, shr, shrq, jsr, jsrq, remark, stock_no, record) VALUES(' + $pv + ', ' + (SqlLit $ci.item_no) + ', ' + $cNoLit + ', ' + $ptaxLit + ', ' + $jhslLit + ', 0, ' + $jhslLit + ', ' + $xqslLit + ', ' + $jhrkLit + ', ' + $ztslLit + ', ' + $qlslLit + ', 0, ' + $cgyLit + ', ' + (SqlLit $ci.yqdhrq) + ', ' + $manLit + ', @bzrq, ' + $xqStartLit + ', ' + $xqEndLit + ', ''新计划'', NULL, NULL, NULL, NULL, ' + $rmkLit + ', NULL, NULL)')
+      $stmts += 'IF @@ROWCOUNT <> 1 BEGIN RAISERROR(''cg-plan-new failed: insert rowcount mismatch'', 16, 1); ROLLBACK TRAN; RETURN END'
+    }
+    $pnoInList = ($pnoVars -join ', ')
+    $verifySql = 'SELECT ''NUVO_CGPLAN_ROW~'' + CAST(id AS varchar(30)) + ''~'' + RTRIM(ISNULL(plan_no,'''')) + ''~'' + UPPER(RTRIM(ISNULL(item_no,''''))) + ''~'' + REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(client_no,'''')),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(cgy,'''')),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + CAST(ISNULL(jhsl,0) AS varchar(30)) + ''~'' + CAST(ISNULL(price_tax,0) AS varchar(30)) + ''~'' + ISNULL(CONVERT(varchar(10), yqdhrq, 120), '''') + ''~'' + REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(state,'''')),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~'' + REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(jhy,'''')),''~'','' ''),CHAR(13),'' ''),CHAR(10),'' '') + ''~END'' FROM cg_plan_account WHERE plan_no IN (' + $pnoInList + ') AND RTRIM(ISNULL(jhy,'''')) = ' + $manLit + ' ORDER BY plan_no, item_no'
+    Invoke-ErpWrite $stmts $verifySql $rzCdbh $Database
   }
 
   'smt-accept-new' {   # 010718 SMT PDA receiving -> cg_accept_account (status='新单')

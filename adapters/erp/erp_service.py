@@ -19,6 +19,7 @@ if _REPO_ROOT not in sys.path:
 
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 from adapters.erp import (  # noqa: E402
+    erp_cg_plan_draft,
     erp_mrp_compile,
     erp_plan_draft,
     erp_po_confirm,
@@ -34,6 +35,7 @@ CHILD_MODULES: tuple[Any, ...] = (
     erp_plan_draft,
     erp_po_confirm,
     erp_mrp_compile,
+    erp_cg_plan_draft,
 )
 
 # Legacy action aliases kept for backward compatibility during erp_plan -> erp migration.

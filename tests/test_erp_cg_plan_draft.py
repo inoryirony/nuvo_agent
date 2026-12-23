@@ -1,0 +1,379 @@
+"""Unit and security-boundary tests for adapters/erp/erp_cg_plan_draft.py."""
+
+from __future__ import annotations
+
+import base64
+import json
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adapters._two_phase import AdapterError, TwoPhaseGuard
+from adapters.erp import erp_cg_plan_draft as mod, erp_service
+
+
+def _caller(
+    *,
+    principal: str = "dws:076151555432272433",
+    chat_type: str = "dm",
+    synthetic: bool = False,
+    run_id: str = "run-1",
+    erp_accounts: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "principal": principal,
+        "contact_id": principal,
+        "chat_type": chat_type,
+        "synthetic": synthetic,
+        "run_id": run_id,
+        "accounts": {"erp": erp_accounts if erp_accounts is not None else {"hangka": "wxj", "newnuvo": "wxj"}},
+    }
+
+
+class _FakeBackend:
+    def __init__(self, *, perms: set[str] | None = None) -> None:
+        self.perms = perms if perms is not None else {"010701", "010611"}
+        self.exec_calls: list[tuple[str, list[str]]] = []
+        self.items = {
+            "H32083050011Q": ("5寸脚轮", "带刹", "只", "W", "22688", "柯尚水", "30"),
+            "H3215H701111Q": ("门密封条框", "HPC7011W", "件", "W", "22704", "杨建芳", "0"),
+            "H_NO_DEFAULTS": ("无默认值料", "S1", "只", "W", "", "", "0"),
+        }
+        self.suppliers = {"22688": "脚轮厂", "22704": "密封条厂", "22691": "门板厂"}
+        self.prices = {
+            ("H32083050011Q", "22688"): ("20.42", "2026-12-17 00:00:00"),
+            ("H3215H701111Q", "22704"): ("26", "2026-12-16 00:00:00"),
+        }
+        self.existing: list[tuple[str, str, str, str, str, str]] = [
+            ("2026122001", "H32083050011Q", "5", "2026-12-20", "新计划", "柯尚水"),
+        ]
+
+    def ensure_session(self, bh: str, db: str) -> Path:
+        return Path(f"/tmp/fake-erp-{bh}-{db}.json")
+
+    def query(self, _sf: Path | None, _db: str, sql: str) -> str:
+        if "NUVO_CGPLAN_PERM~" in sql:
+            lines = [f"NUVO_CGPLAN_PERM~{c}~END" for c in sorted(self.perms)]
+            lines.append("NUVO_CGPLAN_PERM_DONE")
+            return "\n".join(lines) + "\n"
+        if "NUVO_CGPLAN_ITEM~" in sql:
+            lines = []
+            for code, meta in self.items.items():
+                if mod.sql_ascii_expr(code) in sql:
+                    lines.append(f"NUVO_CGPLAN_ITEM~{code}~{'~'.join(meta)}~END")
+            lines.append("NUVO_CGPLAN_ITEM_DONE")
+            return "\n".join(lines) + "\n"
+        if "NUVO_CGPLAN_SUP~" in sql:
+            lines = []
+            for cno, cname in self.suppliers.items():
+                if mod.sql_ascii_expr(cno) in sql:
+                    lines.append(f"NUVO_CGPLAN_SUP~{cno}~{cname}~END")
+            lines.append("NUVO_CGPLAN_SUP_DONE")
+            return "\n".join(lines) + "\n"
+        if "NUVO_CGPLAN_PRICE~" in sql:
+            lines = []
+            for (ino, cno), (prc, upd) in self.prices.items():
+                if mod.sql_ascii_expr(ino) in sql and mod.sql_ascii_expr(cno) in sql:
+                    lines.append(f"NUVO_CGPLAN_PRICE~{ino}~{cno}~{prc}~{upd}~END")
+            lines.append("NUVO_CGPLAN_PRICE_DONE")
+            return "\n".join(lines) + "\n"
+        if "NUVO_CGPLAN_EXIST~" in sql:
+            lines = [
+                f"NUVO_CGPLAN_EXIST~{'~'.join(r)}~END"
+                for r in self.existing
+                if mod.sql_ascii_expr(r[1]) in sql
+            ]
+            lines.append("NUVO_CGPLAN_EXIST_DONE")
+            return "\n".join(lines) + "\n"
+        raise AssertionError(f"Unexpected SQL: {sql}")
+
+    def exec(self, subcmd: str, args: list[str]) -> str:
+        assert subcmd == "cg-plan-new"
+        self.exec_calls.append((subcmd, list(args)))
+        b64 = args[args.index("-CgPlanJsonB64") + 1]
+        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
+        commit = "-Commit" in args
+        group_by_buyer = payload.get("group_by_buyer", True)
+        buyers: dict[str, str] = {}
+        seq = 1
+        rows = []
+        for idx, it in enumerate(payload["items"], 1):
+            gkey = it["cgy"] if group_by_buyer else "__ALL__"
+            if gkey not in buyers:
+                buyers[gkey] = f"20261223{seq:02d}"
+                seq += 1
+            rows.append(
+                f"NUVO_CGPLAN_ROW~{idx}~{buyers[gkey]}~{it['item_no']}~{it['client_no']}"
+                f"~{it['cgy']}~{it['jhsl']}~{it['price_tax']}~{it['yqdhrq']}~新计划~翁杏娟~END"
+            )
+        marker = "[committed]" if commit else "[dry-run] rolled back"
+        return "\n".join(rows + [marker]) + "\n"
+
+
+@pytest.fixture(autouse=True)
+def _set_preview_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-preview-secret-cg-plan-32bytes")
+
+
+def _guard(tmp_path: Path) -> TwoPhaseGuard:
+    return TwoPhaseGuard(
+        prefix="pcgp",
+        used_store_path=tmp_path / "used.json",
+        minted_store_path=tmp_path / "minted.json",
+        known_prefixes=("pcgp", "pplan", "pmrp"),
+    )
+
+
+def test_registered_in_erp_service() -> None:
+    tools = {t["name"]: t for t in erp_service.describe_tools()["tools"]}
+    assert "erp_cg_plan_draft" in tools
+    assert tools["erp_cg_plan_draft"]["lock"] == "erp_cg_plan_draft"
+    assert tools["erp_cg_plan_draft"]["dry_run_when"] == {"commit": False}
+
+
+def test_hangka_only_blocks_newnuvo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NUVO_ERP_CG_PLAN_ALLOWED_DBS", raising=False)
+    fb = _FakeBackend()
+    with pytest.raises(AdapterError) as exc_info:
+        mod.execute_cg_plan_draft(
+            {"database": "newnuvo", "items": [{"item_no": "H32083050011Q", "jhsl": 10}]},
+            _caller(),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=_guard(tmp_path),
+            audit_log_path=tmp_path / "audit.jsonl",
+        )
+    assert exc_info.value.code == "DATABASE_NOT_ALLOWED"
+
+
+def test_dryrun_autofill_group_by_buyer_and_two_phase_commit(tmp_path: Path) -> None:
+    fb = _FakeBackend()
+    guard = _guard(tmp_path)
+    audit = tmp_path / "audit.jsonl"
+    fixed_today = date(2026, 12, 23)
+
+    dry = mod.execute_cg_plan_draft(
+        {
+            "database": "hangka",
+            "items": [
+                {"item_no": "H32083050011Q", "jhsl": 20},
+                {"item_no": "H3215H701111Q", "jhsl": 8},
+            ],
+        },
+        _caller(run_id="turn-1"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        audit_log_path=audit,
+        today=fixed_today,
+        now_ts=1000,
+    )
+    assert dry["mode"] == "dry_run"
+    assert dry["state"] == "新计划"
+    assert dry["plan_count"] == 2
+    assert dry["row_count"] == 2
+    assert dry["total_jhsl"] == "28"
+    assert dry["total_amount_est"] == "616.40"
+    assert dry["preview_token"].startswith("pcgp.")
+    assert len(dry["existing_open_plans"]) == 1
+    assert dry["items"][0]["client_no"] == "22688"
+    assert dry["items"][0]["cgy"] == "柯尚水"
+    assert dry["items"][0]["price_tax"] == "20.4200"
+    assert dry["items"][0]["yqdhrq"] == "2027-01-22"  # +30d pur_lead
+    assert dry["items"][1]["cgy"] == "杨建芳"
+    assert dry["items"][1]["yqdhrq"] == "2026-12-30"  # default +7d
+
+    # Same-turn commit MUST be rejected
+    with pytest.raises(AdapterError) as exc_same:
+        mod.execute_cg_plan_draft(
+            {
+                "database": "hangka",
+                "items": [
+                    {"item_no": "H32083050011Q", "jhsl": 20},
+                    {"item_no": "H3215H701111Q", "jhsl": 8},
+                ],
+                "commit": True,
+                "preview_token": dry["preview_token"],
+                "note": "翁杏娟确认，录入采购计划草稿",
+            },
+            _caller(run_id="turn-1"),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=guard,
+            audit_log_path=audit,
+            today=fixed_today,
+            now_ts=1010,
+        )
+    assert "TURN" in exc_same.value.code or "SAME" in exc_same.value.code
+
+    # Next-turn commit succeeds and writes audit log
+    done = mod.execute_cg_plan_draft(
+        {
+            "database": "hangka",
+            "items": [
+                {"item_no": "H32083050011Q", "jhsl": 20},
+                {"item_no": "H3215H701111Q", "jhsl": 8},
+            ],
+            "commit": True,
+            "preview_token": dry["preview_token"],
+            "note": "翁杏娟确认，录入杭咖采购计划草稿",
+        },
+        _caller(run_id="turn-2"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        audit_log_path=audit,
+        today=fixed_today,
+        now_ts=1020,
+    )
+    assert done["mode"] == "committed"
+    assert done["plan_count"] == 2
+    assert done["state"] == "新计划"
+    assert audit.is_file()
+    rec = json.loads(audit.read_text(encoding="utf-8").strip())
+    assert rec["row_count"] == 2 and rec["operator_bh"] == "wxj"
+
+
+def test_group_by_buyer_false_merges_single_plan_no(tmp_path: Path) -> None:
+    fb = _FakeBackend()
+    res = mod.execute_cg_plan_draft(
+        {
+            "group_by_buyer": False,
+            "items": [
+                {"item_no": "H32083050011Q", "jhsl": 5},
+                {"item_no": "H3215H701111Q", "jhsl": 3},
+            ],
+        },
+        _caller(),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=_guard(tmp_path),
+        today=date(2026, 12, 23),
+        now_ts=1000,
+    )
+    assert res["plan_count"] == 1
+
+
+def test_group_chat_commit_blocked(tmp_path: Path) -> None:
+    fb = _FakeBackend()
+    with pytest.raises(AdapterError) as exc_info:
+        mod.execute_cg_plan_draft(
+            {
+                "items": [{"item_no": "H32083050011Q", "jhsl": 5}],
+                "commit": True,
+                "preview_token": "pcgp.fake.token",
+                "note": "群聊尝试提交",
+            },
+            _caller(chat_type="group"),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=_guard(tmp_path),
+        )
+    assert exc_info.value.code == "DM_ONLY"
+
+
+def test_duplicate_item_and_cp936_length_and_price_drift_blocked(tmp_path: Path) -> None:
+    fb = _FakeBackend()
+    guard = _guard(tmp_path)
+
+    with pytest.raises(AdapterError) as exc_dup:
+        mod.execute_cg_plan_draft(
+            {
+                "items": [
+                    {"item_no": "H32083050011Q", "jhsl": 1},
+                    {"item_no": "h32083050011q", "jhsl": 2},
+                ]
+            },
+            _caller(),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=guard,
+        )
+    assert exc_dup.value.code == "INVALID_ARG"
+
+    with pytest.raises(AdapterError) as exc_len:
+        mod.execute_cg_plan_draft(
+            {"items": [{"item_no": "H32083050011Q", "jhsl": 1, "remark": "备" * 51}]},
+            _caller(),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=guard,
+        )
+    assert exc_len.value.code == "FIELD_TOO_LONG"
+
+    dry = mod.execute_cg_plan_draft(
+        {"items": [{"item_no": "H32083050011Q", "jhsl": 10}]},
+        _caller(run_id="r1"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        today=date(2026, 12, 23),
+        now_ts=2000,
+    )
+    # Supplier price changes before commit -> digest mismatch blocks commit!
+    fb.prices[("H32083050011Q", "22688")] = ("21.00", "2026-12-23 12:00:00")
+    with pytest.raises(AdapterError) as exc_drift:
+        mod.execute_cg_plan_draft(
+            {
+                "items": [{"item_no": "H32083050011Q", "jhsl": 10}],
+                "commit": True,
+                "preview_token": dry["preview_token"],
+                "note": "翁杏娟确认提交",
+            },
+            _caller(run_id="r2"),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=guard,
+            today=date(2026, 12, 23),
+            now_ts=2020,
+        )
+    assert "MISMATCH" in exc_drift.value.code or "DIGEST" in exc_drift.value.code
+
+
+def test_missing_buyer_and_zero_price_reported_and_verify_mismatch(tmp_path: Path) -> None:
+    fb = _FakeBackend()
+    res = mod.execute_cg_plan_draft(
+        {"items": [{"item_no": "H_NO_DEFAULTS", "jhsl": Decimal("3")}]},
+        _caller(),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=_guard(tmp_path),
+        today=date(2026, 12, 23),
+    )
+    assert res["missing_buyer_items"] == ["H_NO_DEFAULTS"]
+    assert res["zero_price_items"] == ["H_NO_DEFAULTS"]
+
+    with pytest.raises(AdapterError) as exc_ver:
+        mod._parse_verified_rows(
+            "NUVO_CGPLAN_ROW~1~2026122301~H32083050011Q~22688~柯尚水~10~20.42~2026-12-30~已审批~翁杏娟~END\n",
+            ["H32083050011Q"],
+        )
+    assert exc_ver.value.code == "ERP_VERIFY_MISMATCH"
+
+
+def test_permission_denied_when_missing_010701_and_010611(tmp_path: Path) -> None:
+    fb = _FakeBackend(perms=set())
+    with pytest.raises(AdapterError) as exc_info:
+        mod.execute_cg_plan_draft(
+            {"items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+            _caller(),
+            ensure_session_fn=fb.ensure_session,
+            query_fn=fb.query,
+            exec_fn=fb.exec,
+            guard=_guard(tmp_path),
+        )
+    assert exc_info.value.code == "ERP_PERMISSION_DENIED"
