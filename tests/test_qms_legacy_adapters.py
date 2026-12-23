@@ -463,6 +463,66 @@ def test_qms_iqc_describe_and_direct_script() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["tools"][0]["name"] == "qms_iqc_create"
+    assert "slots" in tool["description"]
+    assert "item_notes" in tool["description"]
+    assert "slots" in tool["inputSchema"]["properties"]["item_notes"]["description"]
+
+
+def test_qms_iqc_item_notes_key_parity_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.kustom_qms import qms_iqc_write
+
+    assert qms_iqc_adapter._VALID_ITEM_NOTE_KEYS == frozenset(qms_iqc_write.VALID_ITEM_OVERRIDE_KEYS)
+    assert len(qms_iqc_adapter._VALID_ITEM_NOTE_KEYS) == 51
+
+    _setup_iqc_env(
+        tmp_path,
+        monkeypatch,
+        "import json, sys\nprint(json.dumps({'ok': True, 'audit_flag': 0, 'argv': sys.argv[1:]}, ensure_ascii=False))\n",
+    )
+    caller = {"contact_id": "dws:uid_wyl", "chat_type": "dm"}
+
+    # Invalid item_notes key must fail closed inside adapter without spawning subprocess
+    with pytest.raises(AdapterError) as exc_bad:
+        qms_iqc_adapter.handle_request(
+            {
+                "caller": caller,
+                "arguments": {
+                    "action": "create",
+                    "item_id": 12,
+                    "delivery_no": "2409313",
+                    "qty": 640,
+                    "result": "不合格",
+                    "defect_qty": 640,
+                    "defect_desc": "颜色偏黄",
+                    "item_notes": {"外观_bad": "NG"},
+                },
+            },
+            runner=lambda *_: (_ for _ in ()).throw(AssertionError("subprocess should not run")),
+        )
+    assert exc_bad.value.code == "INVALID_ARGUMENT"
+    assert "外观_bad" in exc_bad.value.message
+
+    # Valid key passes through cleanly
+    res_ok = qms_iqc_adapter.handle_request(
+        {
+            "caller": caller,
+            "arguments": {
+                "action": "create",
+                "item_id": 12,
+                "delivery_no": "2409313",
+                "qty": 640,
+                "result": "不合格",
+                "defect_qty": 640,
+                "defect_desc": "颜色偏黄",
+                "item_notes": {"外观1_min": "NG(颜色偏黄)"},
+            },
+        }
+    )
+    assert res_ok["ok"] is True
+    notes_arg = next(a for a in res_ok["data"]["argv"] if a.startswith("--item-notes-json="))
+    assert json.loads(notes_arg.split("=", 1)[1]) == {"外观1_min": "NG(颜色偏黄)"}
 
 
 def test_qms_iqc_dm_only_and_pilot_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

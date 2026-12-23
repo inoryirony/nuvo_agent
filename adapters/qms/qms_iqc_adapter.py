@@ -75,6 +75,27 @@ _ALLOWED_ARGS = frozenset({
 _VALID_RESULTS = ("合格", "不合格")
 _VALID_ROHS = ("不测", "合格", "不合格", "免检")
 _VALID_LEVELS = ("普通", "加严", "放宽")
+_VALID_ITEM_NOTE_KEYS: frozenset[str] = frozenset({
+    "外观1_maj", "外观1_min", "外观2_maj", "外观2_min",
+    "外观3_maj", "外观3_min", "外观4_maj", "外观4_min",
+    "尺寸1_maj", "尺寸1_min", "尺寸2_maj", "尺寸2_min",
+    "尺寸3_maj", "尺寸3_min", "尺寸4_maj", "尺寸4_min",
+    "电性能1_maj", "电性能1_min", "电性能2_maj", "电性能2_min",
+    "电性能3_maj", "电性能3_min", "电性能4_maj", "电性能4_min",
+    "抗电1_cri", "抗电2_cri", "抗电3_cri", "抗电4_cri",
+    "材质1_maj", "材质1_min", "材质2_maj", "材质2_min",
+    "可焊1_maj", "可焊1_min", "可焊2_maj", "可焊2_min",
+    "镀层1_maj", "镀层1_min", "镀层2_maj", "镀层2_min",
+    "环保1_maj", "环保2_maj", "环保2_min",
+    "备用1_1_maj", "备用1_1_min", "备用1_2_maj", "备用1_2_min",
+    "备用2_1_maj", "备用2_1_min", "备用2_2_maj", "备用2_2_min",
+})
+_ITEM_NOTE_KEY_PATTERNS = (
+    "外观1..4_{maj,min}、尺寸1..4_{maj,min}、电性能1..4_{maj,min}、"
+    "抗电1..4_cri、材质1..2_{maj,min}、可焊1..2_{maj,min}、"
+    "镀层1..2_{maj,min}、环保1_maj/环保2_{maj,min}、"
+    "备用1_1..2_{maj,min}、备用2_1..2_{maj,min}"
+)
 _DELIVERY_NO_RE = re.compile(r"^\d{1,10}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _STRIP_PREFIX = f"mcp__{SERVICE_NAME}__"
@@ -253,8 +274,11 @@ def describe_tools() -> dict[str, Any]:
                     "1. 先调 action='lookup'，传入 sku（及可选 supplier、qty），查 NUVOSQL.dbo.商品表 的 供应商ID、"
                     "真实检验模板与 GB/T 2828.1 AQL 抽样方案。若 template_found=false 必须告知检验员先在质量客户端维护模板，不得强录。\n"
                     "2. 严禁代替检验员猜测或默认填写『合格』！收到检验员明确给出的检验结论（合格/不合格）后，"
+                    "若判定『不合格』或存在实测偏差，必须对照 lookup 返回的 template_summary.sections[].slots[].cells"
+                    "（看清原『ok』在 _maj / _min / _cri 哪一格），通过 item_notes 同步改写对应不合格子项格"
+                    "（如改为 'NG' 或缺陷简述），不能只写底部 defect_desc 而留正文子项仍为 'ok'。"
                     "先调 action='create' 且 commit=false（默认）做真实数据库事务回滚预演。\n"
-                    "3. 把预演返回的全部明细发给检验员核对。\n"
+                    "3. 把预演返回的全部明细及变更后的检验子项结果列给检验员核对。\n"
                     "4. 仅在检验员明确确认后，再调 action='create' 且 commit=true、note='<检验员姓名>确认：<核对摘要>' "
                     "正式落库为未审核草稿（绝不写 审核=1，绝不代审）。"
                 ),
@@ -297,7 +321,12 @@ def describe_tools() -> dict[str, Any]:
                         "item_notes": {
                             "type": "object",
                             "additionalProperties": {"type": "string"},
-                            "description": "create 可选：覆盖模板中单个检验子项的结果文本",
+                            "description": (
+                                "create 可选：覆写模板中单个检验子项的结果格。key 必须严格来自 lookup 返回的 "
+                                "template_summary.sections[].slots[].cells[].key（不要猜 _maj/_min/_cri，合法范围："
+                                f"{_ITEM_NOTE_KEY_PATTERNS}）。判『不合格』或有实测偏差时，必须同步把对应不合格子项"
+                                "原『ok』格改写（如 'NG' 或缺陷简述），并在预演核对单中把变更后的子项结果列给检验员确认。"
+                            ),
                         },
                         "commit": {
                             "type": "boolean",
@@ -413,6 +442,14 @@ def _build_create_args(arguments: dict[str, Any], bare_uid: str) -> tuple[list[s
             isinstance(k, str) and isinstance(v, str) for k, v in item_notes.items()
         ):
             raise AdapterError("INVALID_ARGUMENT", "item_notes 必须为字符串键值对象。")
+        invalid_keys = sorted(k for k in item_notes if k not in _VALID_ITEM_NOTE_KEYS)
+        if invalid_keys:
+            raise AdapterError(
+                "INVALID_ARGUMENT",
+                f"item_notes 包含未知子项 key：{', '.join(invalid_keys)}；"
+                "请严格使用 lookup 返回的 template_summary.sections[].slots[].cells[].key"
+                f"（合法模式：{_ITEM_NOTE_KEY_PATTERNS}）。",
+            )
         cli_args.append(f"--item-notes-json={json.dumps(item_notes, ensure_ascii=False)}")
 
     # Hard invariant: never pass any audit approval flag; always unaudited draft (审核=0).

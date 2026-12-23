@@ -503,6 +503,162 @@ class QmsIqcWriteTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("无法通过简拼唯一解析", buf.getvalue())
 
+    def test_inspect_template_summary_slots_and_overrides(self) -> None:
+        tpl = [""] * 128
+        tpl[1], tpl[2] = "一般Ⅱ级", "4"
+        tpl[3], tpl[5] = "表面无刮伤", "ok"
+        tpl[16], tpl[17] = "一般Ⅱ级", "4"
+        tpl[18], tpl[19] = "外形尺寸", "ok"
+        tpl[46], tpl[47] = "S-3", "0"
+        tpl[48], tpl[49] = "耐压测试", "ok"
+        tpl[84], tpl[85] = "S-3", "0"
+        tpl[86], tpl[87] = "RoHS标签", "ok"
+        tpl[88], tpl[89], tpl[90] = "有害物质", "ok", ""
+        tpl[91], tpl[92], tpl[93] = "包装附项", "S-3", "2.5"
+        tpl[94], tpl[95], tpl[96] = "纸箱标识", "ok", ""
+        tpl[100], tpl[101], tpl[102] = "特殊附项", "S-3", "1.5"
+        tpl[103], tpl[104] = "封样比对", "ok"
+        tpl[107], tpl[109] = "标签核对", "ok"
+
+        self.assertEqual(len(q.VALID_ITEM_OVERRIDE_KEYS), 51)
+        self.assertIn("备用2_2_min", q.VALID_ITEM_OVERRIDE_KEYS)
+
+        base = q.inspect_template_summary(tpl, 100)
+        by_sec = {s["section"]: s for s in base["sections"]}
+        self.assertEqual(by_sec["外观"]["items"], ["表面无刮伤"])
+        self.assertEqual(
+            by_sec["外观"]["slots"],
+            [{"item": "表面无刮伤", "cells": [{"key": "外观1_maj", "value": ""}, {"key": "外观1_min", "value": "ok"}]}],
+        )
+        self.assertEqual(
+            by_sec["抗电强度"]["slots"],
+            [{"item": "耐压测试", "cells": [{"key": "抗电1_cri", "value": "ok"}]}],
+        )
+        self.assertEqual(
+            by_sec["环保特性"]["slots"][0],
+            {"item": "RoHS标签", "cells": [{"key": "环保1_maj", "value": "ok"}]},
+        )
+        self.assertEqual(by_sec["备用1"]["title"], "包装附项")
+        self.assertEqual(
+            by_sec["备用1"]["slots"][0]["cells"],
+            [{"key": "备用1_1_maj", "value": "ok"}, {"key": "备用1_1_min", "value": ""}],
+        )
+        self.assertEqual(by_sec["备用2"]["title"], "特殊附项")
+        self.assertEqual(
+            by_sec["备用2"]["slots"][1],
+            {"item": "标签核对", "cells": [{"key": "备用2_2_maj", "value": ""}, {"key": "备用2_2_min", "value": "ok"}]},
+        )
+
+        # Override renders updated cell value and marks overridden=True
+        overridden = q.inspect_template_summary(tpl, 100, item_overrides={"外观1_min": "NG(颜色偏黄)", "备用2_2_min": "NG"})
+        o_by_sec = {s["section"]: s for s in overridden["sections"]}
+        self.assertEqual(
+            o_by_sec["外观"]["slots"][0]["cells"],
+            [
+                {"key": "外观1_maj", "value": ""},
+                {"key": "外观1_min", "value": "NG(颜色偏黄)", "overridden": True},
+            ],
+        )
+        self.assertEqual(
+            o_by_sec["备用2"]["slots"][1]["cells"][1],
+            {"key": "备用2_2_min", "value": "NG", "overridden": True},
+        )
+
+    def test_validate_item_overrides_and_cmd_create_reject_warnings(self) -> None:
+        self.assertEqual(
+            q.validate_item_overrides({"外观1_min": " NG\n偏黄 "}),
+            {"外观1_min": "NG 偏黄"},
+        )
+        with self.assertRaisesRegex(ValueError, "不存在_key"):
+            q.validate_item_overrides({"不存在_key": "NG"})
+        with self.assertRaisesRegex(ValueError, "非法控制字符"):
+            q.validate_item_overrides({"外观1_min": "NG\x00bad"})
+        with self.assertRaisesRegex(ValueError, "必须全部为字符串"):
+            q.validate_item_overrides({"外观1_min": 123})
+
+        tpl = [""] * 128
+        tpl[1], tpl[2], tpl[3], tpl[5] = "一般Ⅱ级", "4", "外观色差检查", "ok"
+        pilots = {"u1": {"qms_name": "沈曙光", "inspector_num": 2}}
+        item_row = [{
+            "item_id": 123,
+            "sku": "N500TEST",
+            "item_name": "网罩",
+            "spec": "CSD2X2",
+            "supplier": "星圣",
+            "category": "五金",
+            "jp": "xs",
+            "disabled": 0,
+        }]
+
+        def fake_ps1(cmd: list[str], **kwargs: object) -> object:
+            in_idx = cmd.index("-InputJson") + 1
+            out_idx = cmd.index("-OutJson") + 1
+            payload = json.loads(Path(cmd[in_idx]).read_text(encoding="utf-8"))
+            Path(cmd[out_idx]).write_text(
+                json.dumps({"ok": True, "mode": "dry-run", "audit_flag": 0, "line_17": payload["txt_lines"][17]}),
+                encoding="utf-8",
+            )
+            return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+        def make_args(item_notes_json: str) -> argparse.Namespace:
+            return argparse.Namespace(
+                inspector_ding_id="u1",
+                delivery_no="2409313",
+                qty=640,
+                result="不合格",
+                rohs="不测",
+                defect_qty=640,
+                defect_desc="颜色偏黄",
+                ship_date="2026-12-22",
+                po_no="20262313",
+                level="普通",
+                commit=False,
+                note="",
+                item_id=123,
+                item_notes_json=item_notes_json,
+                sample_qty=None,
+                remark="",
+                allow_dup=False,
+                txt_dir="",
+            )
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", return_value=item_row),
+            mock.patch.object(q, "find_template", return_value=("sku", Path("N500TEST.txt"), tpl)),
+            mock.patch.object(q.subprocess, "run", side_effect=fake_ps1),
+        ):
+            # 1. Unknown key fails closed before calling PS1
+            buf_bad = io.StringIO()
+            with redirect_stdout(buf_bad):
+                rc_bad = q.cmd_create(make_args(json.dumps({"外观_错": "NG"}, ensure_ascii=False)))
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("外观_错", buf_bad.getvalue())
+
+            # 2. Reject without item_notes succeeds in dry-run but emits explicit warning
+            buf_warn = io.StringIO()
+            with redirect_stdout(buf_warn):
+                rc_warn = q.cmd_create(make_args(""))
+            self.assertEqual(rc_warn, 0)
+            out_warn = json.loads(buf_warn.getvalue())
+            self.assertEqual(out_warn["item_notes_applied"], {})
+            self.assertEqual(out_warn["line_17"], "ok")
+            self.assertTrue(any("item_notes" in w for w in out_warn.get("warnings", [])))
+
+            # 3. Reject with valid item_notes updates both TXT line 17 and template_summary without warning
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = q.cmd_create(make_args(json.dumps({"外观1_min": "NG(颜色偏黄)"}, ensure_ascii=False)))
+            self.assertEqual(rc_ok, 0)
+            out_ok = json.loads(buf_ok.getvalue())
+            self.assertEqual(out_ok["item_notes_applied"], {"外观1_min": "NG(颜色偏黄)"})
+            self.assertEqual(out_ok["line_17"], "NG(颜色偏黄)")
+            self.assertEqual(
+                out_ok["template_summary"]["sections"][0]["slots"][0]["cells"][1],
+                {"key": "外观1_min", "value": "NG(颜色偏黄)", "overridden": True},
+            )
+            self.assertFalse(any("item_notes" in w for w in out_ok.get("warnings", [])))
+
 
 if __name__ == "__main__":
     unittest.main()

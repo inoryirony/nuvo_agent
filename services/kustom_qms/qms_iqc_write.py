@@ -231,34 +231,97 @@ def find_template(sku: str, category: str) -> tuple[str | None, Path | None, lis
     return (None, None, [])
 
 
-def inspect_template_summary(tpl_lines: list[str], lot_qty: int) -> dict[str, Any]:
-    """Summarize active sections, items, AQL sampling, and complexity classification."""
+_TEMPLATE_SECTIONS_SPEC: tuple[tuple[str, int | None, int, int, tuple[tuple[int, tuple[tuple[int, str], ...]], ...], bool], ...] = (
+    ("外观",     None, 1,   2,   ((3, ((4, "外观1_maj"), (5, "外观1_min"))), (6, ((7, "外观2_maj"), (8, "外观2_min"))), (9, ((10, "外观3_maj"), (11, "外观3_min"))), (12, ((13, "外观4_maj"), (14, "外观4_min")))), False),
+    ("尺寸",     None, 16,  17,  ((18, ((19, "尺寸1_maj"), (20, "尺寸1_min"))), (21, ((22, "尺寸2_maj"), (23, "尺寸2_min"))), (24, ((25, "尺寸3_maj"), (26, "尺寸3_min"))), (27, ((28, "尺寸4_maj"), (29, "尺寸4_min")))), False),
+    ("电性能",   None, 31,  32,  ((33, ((34, "电性能1_maj"), (35, "电性能1_min"))), (36, ((37, "电性能2_maj"), (38, "电性能2_min"))), (39, ((40, "电性能3_maj"), (41, "电性能3_min"))), (42, ((43, "电性能4_maj"), (44, "电性能4_min")))), False),
+    ("抗电强度", None, 46,  47,  ((48, ((49, "抗电1_cri"),)), (50, ((51, "抗电2_cri"),)), (52, ((53, "抗电3_cri"),)), (54, ((55, "抗电4_cri"),))), True),
+    ("材质",     None, 57,  58,  ((59, ((60, "材质1_maj"), (61, "材质1_min"))), (62, ((63, "材质2_maj"), (64, "材质2_min")))), False),
+    ("可焊性",   None, 66,  67,  ((68, ((69, "可焊1_maj"), (70, "可焊1_min"))), (71, ((72, "可焊2_maj"), (73, "可焊2_min")))), False),
+    ("表面镀层", None, 75,  76,  ((77, ((78, "镀层1_maj"), (79, "镀层1_min"))), (80, ((81, "镀层2_maj"), (82, "镀层2_min")))), False),
+    ("环保特性", None, 84,  85,  ((86, ((87, "环保1_maj"),)), (88, ((89, "环保2_maj"), (90, "环保2_min")))), False),
+    ("备用1",    91,   92,  93,  ((94, ((95, "备用1_1_maj"), (96, "备用1_1_min"))), (97, ((98, "备用1_2_maj"), (99, "备用1_2_min")))), False),
+    ("备用2",    100,  101, 102, ((103, ((104, "备用2_1_maj"), (105, "备用2_1_min"))), (107, ((108, "备用2_2_maj"), (109, "备用2_2_min")))), False),
+)
+
+VALID_ITEM_OVERRIDE_KEYS: tuple[str, ...] = tuple(
+    key
+    for _, _, _, _, slots_spec, _ in _TEMPLATE_SECTIONS_SPEC
+    for _, cell_specs in slots_spec
+    for _, key in cell_specs
+)
+_VALID_ITEM_OVERRIDE_KEY_SET: frozenset[str] = frozenset(VALID_ITEM_OVERRIDE_KEYS)
+
+
+def validate_item_overrides(raw: Any) -> dict[str, str]:
+    """Validate item_notes override dict against exact render_155_txt_lines keys."""
+    if not isinstance(raw, dict):
+        raise ValueError("item_notes 必须为字符串键值 JSON 对象")
+    invalid_keys: list[str] = []
+    cleaned: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError("item_notes 的键和值必须全部为字符串")
+        if k not in _VALID_ITEM_OVERRIDE_KEY_SET:
+            invalid_keys.append(k)
+            continue
+        norm_v = v.replace("\r", " ").replace("\n", " ").strip()
+        for ch in _FORBIDDEN_IQC_LINE_CHARS:
+            if ch in norm_v:
+                raise ValueError(f"item_notes[{k!r}] 包含非法控制字符 {ch!r}")
+        cleaned[k] = norm_v
+    if invalid_keys:
+        raise ValueError(
+            f"item_notes 包含未知子项 key：{', '.join(invalid_keys)}；"
+            "请严格使用 lookup 返回的 template_summary.sections[].slots[].cells[].key。"
+        )
+    return cleaned
+
+
+def inspect_template_summary(
+    tpl_lines: list[str],
+    lot_qty: int,
+    item_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Summarize active sections, items, editable cell slots, AQL sampling, and complexity."""
+    overrides = item_overrides or {}
+
     def _g(i: int) -> str:
         return tpl_lines[i].strip() if i < len(tpl_lines) else ""
 
-    sections_spec = [
-        ("外观",     1,  2,  [(3,4,5), (6,7,8), (9,10,11), (12,13,14)], False),
-        ("尺寸",     16, 17, [(18,19,20), (21,22,23), (24,25,26), (27,28,29)], False),
-        ("电性能",   31, 32, [(33,34,35), (36,37,38), (39,40,41), (42,43,44)], False),
-        ("抗电强度", 46, 47, [(48,49,None), (50,51,None), (52,53,None), (54,55,None)], True),
-        ("材质",     57, 58, [(59,60,61), (62,63,64)], False),
-        ("可焊性",   66, 67, [(68,69,70), (71,72,73)], False),
-        ("表面镀层", 75, 76, [(77,78,79), (80,81,82)], False),
-        ("环保特性", 84, 85, [(86,87,None), (88,89,90)], False),
-    ]
     active = []
     max_sample = 0
     complex_sections = []
-    for name, lv_i, aql_i, items_idx, zero_ac in sections_spec:
+    for name, title_i, lv_i, aql_i, slots_spec, zero_ac in _TEMPLATE_SECTIONS_SPEC:
         lv = _g(lv_i)
         aql = _g(aql_i)
-        items = [_g(x[0]) for x in items_idx if _g(x[0]) and _g(x[0]) != "/"]
+        items: list[str] = []
+        slots: list[dict[str, Any]] = []
+        for item_i, cell_specs in slots_spec:
+            item_text = _g(item_i)
+            if not item_text or item_text == "/":
+                continue
+            items.append(item_text)
+            cells: list[dict[str, Any]] = []
+            for val_i, override_key in cell_specs:
+                if override_key in overrides:
+                    cells.append({
+                        "key": override_key,
+                        "value": overrides[override_key],
+                        "overridden": True,
+                    })
+                else:
+                    cells.append({
+                        "key": override_key,
+                        "value": _g(val_i),
+                    })
+            slots.append({"item": item_text, "cells": cells})
         if not lv and not items:
             continue
         n_s, ac_s, re_s = compute_aql_sampling(lot_qty, lv, aql, force_zero_accept=zero_ac)
         if n_s.isdigit():
             max_sample = max(max_sample, int(n_s))
-        active.append({
+        section_entry: dict[str, Any] = {
             "section": name,
             "level": lv,
             "aql": format_aql_display(aql) if aql else "",
@@ -266,7 +329,13 @@ def inspect_template_summary(tpl_lines: list[str], lot_qty: int) -> dict[str, An
             "ac": ac_s,
             "re": re_s,
             "items": items,
-        })
+            "slots": slots,
+        }
+        if title_i is not None:
+            title_val = _g(title_i)
+            if title_val:
+                section_entry["title"] = title_val
+        active.append(section_entry)
         if name in ("电性能", "抗电强度", "可焊性") and (lv or items):
             complex_sections.append(name)
 
@@ -960,14 +1029,16 @@ def cmd_create(args: argparse.Namespace) -> int:
         }, ensure_ascii=False))
         return 1
 
-    item_overrides = {}
+    item_overrides: dict[str, str] = {}
     if args.item_notes_json:
-        item_overrides = json.loads(args.item_notes_json)
-        if not isinstance(item_overrides, dict):
-            print(json.dumps({"ok": False, "error": "item_notes_json 必须为 JSON 对象"}, ensure_ascii=False))
+        try:
+            raw_overrides = json.loads(args.item_notes_json)
+            item_overrides = validate_item_overrides(raw_overrides)
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 1
 
-    tpl_summary = inspect_template_summary(tpl_lines, args.qty)
+    tpl_summary = inspect_template_summary(tpl_lines, args.qty, item_overrides=item_overrides)
     lines_147, auto_sample = render_147_txt_lines(
         tpl_lines,
         level=level,
@@ -1049,6 +1120,16 @@ def cmd_create(args: argparse.Namespace) -> int:
         res["template_source"] = tpl_kind
         res["template_name"] = tpl_path.name
         res["template_summary"] = tpl_summary
+        res["item_notes_applied"] = item_overrides
+        if args.result == "不合格" and not item_overrides:
+            warnings = res.get("warnings")
+            if not isinstance(warnings, list):
+                warnings = []
+            warnings.append(
+                "本次判「不合格」但未通过 item_notes 同步修改任何检验子项格；"
+                "请确认正文子项（template_summary.sections[].slots[].cells）是否仍保留默认 ok。"
+            )
+            res["warnings"] = warnings
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
