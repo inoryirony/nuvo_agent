@@ -77,3 +77,9 @@ for idx in pages_to_check:
   2. 工具会强制校验私聊 + 模板白名单 + 审批参与者权限，并按审批模板自动路由生成 A4 竖版「用款申请单」、「费用报销单」或「领料单」`pdf_path` 与 `preview_png_path`（底栏印实时反查的电子审批文字记录，不含电子手写签名图与免责脚注）；
   3. 用 `read` 查看 `preview_png_path` 视觉验收无误后，调 `printers` 查设备再用 `print_file(path=pdf_path, print_settings="fit")` 提交打印。
 - 若用户直接上传现成 `.pdf`（例如需保留手写签名原图），**仍然一律原样打印，严禁重画或套模板重排**。
+
+## 10. 罗孚 / 杭咖 / 迈旭送货单全公司共享单号台账（私聊与群聊强制通用）
+
+- **严禁**再读写各自会话工作区的 `artifacts/送货单_单号台账.json`（已于 2026-12-23 合并迁移至全公司共享 SQLite 原子台账）。
+- 开具或打印送货单前，**必须先调用 `delivery_note_reserve`** 原子领号（`company`：`罗孚`/`N` 默认、`杭咖`/`H`、`迈旭`/`M`；明细超 10 行拆多张时传 `count`）；打印完成后调用 **`delivery_note_record`** 补齐供应商/采购单/打印机/摘要（采购部/仓库外部手动用过的单号也用此工具补登防重）。
+- 作废或跳号占位调用 **`delivery_note_void`**（必填原因，流水号永不回退）；查当前最大已用号和最近记录调用 **`delivery_note_ledger_status`**。
