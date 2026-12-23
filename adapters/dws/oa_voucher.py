@@ -905,6 +905,9 @@ def render_reimbursement_html(data: dict[str, Any]) -> str:
     word-break: break-all;
     line-height: 1.35;
   }}
+  table.grid.meta-grid td {{
+    border-bottom: none;
+  }}
   table.grid th {{
     font-weight: 400;
     text-align: center;
@@ -1268,6 +1271,9 @@ def render_material_issue_html(data: dict[str, Any]) -> str:
     word-break: break-all;
     line-height: 1.35;
   }}
+  table.grid.meta-grid td {{
+    border-bottom: none;
+  }}
   table.grid th {{
     font-weight: 400;
     text-align: center;
@@ -1324,7 +1330,7 @@ def render_material_issue_html(data: dict[str, Any]) -> str:
 <body>
   <h1>领料单</h1>
   <div class="org-line">杭州罗孚音响</div>
-  <table class="grid">
+  <table class="grid meta-grid">
     <colgroup>
       <col style="width:13%" />
       <col style="width:20%" />
@@ -1346,6 +1352,15 @@ def render_material_issue_html(data: dict[str, Any]) -> str:
         <td class="val">{esc(data["dept"])}</td>
       </tr>
     </tbody>
+  </table>
+  <table class="grid item-grid">
+    <colgroup>
+      <col style="width:13%" />
+      <col style="width:20%" />
+      <col style="width:16%" />
+      <col style="width:15%" />
+      <col style="width:36%" />
+    </colgroup>
     <thead>
       <tr>
         <th>序号</th>

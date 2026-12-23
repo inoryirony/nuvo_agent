@@ -569,6 +569,8 @@ def test_material_issue_voucher_render_slots_and_warnings(
     assert "02FR120001AQ" in h
     assert "部门主管" in h and "周主管（已同意）" in h
     assert "仓管员" in h and "周仓管（已同意）" in h
+    assert h.index("审批编号") < h.index("申请人") < h.index("物料编码")
+    assert 'class="grid meta-grid"' in h and 'class="grid item-grid"' in h
     assert "@media print" in h
     assert "thead { display: table-header-group; }" in h
     assert "break-inside: avoid;" in h
