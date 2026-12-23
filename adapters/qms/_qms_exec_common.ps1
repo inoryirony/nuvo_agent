@@ -69,6 +69,8 @@ function Resolve-QmsConnectionString {
     param(
         [string]$ConfigPath = "",
         [string]$DatabaseOverride = "",
+        [string]$DefaultDatabase = "NUVOSQL",
+        [switch]$UseConfigDatabase,
         [string]$AppName = "nuvo-qms-exec",
         [int]$ConnectTimeout = 10,
         [switch]$PreferReadOnly,
@@ -100,8 +102,10 @@ function Resolve-QmsConnectionString {
         $database = $DatabaseOverride.Trim()
     } elseif (-not [string]::IsNullOrWhiteSpace($env:NUVO_QMS_SQL_DB)) {
         $database = $env:NUVO_QMS_SQL_DB.Trim()
-    } elseif ($cfg.PSObject.Properties.Name -contains "database" -and $cfg.database) {
+    } elseif ($UseConfigDatabase -and $cfg.PSObject.Properties.Name -contains "database" -and $cfg.database) {
         $database = ([string]$cfg.database).Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($DefaultDatabase)) {
+        $database = $DefaultDatabase.Trim()
     } else {
         $database = "NUVOSQL"
     }

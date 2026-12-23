@@ -1129,3 +1129,12 @@ def test_tracking_hardening_oa_verify_node_route_is_done_timeout_and_ps1(
     assert "OVERWRITE_CONFLICT" in ps1_txt
     assert "overwrite_before" in ps1_txt
     assert "VALUE_TOO_LONG" in ps1_txt
+
+
+def test_qms_exec_common_defaults_to_nuvosql_ignoring_config_kustomsql() -> None:
+    common_txt = (Path(mod.__file__).resolve().with_name("_qms_exec_common.ps1")).read_text(encoding="utf-8-sig")
+    assert '[string]$DefaultDatabase = "NUVOSQL"' in common_txt
+    assert "[switch]$UseConfigDatabase" in common_txt
+    assert 'elseif ($UseConfigDatabase -and $cfg.PSObject.Properties.Name -contains "database"' in common_txt
+    assert "elseif ($cfg.PSObject.Properties.Name -contains \"database\"" not in common_txt
+

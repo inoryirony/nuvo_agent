@@ -335,8 +335,11 @@ try {
                 -RedirectStandardOutput (Join-Path $root 'tool-gateway.out.log') `
                 -RedirectStandardError (Join-Path $root 'tool-gateway.err.log') | Out-Null
             Write-Log 'tool-gateway started'
-            Start-Sleep -Seconds 3
-            $gwListener = Get-NetTCPConnection -State Listen -LocalPort 8891 -ErrorAction SilentlyContinue | Select-Object -First 1
+            for ($i = 0; $i -lt 15; $i++) {
+                Start-Sleep -Seconds 1
+                $gwListener = Get-NetTCPConnection -State Listen -LocalPort 8891 -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($gwListener) { break }
+            }
         } else {
             Add-Failure 'tool-gateway-8891' "launcher missing: $py / $gwLauncher"
         }
