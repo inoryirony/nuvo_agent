@@ -26,6 +26,9 @@
 -- =============================================================================
 -- PART A: ERP Read-Only Login (SQL Server 2000 compatible)
 -- Target databases: newnuvo (primary), nuvo, maixu, hangka
+-- Note: Production ERP (192.168.1.3) currently uses Named Pipe TDS 4.2
+--       (mitm2_c2s.bin); switching ERP reads to erp_ro_reader requires driver
+--       work separately from this script.
 -- Note: Do NOT grant general read access to master/msdb unless separately
 --       approved (erp-backup.ps1 reads msdb.dbo.backupset / backupmediafamily).
 --       Explicitly denies dbo.xt_yh (contains plaintext operator password yhmm).
@@ -152,22 +155,25 @@ WHERE u.name = N'erp_ro_reader'
 GO
 
 -- =============================================================================
--- PART B: QMS Read-Only Login (SQL Server 2012+ syntax)
--- Replace <QMS_DB_NAME> with the actual QMS database name approved by DBA.
+-- PART B: QMS Read-Only Login (SQL Server 2005+ compatible; verified on 192.168.1.153)
+-- Production QMS host 192.168.1.153 runs SQL Server 2005 (9.00.1399.06) with
+-- databases [kustomsql] and [nuvosql].
 -- Replace <CHANGE_ME_STRONG_PASSWORD> with a unique strong password (>=16 chars).
 --
--- If QMS happens to run on SQL Server 2000 / 2005 / 2008:
---   - Replace CREATE LOGIN with master.dbo.sp_addlogin (SQL 2000) or keep
---     CREATE LOGIN without unsupported options.
---   - Replace ALTER ROLE ... ADD MEMBER with dbo.sp_addrolemember (pre-2012).
---   - Check operator/password table names in QMS before enabling DENY SELECT;
---     do NOT deny dbo.sys002 if the QMS query bridge checks operator rights there.
+-- IMPORTANT:
+--   - Do NOT include CONTROL in the database-level DENY list: in SQL Server,
+--     DENY CONTROL implies DENY CONNECT and DENY SELECT, locking the user out.
+--   - SQL Server 2005 does not support ALTER ROLE ... ADD MEMBER; use
+--     dbo.sp_addrolemember (also works on SQL Server 2005/2008; on 2012+ you
+--     may use ALTER ROLE ... ADD MEMBER).
+--   - Do NOT deny dbo.sys002 because the QMS query bridge checks operator rights there.
 -- =============================================================================
 
 USE [master]
 GO
 
-DECLARE @qms_ro_pwd NVARCHAR(128) = N'<CHANGE_ME_STRONG_PASSWORD>';
+DECLARE @qms_ro_pwd NVARCHAR(128)
+SET @qms_ro_pwd = N'<CHANGE_ME_STRONG_PASSWORD>'
 
 IF @qms_ro_pwd = N'<CHANGE_ME_STRONG_PASSWORD>' OR LEN(@qms_ro_pwd) < 16
 BEGIN
@@ -180,12 +186,12 @@ BEGIN
     DECLARE @sql NVARCHAR(MAX);
     SET @sql = N'CREATE LOGIN [qms_ro_reader] WITH PASSWORD = N'
              + QUOTENAME(@qms_ro_pwd, '''')
-             + N', DEFAULT_DATABASE = [master], CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;';
+             + N', DEFAULT_DATABASE = [kustomsql], CHECK_POLICY = ON, CHECK_EXPIRATION = OFF;';
     EXEC sys.sp_executesql @sql;
 END
 GO
 
-USE [<QMS_DB_NAME>]
+USE [kustomsql]
 GO
 
 IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'qms_ro_reader')
@@ -193,23 +199,39 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'qms_ro_reader')
         CREATE USER [qms_ro_reader] FOR LOGIN [qms_ro_reader];
 
-    ALTER ROLE [db_datareader] ADD MEMBER [qms_ro_reader];
-    ALTER ROLE [db_denydatawriter] ADD MEMBER [qms_ro_reader];
+    GRANT CONNECT TO [qms_ro_reader];
+    EXEC dbo.sp_addrolemember N'db_datareader', N'qms_ro_reader';
+    EXEC dbo.sp_addrolemember N'db_denydatawriter', N'qms_ro_reader';
 
-    DENY INSERT, UPDATE, DELETE, EXECUTE, ALTER, CONTROL, TAKE OWNERSHIP,
+    -- Note: intentionally omit CONTROL (DENY CONTROL implies DENY CONNECT/SELECT).
+    DENY INSERT, UPDATE, DELETE, EXECUTE, ALTER, TAKE OWNERSHIP,
          CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION,
          BACKUP DATABASE, BACKUP LOG
-        ON DATABASE::[<QMS_DB_NAME>] TO [qms_ro_reader];
-
-    -- DBA REVIEW: add explicit DENY SELECT on any QMS table storing passwords/secrets
-    -- (for example, after verifying schema, do NOT blindly deny sys002 permission table):
-    -- IF OBJECT_ID(N'dbo.<PASSWORD_TABLE>', N'U') IS NOT NULL
-    --     DENY SELECT ON dbo.<PASSWORD_TABLE> TO [qms_ro_reader];
+        ON DATABASE::[kustomsql] TO [qms_ro_reader];
 END
 GO
 
--- B.3 Audit query (SQL Server 2012+)
-USE [<QMS_DB_NAME>]
+USE [nuvosql]
+GO
+
+IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'qms_ro_reader')
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'qms_ro_reader')
+        CREATE USER [qms_ro_reader] FOR LOGIN [qms_ro_reader];
+
+    GRANT CONNECT TO [qms_ro_reader];
+    EXEC dbo.sp_addrolemember N'db_datareader', N'qms_ro_reader';
+    EXEC dbo.sp_addrolemember N'db_denydatawriter', N'qms_ro_reader';
+
+    DENY INSERT, UPDATE, DELETE, EXECUTE, ALTER, TAKE OWNERSHIP,
+         CREATE TABLE, CREATE VIEW, CREATE PROCEDURE, CREATE FUNCTION,
+         BACKUP DATABASE, BACKUP LOG
+        ON DATABASE::[nuvosql] TO [qms_ro_reader];
+END
+GO
+
+-- B.3 Audit query (SQL Server 2005+)
+USE [kustomsql]
 GO
 SELECT dp.name AS principal_name, rp.name AS role_name
 FROM sys.database_role_members drm
@@ -236,7 +258,8 @@ GO
 --   USE [hangka];  EXEC dbo.sp_revokedbaccess N'erp_ro_reader';
 --   USE [master];  EXEC master.dbo.sp_droplogin N'erp_ro_reader';
 --
--- Part B (SQL Server 2012+):
---   USE [<QMS_DB_NAME>]; DROP USER [qms_ro_reader];
---   USE [master];        DROP LOGIN [qms_ro_reader];
+-- Part B (SQL Server 2005+):
+--   USE [kustomsql]; DROP USER [qms_ro_reader];
+--   USE [nuvosql];   DROP USER [qms_ro_reader];
+--   USE [master];    DROP LOGIN [qms_ro_reader];
 -- =============================================================================
