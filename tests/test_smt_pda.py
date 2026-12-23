@@ -2430,6 +2430,64 @@ def test_over_po_block_auto_logs_exception_and_notifies_buyer(tmp_path: Path) ->
     assert mock_send.call_args.args[0][0]["userId"] == "u-kss"
 
 
+def test_arrival_diff_xlsx_and_csv_match_zly_template(tmp_path: Path) -> None:
+    import io
+    import openpyxl
+
+    store = SmtStore(tmp_path / "diff.db")
+    ex1 = store.create_exception(
+        ex_type="short_over",
+        item_no="N1RX2110332AQ",
+        item_name="线绕电阻",
+        po_no="2026003285#3",
+        accept_no="2026005501",
+        delivery_no="2407127",
+        supplier_name="供应商A",
+        buyer="杨建芳",
+        expected_qty=500.0,
+        actual_qty=600.0,
+        detail="超订单余量拦截",
+        operator_bh="zly",
+    )
+    store.resolve_exception(ex1["id"], "杨建芳", "退厂家")
+    store.create_exception(
+        ex_type="no_po",
+        item_no="N1R9SL325R0AQ",
+        item_name="热敏电阻",
+        po_no="",
+        delivery_no="2407111",
+        buyer="叶贵桃",
+        expected_qty=0.0,
+        actual_qty=300.0,
+        detail="无单到货",
+        operator_bh="zly",
+    )
+    # Non-arrival exception (qc_reject) excluded from 到货差异表
+    store.create_exception(ex_type="qc_reject", item_no="SKIP", detail="不合格")
+
+    # XLSX export verification
+    raw_xlsx = store.export_arrival_diff_xlsx()
+    wb = openpyxl.load_workbook(io.BytesIO(raw_xlsx))
+    assert len(wb.sheetnames) == 1
+    ws = wb[wb.sheetnames[0]]
+    assert "A1:J1" in [str(r) for r in ws.merged_cells.ranges]
+    assert str(ws.cell(1, 1).value).endswith("月份订单到货差异明细表")
+    headers = [ws.cell(2, c).value for c in range(1, 11)]
+    assert headers == ["日期", "单据号", "订单号", "物料编号", "物料名称", "采购员", "到货数量", "订单差异数", "后续订单", "采购员处理意见"]
+    assert ws.max_row == 4
+    r3 = [ws.cell(3, c).value for c in range(1, 11)]
+    assert r3[1] == "2407127" and r3[2] == "2026003285" and r3[3] == "N1RX2110332AQ" and r3[4] == "线绕电阻"
+    assert r3[5] == "杨建芳" and r3[6] == 600 and r3[7] == 100 and r3[9] == "退厂家"
+    r4 = [ws.cell(4, c).value for c in range(1, 11)]
+    assert r4[1] == "2407111" and r4[2] in (None, "") and r4[5] == "叶贵桃" and r4[6] == 300 and r4[7] == 300
+
+    # CSV BOM + exact 10 columns
+    csv_txt = store.export_arrival_diff_csv()
+    assert csv_txt.startswith("\ufeff日期,单据号,订单号,物料编号,物料名称,采购员,到货数量,订单差异数,后续订单,采购员处理意见")
+    assert "2026003285,N1RX2110332AQ,线绕电阻,杨建芳,600,100,,退厂家" in csv_txt
+
+
+
 
 
 

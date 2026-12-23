@@ -90,6 +90,7 @@ class SmtStore:
                     accept_no TEXT NOT NULL DEFAULT '',
                     delivery_no TEXT NOT NULL DEFAULT '',
                     supplier_name TEXT NOT NULL DEFAULT '',
+                    buyer TEXT NOT NULL DEFAULT '',
                     expected_qty REAL NOT NULL DEFAULT 0,
                     actual_qty REAL NOT NULL DEFAULT 0,
                     detail TEXT NOT NULL DEFAULT '',
@@ -172,6 +173,11 @@ class SmtStore:
                 conn.execute("ALTER TABLE smt_pda_iqc_flow ADD COLUMN client_no TEXT NOT NULL DEFAULT ''")
             if "qms_sync_json" not in existing_cols:
                 conn.execute("ALTER TABLE smt_pda_iqc_flow ADD COLUMN qms_sync_json TEXT NOT NULL DEFAULT ''")
+            ex_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(smt_exceptions)").fetchall()
+            }
+            if "buyer" not in ex_cols:
+                conn.execute("ALTER TABLE smt_exceptions ADD COLUMN buyer TEXT NOT NULL DEFAULT ''")
 
     # ---- barcode_map (scan-to-learn)
     def find_barcode(self, raw_or_part: str) -> dict[str, Any] | None:
@@ -276,6 +282,7 @@ class SmtStore:
         accept_no: str = "",
         delivery_no: str = "",
         supplier_name: str = "",
+        buyer: str = "",
         expected_qty: float = 0.0,
         actual_qty: float = 0.0,
         dedup_key: str | None = None,
@@ -291,13 +298,13 @@ class SmtStore:
             cur = conn.execute(
                 """
                 INSERT INTO smt_exceptions (
-                    ex_type, item_no, item_name, po_no, accept_no, delivery_no, supplier_name,
+                    ex_type, item_no, item_name, po_no, accept_no, delivery_no, supplier_name, buyer,
                     expected_qty, actual_qty, detail, status, operator_bh, dedup_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
                 """,
                 (
                     ex_type, item_no.strip(), item_name.strip(), po_no.strip(), accept_no.strip(),
-                    delivery_no.strip(), supplier_name.strip(), float(expected_qty or 0),
+                    delivery_no.strip(), supplier_name.strip(), buyer.strip(), float(expected_qty or 0),
                     float(actual_qty or 0), detail.strip(), operator_bh.strip(), dedup_key, now,
                 ),
             )
@@ -347,6 +354,136 @@ class SmtStore:
                 r["created_at"], r["resolved_by"], r["resolved_at"], r["resolve_note"],
             ])
         return "\ufeff" + buf.getvalue()
+
+    @staticmethod
+    def _clean_num(val: float) -> int | float:
+        r = round(float(val or 0.0), 4)
+        return int(r) if r.is_integer() else r
+
+    def _arrival_diff_rows(self, month: str | None = None) -> list[dict[str, Any]]:
+        clauses = ["ex_type IN ('short_over', 'no_po')"]
+        params: list[Any] = []
+        m_clean = (month or "").strip()
+        if m_clean:
+            clauses.append("substr(created_at, 1, 7) = ?")
+            params.append(m_clean)
+        where = "WHERE " + " AND ".join(clauses)
+        with self._conn() as conn:
+            raw = conn.execute(f"SELECT * FROM smt_exceptions {where} ORDER BY created_at ASC, id ASC", params).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in raw:
+            r = dict(row)
+            po_raw = str(r.get("po_no") or "").strip()
+            po_base = po_raw.split("#", 1)[0].strip() if po_raw else ""
+            actual = float(r.get("actual_qty") or 0.0)
+            expected = float(r.get("expected_qty") or 0.0)
+            diff_val = actual if r.get("ex_type") == "no_po" and expected <= 0 else round(actual - expected, 4)
+            created = str(r.get("created_at") or "")
+            dt_str = created[:10]
+            sheet_key = f"{dt_str[:4]}-{int(dt_str[5:7])}" if len(dt_str) >= 7 and dt_str[5:7].isdigit() else "未分类"
+            out.append({
+                "sheet_key": sheet_key,
+                "date_str": dt_str,
+                "delivery_no": str(r.get("delivery_no") or r.get("accept_no") or "").strip(),
+                "po_no": po_base,
+                "item_no": str(r.get("item_no") or "").strip(),
+                "item_name": str(r.get("item_name") or "").strip(),
+                "buyer": str(r.get("buyer") or "").strip(),
+                "actual_qty": self._clean_num(actual),
+                "diff_qty": self._clean_num(diff_val),
+                "followup_po": "",
+                "resolve_note": str(r.get("resolve_note") or "").strip(),
+            })
+        return out
+
+    def export_arrival_diff_csv(self, month: str | None = None) -> str:
+        """Export short_over / no_po records matching 2026年Nuvo到货差异表.xlsx exact 10 columns."""
+        headers = ["日期", "单据号", "订单号", "物料编号", "物料名称", "采购员", "到货数量", "订单差异数", "后续订单", "采购员处理意见"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(headers)
+        for r in self._arrival_diff_rows(month=month):
+            w.writerow([
+                r["date_str"], r["delivery_no"], r["po_no"], r["item_no"], r["item_name"],
+                r["buyer"], r["actual_qty"], r["diff_qty"], r["followup_po"], r["resolve_note"],
+            ])
+        return "\ufeff" + buf.getvalue()
+
+    def export_arrival_diff_xlsx(self, month: str | None = None) -> bytes:
+        """Export short_over / no_po records as .xlsx matching 2026年Nuvo到货差异表.xlsx."""
+        import datetime as _dt
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, Side
+
+        headers = ["日期", "单据号", "订单号", "物料编号", "物料名称", "采购员", "到货数量", "订单差异数", "后续订单", "采购员处理意见"]
+        col_widths = [12, 14, 14, 18, 16, 10, 11, 12, 14, 22]
+        rows = self._arrival_diff_rows(month=month)
+        by_sheet: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            by_sheet.setdefault(r["sheet_key"], []).append(r)
+        if not by_sheet:
+            today = _dt.date.today()
+            m_clean = (month or "").strip()
+            if len(m_clean) == 7 and m_clean[4] == "-" and m_clean[:4].isdigit() and m_clean[5:7].isdigit():
+                by_sheet[f"{m_clean[:4]}-{int(m_clean[5:7])}"] = []
+            else:
+                by_sheet[f"{today.year}-{today.month}"] = []
+
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+        thin = Side(style="thin", color="888888")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        title_font = Font(size=14, bold=True)
+        hdr_font = Font(size=10, bold=True)
+        body_font = Font(size=10)
+        center = Alignment(horizontal="center", vertical="center")
+        left = Alignment(horizontal="left", vertical="center")
+
+        for sheet_name, items in by_sheet.items():
+            ws = wb.create_sheet(title=sheet_name)
+            parts = sheet_name.split("-")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                title_txt = f"{parts[0][-2:]}年{int(parts[1])}月份订单到货差异明细表"
+            else:
+                title_txt = "订单到货差异明细表"
+            ws.merge_cells("A1:J1")
+            c_title = ws.cell(1, 1, title_txt)
+            c_title.font = title_font
+            c_title.alignment = center
+            ws.row_dimensions[1].height = 26
+            for col_i, (hdr, width) in enumerate(zip(headers, col_widths, strict=False), 1):
+                c = ws.cell(2, col_i, hdr)
+                c.font = hdr_font
+                c.alignment = center
+                c.border = border
+                ws.column_dimensions[openpyxl.utils.get_column_letter(col_i)].width = width
+            ws.row_dimensions[2].height = 20
+            for r_i, it in enumerate(items, 3):
+                dt_val: Any = it["date_str"]
+                if len(it["date_str"]) == 10:
+                    try:
+                        dt_val = _dt.date.fromisoformat(it["date_str"])
+                    except ValueError:
+                        dt_val = it["date_str"]
+                vals = [
+                    dt_val, it["delivery_no"], it["po_no"], it["item_no"], it["item_name"],
+                    it["buyer"], it["actual_qty"], it["diff_qty"], it["followup_po"], it["resolve_note"],
+                ]
+                for col_i, v in enumerate(vals, 1):
+                    cell = ws.cell(r_i, col_i, v)
+                    cell.font = body_font
+                    cell.border = border
+                    if col_i == 1 and isinstance(v, _dt.date):
+                        cell.number_format = "yyyy/m/d"
+                        cell.alignment = center
+                    elif col_i in (6, 7, 8):
+                        cell.alignment = center
+                    else:
+                        cell.alignment = left
+
+        bio = io.BytesIO()
+        wb.save(bio)
+        return bio.getvalue()
 
     # ---- qms_precheck_cache
     def upsert_qms_precheck(self, rec: dict[str, Any]) -> None:

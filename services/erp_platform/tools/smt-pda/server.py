@@ -2002,6 +2002,7 @@ class SmtPdaApp:
             accept_no=acc,
             delivery_no=deliv,
             supplier_name=supplier_name,
+            buyer=buyer,
             expected_qty=max_allowed,
             actual_qty=requested_qty,
             dedup_key=dedup_key,
@@ -3043,7 +3044,7 @@ class SmtPdaApp:
             elif action == "exception":
                 ex = self.store.create_exception(**{k: v for k, v in body.items() if k in (
                     "ex_type", "detail", "operator_bh", "item_no", "item_name", "po_no",
-                    "accept_no", "delivery_no", "supplier_name", "expected_qty", "actual_qty", "dedup_key",
+                    "accept_no", "delivery_no", "supplier_name", "buyer", "expected_qty", "actual_qty", "dedup_key",
                 )})
                 r = {"ok": True, "exception": ex}
             else:
@@ -3285,6 +3286,30 @@ def make_handler(app: SmtPdaApp):
                     self.end_headers()
                     self.wfile.write(csv_data)
                     return
+                if u.path == "/api/exceptions/arrival-diff.xlsx":
+                    month = (qs.get("month") or [None])[0]
+                    xlsx_bytes = app.store.export_arrival_diff_xlsx(month=month)
+                    safe_m = re.sub(r"[^0-9A-Za-z_-]", "", (month or "all").strip()) or "all"
+                    fname = f"arrival_diff_{safe_m}.xlsx"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(xlsx_bytes)))
+                    self.end_headers()
+                    self.wfile.write(xlsx_bytes)
+                    return
+                if u.path == "/api/exceptions/arrival-diff.csv":
+                    month = (qs.get("month") or [None])[0]
+                    csv_data = app.store.export_arrival_diff_csv(month=month).encode("utf-8")
+                    safe_m = re.sub(r"[^0-9A-Za-z_-]", "", (month or "all").strip()) or "all"
+                    fname = f"arrival_diff_{safe_m}.csv"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(csv_data)))
+                    self.end_headers()
+                    self.wfile.write(csv_data)
+                    return
                 self._send_json({"ok": False, "error": "not_found"}, status=404)
             except SmtOpsError as exc:
                 self._send_json(exc.to_dict(), status=400)
@@ -3322,6 +3347,7 @@ def make_handler(app: SmtPdaApp):
                         accept_no=str(body.get("accept_no", "")),
                         delivery_no=str(body.get("delivery_no", "")),
                         supplier_name=str(body.get("supplier_name", "")),
+                        buyer=str(body.get("buyer", "")),
                         expected_qty=float(body.get("expected_qty") or 0),
                         actual_qty=float(body.get("actual_qty") or 0),
                     )
