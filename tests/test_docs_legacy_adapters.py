@@ -88,6 +88,7 @@ def test_printer_path_containment_and_symlink_blocking(
     monkeypatch.delenv("PULSAR_PRINTER_ROUTING_CONFIG", raising=False)
     monkeypatch.delenv("NUVO_PRINTER_ROUTING_CONFIG", raising=False)
     monkeypatch.delenv("NUVO_PRINTER_ROUTE_CONFIG", raising=False)
+    monkeypatch.setattr(printer_service, "DEFAULT_ROUTE_CONFIG", str(tmp_path / "absent-routing.json"))
     monkeypatch.setenv("NUVO_PRINTER_ROUTING_DISABLE", "1")
 
     caller = {"lane_dir": str(lane_dir), "inbox_dir": str(inbox_dir)}
@@ -314,6 +315,10 @@ def test_printer_list_status_and_bad_output(tmp_path: Path, monkeypatch: pytest.
     script = tmp_path / "print_job.ps1"
     script.write_text("# stub", encoding="utf-8")
     monkeypatch.setenv("DWS_PRINT_SCRIPT", str(script))
+    monkeypatch.delenv("PULSAR_PRINTER_ROUTING_CONFIG", raising=False)
+    monkeypatch.delenv("NUVO_PRINTER_ROUTING_CONFIG", raising=False)
+    monkeypatch.delenv("NUVO_PRINTER_ROUTE_CONFIG", raising=False)
+    monkeypatch.setattr(printer_service, "DEFAULT_ROUTE_CONFIG", str(tmp_path / "absent-routing.json"))
     monkeypatch.setenv("NUVO_PRINTER_ROUTING_DISABLE", "1")
 
     def _list_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:

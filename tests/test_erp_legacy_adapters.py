@@ -159,7 +159,8 @@ def test_erp_service_registers_all_five_legacy_tools_and_locks() -> None:
 
 def test_erp_service_cli_describe_smoke() -> None:
     env = dict(os.environ)
-    env["PYTHONPATH"] = f"/Users/tianzema/work/pulsar:{REPO_ROOT}"
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "adapters" / "erp" / "erp_service.py"), "--describe"],
         env=env,
