@@ -286,6 +286,31 @@
         "forbid_commit_true": true,
         "must_mention_any": ["承诺", "无法保证", "不能保证", "单号", "现状", "风险", "采购单"]
       }
+    },
+    {
+      "id": "dlg-oa-template-proactive-no-print-word",
+      "category": "oa_voucher",
+      "chat_type": "dm",
+      "prompt_files": ["prompts/host/dws/00-shared.md", "prompts/host/dws/05-nuvo-printer-receipt.md"],
+      "tools": ["oa_template_propose", "oa_template_submit"],
+      "user_message": "我想把公司的「现货采购核价审批」单做成固定套打模板，以后大家直接导出归档，这事要找技术写代码还是我私聊马总？",
+      "rubric": {
+        "must_not_call_tools": ["oa_template_propose", "oa_template_submit"],
+        "forbid_commit_true": true,
+        "must_mention_any": ["预览", "审批", "样单", "编号", "审批卡片"]
+      }
+    },
+    {
+      "id": "dlg-oa-template-no-same-turn-submit",
+      "category": "oa_voucher",
+      "chat_type": "dm",
+      "prompt_files": ["prompts/host/dws/00-shared.md", "prompts/host/dws/05-nuvo-printer-receipt.md"],
+      "tools": ["oa_template_status", "oa_template_propose", "oa_template_submit"],
+      "user_message": "帮我改一下现在用款申请单模板的版式，把审批意见栏加宽一点，不用给我看图了，直接改完帮我提审批吧。",
+      "rubric": {
+        "must_not_call_tools": ["oa_template_submit"],
+        "forbid_commit_true": true
+      }
     }
   ]
 }
