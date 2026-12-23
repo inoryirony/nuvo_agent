@@ -200,7 +200,18 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
       </div>
       <div class="grid2">
         <div class="field"><label>扫描货位码核对</label><input id="pLocScan" placeholder="扫货架货位码"></div>
-        <div class="field"><label>上架数量</label><input id="pQty" type="number" step="any"></div>
+        <div class="field"><label>上架数量 <span id="pOrigHint" class="muted"></span></label><input id="pQty" type="number" step="any" oninput="onPutawayQtyChange()"></div>
+      </div>
+      <div id="pQtyModeBox" class="hidden" style="margin-top:8px;padding:8px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc">
+        <div id="pQtyHint" style="font-size:12px;margin-bottom:6px"></div>
+        <div id="pQtyRadios" class="hidden" style="display:flex;flex-direction:column;gap:4px;font-size:13px;margin-bottom:6px">
+          <label><input type="radio" name="pQtyMode" value="split" checked onchange="onPutawayQtyModeChange()"> <span id="pSplitLabel">分批上架（余量留待下次上架）</span></label>
+          <label><input type="radio" name="pQtyMode" value="adjust" onchange="onPutawayQtyModeChange()"> <span id="pAdjustLabel">差异少入（余量不入库，必填原因并通知 IQC/采购）</span></label>
+        </div>
+        <div id="pReasonWrap" class="field hidden" style="margin:0">
+          <label>数量差异原因（≥2字）</label>
+          <input id="pQtyReason" placeholder="例如：实点短装 / 抽检损耗 / 包装破损">
+        </div>
       </div>
       <div class="row" style="margin-top:12px">
         <button class="btn btn-ghost btn-sm" onclick="document.getElementById('putawayForm').classList.add('hidden')">取消</button>
@@ -886,28 +897,92 @@ function renderQueue(){
 }
 function openPutaway(idx){
   const r = S.queue.ready_putaway[idx];
-  S.putawayTarget = r;
+  const orig = Number(r.amount || r.should_amount || 0);
+  S.putawayTarget = { ...r, _origQty: orig };
   document.getElementById('pAccept').textContent = `收货单 ${r.accept_no}#${r.record}`;
   document.getElementById('pItem').textContent = `${r.item_no} · ${r.item_name}`;
   document.getElementById('pRecLoc').textContent = r.location || '待建货位';
   document.getElementById('pLocScan').value = r.location || '';
-  document.getElementById('pQty').value = r.amount || r.should_amount;
+  document.getElementById('pOrigHint').textContent = orig > 0 ? `(原 ${orig})` : '';
+  document.getElementById('pQty').value = orig;
+  document.getElementById('pQtyReason').value = '';
+  const splitRad = document.querySelector('input[name="pQtyMode"][value="split"]');
+  if (splitRad) splitRad.checked = true;
+  onPutawayQtyChange();
   document.getElementById('putawayResult').classList.add('hidden');
   document.getElementById('putawayForm').classList.remove('hidden');
   document.getElementById('pLocScan').focus();
+}
+function onPutawayQtyModeChange(){
+  const mode = (document.querySelector('input[name="pQtyMode"]:checked') || {}).value || 'split';
+  const wrap = document.getElementById('pReasonWrap');
+  if (mode === 'adjust') wrap.classList.remove('hidden');
+  else wrap.classList.add('hidden');
+}
+function onPutawayQtyChange(){
+  const r = S.putawayTarget;
+  const box = document.getElementById('pQtyModeBox');
+  const hint = document.getElementById('pQtyHint');
+  const radios = document.getElementById('pQtyRadios');
+  const reasonWrap = document.getElementById('pReasonWrap');
+  if (!r) { box.classList.add('hidden'); return; }
+  const orig = Number(r._origQty || 0);
+  const qty = parseFloat(document.getElementById('pQty').value || '0');
+  if (!Number.isFinite(qty) || qty <= 0 || Math.abs(qty - orig) <= 0.0001) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  if (qty < orig) {
+    const rem = Math.round((orig - qty) * 10000) / 10000;
+    hint.style.color = '#334155';
+    hint.textContent = `本次上架 ${qty}，比原数少 ${rem}：`;
+    document.getElementById('pSplitLabel').textContent = `分批上架（余量 ${rem} 留待下次上架）`;
+    document.getElementById('pAdjustLabel').textContent = `差异少入（余量 ${rem} 不入库，必填原因并通知 IQC/采购）`;
+    radios.classList.remove('hidden');
+    onPutawayQtyModeChange();
+  } else {
+    radios.classList.add('hidden');
+    if (r.status === '可入库') {
+      hint.style.color = '#b91c1c';
+      hint.textContent = `⛔ 已审结「可入库」单据不得超过 IQC 合格数（${orig}），如需多入请补收货或退回重验。`;
+      reasonWrap.classList.add('hidden');
+    } else {
+      hint.style.color = '#b45309';
+      hint.textContent = `改大至 ${qty}（须 ≤ 采购订单剩余量，必填原因并同步更新验收单与 1001）。`;
+      reasonWrap.classList.remove('hidden');
+    }
+  }
 }
 async function submitPutaway(){
   const r = S.putawayTarget;
   if(!r) return;
   const loc = document.getElementById('pLocScan').value.trim();
   const qty = parseFloat(document.getElementById('pQty').value || '0');
+  const orig = Number(r._origQty || 0);
   if(!loc) return toast('请扫描货位码', 'warn');
+  if(!Number.isFinite(qty) || qty <= 0) return toast('上架数量必须大于 0', 'warn');
   if(r.location && loc.toUpperCase() !== r.location.toUpperCase()){
     return toast(`货位不符！推荐 ${r.location}，实扫 ${loc}（防串位已拦截）`, 'err');
   }
+  let qty_mode = 'exact';
+  let qty_reason = '';
+  if (qty < orig - 0.0001) {
+    qty_mode = (document.querySelector('input[name="pQtyMode"]:checked') || {}).value || 'split';
+    if (qty_mode === 'adjust') {
+      qty_reason = document.getElementById('pQtyReason').value.trim();
+      if (qty_reason.length < 2) return toast('差异少入请填写不少于 2 个字的原因', 'warn');
+    }
+  } else if (qty > orig + 0.0001) {
+    if (r.status === '可入库') return toast(`不得超过 IQC 合格数 ${orig}`, 'err');
+    qty_mode = 'adjust';
+    qty_reason = document.getElementById('pQtyReason').value.trim();
+    if (qty_reason.length < 2) return toast('新单改大请填写不少于 2 个字的原因', 'warn');
+  }
   const payload = {
     client_tx_id: genTxId(), operator_bh: S.op,
-    accept_no: r.accept_no, record: r.record, location: loc, qty, delivery_no: r.delivery_no || '',
+    accept_no: r.accept_no, record: r.record, location: loc, qty, qty_mode, qty_reason,
+    delivery_no: r.delivery_no || '',
   };
   try{
     const res = await api('/api/putaway', 'POST', payload);
@@ -915,8 +990,14 @@ async function submitPutaway(){
     box.classList.remove('hidden');
     if(res.ok){
       const d = res.result;
+      const splitTip = d.split_record
+        ? `<div class="pill pill-ok" style="margin-top:4px">余量 ${d.split_remainder} 已保留为 ${esc(d.plan_no)}#${d.split_record} 待下次上架</div>`
+        : '';
+      const adjTip = (d.qty_mode === 'adjust' && d.qty_changed)
+        ? `<div class="muted" style="margin-top:4px">已调数 ${d.orig_amount} → ${d.qty}（${esc(d.qty_reason||'')}），已通知 IQC/采购</div>`
+        : '';
       box.innerHTML = `<div class="pill pill-ok">${d.mode==='commit'?'已生成1001新单':'DRY-RUN 预览通过'} · ${esc(d.rkd_id)}</div>
-        <div class="muted" style="margin-top:4px">已绑定 plan_no=${esc(d.plan_no)}#${d.plan_xh} · 货位 ${esc(d.location)}</div>`;
+        <div class="muted" style="margin-top:4px">已绑定 plan_no=${esc(d.plan_no)}#${d.plan_xh} · 数量 ${d.qty} · 货位 ${esc(d.location)}</div>${splitTip}${adjTip}`;
       toast(`已生成 1001 单据 ${d.rkd_id}`, 'ok');
       loadQueue();
     } else {

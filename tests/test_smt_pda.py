@@ -2196,4 +2196,165 @@ def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> 
     assert store.list_iqc_flow(erp_mode="dry_run", limit=20) == []
 
 
+def test_putaway_qty_exact_adjust_split_and_po_cap(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import patch
+    from services.erp_platform.integration.sksoft.smt_ops import SmtErpOps, SmtOpsError
+
+    def _make_ops(
+        *,
+        status: str = "新单",
+        check_result: str = "n",
+        amount: float = 0.0,
+        should_amount: float = 100.0,
+        po_qty: float = 120.0,
+        po_delivered: float = 0.0,
+        other_open: float = 0.0,
+        split_stdout: str = "",
+    ) -> SmtErpOps:
+        class _FakeClient:
+            def query_batch(self, jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+                out: dict[str, dict[str, Any]] = {}
+                for j in jobs:
+                    jid = j["id"]
+                    if jid == "perm":
+                        out[jid] = {"ok": True, "allowed": True, "noacct": False}
+                    elif jid == "op":
+                        out[jid] = {"ok": True, "cols": ["yhbh", "yhmc"], "rows": [["zly", "赵利燕"]]}
+                    elif jid == "acc":
+                        out[jid] = {
+                            "ok": True,
+                            "cols": [
+                                "accept_no", "record", "client_no", "stock_no", "stock_xh",
+                                "item_no", "price", "should_amount", "fact_amount", "refuse_amount",
+                                "amount", "money", "status", "check_result", "check_man",
+                                "check_date", "check_info", "acc_remark", "delivery_no",
+                                "supplier_name", "dept_no", "stock_man", "po_qty", "po_delivered_qty",
+                            ],
+                            "rows": [[
+                                "2026005500", 1, "22373", "2026003999", 2,
+                                "N1S2FR10700BQ", 1.5, should_amount, should_amount, 0.0,
+                                amount, round(1.5 * (amount or should_amount), 2), status, check_result,
+                                "汪燕玲", "2026-12-23 09:00:00", "IQC合格", "", "DN5500",
+                                "云汉芯城", "0111", "柯尚水", po_qty, po_delivered,
+                            ]],
+                        }
+                    elif jid == "dup1001":
+                        out[jid] = {"ok": True, "cols": ["id", "plan_xh", "status"], "rows": []}
+                    elif jid == "seq":
+                        out[jid] = {"ok": True, "cols": ["next_seq"], "rows": [[6200]]}
+                return out
+
+            def query_dicts(self, sql: str, max_rows: int = 200) -> list[dict[str, Any]]:
+                if "kc_kczz" in sql:
+                    return [{"item_no": "N1S2FR10700BQ", "location": "1-12-1-3-05", "amount_now": 10.0}]
+                if "other_open" in sql:
+                    return [{"other_open": other_open}]
+                return []
+
+        def _fake_smt_runner(cmd: str, payload: dict[str, Any], db: str, note: str, sf: str) -> dict[str, Any]:
+            stdout = "NUVO_SMT_1001~s202606200~END\n" + split_stdout
+            return {"ok": True, "stdout": stdout, "stderr": "", "rc": 0}
+
+        return SmtErpOps(client=_FakeClient(), smt_runner=_fake_smt_runner)  # type: ignore[arg-type]
+
+    # 1. Exact putaway works unchanged with zero extra reason
+    ops1 = _make_ops(status="可入库", check_result="y", amount=100.0, should_amount=100.0, po_qty=100.0)
+    r1 = ops1.accept_to_1001("2026005500", [1], {1: "1-12-1-3-05"}, "zly", qty_map={1: 100.0})
+    assert r1["ok"] is True and r1["qty_mode"] == "exact" and r1["qty_changed"] is False and r1["qty"] == 100.0
+
+    # 2. 新单 (A) increase within PO cap succeeds and carries reason
+    ops2 = _make_ops(status="新单", check_result="n", amount=0.0, should_amount=100.0, po_qty=120.0)
+    r2 = ops2.accept_to_1001(
+        "2026005500", [1], {1: "1-12-1-3-05"}, "zly",
+        allow_local_iqc_pass=True, iqc_inspector="汪燕玲",
+        qty_map={1: 115.0}, qty_mode="adjust", qty_reason="实点多15颗",
+    )
+    assert r2["ok"] is True and r2["qty_mode"] == "adjust" and r2["qty"] == 115.0 and r2["qty_changed"] is True
+    assert r2["smt_payload"]["lines"][0]["amount"] == 115.0
+
+    # 3. 新单 (A) increase above PO cap blocked (including other_open)
+    ops3 = _make_ops(status="新单", check_result="n", amount=0.0, should_amount=100.0, po_qty=120.0, po_delivered=10.0, other_open=5.0)
+    try:
+        ops3.accept_to_1001(
+            "2026005500", [1], {1: "1-12-1-3-05"}, "zly",
+            allow_local_iqc_pass=True, qty_map={1: 106.0}, qty_mode="adjust", qty_reason="超单测试",
+        )
+        raise AssertionError("expected over_po_qty_blocked")
+    except SmtOpsError as exc:
+        assert exc.code == "over_po_qty_blocked"
+
+    # 4. 可入库 (B) increase blocked with exceeds_iqc_pass_qty
+    ops4 = _make_ops(status="可入库", check_result="y", amount=100.0, should_amount=100.0, po_qty=200.0)
+    try:
+        ops4.accept_to_1001(
+            "2026005500", [1], {1: "1-12-1-3-05"}, "zly",
+            qty_map={1: 105.0}, qty_mode="adjust", qty_reason="试图超检",
+        )
+        raise AssertionError("expected exceeds_iqc_pass_qty")
+    except SmtOpsError as exc:
+        assert exc.code == "exceeds_iqc_pass_qty"
+
+    # 5. 可入库 (B) reduce requires reason; with reason commits & notifies IQC/buyer asynchronously
+    ops5 = _make_ops(status="可入库", check_result="y", amount=100.0, should_amount=100.0, po_qty=100.0)
+    try:
+        ops5.accept_to_1001("2026005500", [1], {1: "1-12-1-3-05"}, "zly", qty_map={1: 80.0}, qty_mode="adjust", qty_reason="")
+        raise AssertionError("expected qty_reason_required")
+    except SmtOpsError as exc:
+        assert exc.code == "qty_reason_required"
+
+    notify_ev = threading.Event()
+    notify_seen: list[dict[str, Any]] = []
+
+    class _AdjNotifier:
+        def notify_putaway_qty_change(self, info: dict[str, Any]) -> dict[str, Any]:
+            notify_seen.append(info)
+            notify_ev.set()
+            return {"sent": True}
+
+    store5 = SmtStore(tmp_path / "adj.db")
+    store5.upsert_iqc_flow_receive(
+        accept_no="2026005500", record=1, item_no="N1S2FR10700BQ",
+        client_no="22373", supplier_name="云汉芯城", stock_no="2026003999",
+        stock_xh=2, delivery_no="DN5500", qty=100.0, erp_mode="commit", received_by="zly",
+    )
+    store5.record_iqc_decision(accept_no="2026005500", record=1, result="pass", inspector="汪燕玲", item_no="N1S2FR10700BQ", qty=100.0, erp_mode="commit")
+    app5 = SmtPdaApp(ops=ops5, store=store5, commit=True, notifier=_AdjNotifier())
+    p5 = app5.putaway({
+        "operator_bh": "zly", "accept_no": "2026005500", "record": 1,
+        "location": "1-12-1-3-05", "qty": 80.0, "qty_mode": "adjust", "qty_reason": "抽检少20",
+    })
+    assert p5["ok"] is True and p5["result"]["qty"] == 80.0
+    assert "refuse_amount = ISNULL(refuse_amount, 0) + 20" in p5["result"]["sql_preview"]
+    assert notify_ev.wait(timeout=2.0)
+    assert notify_seen[0]["orig_amount"] == 100.0 and notify_seen[0]["qty"] == 80.0 and notify_seen[0]["buyer"] == "柯尚水"
+
+    # 6. Scenario 3 split creates child row in SQL & inserts ready_putaway remainder into local store
+    ops6 = _make_ops(
+        status="可入库", check_result="y", amount=100.0, should_amount=100.0, po_qty=100.0,
+        split_stdout="NUVO_SMT_SPLIT~2~END\n",
+    )
+    store6 = SmtStore(tmp_path / "split.db")
+    store6.upsert_iqc_flow_receive(
+        accept_no="2026005500", record=1, item_no="N1S2FR10700BQ",
+        client_no="22373", supplier_name="云汉芯城", stock_no="2026003999",
+        stock_xh=2, delivery_no="DN5500", qty=100.0, erp_mode="commit", received_by="zly",
+    )
+    store6.record_iqc_decision(accept_no="2026005500", record=1, result="pass", inspector="汪燕玲", item_no="N1S2FR10700BQ", qty=100.0, erp_mode="commit")
+    app6 = SmtPdaApp(ops=ops6, store=store6, commit=True, notifier=_AdjNotifier())
+    p6 = app6.putaway({
+        "operator_bh": "zly", "accept_no": "2026005500", "record": 1,
+        "location": "1-12-1-3-05", "qty": 60.0, "qty_mode": "split",
+    })
+    assert p6["ok"] is True
+    assert p6["result"]["split_record"] == 2 and p6["result"]["split_remainder"] == 40.0
+    assert "INSERT INTO cg_accept_account" in p6["result"]["sql_preview"]
+    child = store6.get_iqc_flow("2026005500", 2, "commit")
+    assert child is not None and child["stage"] == "ready_putaway" and child["qty"] == 40.0 and child["qc_result"] == "pass"
+    # Verify split notifies NOT sent (split is normal staged putaway, not discrepancy)
+    time.sleep(0.05)
+    assert len(notify_seen) == 1
+
+
+
 

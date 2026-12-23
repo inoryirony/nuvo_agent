@@ -1885,6 +1885,9 @@ class SmtErpOps:
         allow_local_iqc_pass: bool = False,
         iqc_inspector: str = "",
         iqc_note: str = "",
+        qty_map: dict[int, float] | None = None,
+        qty_mode: str = "exact",
+        qty_reason: str = "",
         commit: bool = False,
         note: str = "",
         session_file: str = "",
@@ -1892,10 +1895,16 @@ class SmtErpOps:
         acc_c = _clean(accept_no)
         op_c = _clean(operator_bh)
         rec_list = sorted({int(r) for r in records if int(r) > 0})
+        qty_mode_norm = (_clean(qty_mode) or "exact").lower()
+        qty_reason_c = _clean(qty_reason)
+        if qty_mode_norm not in ("exact", "split", "adjust"):
+            raise SmtOpsError("invalid_qty_mode", f"不支持的上架数量模式: {qty_mode}")
         if not acc_c or not rec_list:
             raise SmtOpsError("invalid_args", "收货单号或行号列表不能为空")
         if allow_local_iqc_pass and len(rec_list) != 1:
             raise SmtOpsError("single_record_required", "启用本地 IQC 放行晋升时，仅允许单行上架提交")
+        if (qty_map or qty_mode_norm != "exact") and len(rec_list) != 1:
+            raise SmtOpsError("single_record_required", "调整数量或分批上架时，仅允许单行提交")
         if not op_c:
             raise SmtOpsError("missing_operator", "个人操作员账号不能为空")
 
@@ -1917,12 +1926,24 @@ class SmtErpOps:
                            RTRIM(ISNULL(a.stock_no,'')) AS stock_no, ISNULL(a.stock_xh, 0) AS stock_xh,
                            RTRIM(a.item_no) AS item_no, ISNULL(a.price, 0) AS price,
                            ISNULL(a.should_amount, 0) AS should_amount,
+                           ISNULL(a.fact_amount, 0) AS fact_amount,
+                           ISNULL(a.refuse_amount, 0) AS refuse_amount,
                            ISNULL(a.amount, 0) AS amount, ISNULL(a.money, 0) AS money,
                            RTRIM(ISNULL(a.status,'')) AS status, RTRIM(ISNULL(a.check_result,'')) AS check_result,
+                           RTRIM(ISNULL(a.check_man,'')) AS check_man,
+                           CONVERT(varchar(19), a.check_date, 120) AS check_date,
+                           RTRIM(ISNULL(a.check_info,'')) AS check_info,
+                           RTRIM(ISNULL(a.remark,'')) AS acc_remark,
                            RTRIM(ISNULL(a.custom2,'')) AS delivery_no,
-                           RTRIM(ISNULL(m.dept_no,'0111')) AS dept_no
+                           RTRIM(ISNULL(s.client_name,'')) AS supplier_name,
+                           RTRIM(ISNULL(m.dept_no,'0111')) AS dept_no,
+                           RTRIM(ISNULL(m.stock_man,'')) AS stock_man,
+                           ISNULL(sd.amount, -1) AS po_qty,
+                           ISNULL(sd.delivery_amount, 0) AS po_delivered_qty
                     FROM cg_accept_account a
                     LEFT JOIN cg_stock_master m ON a.stock_no = m.stock_no
+                    LEFT JOIN cg_stock_detail sd ON sd.stock_no = a.stock_no AND sd.record = a.stock_xh
+                    LEFT JOIN cg_supply_info s ON a.client_no = s.client_no
                     WHERE RTRIM(a.accept_no) = {sql_lit(acc_c, 10)} AND a.record IN ({rec_csv})
                     ORDER BY a.record ASC
                 """,
@@ -2008,11 +2029,89 @@ class SmtErpOps:
                     "iqc_not_passed",
                     f"收货行 {acc_c}#{rec_i} ({item_no}) 当前 status={st}, check_result={cr}，必须经 IQC 放行(可入库/y)方可上架入库",
                 )
-            amt = _to_float(row["amount"])
-            if amt <= 0 and allow_local_iqc_pass and st == "新单":
-                amt = _to_float(row.get("should_amount"))
-            if amt <= 0:
+            orig_amt = _to_float(row["amount"])
+            if orig_amt <= 0 and allow_local_iqc_pass and st == "新单":
+                orig_amt = _to_float(row.get("should_amount"))
+            if orig_amt <= 0:
                 raise SmtOpsError("zero_amount", f"收货行 {acc_c}#{rec_i} 合格数量为 0，不可入库")
+
+            req_qty_raw = None
+            if qty_map is not None:
+                req_qty_raw = qty_map.get(rec_i)
+                if req_qty_raw is None:
+                    req_qty_raw = qty_map.get(str(rec_i))  # type: ignore[arg-type]
+            if req_qty_raw is not None:
+                amt = round(float(req_qty_raw), 4)
+            else:
+                amt = orig_amt
+            if amt <= 0:
+                raise SmtOpsError("invalid_qty", f"收货行 {acc_c}#{rec_i} 上架数量必须大于 0，当前: {amt}")
+
+            eff_mode = "exact"
+            split_remainder = 0.0
+            qty_changed = abs(amt - orig_amt) > 0.0001
+            delta_qty = round(amt - orig_amt, 4)
+            if qty_changed:
+                if delta_qty > 0:
+                    if st != "新单":
+                        raise SmtOpsError(
+                            "exceeds_iqc_pass_qty",
+                            f"收货行 {acc_c}#{rec_i} 已由 IQC 审结为「可入库」，合格数 {orig_amt}，上架数量 {amt} 不得超过合格数（请补收货或退回重验）",
+                            {"orig_amount": orig_amt, "requested_qty": amt, "status": st},
+                        )
+                    if qty_mode_norm not in ("adjust", "exact"):
+                        raise SmtOpsError("invalid_qty_mode", "数量大于原单时仅支持差异调整（adjust），不可分批拆分")
+                    if len(qty_reason_c) < 2:
+                        raise SmtOpsError("qty_reason_required", "「新单」直通改大上架数量时，请填写不少于 2 个字的原因说明")
+                    eff_mode = "adjust"
+                else:
+                    if qty_mode_norm == "exact":
+                        raise SmtOpsError(
+                            "qty_mode_required",
+                            f"上架数量 {amt} 小于原数量 {orig_amt}，请选择「分批上架（保留余量）」或「差异少入（不留余量并填原因）」",
+                            {"orig_amount": orig_amt, "requested_qty": amt},
+                        )
+                    eff_mode = qty_mode_norm
+                    if eff_mode == "split":
+                        split_remainder = round(orig_amt - amt, 4)
+                    elif len(qty_reason_c) < 2:
+                        raise SmtOpsError("qty_reason_required", "选择「差异少入」时，请填写不少于 2 个字的原因说明")
+
+            po_no_ln = _clean(row["stock_no"])
+            po_xh_ln = _to_int(row.get("stock_xh"))
+            po_qty_raw = row.get("po_qty")
+            po_qty = _to_float(po_qty_raw) if po_qty_raw is not None else -1.0
+            po_delivered = _to_float(row.get("po_delivered_qty"))
+            other_open_qty = 0.0
+            total_line_need = orig_amt if eff_mode == "split" else amt
+            if po_no_ln and po_xh_ln > 0 and po_qty > 0:
+                open_rows = self.client.query_dicts(
+                    "SELECT ISNULL(SUM(CASE WHEN ISNULL(amount,0) > 0 THEN ISNULL(amount,0) ELSE ISNULL(should_amount,0) END), 0) AS other_open "
+                    "FROM cg_accept_account "
+                    f"WHERE RTRIM(stock_no) = {sql_lit(po_no_ln, 10)} AND stock_xh = {po_xh_ln} "
+                    "AND RTRIM(ISNULL(status,'')) IN ('新单', '可入库', '检验') "
+                    f"AND NOT (RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {rec_i})",
+                    max_rows=2,
+                )
+                other_open_qty = _to_float(open_rows[0].get("other_open")) if open_rows else 0.0
+                po_cap = round(po_qty - po_delivered - other_open_qty, 4)
+                if total_line_need > po_cap + 0.0001:
+                    raise SmtOpsError(
+                        "over_po_qty_blocked",
+                        f"超出采购订单数量上限！订单 {po_no_ln}#{po_xh_ln} 订购 {po_qty}、已入库 {po_delivered}、其他在途验收 {other_open_qty}，本次最多允许 {max(0.0, po_cap)}（当前 {total_line_need}）",
+                        {
+                            "po_no": po_no_ln,
+                            "po_xh": po_xh_ln,
+                            "po_qty": po_qty,
+                            "delivered_qty": po_delivered,
+                            "other_open_qty": other_open_qty,
+                            "max_allowed": max(0.0, po_cap),
+                            "requested_qty": total_line_need,
+                        },
+                    )
+            else:
+                po_cap = -1.0
+
             scanned_loc = _clean(location_map.get(rec_i) or location_map.get(str(rec_i)))
             if not scanned_loc:
                 raise SmtOpsError("missing_location", f"收货行 {acc_c}#{rec_i} ({item_no}) 必须扫描或指定目标货位")
@@ -2036,20 +2135,35 @@ class SmtErpOps:
                 warnings.append(f"{item_no}: 覆盖货位 {existing_locs[0]} -> {scanned_loc}（审核 011006 时请核对）")
 
             clients.add(_clean(row["client_no"]))
-            stock_nos.add(_clean(row["stock_no"]))
+            stock_nos.add(po_no_ln)
             price = _to_float(row["price"])
             money = round(price * amt, 2)
             prepared_lines.append({
                 "xh": idx,
                 "plan_no": acc_c,
                 "plan_xh": rec_i,
-                "order_no": _clean(row["stock_no"]),
+                "order_no": po_no_ln,
+                "stock_xh": po_xh_ln,
                 "item_no": item_no,
+                "supplier_name": _clean(row.get("supplier_name")),
+                "stock_man": _clean(row.get("stock_man")),
+                "delivery_no": _clean(row.get("delivery_no")).rstrip("*"),
+                "orig_status": st,
+                "orig_amount": orig_amt,
                 "location": scanned_loc,
                 "amount": amt,
                 "price": price,
                 "money": money,
                 "promote": rec_i in promote_recs,
+                "qty_mode": eff_mode,
+                "qty_changed": qty_changed,
+                "split_remainder": split_remainder,
+                "qty_reason": qty_reason_c,
+                "po_qty": po_qty,
+                "po_cap": po_cap,
+                "orig_check_man": _clean(row.get("check_man")),
+                "orig_check_info": _clean(row.get("check_info")),
+                "orig_acc_remark": _clean(row.get("acc_remark")),
             })
 
         if len(clients) > 1:
@@ -2059,24 +2173,54 @@ class SmtErpOps:
         client_no = next(iter(clients))
         dept_no = _clean(acc_rows[0].get("dept_no")) or "0111"
         dj_val = _clean(dj_no) or _clean(acc_rows[0].get("delivery_no")).rstrip("*")
-        remark_val = _clean(remark) or ("采购单号:" + ",".join(sorted(x for x in stock_nos if x)))
+        default_remark = "采购单号:" + ",".join(sorted(x for x in stock_nos if x))
+        remark_parts = [_clean(remark) or default_remark]
+        for ln in prepared_lines:
+            if ln["qty_mode"] == "split":
+                remark_parts.append(f"分批上架(原{ln['orig_amount']:g}/本次{ln['amount']:g}/余{ln['split_remainder']:g})")
+            elif ln["qty_mode"] == "adjust" and ln["qty_changed"]:
+                remark_parts.append(f"上架调数({ln['orig_amount']:g}->{ln['amount']:g}):{ln['qty_reason']}")
+        remark_val = " ".join(p for p in remark_parts if p)
         next_seq = _to_int(res["seq"]["rows"][0][0], 1) if res["seq"].get("rows") else 1
         preview_id = f"s{yr}{next_seq:05d}"
 
         sql_stmts: list[str] = []
         chk_man = _clean(iqc_inspector) or "IQC"
-        chk_info = _clean(iqc_note) or "PDA-IQC合格放行"
+        chk_info_base = _clean(iqc_note) or "PDA-IQC合格放行"
+        first_ln = prepared_lines[0]
         for ln in prepared_lines:
+            chk_info = chk_info_base
+            if ln["qty_mode"] == "adjust" and ln["qty_changed"]:
+                chk_info = _truncate_gbk(f"{chk_info_base};原{ln['orig_amount']:g}->{ln['amount']:g}:{ln['qty_reason']}", 60)
             sql_stmts.append(
                 "IF EXISTS (SELECT 1 FROM kc_account_detail d WITH (UPDLOCK, HOLDLOCK) "
                 "JOIN kc_account_master m ON d.id = m.id "
                 f"WHERE RTRIM(d.plan_no) = {sql_lit(acc_c, 10)} AND d.plan_xh = {ln['plan_xh']} AND m.event_no = '1001') "
                 "BEGIN RAISERROR('duplicate_1001_blocked', 16, 1) ROLLBACK TRAN RETURN END"
             )
+            if ln["qty_mode"] == "split" and ln["split_remainder"] > 0:
+                rem_val = ln["split_remainder"]
+                rem_mny = round(ln["price"] * rem_val, 2)
+                split_chk_man = chk_man if ln["promote"] else (ln["orig_check_man"] or chk_man)
+                split_chk_info = _truncate_gbk(f"分批拆自#{ln['plan_xh']}(原{ln['orig_amount']:g}余{rem_val:g})", 60)
+                sql_stmts.append(
+                    "DECLARE @split_rec INT\n"
+                    f"SELECT @split_rec = ISNULL(MAX(record), 0) + 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)}\n"
+                    "INSERT INTO cg_accept_account ("
+                    "accept_no, record, client_no, stock_no, stock_xh, accept_date, item_no, unit, price, money_code, "
+                    "should_amount, fact_amount, refuse_amount, amount, money, check_info, check_man, check_date, "
+                    "check_result, store_no, store_man, stock_man, invoice_bz, invoice_no, status, remark, custom2, color"
+                    ") SELECT accept_no, @split_rec, client_no, stock_no, stock_xh, accept_date, item_no, unit, price, money_code, "
+                    f"{sql_num(rem_val, 4)}, {sql_num(rem_val, 4)}, 0, {sql_num(rem_val, 4)}, {sql_num(rem_mny, 2)}, "
+                    f"{sql_lit(split_chk_info, 60)}, {sql_lit(split_chk_man, 10)}, ISNULL(check_date, GETDATE()), "
+                    "'y', store_no, store_man, stock_man, invoice_bz, invoice_no, '可入库', remark, custom2, color "
+                    f"FROM cg_accept_account WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {ln['plan_xh']}"
+                )
             if ln["promote"]:
+                should_set = f"should_amount = {sql_num(ln['amount'], 4)}, " if ln["qty_mode"] == "split" else ""
                 sql_stmts.append(
                     "UPDATE cg_accept_account SET "
-                    "status = '可入库', check_result = 'y', "
+                    f"status = '可入库', check_result = 'y', {should_set}"
                     f"fact_amount = {sql_num(ln['amount'], 4)}, refuse_amount = 0, "
                     f"amount = {sql_num(ln['amount'], 4)}, money = {sql_num(ln['money'], 2)}, "
                     f"check_man = {sql_lit(chk_man, 10)}, check_date = GETDATE(), "
@@ -2084,6 +2228,32 @@ class SmtErpOps:
                     f"WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {ln['plan_xh']} "
                     "AND RTRIM(ISNULL(status,'')) = '新单'\n"
                     "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_state_changed', 16, 1) ROLLBACK TRAN RETURN END"
+                )
+            elif ln["qty_mode"] == "split":
+                sql_stmts.append(
+                    "UPDATE cg_accept_account SET "
+                    f"should_amount = {sql_num(ln['amount'], 4)}, fact_amount = {sql_num(ln['amount'], 4)}, "
+                    f"amount = {sql_num(ln['amount'], 4)}, money = {sql_num(ln['money'], 2)} "
+                    f"WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {ln['plan_xh']} "
+                    "AND RTRIM(ISNULL(status,'')) = '可入库' AND LOWER(RTRIM(ISNULL(check_result,''))) = 'y'\n"
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_not_ready', 16, 1) ROLLBACK TRAN RETURN END"
+                )
+            elif ln["qty_mode"] == "adjust" and ln["qty_changed"]:
+                adj_rmk = _truncate_gbk(
+                    (f"{ln['orig_acc_remark']} " if ln["orig_acc_remark"] else "")
+                    + f"上架少入({ln['orig_amount']:g}->{ln['amount']:g}):{ln['qty_reason']}",
+                    60,
+                )
+                diff_abs = round(max(0.0, ln["orig_amount"] - ln["amount"]), 4)
+                sql_stmts.append(
+                    "UPDATE cg_accept_account SET "
+                    f"fact_amount = {sql_num(ln['amount'], 4)}, "
+                    f"refuse_amount = ISNULL(refuse_amount, 0) + {sql_num(diff_abs, 4)}, "
+                    f"amount = {sql_num(ln['amount'], 4)}, money = {sql_num(ln['money'], 2)}, "
+                    f"remark = {sql_lit(adj_rmk, 60)} "
+                    f"WHERE RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {ln['plan_xh']} "
+                    "AND RTRIM(ISNULL(status,'')) = '可入库' AND LOWER(RTRIM(ISNULL(check_result,''))) = 'y'\n"
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_not_ready', 16, 1) ROLLBACK TRAN RETURN END"
                 )
             else:
                 sql_stmts.append(
@@ -2133,19 +2303,29 @@ class SmtErpOps:
             "remark": _truncate_gbk(remark_val, 100),
             "bill_date": today_str,
             "iqc_inspector": _truncate_gbk(chk_man, 10),
-            "iqc_note": _truncate_gbk(chk_info, 60),
+            "iqc_note": _truncate_gbk(
+                f"{chk_info_base};原{first_ln['orig_amount']:g}->{first_ln['amount']:g}:{first_ln['qty_reason']}"
+                if (first_ln["qty_mode"] == "adjust" and first_ln["qty_changed"] and first_ln["promote"])
+                else chk_info_base,
+                60,
+            ),
             "lines": [
                 {
                     "xh": ln["xh"],
                     "plan_no": ln["plan_no"],
                     "plan_xh": ln["plan_xh"],
                     "order_no": ln["order_no"],
+                    "stock_xh": ln["stock_xh"],
                     "item_no": ln["item_no"],
                     "location": _truncate_gbk(ln["location"], 40),
                     "amount": ln["amount"],
+                    "orig_amount": ln["orig_amount"],
                     "price": ln["price"],
                     "money": ln["money"],
                     "promote": ln["promote"],
+                    "qty_mode": ln["qty_mode"],
+                    "split_remainder": ln["split_remainder"],
+                    "qty_reason": _truncate_gbk(ln["qty_reason"], 40),
                 }
                 for ln in prepared_lines
             ],
@@ -2158,9 +2338,23 @@ class SmtErpOps:
             "preview_1001_id": preview_id,
             "accept_no": acc_c,
             "plan_no": acc_c,
-            "plan_xh": prepared_lines[0]["plan_xh"],
-            "location": prepared_lines[0]["location"],
+            "plan_xh": first_ln["plan_xh"],
+            "item_no": first_ln["item_no"],
+            "supplier_name": first_ln["supplier_name"],
+            "stock_no": first_ln["order_no"],
+            "stock_xh": first_ln["stock_xh"],
+            "stock_man": first_ln["stock_man"],
             "client_no": client_no,
+            "delivery_no": first_ln["delivery_no"],
+            "location": first_ln["location"],
+            "qty": first_ln["amount"],
+            "orig_amount": first_ln["orig_amount"],
+            "orig_status": first_ln["orig_status"],
+            "qty_mode": first_ln["qty_mode"],
+            "qty_changed": first_ln["qty_changed"],
+            "qty_reason": first_ln["qty_reason"],
+            "split_remainder": first_ln["split_remainder"],
+            "split_record": None,
             "dj_no": _truncate_gbk(dj_val, 10),
             "operator_bh": op_c,
             "operator_name": op_name,
@@ -2191,6 +2385,15 @@ class SmtErpOps:
                 )
             out["created_1001_id"] = created_1001
             out["rkd_id"] = created_1001
+            if first_ln["qty_mode"] == "split" and first_ln["split_remainder"] > 0:
+                split_rec_str = _extract_created_id(
+                    exec_res.get("stdout", ""),
+                    "split_record",
+                    r"\d+",
+                    sentinel_prefix="NUVO_SMT_SPLIT",
+                )
+                if split_rec_str:
+                    out["split_record"] = int(split_rec_str)
         _append_write_log({
             "ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "action": "accept_to_1001",
@@ -2200,6 +2403,12 @@ class SmtErpOps:
             "records": rec_list,
             "rkd_id": out["rkd_id"],
             "preview_1001_id": preview_id,
+            "qty_mode": first_ln["qty_mode"],
+            "orig_amount": first_ln["orig_amount"],
+            "qty": first_ln["amount"],
+            "split_record": out.get("split_record"),
+            "split_remainder": first_ln["split_remainder"],
+            "qty_reason": first_ln["qty_reason"],
             "note": _clean(note),
         })
         return out

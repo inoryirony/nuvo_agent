@@ -1129,6 +1129,53 @@ class DingTalkIqcNotifier:
         except Exception as exc:
             return {"sent": False, "error": str(exc)}
 
+    def notify_putaway_qty_change(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Notify IQC + purchasing + warehouse when putaway adjusts quantity without splitting."""
+        try:
+            cfg = self.load_targets()
+            if not cfg.get("enabled"):
+                out: dict[str, Any] = {"sent": False, "reason": "disabled"}
+                if cfg.get("load_error"):
+                    out["load_error"] = cfg["load_error"]
+                return out
+            is_dry = info.get("mode") != "commit"
+            if is_dry and not cfg.get("notify_on_dry_run", True):
+                return {"sent": False, "reason": "dry_run_muted"}
+            recipients, meta = resolve_notify_targets(cfg, "reject", info)
+            buyer = meta["buyer"]
+            buyer_matched = meta["buyer_matched"]
+            if not recipients:
+                return {"sent": False, "reason": "no_recipients", "buyer": buyer, "buyer_matched": buyer_matched}
+            tag = "【演练测试】" if is_dry else ""
+            orig_q = info.get("orig_amount")
+            new_q = info.get("qty")
+            direction = "改大" if float(new_q or 0) > float(orig_q or 0) else "少入"
+            title = f"{tag}上架数量{direction}提醒：{info.get('item_no') or ''}"
+            lines = [
+                f"### ⚖️ {tag}PDA 上架数量差异调整（{direction}）",
+                f"- **收货单号**：`{info.get('accept_no') or '-'}#{info.get('record') or 1}`",
+            ]
+            if info.get("rkd_id"):
+                lines.append(f"- **1001 入库单**：`{info.get('rkd_id')}`")
+            if info.get("item_no"):
+                lines.append(f"- **物料编码**：`{info.get('item_no')}`")
+            if info.get("supplier_name"):
+                lines.append(f"- **供应商**：{info.get('supplier_name')}")
+            if info.get("stock_no"):
+                xh = f"#{info.get('stock_xh')}" if info.get("stock_xh") else ""
+                lines.append(f"- **采购单号**：`{info.get('stock_no')}{xh}`")
+            if buyer:
+                lines.append(f"- **负责采购**：{buyer}")
+            lines.append(f"- **原状态**：{info.get('orig_status') or '-'}")
+            lines.append(f"- **数量变化**：{orig_q} → **{new_q}**（不留余量）")
+            lines.append(f"- **原因说明**：{info.get('qty_reason') or '-'}")
+            lines.append(f"- **操作员**：{info.get('operator_bh') or '-'}")
+            if is_dry:
+                lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
+            return self._send_markdown(recipients, title, "\n".join(lines), buyer_name=buyer, buyer_matched=buyer_matched)
+        except Exception as exc:
+            return {"sent": False, "error": str(exc)}
+
     def notify_shortage_arrival(self, info: dict[str, Any]) -> dict[str, Any]:
         """Push arrival notice ONLY when ERP shortage still has open gap (shortage group only, never DM)."""
         try:
@@ -2175,6 +2222,8 @@ class SmtPdaApp:
         rec_key = record or 1
         location = str(body.get("location", "")).strip()
         qty = float(body["qty"]) if body.get("qty") not in (None, "") else None
+        qty_mode = str(body.get("qty_mode") or "exact").strip().lower() or "exact"
+        qty_reason = str(body.get("qty_reason") or "").strip()
         delivery_no = str(body.get("delivery_no", "")).strip()
         do_commit = self.commit and bool(body.get("commit", True))
 
@@ -2207,6 +2256,8 @@ class SmtPdaApp:
                     self.store.record_audit("putaway", operator_bh, "error", body, False, err)
                     return err
                 self.store.mark_iqc_flow_completed(accept_no, record=rec_key, erp_mode="dry_run", require_pass=True)
+                orig_drill_qty = float(flow_rec.get("qty") or 0.0)
+                split_rem = round(max(0.0, orig_drill_qty - float(qty or orig_drill_qty)), 4) if qty_mode == "split" and qty is not None else 0.0
                 res = {
                     "ok": True,
                     "mode": "dry_run",
@@ -2214,7 +2265,12 @@ class SmtPdaApp:
                     "plan_no": accept_no,
                     "plan_xh": rec_key,
                     "location": location,
-                    "qty": qty,
+                    "qty": qty if qty is not None else orig_drill_qty,
+                    "orig_amount": orig_drill_qty,
+                    "qty_mode": qty_mode,
+                    "qty_reason": qty_reason,
+                    "split_remainder": split_rem,
+                    "split_record": None,
                 }
                 self.store.record_audit("putaway", operator_bh, "dry_run", body, True, res, client_tx_id=tx_id)
                 return {"ok": True, "result": res}
@@ -2230,6 +2286,11 @@ class SmtPdaApp:
                 "note": f"PDA扫码上架:{accept_no}#{record}@{location}",
                 "session_file": self._resolve_session_file(operator_bh),
             }
+            if qty is not None or qty_mode != "exact" or qty_reason:
+                putaway_kwargs["qty_mode"] = qty_mode
+                putaway_kwargs["qty_reason"] = qty_reason
+                if qty is not None:
+                    putaway_kwargs["qty_map"] = {record: qty}
             if local_iqc_pass and flow_rec:
                 putaway_kwargs["allow_local_iqc_pass"] = True
                 putaway_kwargs["iqc_inspector"] = str(flow_rec.get("qc_inspector") or "")
@@ -2237,13 +2298,77 @@ class SmtPdaApp:
 
             try:
                 res = self.ops.accept_to_1001(**putaway_kwargs)
+                erp_mode = res.get("mode", "dry_run")
                 self.store.mark_iqc_flow_completed(
                     accept_no,
                     record=rec_key,
-                    erp_mode=res.get("mode", "dry_run"),
+                    erp_mode=erp_mode,
                     require_pass=local_iqc_pass,
                 )
-                self.store.record_audit("putaway", operator_bh, res.get("mode", "dry_run"), body, True, res, client_tx_id=tx_id)
+                split_rec = res.get("split_record")
+                split_rem = float(res.get("split_remainder") or 0.0)
+                if erp_mode == "commit" and split_rec and split_rem > 0:
+                    src = flow_rec or {}
+                    self.store.upsert_iqc_flow_receive(
+                        accept_no=accept_no,
+                        record=int(split_rec),
+                        stock_no=str(res.get("stock_no") or src.get("stock_no") or ""),
+                        stock_xh=int(res.get("stock_xh") or src.get("stock_xh") or 0),
+                        item_no=str(res.get("item_no") or src.get("item_no") or ""),
+                        item_name=str(src.get("item_name") or ""),
+                        item_spec=str(src.get("item_spec") or ""),
+                        client_no=str(res.get("client_no") or src.get("client_no") or ""),
+                        supplier_name=str(res.get("supplier_name") or src.get("supplier_name") or ""),
+                        delivery_no=str(res.get("delivery_no") or src.get("delivery_no") or delivery_no),
+                        qty=split_rem,
+                        location=location or str(src.get("location") or ""),
+                        erp_mode="commit",
+                        received_by=str(src.get("received_by") or operator_bh),
+                    )
+                    self.store.record_iqc_decision(
+                        accept_no=accept_no,
+                        record=int(split_rec),
+                        result="pass",
+                        inspector=str(src.get("qc_inspector") or putaway_kwargs.get("iqc_inspector") or "IQC"),
+                        item_no=str(res.get("item_no") or src.get("item_no") or ""),
+                        item_name=str(src.get("item_name") or ""),
+                        item_spec=str(src.get("item_spec") or ""),
+                        supplier_name=str(res.get("supplier_name") or src.get("supplier_name") or ""),
+                        client_no=str(res.get("client_no") or src.get("client_no") or ""),
+                        stock_no=str(res.get("stock_no") or src.get("stock_no") or ""),
+                        stock_xh=int(res.get("stock_xh") or src.get("stock_xh") or 0),
+                        delivery_no=str(res.get("delivery_no") or src.get("delivery_no") or delivery_no),
+                        qty=split_rem,
+                        location=location or str(src.get("location") or ""),
+                        note=f"分批上架拆自#{rec_key}(原{res.get('orig_amount')}余{split_rem})",
+                        erp_mode="commit",
+                    )
+                if res.get("qty_mode") == "adjust" and res.get("qty_changed"):
+                    notify_fn = getattr(self.notifier, "notify_putaway_qty_change", None)
+                    if callable(notify_fn):
+                        notify_payload = {
+                            "mode": erp_mode,
+                            "accept_no": accept_no,
+                            "record": rec_key,
+                            "rkd_id": res.get("rkd_id") or "",
+                            "item_no": res.get("item_no") or (flow_rec or {}).get("item_no") or "",
+                            "supplier_name": res.get("supplier_name") or (flow_rec or {}).get("supplier_name") or "",
+                            "stock_no": res.get("stock_no") or (flow_rec or {}).get("stock_no") or "",
+                            "stock_xh": res.get("stock_xh") or (flow_rec or {}).get("stock_xh") or 0,
+                            "buyer": res.get("stock_man") or "",
+                            "orig_status": res.get("orig_status") or "",
+                            "orig_amount": res.get("orig_amount"),
+                            "qty": res.get("qty"),
+                            "qty_reason": res.get("qty_reason") or qty_reason,
+                            "operator_bh": operator_bh,
+                        }
+                        threading.Thread(
+                            target=notify_fn,
+                            args=(notify_payload,),
+                            name="smt-pda-putaway-notify",
+                            daemon=True,
+                        ).start()
+                self.store.record_audit("putaway", operator_bh, erp_mode, body, True, res, client_tx_id=tx_id)
                 return {"ok": True, "result": res}
             except SmtOpsError as exc:
                 err = exc.to_dict()
