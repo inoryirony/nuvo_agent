@@ -138,10 +138,14 @@
       "discover": true,
       "env": {
         "NUVO_OA_TEMPLATES_DIR": "D:/work/nuvo_agent/templates/oa",
+        "NUVO_OA_STATE_TEMPLATES_DIR": "D:/work/erp-state/oa-templates",
+        "NUVO_OA_APPROVAL_PROCESS_CODE": "PROC-D18FF26E-DF47-4116-B652-7CBABB747227",
         "NUVO_OA_VOUCHER_EXPORT_DIR": "D:/work/sksoft-erp/exports/oa-vouchers",
-        "NUVO_OA_USER_CACHE_FILE": "D:/work/erp-state/oa-user-name-cache.json"
+        "NUVO_OA_USER_CACHE_FILE": "D:/work/erp-state/oa-user-name-cache.json",
+        "DWS_CLIENT_ID": "env:DWS_CLIENT_ID",
+        "DWS_CLIENT_SECRET": "env:DWS_CLIENT_SECRET"
       },
-      "timeout_sec": 90
+      "timeout_sec": 120
     },
     "delivery_ledger": {
       "kind": "exec",

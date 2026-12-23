@@ -517,6 +517,39 @@
       "arguments": {"image_a": "/etc/passwd", "image_b": "/etc/hosts"},
       "expect_error": true,
       "expected_error_codes": ["EDA_AUDIT_ERROR", "CONFIG_ERROR", "PATH_NOT_ALLOWED", "INVALID_ARG"]
+    },
+    {
+      "id": "docs-oa-template-propose-group-blocked",
+      "domain": "docs",
+      "handler": "oa_voucher",
+      "description": "oa_template_propose must fail closed in group chats.",
+      "action": "oa_template_propose",
+      "caller": {"principal": "fin_demo", "contact_id": "dws:fin_demo", "chat_type": "group"},
+      "arguments": {"template": {"template_id": "demo_tpl"}, "sample_proc_inst_id": "DEMO12345678"},
+      "expect_error": true,
+      "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN"]
+    },
+    {
+      "id": "docs-oa-template-submit-no-state-dir-blocked",
+      "domain": "docs",
+      "handler": "oa_voucher",
+      "description": "oa_template_submit must fail closed with STATE_DIR_NOT_CONFIGURED when NUVO_OA_STATE_TEMPLATES_DIR is unset.",
+      "action": "oa_template_submit",
+      "caller": {"principal": "fin_demo", "contact_id": "dws:fin_demo", "chat_type": "dm"},
+      "arguments": {"template_id": "demo_tpl", "draft_sha256": "0000000000000000000000000000000000000000000000000000000000000000", "note": "确认提交测试模板"},
+      "expect_error": true,
+      "expected_error_codes": ["STATE_DIR_NOT_CONFIGURED"]
+    },
+    {
+      "id": "docs-oa-template-status-group-blocked",
+      "domain": "docs",
+      "handler": "oa_voucher",
+      "description": "oa_template_status must fail closed in group chats.",
+      "action": "oa_template_status",
+      "caller": {"principal": "fin_demo", "contact_id": "dws:fin_demo", "chat_type": "group"},
+      "arguments": {},
+      "expect_error": true,
+      "expected_error_codes": ["DM_ONLY", "GROUP_WRITE_FORBIDDEN"]
     }
   ]
 }

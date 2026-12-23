@@ -33,6 +33,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from adapters._export_deliver import build_safe_subprocess_env  # noqa: E402
+from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
 from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
 
 _DWS_ALLOWED_ENV_KEYS = (
@@ -79,12 +80,21 @@ SUPPORTED_LAYOUT_KINDS = (
     "generic_kv_table",
 )
 
-_PROC_INST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_PROC_INST_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
+_BAD_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _safe_filename_title(raw: str, default: str = "voucher") -> str:
+    cleaned = _BAD_FILENAME_CHARS_RE.sub("_", str(raw or "").strip())
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip(" ._")[:64]
+    return cleaned or default
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _TZ_SH = timezone(timedelta(hours=8))
 _TEMPLATE_CACHE: dict[
     str,
-    tuple[tuple[tuple[str, int, int], ...], dict[str, VoucherSpec]],
+    tuple[tuple[tuple[str, str, int, int], ...], dict[str, VoucherSpec]],
 ] = {}
 
 DwsRunner = Callable[[list[str], float], tuple[int, str, str]]
@@ -99,6 +109,11 @@ def _dws_bin() -> str:
 
 def _edge_bin() -> str:
     return (os.environ.get("NUVO_EDGE_BIN") or DEFAULT_EDGE_BIN).strip() or DEFAULT_EDGE_BIN
+
+
+def _state_templates_root() -> Path | None:
+    raw = (os.environ.get("NUVO_OA_STATE_TEMPLATES_DIR") or "").strip()
+    return Path(raw) if raw else None
 
 
 def _templates_dir() -> Path:
@@ -333,9 +348,8 @@ def _collect_participants(detail: dict[str, Any]) -> set[str]:
 def _format_ts(ms_val: Any, *, date_only: bool = False) -> str:
     if ms_val is None or ms_val == "":
         return ""
-    try:
-        ms = int(ms_val)
-    except (TypeError, ValueError):
+    ms = _op_date_ms(ms_val)
+    if ms is None:
         return str(ms_val).strip()
     dt = datetime.fromtimestamp(ms / 1000.0, tz=_TZ_SH)
     return dt.strftime("%Y-%m-%d" if date_only else "%Y-%m-%d %H:%M")
@@ -430,6 +444,30 @@ _OP_STATUS_LABELS = {
 }
 
 
+def _op_date_ms(val: Any) -> int | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if not math.isfinite(float(val)):
+            return None
+        return int(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_TZ_SH)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
 def _dedup_execute_ops(detail: dict[str, Any]) -> list[dict[str, Any]]:
     raw_ops = [
         op
@@ -438,21 +476,23 @@ def _dedup_execute_ops(detail: dict[str, Any]) -> list[dict[str, Any]]:
         and str(op.get("type") or "").strip() in ("EXECUTE_TASK_NORMAL", "EXECUTE_TASK_AUTO")
         and str(op.get("userId") or "").strip()
     ]
-    raw_ops.sort(key=lambda op: int(op.get("date") or 0))
+    raw_ops.sort(key=lambda op: (0, _op_date_ms(op.get("date"))) if _op_date_ms(op.get("date")) is not None else (1, 0))
     # Deduplicate trailing EXECUTE_TASK_AUTO emitted milliseconds after EXECUTE_TASK_NORMAL
     ops: list[dict[str, Any]] = []
     for op in raw_ops:
         op_type = str(op.get("type") or "").strip()
         uid = str(op.get("userId") or "").strip()
         res = str(op.get("result") or "").strip().upper()
-        ts = int(op.get("date") or 0)
-        if ops and op_type == "EXECUTE_TASK_AUTO":
+        ts = _op_date_ms(op.get("date"))
+        if ops and op_type == "EXECUTE_TASK_AUTO" and ts is not None:
             prev = ops[-1]
+            prev_ts = _op_date_ms(prev.get("date"))
             if (
-                str(prev.get("type") or "").strip() == "EXECUTE_TASK_NORMAL"
+                prev_ts is not None
+                and str(prev.get("type") or "").strip() == "EXECUTE_TASK_NORMAL"
                 and str(prev.get("userId") or "").strip() == uid
                 and str(prev.get("result") or "").strip().upper() == res
-                and abs(ts - int(prev.get("date") or 0)) <= 5000
+                and abs(ts - prev_ts) <= 5000
             ):
                 continue
         ops.append(op)
@@ -2146,32 +2186,52 @@ def build_voucher_spec(template: dict[str, Any]) -> VoucherSpec:
 
 
 def _load_active_templates(tpl_dir: Path | None = None) -> dict[str, VoucherSpec]:
-    """Dynamically load `status == 'active'` templates from `tpl_dir` keyed by dir signature."""
-    target_dir = tpl_dir if tpl_dir is not None else _templates_dir()
-    if not target_dir.is_dir():
-        return {}
+    """Dynamically load `status == 'active'` templates from baseline + optional state `active/` dir."""
+    if tpl_dir is not None:
+        dirs_to_scan = [("explicit", tpl_dir)]
+    else:
+        dirs_to_scan = [("repo", _templates_dir())]
+        state_root = _state_templates_root()
+        if state_root is not None:
+            dirs_to_scan.append(("self_service", state_root / "active"))
 
-    dir_key = str(target_dir.resolve())
-    entries: list[tuple[Path, str, int, int]] = []
-    for p in sorted(target_dir.iterdir(), key=lambda x: x.name):
-        if p.name.startswith(".") or not p.is_file() or p.suffix.lower() != ".json":
+    cache_key = "|".join(f"{src}:{d.resolve()}" for src, d in dirs_to_scan)
+    entries: list[tuple[str, Path, str, int, int]] = []
+    sig_items: list[tuple[str, str, int, int]] = []
+    for src, target_dir in dirs_to_scan:
+        if not target_dir.is_dir():
+            sig_items.append((src, "<missing>", -1, -1))
             continue
-        try:
-            st = p.stat()
-        except OSError as exc:
-            _warn_template(p, f"stat failed ({exc})")
-            continue
-        entries.append((p, p.name, int(st.st_mtime_ns), int(st.st_size)))
+        for p in sorted(target_dir.iterdir(), key=lambda x: x.name):
+            if p.name.startswith(".") or p.suffix.lower() != ".json":
+                continue
+            if is_reparse_or_symlink(p):
+                _warn_template(p, "symlink/reparse point rejected")
+                continue
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError as exc:
+                _warn_template(p, f"stat failed ({exc})")
+                continue
+            entries.append((src, p, p.name, int(st.st_mtime_ns), int(st.st_size)))
+            sig_items.append((src, p.name, int(st.st_mtime_ns), int(st.st_size)))
 
-    sig = tuple((name, mtime_ns, size) for _, name, mtime_ns, size in entries)
-    cached = _TEMPLATE_CACHE.get(dir_key)
+    sig = tuple(sig_items)
+    cached = _TEMPLATE_CACHE.get(cache_key)
     if cached is not None and cached[0] == sig:
         return cached[1]
 
     specs_by_code: dict[str, VoucherSpec] = {}
     colliding_codes: set[str] = set()
-    seen_template_ids: dict[str, str] = {}
-    for p, _, _, _ in entries:
+    # Track per-source ids/codes so self_service can override repo ONLY when (template_id, process_code) match.
+    code_owner_by_source: dict[str, dict[str, str]] = {}
+    id_code_by_source: dict[str, dict[str, str]] = {}
+    merged_id_code: dict[str, str] = {}
+    merged_code_id: dict[str, str] = {}
+
+    for src, p, _, _, _ in entries:
         try:
             tpl = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -2200,24 +2260,48 @@ def _load_active_templates(tpl_dir: Path | None = None) -> dict[str, VoucherSpec
         except ValueError as exc:
             _warn_template(p, str(exc))
             continue
-        if template_id in seen_template_ids:
-            # Fail closed on duplicate active template_id
-            prev_code = seen_template_ids[template_id]
-            _warn_template(p, f"duplicate active template_id {template_id!r}")
+
+        src_ids = id_code_by_source.setdefault(src, {})
+        src_codes = code_owner_by_source.setdefault(src, {})
+        if template_id in src_ids:
+            prev_code = src_ids[template_id]
+            _warn_template(p, f"duplicate active template_id {template_id!r} in {src}")
             colliding_codes.add(prev_code)
             colliding_codes.add(process_code)
             continue
-        seen_template_ids[template_id] = process_code
-        if process_code in specs_by_code or process_code in colliding_codes:
-            _warn_template(p, f"duplicate active process_code {process_code!r}")
+        if process_code in src_codes:
+            _warn_template(p, f"duplicate active process_code {process_code!r} in {src}")
             colliding_codes.add(process_code)
             continue
+        src_ids[template_id] = process_code
+        src_codes[process_code] = template_id
+
+        prev_code_for_id = merged_id_code.get(template_id)
+        prev_id_for_code = merged_code_id.get(process_code)
+        if prev_code_for_id is not None and prev_code_for_id != process_code:
+            _warn_template(
+                p,
+                f"template_id {template_id!r} conflicts across sources ({prev_code_for_id!r} vs {process_code!r})",
+            )
+            colliding_codes.add(prev_code_for_id)
+            colliding_codes.add(process_code)
+            continue
+        if prev_id_for_code is not None and prev_id_for_code != template_id:
+            _warn_template(
+                p,
+                f"process_code {process_code!r} claimed by both {prev_id_for_code!r} and {template_id!r}",
+            )
+            colliding_codes.add(process_code)
+            continue
+
+        merged_id_code[template_id] = process_code
+        merged_code_id[process_code] = template_id
         specs_by_code[process_code] = spec
 
     for bad_code in colliding_codes:
         specs_by_code.pop(bad_code, None)
 
-    _TEMPLATE_CACHE[dir_key] = (sig, specs_by_code)
+    _TEMPLATE_CACHE[cache_key] = (sig, specs_by_code)
     return specs_by_code
 
 
@@ -2305,6 +2389,7 @@ def _default_render_pdf_and_png(
         ]
         proc = subprocess.run(
             cmd,
+            env=build_safe_subprocess_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2352,6 +2437,36 @@ def handle_render(
     active_registry = _active_voucher_registry()
     allowed_codes = _allowed_process_codes(active_registry.keys())
     spec = active_registry.get(process_code)
+    if spec is None and process_code and _state_templates_root() is not None:
+        from adapters.docs import oa_template_workflow
+
+        sync_hit = oa_template_workflow.try_sync_pending_for_process_code(process_code)
+        if isinstance(sync_hit, dict):
+            sact = sync_hit.get("action")
+            if sact == "promoted":
+                active_registry = _active_voucher_registry()
+                allowed_codes = _allowed_process_codes(active_registry.keys())
+                spec = active_registry.get(process_code)
+            elif sact == "still_pending":
+                oa_id = str(sync_hit.get("oa_proc_inst_id") or "")
+                st = str(sync_hit.get("oa_status") or "RUNNING")
+                raise AdapterError(
+                    "TEMPLATE_PENDING_APPROVAL",
+                    f"该审批模板正在钉钉审批中（审批单号：{oa_id}，状态：{st}），审批通过后将自动生效。",
+                )
+            elif sact in ("rejected", "canceled"):
+                reason = str(sync_hit.get("reject_reason") or "").strip()
+                raise AdapterError(
+                    "TEMPLATE_APPROVAL_CLOSED",
+                    f"该审批模板审批未通过或已撤销（状态：{sact}"
+                    + (f"，原因：{reason}" if reason else "")
+                    + "），请调整草稿后重新提交。",
+                )
+            elif sact == "error":
+                raise AdapterError(
+                    "TEMPLATE_SYNC_FAILED",
+                    f"同步该模板审批状态失败：{sync_hit.get('error') or '未知错误'}",
+                )
     if not process_code or process_code not in allowed_codes or spec is None:
         raise AdapterError(
             "PROCESS_CODE_NOT_ALLOWED",
@@ -2387,9 +2502,13 @@ def handle_render(
 
     safe_uid = _safe_segment(caller_uid, "user")
     safe_biz = _safe_segment(data["business_id"], "voucher")
-    out_dir = _export_root() / safe_uid
-    pdf_path = out_dir / f"{doc_title}_{safe_biz}.pdf"
-    png_path = out_dir / f"{doc_title}_{safe_biz}.png"
+    safe_title = _safe_filename_title(doc_title, "voucher")
+    export_root = _export_root().resolve()
+    out_dir = export_root / safe_uid
+    pdf_path = (out_dir / f"{safe_title}_{safe_biz}.pdf").resolve()
+    png_path = (out_dir / f"{safe_title}_{safe_biz}.png").resolve()
+    if not pdf_path.is_relative_to(export_root) or not png_path.is_relative_to(export_root):
+        raise AdapterError("INVALID_OUTPUT_PATH", "输出文件路径超出允许导出目录。")
 
     if pdf_renderer is not None:
         pages = pdf_renderer(html_doc, pdf_path, png_path)
@@ -2415,6 +2534,8 @@ def handle_render(
 
 
 def describe_tools() -> dict[str, Any]:
+    from adapters.docs import oa_template_workflow
+
     return {
         "tools": [
             {
@@ -2422,10 +2543,9 @@ def describe_tools() -> dict[str, Any]:
                 "action": TOOL_NAME,
                 "lock": LOCK_NAME,
                 "description": (
-                    "只读拉取钉钉「用款申请」、「报销」或「领料出库」OA 审批单（通过 procInstId），"
+                    "只读拉取钉钉已审批通过且已注册模板的 OA 审批单（通过 procInstId），"
                     "校验私聊 + 模板白名单 + 审批参与者权限后，自动按模板对应 A4 竖版格式生成"
-                    "「用款申请单」、「费用报销单」或「领料单」PDF 与 150dpi 预览 PNG"
-                    "（底栏印电子审批文字记录，不含手写签名图与免责脚注）。"
+                    "正式凭证 PDF 与 150dpi 预览 PNG（底栏印电子审批文字记录，不含手写签名图与免责脚注）。"
                     "返回 pdf_path 与 preview_png_path，请先用 read 视觉验收后再调用 printers / print_file 打印。"
                 ),
                 "inputSchema": {
@@ -2439,7 +2559,8 @@ def describe_tools() -> dict[str, Any]:
                         },
                     },
                 },
-            }
+            },
+            *oa_template_workflow.workflow_tool_specs(LOCK_NAME),
         ]
     }
 
@@ -2448,8 +2569,6 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     tool = str(req.get("tool") or req.get("action") or "").strip()
     if tool.startswith(f"mcp__{SERVICE_NAME}__"):
         tool = tool[len(f"mcp__{SERVICE_NAME}__") :]
-    if tool and tool != TOOL_NAME:
-        raise AdapterError("UNKNOWN_TOOL", f"未知工具：{tool!r}")
     args = req.get("arguments")
     if args is None:
         args = req.get("args") or {}
@@ -2458,7 +2577,17 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     caller = req.get("caller") or {}
     if not isinstance(caller, dict):
         raise AdapterError("INVALID_REQUEST", "caller 必须为 JSON 对象。")
-    return handle_render(args, caller)
+    if not tool or tool == TOOL_NAME:
+        return handle_render(args, caller)
+    from adapters.docs import oa_template_workflow
+
+    if tool == oa_template_workflow.PROPOSE_TOOL:
+        return oa_template_workflow.handle_propose(args, caller)
+    if tool == oa_template_workflow.SUBMIT_TOOL:
+        return oa_template_workflow.handle_submit(args, caller)
+    if tool == oa_template_workflow.STATUS_TOOL:
+        return oa_template_workflow.handle_status(args, caller)
+    raise AdapterError("UNKNOWN_TOOL", f"未知工具：{tool!r}")
 
 
 def main() -> int:

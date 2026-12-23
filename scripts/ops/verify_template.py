@@ -85,6 +85,10 @@ VALID_COL_KINDS = frozenset({"text", "money", "user"})
 VALID_COL_ALIGNS = frozenset({"left", "center", "right"})
 
 _TEMPLATE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+_WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+_BAD_TITLE_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROCESS_CODE_RE = re.compile(r"^PROC-[A-Za-z0-9-]+$")
@@ -166,7 +170,7 @@ def gate1_static_check(
         errors.append(f"unknown top-level keys: {unknown}")
 
     tid = template.get("template_id")
-    if not isinstance(tid, str) or not _TEMPLATE_ID_RE.fullmatch(tid):
+    if not isinstance(tid, str) or not _TEMPLATE_ID_RE.fullmatch(tid) or tid in _WIN_RESERVED_NAMES:
         errors.append(f"invalid template_id: {tid!r}")
 
     ver = template.get("version")
@@ -188,6 +192,8 @@ def gate1_static_check(
     title = template.get("title")
     if not isinstance(title, str) or not title.strip() or len(title) > 64:
         errors.append(f"invalid title: {title!r}")
+    elif _BAD_TITLE_CHARS_RE.search(title):
+        errors.append(f"title contains forbidden path/control characters: {title!r}")
 
     org = template.get("org_name")
     orgs = allowed_orgs if allowed_orgs is not None else _allowed_org_names()
