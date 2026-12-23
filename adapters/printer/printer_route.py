@@ -134,8 +134,6 @@ def _match_requested_printer(
 ) -> tuple[str, str, str]:
     """Match explicit requested_printer against exact name, case-insensitive name, label, or aliases."""
     req = requested.strip()
-    if "\\" in req:
-        raise ValueError(f"Invalid printer name (UNC/backslash paths are forbidden): {req!r}")
     if req in printers_map:
         return req, "explicit", f"requested:{req}"
 
@@ -159,7 +157,9 @@ def _match_requested_printer(
                 if alias_str and alias_str.casefold() == req_low:
                     return str(win_name), "explicit_alias", f"alias:{req}->{win_name}"
 
-    # Unlisted explicit Windows printer name: fail-closed unless allow_unlisted=true
+    # Unlisted explicit Windows printer name: UNC/backslash paths are always forbidden
+    if "\\" in req:
+        raise ValueError(f"Invalid printer name (UNC/backslash paths are forbidden): {req!r}")
     _validate_printer_name(req)
     if not allow_unlisted:
         return "", "unlisted", f"unlisted:{req}"
@@ -297,7 +297,7 @@ def resolve_printer(
                 matched_rule = "system_default"
 
     if printer:
-        if "\\" in printer:
+        if "\\" in printer and not _is_registered_printer(printers_map, printer):
             return {
                 "ok": False,
                 "error": "INVALID_PRINTER_NAME",

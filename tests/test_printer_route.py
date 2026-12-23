@@ -114,6 +114,28 @@ def test_resolution_priority_order_all_tiers() -> None:
     assert r_unc_fb["ok"] is False
     assert r_unc_fb["error"] == "INVALID_PRINTER_NAME"
 
+    # Admin-registered Windows shared UNC printer in config["printers"] IS allowed
+    cfg_reg_unc = {
+        **cfg,
+        "printers": {
+            **cfg["printers"],
+            r"\\YJF\HP LaserJet Professional P1108": {
+                "label": "采购部 HP P1108 黑白机",
+                "location": "采购部杨建芳工位",
+                "aliases": ["采购部打印机", "P1108"],
+            },
+        },
+        "fallback_printer": r"\\YJF\HP LaserJet Professional P1108",
+    }
+    r_reg_unc = mod.resolve_printer(cfg_reg_unc, requested_printer=r"\\YJF\HP LaserJet Professional P1108")
+    assert r_reg_unc["ok"] is True
+    assert r_reg_unc["printer"] == r"\\YJF\HP LaserJet Professional P1108"
+    assert r_reg_unc["route_source"] == "explicit"
+    r_reg_unc_fb = mod.resolve_printer(cfg_reg_unc)
+    assert r_reg_unc_fb["ok"] is True
+    assert r_reg_unc_fb["printer"] == r"\\YJF\HP LaserJet Professional P1108"
+    assert r_reg_unc_fb["route_source"] == "config_fallback"
+
     # 2. by_contact_id requires EXACT channel-prefixed match (no stripping / cross-channel collision)
     r_cid_exact_raw = mod.resolve_printer(cfg, contact_id="076151525524150210", roles=("iqc",))
     assert r_cid_exact_raw["printer"] == "EPSON_QA_L3250"
