@@ -179,7 +179,7 @@ def gate1_static_check(
 
     status = template.get("status")
     if not isinstance(status, str) or status not in VALID_STATUSES:
-        errors.append(f"invalid status: {status!r}")
+        errors.append(f"invalid status: {status!r} (allowed: {sorted(VALID_STATUSES)})")
 
     pcode = template.get("process_code")
     if not isinstance(pcode, str) or not _PROCESS_CODE_RE.fullmatch(pcode):
@@ -204,7 +204,7 @@ def gate1_static_check(
 
     orient = template.get("page_orientation")
     if not isinstance(orient, str) or orient not in VALID_ORIENTATIONS:
-        errors.append(f"invalid page_orientation: {orient!r}")
+        errors.append(f"invalid page_orientation: {orient!r} (allowed: {sorted(VALID_ORIENTATIONS)})")
 
     exp_pages = template.get("expected_pages")
     if isinstance(exp_pages, bool) or not isinstance(exp_pages, int) or not (1 <= exp_pages <= 20):
@@ -219,7 +219,7 @@ def gate1_static_check(
 
     layout = template.get("layout_kind")
     if not isinstance(layout, str) or layout not in VALID_LAYOUT_KINDS:
-        errors.append(f"invalid layout_kind: {layout!r}")
+        errors.append(f"invalid layout_kind: {layout!r} (allowed: {sorted(VALID_LAYOUT_KINDS)})")
 
     if status == "active":
         if not isinstance(template.get("confirmed_by"), str) or not str(template.get("confirmed_by")).strip():
@@ -255,7 +255,7 @@ def gate1_static_check(
             if not isinstance(flbl, str) or not flbl.strip():
                 errors.append(f"fields[{idx}].label must be non-empty string")
             if not isinstance(fkind, str) or fkind not in VALID_FIELD_KINDS:
-                errors.append(f"fields[{idx}].kind invalid: {fkind!r}")
+                errors.append(f"fields[{idx}].kind invalid: {fkind!r} (allowed: {sorted(VALID_FIELD_KINDS)})")
             if not isinstance(fld.get("required"), bool):
                 errors.append(f"fields[{idx}].required must be boolean")
             if "span" in fld and (
@@ -316,9 +316,9 @@ def gate1_static_check(
                     if not isinstance(col.get("label"), str) or not str(col.get("label")).strip():
                         errors.append(f"detail_table.columns[{idx}].label must be non-empty string")
                     if "kind" in col and col["kind"] not in VALID_COL_KINDS:
-                        errors.append(f"detail_table.columns[{idx}].kind invalid: {col['kind']!r}")
+                        errors.append(f"detail_table.columns[{idx}].kind invalid: {col['kind']!r} (allowed: {sorted(VALID_COL_KINDS)})")
                     if "align" in col and col["align"] not in VALID_COL_ALIGNS:
-                        errors.append(f"detail_table.columns[{idx}].align invalid: {col['align']!r}")
+                        errors.append(f"detail_table.columns[{idx}].align invalid: {col['align']!r} (allowed: {sorted(VALID_COL_ALIGNS)})")
                     if "width_pct" in col:
                         w = col["width_pct"]
                         if (

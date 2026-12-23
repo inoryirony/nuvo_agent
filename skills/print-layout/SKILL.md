@@ -78,7 +78,7 @@ for idx in pages_to_check:
   3. 用 `read` 查看 `preview_png_path` 视觉验收无误后，调 `printers` 查设备再用 `print_file(path=pdf_path, print_settings="fit")` 提交打印。
 - 若用户直接上传现成 `.pdf`（例如需保留手写签名原图），**仍然一律原样打印，严禁重画或套模板重排**。
 - **新单据自助建模板（三步闭环，严禁自造临时脚本绕过审批）**：
-  1. **生成草稿与真机预览**：让对方在私聊里转发一张同流程已通过的审批卡片并提供版式要求，调用 `oa_template_propose(template=..., sample_proc_inst_id=...)` 生成声明式模板草稿和真实 PDF/PNG 预览图；用 `read` 肉眼自检无乱码/裁切/裸数字 UID 后，用 `deliver_file` 把预览发给对方确认。
+  1. **生成草稿与真机预览**：让对方在私聊里转发一张同流程已通过的审批卡片并提供版式要求，调用 `oa_template_propose(template=..., sample_proc_inst_id=...)` 生成声明式模板草稿和真实 PDF/PNG 预览图；用 `read` 肉眼自检无乱码/裁切/裸数字 UID 后，用 `deliver_file` 把预览发给对方确认。修改现有模板时先调 `oa_template_status(template_id=...)` 获取 `active_template` 完整 JSON 底稿微调；新建审批单模板优先使用 `layout_kind="generic_kv_table"`（无明细表时 `detail_table` 传 `null`）。
   2. **下一轮提交钉钉审批**：仅在对方于**下一条私聊消息**明确回复确认后，调用 `oa_template_submit(template_id=..., draft_sha256=..., note=...)`——系统自动上传预览图并发起钉钉「AI助手权限与操作审批」（走「直属主管审批 → 马总终审」）。
   3. **自动过门禁热生效**：审批通过后后台会自动复核并热生效（也可随时调 `oa_template_status` 即时同步或查看本人草稿/待审进度）；驳回或撤销会保留原草稿供修改重提。
   - **严禁**在会话 `artifacts/` 中编写一次性 `.py` 模板渲染脚本或维护自定义模板 JSON 绕过该审批流。

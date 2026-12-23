@@ -1436,6 +1436,19 @@ def _list_active_templates_summary(root: Path | None) -> list[dict[str, Any]]:
     return sorted(by_id.values(), key=lambda x: x["template_id"])
 
 
+def _load_active_template_by_id(root: Path | None, template_id: str) -> dict[str, Any] | None:
+    found: dict[str, Any] | None = None
+    sources: list[Path] = [oa_voucher._templates_dir()]
+    if root is not None:
+        sources.append(active_dir(root))
+    for d in sources:
+        items, _ = _scan_active_entries(d)
+        for obj in items:
+            if str(obj["template_id"]).strip() == template_id:
+                found = json.loads(json.dumps(obj, ensure_ascii=False))
+    return found
+
+
 def handle_status(
     args: dict[str, Any],
     caller: dict[str, Any],
@@ -1485,13 +1498,16 @@ def handle_status(
                 }
             )
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "state_dir_configured": root is not None,
         "active_templates": _list_active_templates_summary(root),
         "submissions": visible_submissions,
         "sync_results": sync_results,
     }
+    if filter_tid:
+        result["active_template"] = _load_active_template_by_id(root, filter_tid)
+    return result
 
 
 def workflow_tool_specs(lock_name: str) -> list[dict[str, Any]]:
@@ -1512,7 +1528,100 @@ def workflow_tool_specs(lock_name: str) -> list[dict[str, Any]]:
                 "properties": {
                     "template": {
                         "type": "object",
-                        "description": "符合 templates/schema/oa_voucher.schema.json 的声明式模板 JSON（status/审批字段将由服务端强制清零为草稿）。",
+                        "description": (
+                            "符合 templates/schema/oa_voucher.schema.json 的声明式模板 JSON。"
+                            "修改现有模板时请先调 oa_template_status(template_id=...) 获取 active_template 完整底稿再微调；"
+                            "新建 OA 单模板优先用 layout_kind='generic_kv_table'。"
+                            "status/confirmed_by/approved_by_msg_id 由服务端自动清零为草稿。"
+                        ),
+                        "required": [
+                            "template_id",
+                            "version",
+                            "process_code",
+                            "voucher_type",
+                            "title",
+                            "org_name",
+                            "page_orientation",
+                            "expected_pages",
+                            "layout_kind",
+                            "fields",
+                            "detail_table",
+                            "approval_slots",
+                        ],
+                        "properties": {
+                            "template_id": {"type": "string", "description": "小写字母开头、仅含 [a-z0-9_]（2..64 字符）。"},
+                            "version": {"type": "string", "description": "语义化版本号 X.Y.Z（如 1.0.1）。"},
+                            "process_code": {"type": "string", "description": "钉钉 OA 审批流 processCode（PROC-...）。"},
+                            "voucher_type": {"type": "string", "description": "逻辑单据类型标识（[a-z][a-z0-9_]{1,63}）。"},
+                            "title": {"type": "string", "description": "凭证中文标题（不含斜杠或控制字符，1..64 字）。"},
+                            "org_name": {"type": "string", "description": "公司抬头名称（须在允许的法人白名单内）。"},
+                            "page_orientation": {"type": "string", "enum": ["portrait", "landscape"]},
+                            "expected_pages": {"type": "integer", "minimum": 1, "maximum": 20},
+                            "require_business_id_in_pdf": {"type": "boolean"},
+                            "layout_kind": {
+                                "type": "string",
+                                "enum": [
+                                    "payment_grid",
+                                    "reimbursement_grid",
+                                    "material_issue_grid",
+                                    "generic_kv_table",
+                                ],
+                                "description": "渲染器绑定类型；新建审批单模板优先使用 generic_kv_table。",
+                            },
+                            "fields": {
+                                "type": "array",
+                                "description": "主表字段列表（至少 1 项）。",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["key", "label", "kind", "required"],
+                                    "properties": {
+                                        "key": {"type": "string"},
+                                        "label": {"type": "string"},
+                                        "kind": {
+                                            "type": "string",
+                                            "enum": [
+                                                "text",
+                                                "multiline",
+                                                "date",
+                                                "money",
+                                                "amount_upper",
+                                                "user",
+                                                "dept",
+                                                "business_id",
+                                                "status",
+                                                "count",
+                                            ],
+                                        },
+                                        "required": {"type": "boolean"},
+                                        "form_names": {"type": "array", "items": {"type": "string"}},
+                                        "span": {"type": "integer", "enum": [1, 2]},
+                                        "ext_upper_from": {"type": "string"},
+                                        "fallback": {"type": "string"},
+                                    },
+                                },
+                            },
+                            "detail_table": {
+                                "description": (
+                                    "无明细表传 null；有明细表传对象："
+                                    "{form_names: [...], columns: [{key, label, match_labels?, match_keys?, "
+                                    "kind?: text|money|user, align?: left|center|right, width_pct?}], "
+                                    "title?, min_rows?, show_total?, total_label?, total_column_key?}。"
+                                ),
+                            },
+                            "approval_slots": {
+                                "type": "array",
+                                "description": "底部审批签字栏列表；可为空数组。",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["label", "match_keywords"],
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "match_keywords": {"type": "array", "items": {"type": "string"}},
+                                        "exclude_keywords": {"type": "array", "items": {"type": "string"}},
+                                    },
+                                },
+                            },
+                        },
                     },
                     "sample_proc_inst_id": {
                         "type": "string",
@@ -1547,13 +1656,17 @@ def workflow_tool_specs(lock_name: str) -> list[dict[str, Any]]:
             "lock": lock_name,
             "description": (
                 "查询当前生效的 OA 打印模板清单（含基线与自助审批生效模板）及本人提交的草稿/待审单状态；"
+                "传入 template_id 时额外返回该生效模板的完整声明式 JSON（active_template），修改现有模板时直接取出底稿微调后再调 oa_template_propose。"
                 "默认即时向钉钉拉取待审单进度，审批通过则自动过门禁热生效。"
             ),
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "template_id": {"type": "string", "description": "可选：仅查看指定 template_id。"},
+                    "template_id": {
+                        "type": "string",
+                        "description": "可选：仅查看指定 template_id；传入时额外返回完整 active_template JSON 底稿。",
+                    },
                     "sync": {"type": "boolean", "description": "可选：是否即时向钉钉同步待审状态（默认 true）。"},
                 },
             },

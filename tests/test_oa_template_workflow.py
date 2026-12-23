@@ -465,3 +465,55 @@ def test_sync_missing_env_fails_loud_and_edge_env_stripped_and_date_ms(
             dws_runner=_make_dws_runner(),
         )
     assert exc.value.code == "TEMPLATE_PENDING_APPROVAL"
+
+
+def test_status_returns_active_template_only_when_filtered(tmp_path, monkeypatch):
+    base_dir, state_dir, _ = _configure_env(monkeypatch, tmp_path)
+    base_tpl = _make_template(
+        template_id="payment",
+        status="active",
+        title="用款申请单",
+        confirmed_by="admin",
+        approved_by_msg_id="msg_1",
+    )
+    (base_dir / "payment.json").write_text(json.dumps(base_tpl, ensure_ascii=False), encoding="utf-8")
+    override_tpl = _make_template(
+        template_id="payment",
+        status="active",
+        version="1.0.1",
+        title="杭州罗孚用款审批单",
+        confirmed_by="boss",
+        approved_by_msg_id="msg_2",
+    )
+    (state_dir / "active" / "payment.json").write_text(json.dumps(override_tpl, ensure_ascii=False), encoding="utf-8")
+    caller = {"principal": "staff1", "contact_id": f"dws:{USER_UID}", "chat_type": "dm"}
+
+    res_all = wf.handle_status({"sync": False}, caller)
+    assert res_all["ok"] is True
+    assert "active_template" not in res_all
+    assert any(t["template_id"] == "payment" for t in res_all["active_templates"])
+
+    res_one = wf.handle_status({"template_id": "payment", "sync": False}, caller)
+    assert res_one["ok"] is True
+    tpl = res_one["active_template"]
+    assert isinstance(tpl, dict)
+    assert tpl["template_id"] == "payment"
+    assert tpl["version"] == "1.0.1"
+    assert tpl["title"] == "杭州罗孚用款审批单"
+    assert "layout_kind" in tpl
+    assert isinstance(tpl["fields"], list) and tpl["fields"]
+    assert isinstance(tpl["approval_slots"], list)
+
+
+def test_propose_schema_and_gate1_list_allowed_enums():
+    specs = {s["name"]: s for s in wf.workflow_tool_specs("oa_voucher")}
+    tpl_props = specs["oa_template_propose"]["inputSchema"]["properties"]["template"]["properties"]
+    assert "generic_kv_table" in tpl_props["layout_kind"]["enum"]
+    assert "portrait" in tpl_props["page_orientation"]["enum"]
+    assert "text" in tpl_props["fields"]["items"]["properties"]["kind"]["enum"]
+
+    bad_tpl = _make_template()
+    bad_tpl["layout_kind"] = "a4_half"
+    g1 = verify_template.gate1_static_check(bad_tpl)
+    assert g1["ok"] is False
+    assert any("generic_kv_table" in err for err in g1["errors"])
