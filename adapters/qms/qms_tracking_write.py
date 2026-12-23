@@ -1432,14 +1432,24 @@ def _edge_exe_path() -> str:
     return r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
 
-_ARCHIVE_SECTION_LABELS: dict[str, str] = {
-    "qa_verify": "质管部（QA）",
-}
-
-
-def _format_section_heading(num: str, sec_key: str, suffix: str = "") -> str:
-    label = _ARCHIVE_SECTION_LABELS.get(sec_key) or SECTION_SPECS[sec_key].label
-    bracket = f"（{suffix}）" if suffix else ""
+def _format_section_heading(
+    num: str,
+    sec_key: str,
+    signers_map: dict[str, tuple[str, ...]],
+    suffix: str = "",
+    *,
+    include_signers: bool = True,
+) -> str:
+    spec = SECTION_SPECS[sec_key]
+    label = "质管部（QA）" if sec_key == "qa_verify" else spec.label
+    parts: list[str] = []
+    if include_signers:
+        names = signers_map.get(sec_key, spec.default_signers)
+        if names:
+            parts.append("/".join(names))
+    if suffix:
+        parts.append(suffix)
+    bracket = f"（{'，'.join(parts)}）" if parts else ""
     return html.escape(f"{num}、{label}{bracket}")
 
 
@@ -1490,14 +1500,16 @@ def render_tracking_archive_html(
             "不可替代纸质手签用于正式 ISO 归档。"
         )
 
-    h1 = _format_section_heading("一", "warehouse_issue")
-    h2 = _format_section_heading("二", "workshop_track")
-    h3 = _format_section_heading("三", "outsource_track", "可选")
-    h4 = _format_section_heading("四", "iqc_review")
-    h5 = _format_section_heading("五", "qa_verify")
-    h6 = _format_section_heading("六", "tech_review")
-    h7 = _format_section_heading("七", "quality_director_approval")
-    h8 = _format_section_heading("八", "applicant_opinion", "可选")
+    h1 = _format_section_heading("一", "warehouse_issue", smap)
+    h2 = _format_section_heading("二", "workshop_track", smap)
+    h3 = _format_section_heading("三", "outsource_track", smap, "可选")
+    h4 = _format_section_heading("四", "iqc_review", smap)
+    h5 = _format_section_heading("五", "qa_verify", smap, include_signers=False)
+    h6 = _format_section_heading("六", "tech_review", smap)
+    h7 = _format_section_heading("七", "quality_director_approval", smap)
+    h8 = _format_section_heading("八", "applicant_opinion", smap, "可选")
+    qa_signer_parts = [p for p in (_val("质管部"), _val("质管日期")) if p]
+    qa_signer_display = " / ".join(qa_signer_parts)
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1600,8 +1612,12 @@ def render_tracking_archive_html(
       <th>试用结果</th><td>{_val("试用结果")}</td>
     </tr>
     <tr>
-      <th>整机检验确认</th><td colspan="3">{_val("质管部意见")}</td>
-      <th>QA 检验员 / 日期</th><td style="white-space: nowrap;">{_val("质管部")} / {_val("质管日期")}</td>
+      <th style="vertical-align: middle;">质管部</th><td colspan="5">
+        <div style="min-height: 36px; display: flex; flex-direction: column; justify-content: space-between; gap: 6px;">
+          <div>整机检验确认：{_val("质管部意见")}</div>
+          <div style="text-align: right; white-space: nowrap;">QA 检验员/日期：{qa_signer_display}</div>
+        </div>
+      </td>
     </tr>
 
     <tr><td class="sec-hd" colspan="6">{h6}</td></tr>
