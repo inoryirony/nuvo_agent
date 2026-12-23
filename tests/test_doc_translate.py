@@ -1443,7 +1443,33 @@ def test_run_soffice_convert_timeout_kills_process_tree(
 
     monkeypatch.setattr(doc_translate.subprocess, "Popen", _HangingProc)
 
-    # POSIX path: killpg(pid, SIGKILL)
+    # Timeout path via _run_soffice_convert (without mutating os.name so Path.resolve works on Windows)
+    orig_os_name = doc_translate.os.name
+    if orig_os_name == "posix":
+        monkeypatch.setattr(
+            doc_translate.os,
+            "killpg",
+            lambda pid, sig: killed.append(("killpg", (pid, sig))),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            doc_translate.subprocess,
+            "run",
+            lambda cmd, **kwargs: killed.append(("run", cmd)),
+        )
+    out_p, err = doc_translate._run_soffice_convert(
+        "/fake/soffice", in_file, "pdf", stage, timeout_sec=3
+    )
+    assert out_p is None
+    assert "timed out after 3s" in err
+    if orig_os_name == "posix":
+        assert ("killpg", (54321, doc_translate.signal.SIGKILL)) in killed
+    else:
+        assert ("run", ["taskkill", "/PID", "54321", "/T", "/F"]) in killed
+
+    # Explicit POSIX branch of _kill_process_tree: killpg(pid, SIGKILL)
+    killed.clear()
     monkeypatch.setattr(doc_translate.os, "name", "posix")
     monkeypatch.setattr(
         doc_translate.os,
@@ -1451,14 +1477,10 @@ def test_run_soffice_convert_timeout_kills_process_tree(
         lambda pid, sig: killed.append(("killpg", (pid, sig))),
         raising=False,
     )
-    out_p, err = doc_translate._run_soffice_convert(
-        "/fake/soffice", in_file, "pdf", stage, timeout_sec=3
-    )
-    assert out_p is None
-    assert "timed out after 3s" in err
+    doc_translate._kill_process_tree(54321)
     assert ("killpg", (54321, doc_translate.signal.SIGKILL)) in killed
 
-    # Windows path: _kill_process_tree invokes taskkill /PID <pid> /T /F
+    # Explicit Windows branch of _kill_process_tree: taskkill /PID <pid> /T /F
     killed.clear()
     monkeypatch.setattr(doc_translate.os, "name", "nt")
     monkeypatch.setattr(

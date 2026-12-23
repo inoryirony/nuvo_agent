@@ -2787,6 +2787,7 @@ def test_print_label_direct_binary_write_and_flow_lock_cleanup(tmp_path: Path) -
         out_bin = tmp_path / "printer_out.ezpl"
         with (
             patch.dict(os.environ, {"SMT_PDA_LABEL_SHARE": str(out_bin)}, clear=False),
+            patch.object(_pda_server, "_send_raw_via_winspool", return_value=(False, "disabled in test")),
             patch("subprocess.run") as mock_sub,
         ):
             res = app.print_label({"item_no": "N1S2BAS16LTAQ", "qty": 100})

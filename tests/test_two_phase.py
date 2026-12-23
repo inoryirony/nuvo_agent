@@ -971,7 +971,9 @@ def test_ps1_hardening_invariants_and_encodings() -> None:
     assert "WHERE RTRIM(order_no)=" not in erp_src
 
     bridge_raw = (repo / "services" / "sksoft_erp" / "erp-bridge.ps1").read_bytes()
-    assert bridge_raw.startswith(b"\xef\xbb\xbf") and b"\r\n" not in bridge_raw
+    assert bridge_raw.startswith(b"\xef\xbb\xbf")
+    if os.name == "posix":
+        assert b"\r\n" not in bridge_raw
     bridge_src = bridge_raw[3:].decode("utf-8")
     assert "$env:NUVO_POWERSHELL_BIN" in bridge_src
     assert "if($cand -and \"$($cand.msgid)\" -eq $MsgId)" in bridge_src

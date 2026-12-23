@@ -560,11 +560,16 @@ def load_iqc_inspectors(
                         if not isinstance(info, dict):
                             continue
                         ins_id = str(info.get("qms_code") or info.get("id") or "").strip()
-                        ins_name = str(info.get("qms_name") or info.get("ding_name") or info.get("name") or "").strip()
+                        ding_name = str(info.get("ding_name") or "").strip()
+                        qms_name = str(info.get("qms_name") or "").strip()
+                        ins_name = ding_name or qms_name or str(info.get("name") or "").strip()
                         erp_bh = str(info.get("erp_bh") or ("n-iqc" if ins_id.lower() == "wyl" else ins_id)).strip()
                         if ins_id and ins_name and ins_id.lower() not in seen_ids:
                             seen_ids.add(ins_id.lower())
-                            loaded.append({"id": ins_id, "name": ins_name, "erp_bh": erp_bh})
+                            rec: dict[str, str] = {"id": ins_id, "name": ins_name, "erp_bh": erp_bh}
+                            if qms_name and qms_name != ins_name:
+                                rec["qms_name"] = qms_name
+                            loaded.append(rec)
             except Exception as exc:
                 _log.warning("Failed to load iqc inspectors from %s: %s", pf, exc)
     inspectors = loaded or list(DEFAULT_IQC_INSPECTORS)
@@ -572,6 +577,8 @@ def load_iqc_inspectors(
     for ins in inspectors:
         by_key[ins["id"].lower()] = ins
         by_key[ins["name"]] = ins
+        if ins.get("qms_name"):
+            by_key[ins["qms_name"]] = ins
         if ins.get("erp_bh"):
             by_key.setdefault(ins["erp_bh"].lower(), ins)
     return inspectors, by_key

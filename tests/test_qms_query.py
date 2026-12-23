@@ -278,6 +278,8 @@ def test_standalone_script_and_package_import_safety():
         [sys.executable, str(QMSQUERY_DIR / "qms_query.py"), "list"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=clean_env,
         timeout=15,
     )

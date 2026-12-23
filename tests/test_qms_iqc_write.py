@@ -231,7 +231,15 @@ class QmsIqcWriteTest(unittest.TestCase):
 
         script = Path(__file__).resolve().parents[1] / "services" / "kustom_qms" / "qms_iqc_write.py"
         clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        proc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, env=clean_env, timeout=15)
+        proc = subprocess.run(
+            [sys.executable, str(script), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=clean_env,
+            timeout=15,
+        )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("lookup", proc.stdout)
 
