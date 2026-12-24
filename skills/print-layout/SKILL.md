@@ -13,7 +13,7 @@ description: 准备并提交任何打印任务（图片/发票/截图、Excel/Wo
 
 - **图片 / 手机拍发票 / 截图（PNG / JPG / WEBP）**
   1. 先用 `PIL.ImageOps.exif_transpose(img)` 纠正手机 EXIF 旋转，避免打出来倒置或横躺。
-  2. 嵌入自包含 A4 HTML（`@page { size: A4 portrait; margin: 10mm; }`，宽图自动改 `landscape` 或等比居中；多张小票/电子发票按需合理 2-up 拼页），用 Edge 无头渲染为 PDF：
+  2. 手机拍发票/电子发票图片默认嵌入 A4 竖版上半页 HTML（`@page { size: A4 portrait; margin: 6mm; }`，图片等比限制 `max-width: 100%; max-height: 136mm;` 居中置顶、下半页留白方便裁切），打印时传 `print_settings="portrait,noscale"`；普通宽图/截图再按需改 `landscape` 或等比居中，多张小票/电子发票仅在用户明确要求时做 2-up 拼页。用 Edge 无头渲染为 PDF：
      ```bash
      "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="<out.pdf>" "<html_file_uri>"
      ```
@@ -25,6 +25,7 @@ description: 准备并提交任何打印任务（图片/发票/截图、Excel/Wo
   - `.xlsx`：直接转 PDF 极易把宽表硬拆成多页零碎纸。转换前先用 `openpyxl` 调整页面设置（按列宽设 `orientation = "landscape"`、`fitToWidth = 1`、`fitToHeight = 0`、`sheet_properties.pageSetUpPr.fitToPage = True`），再转 PDF；或提取有效表数据用 HTML 表格重排。
 - **对方发来的现成 `.pdf`**
   - 无需重新排版，直接进入第 2 步查页数与看图确认（防止误把几十页大文件整本打出，或页面严重异常）。
+  - **电子发票 PDF（标准 `210×140mm` / A5 横向）例外提示**：`print_file` 会自动将其正向等比放入 A4 竖版上半页（四周留白 `6mm`）并改写为 `portrait,noscale`，严禁再用 `fit` 或旋转 90° 铺满整张 A4。
 
 ## 2. 打印前强制视觉自检（渲染 PNG + `read` 看图）
 
@@ -62,8 +63,9 @@ for idx in pages_to_check:
 
 ## 8. 罗孚财务凭证半页（A5）缩打与本机打印机口径
 
-- **财务报销 / 钉钉审批凭证（半张 A4 缩打）**：
+- **财务报销 / 钉钉审批凭证与电子发票（半张 A4 规范）**：
   - 凡财务报销单、付款审批单、钉钉审批打印凭证，内容总高度控制在**半张 A4 以内**（推荐 `@page { size: 210mm 148mm; margin: 8mm 10mm; }` 即 A5 横向，或在 A4 纵向页上半区 `max-height: 138mm` 紧排、下半页留白便于裁切贴凭证）。
+  - 电子发票 PDF（`210×140mm` / A5 横向）及报销/付款附件发票一律正向排在 A4 竖版上半页并使用 `portrait,noscale`（`print_file` 已自动兜底规范化），严禁按“附件排 A4”旋转 90° 或用 `fit` 放大铺满整张 A4；拍照/图片发票先嵌入 A4 竖版上半页 HTML（`max-height: 136mm`）转 PDF 后再以 `portrait,noscale` 打印。
   - 字号可紧凑至 `8.5pt–9.5pt`、行距 `1.25`，保留单号、事由、金额大小写、附件/发票摘要、完整审批节点与时间，视觉自检确认单页完结、金额数字清晰无裁切；打印时传 `print_settings="noscale"`（若走 A4 上半页）或 `"fit"`（若打印机仅装 A4 纸盒时优先用 A4 上半页布局 + `noscale` 确保物理尺寸严格 ≤ 半张 A4！）。
 - **QA 成品检验单打印**：
   - 页眉：居中 `杭州罗孚音响有限公司`，右对齐 `NK-QR-16-13`；明细必须保留 `序列号` 栏。

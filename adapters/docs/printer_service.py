@@ -14,12 +14,14 @@ adapter with zero third-party runtime dependencies:
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -52,7 +54,106 @@ DEFAULT_PRINT_SCRIPT = Path(_REPO_ROOT) / "services" / "printing" / "print_job.p
 DEFAULT_ROUTE_CONFIG = r"D:\work\erp-pilot\printer-routing.json"
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_PT_PER_MM = 72.0 / 25.4
+_A4_PORTRAIT_W_PT = 210.0 * _PT_PER_MM
+_A4_PORTRAIT_H_PT = 297.0 * _PT_PER_MM
+_HALF_A4_MARGIN_MM = 6.0
+_HALF_A4_MAX_W_MM = 210.0 - 2.0 * _HALF_A4_MARGIN_MM
+_HALF_A4_MAX_H_MM = 148.5 - 2.0 * _HALF_A4_MARGIN_MM
 PsRunner = Callable[[list[str], dict[str, str], float], tuple[int, str, str]]
+
+
+def _is_half_a4_landscape_mm(w_mm: float, h_mm: float) -> bool:
+    return 185.0 <= w_mm <= 230.0 and 115.0 <= h_mm <= 158.0 and w_mm > h_mm
+
+
+def _rewrite_print_settings_for_half_a4(print_settings: str | None) -> str:
+    tokens = [tok.strip() for tok in (print_settings or "").split(",") if tok.strip()]
+    kept = [tok for tok in tokens if tok.casefold() not in {"fit", "shrink"}]
+    lower_kept = {tok.casefold() for tok in kept}
+    if "portrait" not in lower_kept:
+        kept.append("portrait")
+    if "noscale" not in lower_kept:
+        kept.append("noscale")
+    return ",".join(kept)
+
+
+def _maybe_normalize_half_a4_pdf(
+    pdf_path: Path,
+    print_settings: str | None,
+) -> tuple[Path, str | None, dict[str, Any] | None, tempfile.TemporaryDirectory[str] | None]:
+    tokens = {tok.strip().casefold() for tok in (print_settings or "").split(",") if tok.strip()}
+    if "landscape" in tokens:
+        return pdf_path, print_settings, None, None
+    try:
+        pymupdf = importlib.import_module("pymupdf")
+    except Exception:
+        return pdf_path, print_settings, None, None
+
+    tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        with pymupdf.open(str(pdf_path)) as src_doc:
+            page_count = len(src_doc)
+            if page_count <= 0:
+                return pdf_path, print_settings, None, None
+            matched_pages: list[int] = []
+            first_size_mm: list[float] | None = None
+            page_sizes_mm: list[tuple[float, float]] = []
+            for idx in range(page_count):
+                rect = src_doc[idx].rect
+                w_mm = float(rect.width) / _PT_PER_MM
+                h_mm = float(rect.height) / _PT_PER_MM
+                page_sizes_mm.append((w_mm, h_mm))
+                if _is_half_a4_landscape_mm(w_mm, h_mm):
+                    matched_pages.append(idx)
+                    if first_size_mm is None:
+                        first_size_mm = [round(w_mm, 1), round(h_mm, 1)]
+            if not matched_pages:
+                return pdf_path, print_settings, None, None
+
+            matched_set = set(matched_pages)
+            tmpdir = tempfile.TemporaryDirectory(prefix="nuvo_print_norm_")
+            out_path = Path(tmpdir.name) / f"{pdf_path.stem}_A4上半页.pdf"
+            with pymupdf.open() as dst_doc:
+                for idx in range(page_count):
+                    w_mm, h_mm = page_sizes_mm[idx]
+                    if idx in matched_set:
+                        dst_page = dst_doc.new_page(
+                            width=_A4_PORTRAIT_W_PT,
+                            height=_A4_PORTRAIT_H_PT,
+                        )
+                        scale = min(1.0, _HALF_A4_MAX_W_MM / w_mm, _HALF_A4_MAX_H_MM / h_mm)
+                        draw_w_mm = w_mm * scale
+                        draw_h_mm = h_mm * scale
+                        x0_pt = ((210.0 - draw_w_mm) / 2.0) * _PT_PER_MM
+                        y0_pt = _HALF_A4_MARGIN_MM * _PT_PER_MM
+                        x1_pt = x0_pt + draw_w_mm * _PT_PER_MM
+                        y1_pt = y0_pt + draw_h_mm * _PT_PER_MM
+                        target_rect = pymupdf.Rect(x0_pt, y0_pt, x1_pt, y1_pt)
+                        dst_page.show_pdf_page(target_rect, src_doc, idx, keep_proportion=True)
+                    else:
+                        orig_rect = src_doc[idx].rect
+                        dst_page = dst_doc.new_page(
+                            width=float(orig_rect.width),
+                            height=float(orig_rect.height),
+                        )
+                        dst_page.show_pdf_page(dst_page.rect, src_doc, idx, keep_proportion=True)
+                dst_doc.save(str(out_path))
+
+        rewritten = _rewrite_print_settings_for_half_a4(print_settings)
+        meta: dict[str, Any] = {
+            "layout_normalized": "half_a4_top_of_a4_portrait",
+            "original_size_mm": first_size_mm,
+            "normalized_pages": [idx + 1 for idx in matched_pages],
+        }
+        return out_path, rewritten, meta, tmpdir
+    except Exception:
+        if tmpdir is not None:
+            try:
+                tmpdir.cleanup()
+            except OSError:
+                pass
+        return pdf_path, print_settings, None, None
 
 
 def _powershell_bin() -> str:
@@ -485,19 +586,29 @@ def handle_print_file(
         else explicit_printer
     )
 
-    ps_args = ["-Path", str(resolved)]
+    effective_path, effective_settings, norm_meta, norm_tmpdir = _maybe_normalize_half_a4_pdf(
+        resolved, print_settings
+    )
+    ps_args = ["-Path", str(effective_path)]
     if target_printer:
         ps_args.extend(["-Printer", target_printer])
     if copies is not None:
         ps_args.extend(["-Copies", str(copies)])
-    if print_settings:
-        ps_args.extend(["-PrintSettings", print_settings])
+    if effective_settings:
+        ps_args.extend(["-PrintSettings", effective_settings])
     if wait_seconds is not None:
         ps_args.extend(["-WaitSeconds", str(wait_seconds)])
     if allow_offline:
         ps_args.append("-AllowOffline")
 
-    receipt = _run_ps("print", ps_args, timeout_s=120.0, ps_runner=ps_runner)
+    try:
+        receipt = _run_ps("print", ps_args, timeout_s=120.0, ps_runner=ps_runner)
+    finally:
+        if norm_tmpdir is not None:
+            try:
+                norm_tmpdir.cleanup()
+            except OSError:
+                pass
 
     route_warnings: list[str] = []
     printer_mismatch = False
@@ -535,12 +646,19 @@ def handle_print_file(
                 formatted["route_warning"] = "；".join(route_warnings)
             if printer_mismatch:
                 formatted["printer_mismatch"] = True
+            if norm_meta is not None:
+                formatted.update(norm_meta)
             return formatted
     elif pre_route and pre_route.get("ok"):
-        return printer_route.format_print_receipt(receipt, pre_route)
+        formatted = printer_route.format_print_receipt(receipt, pre_route)
+        if norm_meta is not None:
+            formatted.update(norm_meta)
+        return formatted
 
     if route_warnings:
         receipt["route_warning"] = "；".join(route_warnings)
+    if norm_meta is not None:
+        receipt.update(norm_meta)
     return receipt
 
 

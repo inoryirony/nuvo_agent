@@ -346,6 +346,207 @@ def test_printer_list_status_and_bad_output(tmp_path: Path, monkeypatch: pytest.
     assert r_empty["error"] == "no_output"
 
 
+def test_half_a4_helpers_and_boundaries() -> None:
+    assert printer_service._is_half_a4_landscape_mm(210.0, 140.0) is True
+    assert printer_service._is_half_a4_landscape_mm(210.0, 148.0) is True
+    assert printer_service._is_half_a4_landscape_mm(210.0, 297.0) is False
+    assert printer_service._is_half_a4_landscape_mm(297.0, 210.0) is False
+    assert printer_service._is_half_a4_landscape_mm(100.0, 70.0) is False
+    assert printer_service._is_half_a4_landscape_mm(140.0, 210.0) is False
+
+    assert printer_service._rewrite_print_settings_for_half_a4(None) == "portrait,noscale"
+    assert printer_service._rewrite_print_settings_for_half_a4("fit") == "portrait,noscale"
+    assert (
+        printer_service._rewrite_print_settings_for_half_a4("monochrome,FIT,shrink,1-2")
+        == "monochrome,1-2,portrait,noscale"
+    )
+    assert (
+        printer_service._rewrite_print_settings_for_half_a4("noscale,portrait,duplex")
+        == "noscale,portrait,duplex"
+    )
+
+
+def test_printer_normalizes_half_a4_with_fake_pymupdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    allowed = tmp_path / "pdfs"
+    allowed.mkdir()
+    pdf = allowed / "dzfp_invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    script = tmp_path / "print_job.ps1"
+    script.write_text("# stub", encoding="utf-8")
+    route_cfg = _write_printer_routing(
+        tmp_path / "printer-routing.json",
+        allow_ids=["dws:qa_user_1"],
+    )
+    monkeypatch.setenv("DWS_PRINT_SCRIPT", str(script))
+    monkeypatch.setenv("DWS_PRINT_ALLOWED_DIRS", str(allowed))
+    monkeypatch.setenv("NUVO_PRINTER_ROUTE_CONFIG", str(route_cfg))
+
+    pt_per_mm = 72.0 / 25.4
+    state: dict[str, Any] = {"size_mm": (210.0, 140.0), "saved": [], "placements": []}
+
+    class _FakeRect:
+        def __init__(self, x0: float, y0: float, x1: float, y1: float) -> None:
+            self.x0 = x0
+            self.y0 = y0
+            self.x1 = x1
+            self.y1 = y1
+            self.width = x1 - x0
+            self.height = y1 - y0
+
+    class _FakeDstPage:
+        def __init__(self, width: float, height: float) -> None:
+            self.rect = _FakeRect(0.0, 0.0, width, height)
+
+        def show_pdf_page(
+            self,
+            rect: _FakeRect,
+            src_doc: object,
+            pno: int,
+            *,
+            keep_proportion: bool = True,
+        ) -> None:
+            state["placements"].append(
+                {
+                    "pno": pno,
+                    "dst_w_mm": self.rect.width / pt_per_mm,
+                    "dst_h_mm": self.rect.height / pt_per_mm,
+                    "x0_mm": rect.x0 / pt_per_mm,
+                    "y0_mm": rect.y0 / pt_per_mm,
+                    "x1_mm": rect.x1 / pt_per_mm,
+                    "y1_mm": rect.y1 / pt_per_mm,
+                    "keep_proportion": keep_proportion,
+                }
+            )
+
+    class _FakeDoc:
+        def __init__(self, path: str | None = None) -> None:
+            self.path = path
+            self.pages: list[Any] = []
+            if path is not None:
+                w_mm, h_mm = state["size_mm"]
+                self.pages.append(types.SimpleNamespace(rect=_FakeRect(0.0, 0.0, w_mm * pt_per_mm, h_mm * pt_per_mm)))
+
+        def __len__(self) -> int:
+            return len(self.pages)
+
+        def __getitem__(self, idx: int) -> Any:
+            return self.pages[idx]
+
+        def __enter__(self) -> _FakeDoc:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def new_page(self, *, width: float, height: float) -> _FakeDstPage:
+            page = _FakeDstPage(width, height)
+            self.pages.append(page)
+            return page
+
+        def save(self, out_path: str) -> None:
+            Path(out_path).write_bytes(b"%PDF-1.4-norm")
+            state["saved"].append(out_path)
+
+    fake_pymupdf = types.SimpleNamespace(open=_FakeDoc, Rect=_FakeRect)
+    monkeypatch.setattr(printer_service.importlib, "import_module", lambda name: fake_pymupdf)
+
+    seen_calls: list[list[str]] = []
+
+    def _capture_runner(cmd: list[str], env: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+        seen_calls.append(list(cmd))
+        out_p = Path(cmd[cmd.index("-Path") + 1])
+        assert out_p.exists()
+        return 0, json.dumps({"ok": True, "action": "print", "job_id": 9, "copies": 1}), ""
+
+    caller = {"contact_id": "dws:qa_user_1", "roles": ["erp_reader"]}
+    res = printer_service.handle_print_file(
+        {"path": str(pdf), "print_settings": "fit"},
+        caller,
+        ps_runner=_capture_runner,
+    )
+    assert res["ok"] is True
+    assert res["layout_normalized"] == "half_a4_top_of_a4_portrait"
+    assert res["original_size_mm"] == [210.0, 140.0]
+    assert res["normalized_pages"] == [1]
+
+    cmd = seen_calls[-1]
+    norm_path = Path(cmd[cmd.index("-Path") + 1])
+    assert norm_path.name == "dzfp_invoice_A4上半页.pdf"
+    assert not norm_path.exists()  # cleaned up after runner returns
+    assert cmd[cmd.index("-PrintSettings") + 1] == "portrait,noscale"
+    place = state["placements"][0]
+    assert abs(place["dst_w_mm"] - 210.0) < 0.2
+    assert abs(place["dst_h_mm"] - 297.0) < 0.2
+    assert abs(place["x0_mm"] - 6.0) < 0.2
+    assert abs(place["y0_mm"] - 6.0) < 0.2
+    assert place["y1_mm"] < 148.5
+
+    # A4 portrait, A4 landscape, and explicit landscape print_settings pass through unchanged
+    for size_mm, settings in (
+        ((210.0, 297.0), "fit"),
+        ((297.0, 210.0), "fit"),
+        ((210.0, 140.0), "landscape,fit"),
+    ):
+        state["size_mm"] = size_mm
+        res_pass = printer_service.handle_print_file(
+            {"path": str(pdf), "print_settings": settings},
+            caller,
+            ps_runner=_capture_runner,
+        )
+        assert res_pass["ok"] is True
+        assert "layout_normalized" not in res_pass
+        cmd_pass = seen_calls[-1]
+        assert Path(cmd_pass[cmd_pass.index("-Path") + 1]) == pdf
+        assert cmd_pass[cmd_pass.index("-PrintSettings") + 1] == settings
+
+
+def test_printer_normalizes_half_a4_real_pymupdf_roundtrip(tmp_path: Path) -> None:
+    pymupdf = pytest.importorskip("pymupdf")
+    src = tmp_path / "dzfp_sample.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=595.28, height=396.85)
+        page.draw_rect(pymupdf.Rect(10, 10, 585, 386), color=(0, 0, 0), width=2)
+        page.insert_text((40, 80), "TEST INVOICE 2370.00", fontsize=24)
+        doc.save(str(src))
+
+    out_path, rewritten, meta, tmpdir = printer_service._maybe_normalize_half_a4_pdf(src, "fit")
+    assert tmpdir is not None
+    try:
+        assert meta is not None
+        assert meta["layout_normalized"] == "half_a4_top_of_a4_portrait"
+        assert rewritten == "portrait,noscale"
+        with pymupdf.open(str(out_path)) as out_doc:
+            assert len(out_doc) == 1
+            r = out_doc[0].rect
+            assert abs(r.width - 595.28) < 0.5
+            assert abs(r.height - 841.89) < 0.5
+            pix = out_doc[0].get_pixmap(dpi=72)
+            # Top half has drawn ink; bottom half (y >= 440 px) stays pure white
+            samples = pix.samples
+            stride = pix.stride
+            n = pix.n
+            top_dark = sum(
+                1
+                for y in range(20, 390, 4)
+                for x in range(20, pix.width - 20, 4)
+                if samples[y * stride + x * n] < 240
+            )
+            bot_dark = sum(
+                1
+                for y in range(440, pix.height - 10, 4)
+                for x in range(20, pix.width - 20, 4)
+                if samples[y * stride + x * n] < 240
+            )
+            assert top_dark > 0
+            assert bot_dark == 0
+    finally:
+        tmpdir.cleanup()
+
+
 # ---------------------------------------------------------------------------
 # lan_share_adapter
 # ---------------------------------------------------------------------------
