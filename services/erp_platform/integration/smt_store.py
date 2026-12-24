@@ -672,7 +672,7 @@ class SmtStore:
         from openpyxl.styles import Alignment, Border, Font, Side
 
         headers = ["日期", "单据号", "订单号", "物料编号", "物料名称", "采购员", "到货数量", "订单差异数", "后续订单", "采购员处理意见"]
-        col_widths = [12, 14, 14, 18, 16, 10, 11, 12, 14, 22]
+        col_widths = [12, 12, 14, 18, 14, 10, 11, 12, 14, 22]
         rows = self._arrival_diff_rows(month=month)
         by_sheet: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -689,9 +689,10 @@ class SmtStore:
         wb.remove(wb.active)
         thin = Side(style="thin", color="888888")
         border = Border(left=thin, right=thin, top=thin, bottom=thin)
-        title_font = Font(size=14, bold=True)
-        hdr_font = Font(size=10, bold=True)
-        body_font = Font(size=10)
+        title_font = Font(name="宋体", size=14, bold=True)
+        hdr_font = Font(name="宋体", size=14, bold=True)
+        body_font = Font(name="宋体", size=12)
+        body_red_font = Font(name="宋体", size=12, color="FFFF0000")
         center = Alignment(horizontal="center", vertical="center")
         left = Alignment(horizontal="left", vertical="center")
 
@@ -706,14 +707,14 @@ class SmtStore:
             c_title = ws.cell(1, 1, title_txt)
             c_title.font = title_font
             c_title.alignment = center
-            ws.row_dimensions[1].height = 26
+            ws.row_dimensions[1].height = 24
             for col_i, (hdr, width) in enumerate(zip(headers, col_widths, strict=False), 1):
                 c = ws.cell(2, col_i, hdr)
                 c.font = hdr_font
                 c.alignment = center
                 c.border = border
                 ws.column_dimensions[openpyxl.utils.get_column_letter(col_i)].width = width
-            ws.row_dimensions[2].height = 20
+            ws.row_dimensions[2].height = 22
             for r_i, it in enumerate(items, 3):
                 dt_val: Any = it["date_str"]
                 if len(it["date_str"]) == 10:
@@ -721,13 +722,15 @@ class SmtStore:
                         dt_val = _dt.date.fromisoformat(it["date_str"])
                     except ValueError:
                         dt_val = it["date_str"]
+                row_font = body_red_font if str(it.get("followup_po") or "").strip() else body_font
+                ws.row_dimensions[r_i].height = 20
                 vals = [
                     dt_val, it["delivery_no"], it["po_no"], it["item_no"], it["item_name"],
                     it["buyer"], it["actual_qty"], it["diff_qty"], it["followup_po"], it["resolve_note"],
                 ]
                 for col_i, v in enumerate(vals, 1):
                     cell = ws.cell(r_i, col_i, v)
-                    cell.font = body_font
+                    cell.font = row_font
                     cell.border = border
                     if col_i == 1 and isinstance(v, _dt.date):
                         cell.number_format = "yyyy/m/d"

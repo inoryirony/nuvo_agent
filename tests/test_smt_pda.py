@@ -3040,6 +3040,172 @@ def test_print_label_unc_direct_guest_auth_and_no_spooler_fallback(tmp_path: Pat
         app.close()
 
 
+def test_export_arrival_diff_xlsx_style_and_red_highlight(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    store = SmtStore(tmp_path / "arr_style.db")
+    r1 = store.add_exception(
+        ex_type="short_over",
+        item_no="N11C1EL817CAQ",
+        item_name="集成电路",
+        po_no="2026001001",
+        delivery_no="2600017",
+        expected_qty=100,
+        actual_qty=120,
+        buyer="叶贵桃",
+        followup_po="2026002002",
+        resolve_note="补开差异单",
+    )
+    r2 = store.add_exception(
+        ex_type="no_po",
+        item_no="1SR0800621AQ",
+        item_name="电阻",
+        delivery_no="2401584",
+        expected_qty=0,
+        actual_qty=100,
+        buyer="柯尚水",
+    )
+    assert r1["id"] and r2["id"]
+    raw = store.export_arrival_diff_xlsx()
+    import io
+    wb = openpyxl.load_workbook(io.BytesIO(raw))
+    ws = wb.active
+    assert ws.cell(1, 1).font.name == "宋体" and ws.cell(1, 1).font.size == 14 and ws.cell(1, 1).font.bold is True
+    assert ws.cell(2, 1).font.name == "宋体" and ws.cell(2, 1).font.size == 14 and ws.cell(2, 1).font.bold is True
+    # Row 3 has followup_po -> all 10 cols red 宋体 12
+    rows_by_item = {ws.cell(r, 4).value: r for r in range(3, ws.max_row + 1)}
+    red_row = rows_by_item["N11C1EL817CAQ"]
+    norm_row = rows_by_item["1SR0800621AQ"]
+    for col in range(1, 11):
+        c_red = ws.cell(red_row, col)
+        assert c_red.font.name == "宋体" and c_red.font.size == 12
+        assert str(getattr(c_red.font.color, "rgb", "")).endswith("FF0000")
+        c_norm = ws.cell(norm_row, col)
+        assert c_norm.font.name == "宋体" and c_norm.font.size == 12
+        assert not str(getattr(c_norm.font.color, "rgb", "")).endswith("FF0000")
+
+
+def test_shortage_arrival_includes_components_and_month_section(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    class _TwoStepClient:
+        def __init__(self, detail_rows=None, detail_err: Exception | None = None):
+            self._detail_rows = detail_rows if detail_rows is not None else []
+            self._detail_err = detail_err
+
+        def query_dicts(self, sql: str, max_rows: int = 50):
+            if "COUNT(*) AS row_cnt" in sql:
+                return [{"row_cnt": 2, "total_gap": 3410.0, "sample_order": "PO.PO26A09009"}]
+            if self._detail_err is not None:
+                raise self._detail_err
+            return list(self._detail_rows)
+
+    class _OpsWithClient(StubOps):
+        def __init__(self, client):
+            super().__init__()
+            self.client = client
+
+    detail_sample = [
+        {
+            "order_no": "PO.PO26A09009",
+            "main_item_no": "02WB12V161AQ",
+            "main_item_name": "WBXPSUC12V16A16",
+            "comp_item_no": "01SF16AN50AQ",
+            "comp_item_name": "SF16A-N5组件",
+            "one_sl": 1,
+            "gap_qty": 1400,
+            "xqrq": "2027-01-11",
+        },
+        {
+            "order_no": "PO.PO26C04010",
+            "main_item_no": "02H12V3AB1AQ",
+            "main_item_name": "HAY-PSU12V3ABB",
+            "comp_item_no": "02H12V3AB1AQ",
+            "comp_item_name": "HAY-PSU12V3ABB",
+            "one_sl": 2,
+            "gap_qty": 2010,
+            "xqrq": "2027-02-05",
+        },
+    ]
+
+    store = SmtStore(tmp_path / "sh.db")
+    try:
+        app = SmtPdaApp(ops=_OpsWithClient(_TwoStepClient(detail_sample)), store=store, commit=False)
+        info = app.check_item_shortage("N11C1EL817CAQ")
+        assert info["shortage"] is True and info["total_gap"] == 3410.0
+        assert info["use_months"] == ["2027年1月", "2027年2月"]
+        assert "三工段（基板）" in info["workshop_sections"]
+        assert "二工段装配二（成品）" in info["workshop_sections"]
+        assert info["shortage_orders"][0] == {"order_no": "PO.PO26C04010", "gap_qty": 2010.0}
+        assert len(info["shortage_components"]) == 2
+
+        # Fail-open if detail query raises
+        app_fail = SmtPdaApp(ops=_OpsWithClient(_TwoStepClient(detail_err=RuntimeError("boom"))), store=store, commit=False)
+        info_fallback = app_fail.check_item_shortage("N11C1EL817CAQ")
+        assert info_fallback["shortage"] is True and info_fallback["sample_order"] == "PO.PO26A09009"
+        assert "shortage_components" not in info_fallback
+
+        # Markdown rendering + legacy compat + >10 truncation
+        targets = tmp_path / "targets.json"
+        targets.write_text(json.dumps({
+            "enabled": True,
+            "shortage_arrival_groups": ["cid_shortage"],
+        }), encoding="utf-8")
+        notifier = _pda_server.DingTalkIqcNotifier(targets_file=str(targets))
+        captured: list[tuple[list[str], str, str]] = []
+        with patch.object(notifier, "_send_group_markdown", side_effect=lambda g, t, md, extra=None: (captured.append((g, t, md)) or {"sent": True})):
+            res = notifier.notify_shortage_arrival({
+                "mode": "commit",
+                "item_no": "N11C1EL817CAQ",
+                "item_name": "集成电路",
+                "item_spec": "EL817C",
+                "qty": 1500,
+                "shortage_gap": 3410.0,
+                "shortage_rows": 2,
+                "sample_order": "PO.PO26A09009",
+                "delivery_no": "2600017",
+                "accept_no": "2026005565",
+                "record": 1,
+                "supplier_name": "云汉芯城",
+                "buyer": "叶贵桃",
+                "shortage_orders": info["shortage_orders"],
+                "use_months": info["use_months"],
+                "need_dates": info["need_dates"],
+                "workshop_sections": info["workshop_sections"],
+                "shortage_components": info["shortage_components"],
+            })
+            assert res["sent"] is True
+            md = captured[-1][2]
+            assert "使用月份 / 工段" in md and "2027年1月" in md and "三工段（基板）" in md
+            assert "使用产品组件" in md and "SF16A-N5组件（01SF16AN50AQ）" in md
+            assert "WBXPSUC12V16A16（02WB12V161AQ）" in md and "单台用量 1" in md
+            assert "直装整机 HAY-PSU12V3ABB（02H12V3AB1AQ）" in md and "单台用量 2" in md
+            assert "`PO.PO26C04010`（缺 2010）" in md and "`PO.PO26A09009`（缺 1400）" in md
+
+            # Legacy payload without new keys still works
+            res_old = notifier.notify_shortage_arrival({
+                "mode": "commit", "item_no": "X1", "qty": 10, "shortage_gap": 20.0, "shortage_rows": 1, "sample_order": "PO.1",
+            })
+            assert res_old["sent"] is True and "`PO.1`" in captured[-1][2]
+
+            # >10 components truncation
+            many_comps = [
+                {
+                    "comp_item_no": f"01C{i:02d}", "comp_item_name": f"组件{i}",
+                    "main_item_no": f"02M{i:02d}", "main_item_name": f"整机{i}",
+                    "one_sl": 1, "gap_qty": 100 - i, "direct": False,
+                }
+                for i in range(12)
+            ]
+            notifier.notify_shortage_arrival({
+                "mode": "commit", "item_no": "X2", "qty": 10, "shortage_gap": 500.0, "shortage_rows": 12,
+                "shortage_components": many_comps,
+            })
+            assert "……其余 2 项略" in captured[-1][2]
+    finally:
+        app.close()
+
+
+
 
 
 
