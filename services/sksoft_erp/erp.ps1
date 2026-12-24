@@ -45,7 +45,7 @@ param(
   [string]$Server = '192.168.1.3',
   [string]$SessionFile = '', [string]$LoginBlob = '',
   # write-layer params
-  [string]$Cdbh, [string]$Items, [string]$Client, [string]$Event, [string]$Warehouse,
+  [string]$Cdbh, [string]$Items, [string]$ItemsFile = '', [string]$Client, [string]$Event, [string]$Warehouse,
   [double]$Amount = 0, [double]$Price = 0, [string]$Spec, [string]$Unit,
   [string]$Sub, [string]$NewPass, [string]$Status, [switch]$Commit,
   [string]$PoNo, [string]$DjNo, [string]$DeptNo, [string]$ByMan, [string]$Location,
@@ -775,7 +775,7 @@ function Get-EventCdbh([string]$ev){
 # qty must be a plain positive decimal (no exponents, no negatives - a negative
 # receipt would silently bypass the overdraw check); price >= 0 when given.
 function ConvertFrom-Items([string]$itemsText){
-  $rows = @()
+  $rows = New-Object 'System.Collections.Generic.List[hashtable]'
   foreach($p in ($itemsText -split '[;,]')){
     if(-not $p.Trim()){ continue }
     $f = $p -split ':'
@@ -791,10 +791,10 @@ function ConvertFrom-Items([string]$itemsText){
     # / custom4 (component) from that plan line, the way the desktop "组件需求清单" screen does
     $pln = $(if($f.Count -ge 6){ $f[5].Trim() } else { '' })
     if($pln -and $pln -notmatch '^\d{1,12}$'){ throw ('bad plan reference (want kc_mrp.id digits): ' + $p) }
-    $rows += @{ item = $it; qty = [double]$qs; price = $pr; has_price = $hasPrice; location = $loc; order_no = $ord; plan = $pln }
+    $rows.Add(@{ item = $it; qty = [double]$qs; price = $pr; has_price = $hasPrice; location = $loc; order_no = $ord; plan = $pln })
   }
   if($rows.Count -eq 0){ throw 'empty -Items' }
-  return ,$rows
+  return ,$rows.ToArray()
 }
 
 # ============ resolve default db from session (after functions defined) ============
@@ -1145,13 +1145,21 @@ switch($Command.ToLower()){
   }
 
   'stock-new' {   # warehouse doc; doc-number pool: s* for receipts (1xxx), f* for issues (2xxx) - matches PB history
-    if(-not $Event -or -not $Items -or -not $Warehouse){ Write-Host 'usage: erp.ps1 stock-new -Event <event_no> -Warehouse <wh> -Items "item:qty[:price[:location[:order_no[:plan_xh]]]];..." [-PoNo po] [-DjNo ext] [-DeptNo d] [-ByMan name] [-Location default-bin] [-Commit]'; exit 1 }
+    if($Items -and $ItemsFile){ Write-Host '[reject] specify either -Items or -ItemsFile, not both'; exit 1 }
+    if(-not $Event -or (-not $Items -and -not $ItemsFile) -or -not $Warehouse){ Write-Host 'usage: erp.ps1 stock-new -Event <event_no> -Warehouse <wh> (-Items "item:qty[:price[:location[:order_no[:plan_xh]]]];..." | -ItemsFile <utf8-path>) [-PoNo po] [-DjNo ext] [-DeptNo d] [-ByMan name] [-Location default-bin] [-Commit]'; exit 1 }
     $cdbh = Get-EventCdbh $Event
     Test-Permit $cdbh
     $Warehouse = $Warehouse.Trim()
     if($Location){ $Location = $Location.Trim() }
     if($PoNo){ $PoNo = $PoNo.Trim() }
-    $rows = ConvertFrom-Items $Items
+    $itemsSource = $Items
+    if($ItemsFile){
+      if(-not (Test-Path -LiteralPath $ItemsFile -PathType Leaf)){ Write-Host ('[reject] -ItemsFile not found: ' + $ItemsFile); exit 1 }
+      $fi = Get-Item -LiteralPath $ItemsFile
+      if($fi.Length -gt 2097152){ Write-Host ('[reject] -ItemsFile exceeds 2MB limit: ' + $fi.Length); exit 1 }
+      $itemsSource = [System.IO.File]::ReadAllText($fi.FullName, [System.Text.Encoding]::UTF8)
+    }
+    $rows = ConvertFrom-Items $itemsSource
     $pfx = $(if([int]$Event -lt 2000){ 's' } else { 'f' })
     # v5 native conventions (kcgl_w.pbd + 2026 native docs): kd_man holds NAMES (yhmc);
     # h_date is date-only and i_date = entry time; is_tzd='n' on every stock doc
@@ -1162,12 +1170,12 @@ switch($Command.ToLower()){
     if($ByMan){ Test-Cp936Field 'ByMan' $ByMan 20; $hdrCols += ', by_man'; $hdrVals += ', ' + (SqlLit $ByMan) }
     # h_amount (planned qty) is only set on PO/plan-driven events; 1011/2003/2005/2007/2015 lines are NULL natively
     $hasH = @('1001', '1002', '1004', '2009', '2013', '2001', '2002') -contains $Event.Trim()
-    $stmts = @()
-    $stmts += 'DECLARE @id varchar(10)'
-    $stmts += 'SELECT @id = ''' + $pfx + ''' + CAST(YEAR(GETDATE()) AS varchar) + RIGHT(''00000'' + CAST(ISNULL(MAX(CAST(SUBSTRING(id, 6, 5) AS int)), 0) + 1 AS varchar), 5) FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) WHERE id LIKE ''' + $pfx + ''' + CAST(YEAR(GETDATE()) AS varchar) + ''%'' AND LEN(RTRIM(id)) = 10 AND ISNUMERIC(SUBSTRING(id, 6, 5)) = 1'
-    $stmts += 'INSERT kc_account_master(' + $hdrCols + ') SELECT @id, ' + (($hdrVals -split ', ', 2)[1]) + ' FROM kc_event_type e WHERE e.event_no=' + (SqlLit $Event)
-    $stmts += 'IF @@ROWCOUNT = 0 BEGIN RAISERROR(''unknown event_no ' + $Event + ''', 16, 1); ROLLBACK TRAN; RETURN END'
-    $stmts += 'IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id) BEGIN RAISERROR(''doc numbering collision - retry'', 16, 1); ROLLBACK TRAN; RETURN END'
+    $stmts = New-Object 'System.Collections.Generic.List[string]'
+    $stmts.Add('DECLARE @id varchar(10)')
+    $stmts.Add('SELECT @id = ''' + $pfx + ''' + CAST(YEAR(GETDATE()) AS varchar) + RIGHT(''00000'' + CAST(ISNULL(MAX(CAST(SUBSTRING(id, 6, 5) AS int)), 0) + 1 AS varchar), 5) FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) WHERE id LIKE ''' + $pfx + ''' + CAST(YEAR(GETDATE()) AS varchar) + ''%'' AND LEN(RTRIM(id)) = 10 AND ISNUMERIC(SUBSTRING(id, 6, 5)) = 1')
+    $stmts.Add('INSERT kc_account_master(' + $hdrCols + ') SELECT @id, ' + (($hdrVals -split ', ', 2)[1]) + ' FROM kc_event_type e WHERE e.event_no=' + (SqlLit $Event))
+    $stmts.Add('IF @@ROWCOUNT = 0 BEGIN RAISERROR(''unknown event_no ' + $Event + ''', 16, 1); ROLLBACK TRAN; RETURN END')
+    $stmts.Add('IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id) BEGIN RAISERROR(''doc numbering collision - retry'', 16, 1); ROLLBACK TRAN; RETURN END')
     $n = 0
     foreach($r in $rows){
       $n++
@@ -1186,28 +1194,28 @@ switch($Command.ToLower()){
       }
       if($ord){ $line += ', order_no'; $lvals += ', ' + (SqlLit $ord) }
       if($r.plan){ $line += ', plan_xh'; $lvals += ', ' + (SqlLit $r.plan) }
-      $stmts += $line + ') VALUES(' + $lvals + ')'
+      $stmts.Add($line + ') VALUES(' + $lvals + ')')
     }
     # 2026-11-28: plan-line references (6th -Items field). Fills the three columns the desktop
     # "组件需求清单" screen derives from kc_mrp: order_no (order), custom2 (order product m_item_no),
     # custom4 (component f_item_no); plan_no stays empty as on native docs.
     if($rows | Where-Object { $_.plan }){
-      $stmts += 'UPDATE d SET d.order_no = m.order_no, d.custom2 = m.m_item_no, d.custom4 = m.f_item_no FROM kc_account_detail d JOIN kc_mrp m ON RTRIM(CAST(m.id AS varchar(20))) = RTRIM(CAST(d.plan_xh AS varchar(20))) WHERE d.id=@id AND ISNULL(RTRIM(CAST(d.plan_xh AS varchar(20))), '''') <> '''''
-      $stmts += 'IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id AND ISNULL(RTRIM(CAST(d.plan_xh AS varchar(20))), '''') <> '''' AND NOT EXISTS (SELECT 1 FROM kc_mrp m WHERE RTRIM(CAST(m.id AS varchar(20))) = RTRIM(CAST(d.plan_xh AS varchar(20))) AND RTRIM(m.item_no) = RTRIM(d.item_no))) BEGIN RAISERROR(''plan reference (kc_mrp.id) not found, or its item_no differs from the line - check the 6th -Items field'', 16, 1); ROLLBACK TRAN; RETURN END'
+      $stmts.Add('UPDATE d SET d.order_no = m.order_no, d.custom2 = m.m_item_no, d.custom4 = m.f_item_no FROM kc_account_detail d JOIN kc_mrp m ON RTRIM(CAST(m.id AS varchar(20))) = RTRIM(CAST(d.plan_xh AS varchar(20))) WHERE d.id=@id AND ISNULL(RTRIM(CAST(d.plan_xh AS varchar(20))), '''') <> ''''')
+      $stmts.Add('IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id AND ISNULL(RTRIM(CAST(d.plan_xh AS varchar(20))), '''') <> '''' AND NOT EXISTS (SELECT 1 FROM kc_mrp m WHERE RTRIM(CAST(m.id AS varchar(20))) = RTRIM(CAST(d.plan_xh AS varchar(20))) AND RTRIM(m.item_no) = RTRIM(d.item_no))) BEGIN RAISERROR(''plan reference (kc_mrp.id) not found, or its item_no differs from the line - check the 6th -Items field'', 16, 1); ROLLBACK TRAN; RETURN END')
     }
     # ghost-item guard
-    $stmts += 'IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id AND NOT EXISTS (SELECT 1 FROM jc_itemdata i WHERE i.item_no=d.item_no)) BEGIN RAISERROR(''unknown item_no in -Items (check jc_itemdata)'', 16, 1); ROLLBACK TRAN; RETURN END'
+    $stmts.Add('IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id AND NOT EXISTS (SELECT 1 FROM jc_itemdata i WHERE i.item_no=d.item_no)) BEGIN RAISERROR(''unknown item_no in -Items (check jc_itemdata)'', 16, 1); ROLLBACK TRAN; RETURN END')
     # v5 reference guards: the warehouse must exist and -DeptNo must be a real rs_dept code (7 chars, e.g. 010501)
-    $stmts += 'IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse=' + (SqlLit $Warehouse) + ') BEGIN RAISERROR(''unknown -Warehouse (check kc_warehouse)'', 16, 1); ROLLBACK TRAN; RETURN END'
-    if($DeptNo){ $stmts += 'IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no=' + (SqlLit $DeptNo) + ') BEGIN RAISERROR(''unknown -DeptNo (check rs_dept, e.g. 010501)'', 16, 1); ROLLBACK TRAN; RETURN END' }
+    $stmts.Add('IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse=' + (SqlLit $Warehouse) + ') BEGIN RAISERROR(''unknown -Warehouse (check kc_warehouse)'', 16, 1); ROLLBACK TRAN; RETURN END')
+    if($DeptNo){ $stmts.Add('IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no=' + (SqlLit $DeptNo) + ') BEGIN RAISERROR(''unknown -DeptNo (check rs_dept, e.g. 010501)'', 16, 1); ROLLBACK TRAN; RETURN END') }
     # 1001 receipt against a PO: inherit supplier + order refs from the PO header
     if($PoNo -and $Event -eq '1001'){
       # v4: ghost-PO guard (audit P2: -PoNo was never checked against cg_stock_master)
-      $stmts += 'IF NOT EXISTS (SELECT 1 FROM cg_stock_master WHERE stock_no=' + (SqlLit $PoNo) + ') BEGIN RAISERROR(''unknown -PoNo purchase order (check cg_stock_master)'', 16, 1); ROLLBACK TRAN; RETURN END'
-      $stmts += 'UPDATE m SET m.client_no = p.client_no FROM kc_account_master m JOIN cg_stock_master p ON p.stock_no=' + (SqlLit $PoNo) + ' WHERE m.id=@id'
+      $stmts.Add('IF NOT EXISTS (SELECT 1 FROM cg_stock_master WHERE stock_no=' + (SqlLit $PoNo) + ') BEGIN RAISERROR(''unknown -PoNo purchase order (check cg_stock_master)'', 16, 1); ROLLBACK TRAN; RETURN END')
+      $stmts.Add('UPDATE m SET m.client_no = p.client_no FROM kc_account_master m JOIN cg_stock_master p ON p.stock_no=' + (SqlLit $PoNo) + ' WHERE m.id=@id')
     }
     $verify = 'SELECT @id + CHAR(126) + RTRIM(m.event_no) + CHAR(126) + CAST(m.sf_flag AS varchar) + CHAR(126) + RTRIM(m.status) + CHAR(126) + CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id) AS varchar) + CHAR(126) + RTRIM(ISNULL(m.client_no, ''-'')) + CHAR(126) + CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id AND ISNULL(RTRIM(CAST(plan_xh AS varchar(20))), '''') <> '''') AS varchar) + CHAR(126) + CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id AND ISNULL(RTRIM(order_no), '''') <> '''') AS varchar) + CHAR(126) + CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id AND ISNULL(RTRIM(custom2), '''') <> '''') AS varchar) + CHAR(126) + CAST(ISNULL((SELECT SUM(amount) FROM kc_account_detail WHERE id=@id), 0) AS varchar) FROM kc_account_master m WHERE m.id=@id'
-    Invoke-ErpWrite $stmts $verify $cdbh $Database
+    Invoke-ErpWrite ($stmts.ToArray()) $verify $cdbh $Database
   }
 
   'po-inbound-new' {   # atomic PO receive (cg_accept_account) + 1001 inbound draft (kc_account_master/detail with plan_no/plan_xh), status='新单' (audit on desktop ERP 011006)

@@ -675,6 +675,76 @@ def test_erp_stock_pick_plan_lines_and_create(tmp_path: Path, monkeypatch: pytes
     assert exc_ev.value.code == "UNKNOWN_ARG"
 
 
+def test_erp_stock_pick_large_batch_uses_items_file_and_caps_at_2000(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        pick_allow=["u_wxl"],
+        wecom_map={"by_wecom_id": {"u_wxl": {"bh": "wxl"}}},
+    )
+    _make_session(paths, "wxl", "newnuvo")
+    caller = {"contact_id": "dws:u_wxl", "chat_type": "dm"}
+
+    big_items = [
+        {
+            "item_no": f"1J201N{idx:04d}AQ",
+            "qty": idx + 1,
+            "location": "1-12-3-4-02",
+            "order_no": "PO.513915-美-4",
+            "plan_xh": str(930000 + idx),
+        }
+        for idx in range(250)
+    ]
+    captured: dict[str, Any] = {}
+
+    def fake_ps(_script: Path, args: list[str], timeout_s: float) -> tuple[int, str]:
+        if args[0] == "stock-new":
+            captured["args"] = list(args)
+            captured["timeout_s"] = timeout_s
+            fp = Path(args[args.index("-ItemsFile") + 1])
+            captured["file_path"] = fp
+            captured["file_existed"] = fp.is_file()
+            captured["file_text"] = fp.read_text(encoding="utf-8")
+        return 0, "f202605963~2002~f~新单~250~-~250~250~250~31375.0000"
+
+    res = erp_stock_pick.handle_request(
+        {"arguments": {"action": "create", "warehouse": "01", "items": big_items, "commit": False}, "caller": caller},
+        ps_runner=fake_ps,
+    )
+    assert res["ok"] is True
+    assert "-ItemsFile" in captured["args"]
+    assert "-Items" not in captured["args"]
+    assert captured["timeout_s"] == 180.0
+    assert captured["file_existed"] is True
+    lines = captured["file_text"].split(";")
+    assert len(lines) == 250
+    assert lines[0] == "1J201N0000AQ:1::1-12-3-4-02:PO.513915-美-4:930000"
+    assert not captured["file_path"].exists()
+    assert not captured["file_path"].parent.exists()
+
+    # Over 2000 lines must be rejected
+    with pytest.raises(AdapterError) as exc_max:
+        erp_stock_pick.handle_request(
+            {
+                "arguments": {
+                    "action": "create",
+                    "warehouse": "01",
+                    "items": [{"item_no": "IT1", "qty": 1} for _ in range(2001)],
+                },
+                "caller": caller,
+            },
+            ps_runner=fake_ps,
+        )
+    assert exc_max.value.code == "INVALID_ARG"
+
+    # erp.ps1 must stay pure CRLF and advertise -ItemsFile
+    ps1_raw = (Path(__file__).resolve().parents[1] / "services" / "sksoft_erp" / "erp.ps1").read_bytes()
+    assert b"\r\n" in ps1_raw and b"\n" not in ps1_raw.replace(b"\r\n", b"")
+    assert b"$ItemsFile" in ps1_raw and b"-ItemsFile" in ps1_raw
+
+
 # --------------------------------------------------------------------------- erp_purchase_inbound
 
 

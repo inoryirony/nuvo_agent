@@ -9,6 +9,7 @@ Never exposes `stock-audit` or any event other than `2002`.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -53,6 +55,9 @@ DB_LABELS: dict[str, str] = {
 }
 ENSURE_TIMEOUT_S = 30.0
 EXEC_TIMEOUT_S = 60.0
+LARGE_EXEC_TIMEOUT_S = 180.0
+MAX_CREATE_ITEMS = 2000
+ITEMS_FILE_THRESHOLD_CHARS = 8000
 PIPE_TIMEOUT_S = 12.0
 ALLOWED_ACTIONS = ("plan_lines", "create")
 
@@ -435,7 +440,7 @@ def describe_tools() -> dict[str, Any]:
                         "location": {"type": "string", "description": "action=create 可选：单据默认库位"},
                         "items": {
                             "type": "array",
-                            "description": "action=create 必填：领料明细数组（1~200 行）",
+                            "description": "action=create 必填：领料明细数组（1~2000 行）",
                             "items": {
                                 "type": "object",
                                 "additionalProperties": False,
@@ -646,8 +651,8 @@ def handle_request(
         raise AdapterError("INVALID_ARG", f"参数错误：dept_no 格式无效（收到：{dept_no}；常用 010501 制造部）。")
 
     items = args.get("items")
-    if not isinstance(items, list) or not items or len(items) > 200:
-        raise AdapterError("INVALID_ARG", "参数错误：items 必须包含 1~200 条领料明细。")
+    if not isinstance(items, list) or not items or len(items) > MAX_CREATE_ITEMS:
+        raise AdapterError("INVALID_ARG", f"参数错误：items 必须包含 1~{MAX_CREATE_ITEMS} 条领料明细。")
 
     serialized: list[str] = []
     for idx, row in enumerate(items, start=1):
@@ -695,6 +700,7 @@ def handle_request(
             fields.pop()
         serialized.append(":".join(fields))
 
+    items_payload = ";".join(serialized)
     # Hard-lock event_no=2002 (011008 workshop production picking draft; never stock-audit).
     erp_args: list[str] = [
         "stock-new",
@@ -704,9 +710,10 @@ def handle_request(
         warehouse,
         "-DeptNo",
         dept_no,
-        "-Items",
-        ";".join(serialized),
     ]
+    use_items_file = len(items_payload) > ITEMS_FILE_THRESHOLD_CHARS
+    if not use_items_file:
+        erp_args.extend(["-Items", items_payload])
 
     raw_bm = args.get("by_man")
     if raw_bm is not None and str(raw_bm).strip() != "":
@@ -753,7 +760,14 @@ def handle_request(
     if commit:
         erp_args.extend(["-Commit", "-Note", note])
 
-    exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, EXEC_TIMEOUT_S)
+    exec_timeout = LARGE_EXEC_TIMEOUT_S if len(items) > 200 else EXEC_TIMEOUT_S
+    with contextlib.ExitStack() as stack:
+        if use_items_file:
+            tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="nuvo_stock_pick_"))
+            items_file = Path(tmp_dir) / "items.txt"
+            items_file.write_text(items_payload, encoding="utf-8")
+            erp_args.extend(["-ItemsFile", str(items_file)])
+        exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, exec_timeout)
     clean_out = _sanitize_output(exec_out)
     mode_label = "正式落库（COMMIT，新单未扣账）" if commit else "预演模式（DRY-RUN，未落库）"
     header = f"[车间生产领料出库 2002 | {DB_LABELS[db]} | 仓库 {warehouse} | 部门 {dept_no} | 操作员 {bh} | {mode_label}]"
