@@ -32,7 +32,12 @@ from adapters._export_deliver import (  # noqa: E402
     is_bare_id_allowed_for_channel,
     parse_caller_identity,
 )
-from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
+from adapters._two_phase import (  # noqa: E402
+    AdapterError,
+    TwoPhaseGuard,
+    require_dm_only,
+    run_exec_cli,
+)
 from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
     extract_wecom_map_bh,
@@ -51,6 +56,23 @@ DB_LABELS: dict[str, str] = {
 ENSURE_TIMEOUT_S = 30.0
 EXEC_TIMEOUT_S = 60.0
 ALLOWED_ACTIONS = ("create", "cancel")
+PREVIEW_PREFIX = "ppo"
+PREVIEW_TTL_SEC = 300
+_KNOWN_PREVIEW_PREFIXES: tuple[str, ...] = (
+    "ppo",
+    "pspick",
+    "ppinb",
+    "pplan",
+    "pstock",
+    "p2001",
+    "ppoc",
+    "pmrp",
+    "pcgp",
+    "pproc",
+    "ppat",
+    "ptrk",
+    "pqa",
+)
 
 _ALLOWED_ARGS = frozenset(
     {
@@ -65,6 +87,7 @@ _ALLOWED_ARGS = frozenset(
         "stock_man",
         "stock_no",
         "commit",
+        "preview_token",
         "note",
     }
 )
@@ -248,7 +271,7 @@ def _check_access(caller: dict[str, Any], db: str) -> tuple[PoConfig, str]:
         require_dm_only(caller, message="群聊或非私聊会话不允许写入 ERP，请通过私聊办理采购订单。")
     allow_match = (
         f"{channel}:{bare_cid}" in cfg.allow_ids
-        or raw_cid in cfg.allow_ids
+        or (raw_cid != bare_cid and ":" in raw_cid and raw_cid in cfg.allow_ids)
         or (is_bare_id_allowed_for_channel(channel, bare_cid) and bare_cid in cfg.allow_ids)
     )
     if not allow_match:
@@ -320,6 +343,18 @@ def _default_ps_runner(script_path: Path, args: list[str], timeout_s: float) -> 
     return int(proc.returncode), combined
 
 
+def _make_guard(cfg: PoConfig) -> TwoPhaseGuard:
+    raw = (os.environ.get("NUVO_ERP_PO_PREVIEW_STORE") or "").strip()
+    store_path = Path(raw) if raw else (cfg.root_dir / "state" / "erp_po_preview_used.json")
+    return TwoPhaseGuard(
+        prefix=PREVIEW_PREFIX,
+        used_store_path=store_path,
+        ttl_sec=PREVIEW_TTL_SEC,
+        retention_sec=3600,
+        known_prefixes=_KNOWN_PREVIEW_PREFIXES,
+    )
+
+
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
@@ -335,8 +370,8 @@ def describe_tools() -> dict[str, Any]:
                 "description": (
                     "以当前私聊发件人绑定的 ERP 操作员身份执行采购订单录入（create，菜单 010707）或取消未确认的『新单』采购订单（cancel，菜单 010711）。\n"
                     "安全铁律：\n"
-                    "1) 默认 commit=false（DRY-RUN 事务预演，不会落库）。任何录入/取消都必须先跑一次 commit=false，经对方核对同意后再调 commit=true。\n"
-                    "2) commit=true 时必须填写 4~200 字单行审批说明 note。\n"
+                    "1) 默认 commit=false（DRY-RUN 事务预演，不会落库）。任何录入/取消都必须先跑一次 commit=false 拿到 preview_token，展示给对方核对同意后，于下一轮传 commit=true + preview_token + note 落库（严禁同轮自批）。\n"
+                    "2) commit=true 时必须填写 4~200 字单行审批说明 note 及预演签发的 preview_token。\n"
                     "3) 录单前先用 erp_query 核实供应商编号（client）、料号（item_no）和现行含税价。\n"
                     "4) 默认账套 newnuvo（新罗孚），税率默认 13%，币别默认 RMB。"
                 ),
@@ -379,6 +414,10 @@ def describe_tools() -> dict[str, Any]:
                         "commit": {
                             "type": "boolean",
                             "description": "是否真正落库。默认 false（DRY-RUN 预演不落库）",
+                        },
+                        "preview_token": {
+                            "type": "string",
+                            "description": "commit=true 时必填：由 commit=false 预演签发的单次令牌（不可同轮自批）",
                         },
                         "note": {"type": "string", "description": "commit=true 时必填：4~200 字单行审批说明"},
                     },
@@ -445,7 +484,15 @@ def handle_request(
         raise AdapterError("INVALID_ARG", f"不支持的操作类型：{raw_action!r}。")
     action = raw_action.strip()
 
+    caller_ch, _caller_raw, caller_bare = _caller_identity(caller)
     erp_args: list[str] = []
+    digest_payload: dict[str, Any] = {
+        "tool": "erp_po",
+        "action": action,
+        "db": db,
+        "operator": bh,
+        "caller_contact": f"{caller_ch}:{caller_bare}",
+    }
     if action == "create":
         client = str(args.get("client") or "").strip() if isinstance(args.get("client"), str) else ""
         if not _CLIENT_RE.match(client) or ".." in client or client.startswith("-"):
@@ -480,6 +527,11 @@ def handle_request(
                 serialized.append(f"{item_no}:{qty_str}")
 
         erp_args.extend(["po-new", "-Client", client, "-Items", ";".join(serialized)])
+        dd = ""
+        mc = ""
+        tr_norm = ""
+        dept = ""
+        sm = ""
 
         raw_dd = args.get("delivery_date")
         if raw_dd is not None and str(raw_dd).strip() != "":
@@ -503,7 +555,8 @@ def handle_request(
         if raw_tr is not None:
             if not _is_finite_number(raw_tr) or float(raw_tr) < 0 or float(raw_tr) > 100:
                 raise AdapterError("INVALID_ARG", f"参数错误：tax_rate 须在 0~100 之间（收到：{raw_tr}）。")
-            erp_args.extend(["-TaxRate", _format_decimal(float(raw_tr))])
+            tr_norm = _format_decimal(float(raw_tr))
+            erp_args.extend(["-TaxRate", tr_norm])
 
         raw_dept = args.get("dept_no")
         if raw_dept is not None and str(raw_dept).strip() != "":
@@ -522,11 +575,36 @@ def handle_request(
             if len(sm) > 30 or sm.startswith("-") or _CTRL_LINE_RE.search(sm):
                 raise AdapterError("INVALID_ARG", "参数错误：stock_man 格式无效。")
             erp_args.extend(["-StockMan", sm])
+        digest_payload.update(
+            {
+                "client": client,
+                "items": serialized,
+                "delivery_date": dd,
+                "money_code": mc,
+                "tax_rate": tr_norm,
+                "dept_no": dept,
+                "stock_man": sm,
+            }
+        )
     else:
         stock_no = str(args.get("stock_no") or "").strip() if isinstance(args.get("stock_no"), str) else ""
         if not _STOCK_NO_RE.match(stock_no) or ".." in stock_no or stock_no.startswith("-"):
             raise AdapterError("INVALID_ARG", "参数错误：请提供有效的采购单号 stock_no。")
         erp_args.extend(["po-status", stock_no, "-Status", "cancelled"])
+        digest_payload["stock_no"] = stock_no
+
+    raw_token = args.get("preview_token")
+    if raw_token is not None and not isinstance(raw_token, str):
+        raise AdapterError("INVALID_ARG", "preview_token 必须为字符串。")
+    preview_token = raw_token.strip() if isinstance(raw_token, str) else ""
+    guard = _make_guard(cfg)
+    if commit:
+        if not preview_token:
+            raise AdapterError(
+                "PREVIEW_REQUIRED",
+                "正式落库（commit=true）必须先执行 commit=false 预演并传入返回的 preview_token（不可同轮提交）。",
+            )
+        guard.preflight_commit_guard(preview_token, caller)
 
     run_ps = ps_runner or _default_ps_runner
     ensure_rc, ensure_out = run_ps(
@@ -544,6 +622,7 @@ def handle_request(
 
     erp_args.extend(["-Database", db, "-SessionFile", str(session_file)])
     if commit:
+        guard.consume(preview_token, digest_payload, caller)
         erp_args.extend(["-Commit", "-Note", note])
 
     exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, EXEC_TIMEOUT_S)
@@ -555,7 +634,7 @@ def handle_request(
     if exec_rc != 0:
         raise AdapterError("ERP_WRITE_FAILED", f"{header}\n执行未通过：\n{clean_out or '未知错误'}")
 
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "tool": "erp_po",
         "action": action,
@@ -564,6 +643,15 @@ def handle_request(
         "commit": commit,
         "text": f"{header}\n{clean_out}",
     }
+    if not commit:
+        minted = guard.mint(digest_payload, caller)
+        res["preview_token"] = minted
+        res["text"] = (
+            f"{header}\n{clean_out}\n"
+            f"preview_token={minted}\n"
+            "提示：请将明细展示给对方核对；仅在对方下一轮明确确认后，传入 commit=true、上述 preview_token 及 note 正式落库（严禁同轮自批）。"
+        )
+    return res
 
 
 def main() -> int:

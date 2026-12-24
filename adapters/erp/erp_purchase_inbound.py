@@ -34,7 +34,12 @@ from adapters._export_deliver import (  # noqa: E402
     is_bare_id_allowed_for_channel,
     parse_caller_identity,
 )
-from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
+from adapters._two_phase import (  # noqa: E402
+    AdapterError,
+    TwoPhaseGuard,
+    require_dm_only,
+    run_exec_cli,
+)
 from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
     extract_wecom_map_bh,
@@ -55,6 +60,23 @@ ENSURE_TIMEOUT_S = 30.0
 EXEC_TIMEOUT_S = 60.0
 PIPE_TIMEOUT_S = 12.0
 ALLOWED_ACTIONS = ("po_lines", "create")
+PREVIEW_PREFIX = "ppinb"
+PREVIEW_TTL_SEC = 300
+_KNOWN_PREVIEW_PREFIXES: tuple[str, ...] = (
+    "ppo",
+    "pspick",
+    "ppinb",
+    "pplan",
+    "pstock",
+    "p2001",
+    "ppoc",
+    "pmrp",
+    "pcgp",
+    "pproc",
+    "ppat",
+    "ptrk",
+    "pqa",
+)
 
 _ALLOWED_ARGS = frozenset(
     {
@@ -70,6 +92,7 @@ _ALLOWED_ARGS = frozenset(
         "allow_over",
         "allow_loc_mismatch",
         "commit",
+        "preview_token",
         "note",
     }
 )
@@ -262,7 +285,7 @@ def _check_access(caller: dict[str, Any], db: str) -> tuple[PurchaseInboundConfi
         require_dm_only(caller, message="采购收货入库仅限私聊办理，群聊禁止写入。")
     allow_match = (
         f"{channel}:{bare_cid}" in cfg.allow_ids
-        or raw_cid in cfg.allow_ids
+        or (raw_cid != bare_cid and ":" in raw_cid and raw_cid in cfg.allow_ids)
         or (is_bare_id_allowed_for_channel(channel, bare_cid) and bare_cid in cfg.allow_ids)
     )
     if not allow_match:
@@ -397,6 +420,18 @@ def _default_pipe_query(db: str, sql: str, max_rows: int) -> dict[str, Any]:
     return box.get("result") or {"ok": False, "cols": [], "rows": [], "error": "ERP 查询通道暂不可用"}
 
 
+def _make_guard(cfg: PurchaseInboundConfig) -> TwoPhaseGuard:
+    raw = (os.environ.get("NUVO_ERP_PURCHASE_INBOUND_PREVIEW_STORE") or "").strip()
+    store_path = Path(raw) if raw else (cfg.root_dir / "state" / "erp_purchase_inbound_preview_used.json")
+    return TwoPhaseGuard(
+        prefix=PREVIEW_PREFIX,
+        used_store_path=store_path,
+        ttl_sec=PREVIEW_TTL_SEC,
+        retention_sec=3600,
+        known_prefixes=_KNOWN_PREVIEW_PREFIXES,
+    )
+
+
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
@@ -421,7 +456,7 @@ def describe_tools() -> dict[str, Any]:
                     "以当前私聊发件人绑定的个人 ERP 操作员身份办理『采购收货 + 1001 采购入库新单草稿』（010718 + 011001）：\n"
                     "A) action='po_lines'：只读查询某采购订单（PO）的明细行、待收余量、单价与目标仓现存货位。\n"
                     "B) action='create'：在同一事务内同步生成采购收货记录与『新单』状态的 1001 采购入库单。\n"
-                    "Draft-Only 红线：默认 commit=false（DRY-RUN 回滚）；commit=true 必须填写 4~200 字单行确认说明 note，绝不自动审核扣账。"
+                    "Draft-Only 红线：默认 commit=false（DRY-RUN 回滚）；commit=true 必须于下一轮传入预演签发的 preview_token 及 4~200 字单行确认说明 note（严禁同轮自批），绝不自动审核扣账。"
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -463,6 +498,10 @@ def describe_tools() -> dict[str, Any]:
                         "allow_over": {"type": "boolean", "description": "action=create 可选：是否允许超额收货（默认 false）"},
                         "allow_loc_mismatch": {"type": "boolean", "description": "action=create 可选：是否允许覆盖现有货位（默认 false）"},
                         "commit": {"type": "boolean", "description": "action=create 可选：false=DRY-RUN 预演（默认）；true=正式生成新单草稿"},
+                        "preview_token": {
+                            "type": "string",
+                            "description": "action=create 且 commit=true 时必填：由 commit=false 预演签发的单次令牌（不可同轮自批）",
+                        },
                         "note": {"type": "string", "description": "commit=true 必填：4~200 字单行审批/确认说明"},
                     },
                 },
@@ -736,6 +775,35 @@ def handle_request(
         qty_str = _format_decimal(float(qty_raw))
         serialized.append(f"{xh_raw}:{qty_str}:{loc}" if loc else f"{xh_raw}:{qty_str}")
 
+    caller_ch, _caller_raw, caller_bare = _caller_identity(caller)
+    digest_payload: dict[str, Any] = {
+        "tool": "erp_purchase_inbound",
+        "action": "create",
+        "db": db,
+        "operator": bh,
+        "caller_contact": f"{caller_ch}:{caller_bare}",
+        "po_no": po_no,
+        "warehouse": warehouse,
+        "delivery_no": delivery_no,
+        "dept_no": dept_no,
+        "remark": remark,
+        "allow_over": allow_over,
+        "allow_loc_mismatch": allow_loc_mismatch,
+        "items": serialized,
+    }
+    raw_token = args.get("preview_token")
+    if raw_token is not None and not isinstance(raw_token, str):
+        raise AdapterError("INVALID_ARG", "preview_token 必须为字符串。")
+    preview_token = raw_token.strip() if isinstance(raw_token, str) else ""
+    guard = _make_guard(cfg)
+    if commit:
+        if not preview_token:
+            raise AdapterError(
+                "PREVIEW_REQUIRED",
+                "正式落库（commit=true）必须先执行 commit=false 预演并传入返回的 preview_token（不可同轮提交）。",
+            )
+        guard.preflight_commit_guard(preview_token, caller)
+
     run_ps = ps_runner or _default_ps_runner
     ensure_rc, ensure_out = run_ps(
         cfg.bridge_path,
@@ -776,6 +844,7 @@ def handle_request(
     if allow_loc_mismatch:
         erp_args.append("-AllowLocMismatch")
     if commit:
+        guard.consume(preview_token, digest_payload, caller)
         erp_args.extend(["-Commit", "-Note", note])
 
     exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, EXEC_TIMEOUT_S)
@@ -799,12 +868,7 @@ def handle_request(
             )
             break
 
-    footer = (
-        "\n下一步：单据已生成为「新单」草稿（未入库存总账），请到桌面 ERP「011006 采购入库审核」核对后点审核生效。"
-        if commit
-        else "\n提示：以上为 DRY-RUN 事务预演（已自动回滚，未写入 ERP）；请将明细展示给对方核对，经明确同意后再用 commit=true 落库。"
-    )
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "tool": "erp_purchase_inbound",
         "action": "create",
@@ -814,8 +878,20 @@ def handle_request(
         "warehouse": warehouse,
         "operator": bh,
         "commit": commit,
-        "text": f"{header}{parsed_summary}\n\n原始回执：\n{clean_out}{footer}",
+        "text": "",
     }
+    if commit:
+        footer = "\n下一步：单据已生成为「新单」草稿（未入库存总账），请到桌面 ERP「011006 采购入库审核」核对后点审核生效。"
+        res["text"] = f"{header}{parsed_summary}\n\n原始回执：\n{clean_out}{footer}"
+    else:
+        minted = guard.mint(digest_payload, caller)
+        res["preview_token"] = minted
+        footer = (
+            f"\npreview_token={minted}"
+            "\n提示：以上为 DRY-RUN 事务预演（已自动回滚，未写入 ERP）；请将明细展示给对方核对，经下一轮明确同意后传入 commit=true、上述 preview_token 及 note 落库（严禁同轮自批）。"
+        )
+        res["text"] = f"{header}{parsed_summary}\n\n原始回执：\n{clean_out}{footer}"
+    return res
 
 
 def main() -> int:

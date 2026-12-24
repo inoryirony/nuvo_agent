@@ -37,7 +37,12 @@ from adapters._export_deliver import (  # noqa: E402
     parse_caller_identity,
 )
 from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
-from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
+from adapters._two_phase import (  # noqa: E402
+    AdapterError,
+    TwoPhaseGuard,
+    require_dm_only,
+    run_exec_cli,
+)
 from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
     extract_wecom_map_bh,
@@ -62,6 +67,23 @@ MAX_ITEMS_FILE_BYTES = 2 * 1024 * 1024
 ITEMS_FILE_THRESHOLD_CHARS = 8000
 PIPE_TIMEOUT_S = 12.0
 ALLOWED_ACTIONS = ("plan_lines", "create")
+PREVIEW_PREFIX = "pspick"
+PREVIEW_TTL_SEC = 300
+_KNOWN_PREVIEW_PREFIXES: tuple[str, ...] = (
+    "ppo",
+    "pspick",
+    "ppinb",
+    "pplan",
+    "pstock",
+    "p2001",
+    "ppoc",
+    "pmrp",
+    "pcgp",
+    "pproc",
+    "ppat",
+    "ptrk",
+    "pqa",
+)
 
 _ALLOWED_ARGS = frozenset(
     {
@@ -81,6 +103,7 @@ _ALLOWED_ARGS = frozenset(
         "items",
         "items_file",
         "commit",
+        "preview_token",
         "note",
     }
 )
@@ -266,7 +289,7 @@ def _check_access(caller: dict[str, Any], db: str) -> tuple[StockPickConfig, str
         require_dm_only(caller, message="群聊或非私聊会话不允许写入 ERP，请通过私聊办理生产领料单。")
     allow_match = (
         f"{channel}:{bare_cid}" in cfg.allow_ids
-        or raw_cid in cfg.allow_ids
+        or (raw_cid != bare_cid and ":" in raw_cid and raw_cid in cfg.allow_ids)
         or (is_bare_id_allowed_for_channel(channel, bare_cid) and bare_cid in cfg.allow_ids)
     )
     if not allow_match:
@@ -401,6 +424,18 @@ def _default_pipe_query(db: str, sql: str, max_rows: int) -> dict[str, Any]:
     return box.get("result") or {"ok": False, "cols": [], "rows": [], "error": "ERP 查询通道暂不可用"}
 
 
+def _make_guard(cfg: StockPickConfig) -> TwoPhaseGuard:
+    raw = (os.environ.get("NUVO_ERP_STOCK_PICK_PREVIEW_STORE") or "").strip()
+    store_path = Path(raw) if raw else (cfg.root_dir / "state" / "erp_stock_pick_preview_used.json")
+    return TwoPhaseGuard(
+        prefix=PREVIEW_PREFIX,
+        used_store_path=store_path,
+        ttl_sec=PREVIEW_TTL_SEC,
+        retention_sec=3600,
+        known_prefixes=_KNOWN_PREVIEW_PREFIXES,
+    )
+
+
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
@@ -418,7 +453,7 @@ def describe_tools() -> dict[str, Any]:
                     "A) action='plan_lines'：只读查询某生产订单的待领料计划行。\n"
                     "B) action='create'：开具『新单』状态的生产领料出库单（不扣库存、不触发审核）。\n"
                     "单张领料单上限 2000 行；明细超过 200 行时请先写成会话目录内 JSON 文件再用 items_file 传入。\n"
-                    "默认 commit=false（DRY-RUN 事务预演并回滚）；commit=true 必须填写 4~200 字单行 note。"
+                    "默认 commit=false（DRY-RUN 事务预演并回滚）；commit=true 必须于下一轮传入预演签发的 preview_token 及 4~200 字单行 note（严禁同轮自批）。"
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -468,6 +503,10 @@ def describe_tools() -> dict[str, Any]:
                             "description": "action=create 可选：会话工作目录内（如 tmp/items.json）的领料明细 JSON 数组文件路径（1~2000 行，≤2MB，与 items 二选一，大批量领料单优先使用以节省输出 token）",
                         },
                         "commit": {"type": "boolean", "description": "action=create 有效：默认 false（DRY-RUN 预演不落库）"},
+                        "preview_token": {
+                            "type": "string",
+                            "description": "action=create 且 commit=true 时必填：由 commit=false 预演签发的单次令牌（不可同轮自批）",
+                        },
                         "note": {"type": "string", "description": "commit=true 时必填：4~200 字单行审批说明"},
                     },
                 },
@@ -845,6 +884,7 @@ def handle_request(
     if not use_items_file:
         erp_args.extend(["-Items", items_payload])
 
+    bm = ""
     raw_bm = args.get("by_man")
     if raw_bm is not None and str(raw_bm).strip() != "":
         if not isinstance(raw_bm, str):
@@ -854,6 +894,7 @@ def handle_request(
             raise AdapterError("INVALID_ARG", "参数错误：by_man 格式无效。")
         erp_args.extend(["-ByMan", bm])
 
+    dj = ""
     raw_dj = args.get("dj_no")
     if raw_dj is not None and str(raw_dj).strip() != "":
         if not isinstance(raw_dj, str):
@@ -863,6 +904,7 @@ def handle_request(
             raise AdapterError("INVALID_ARG", "参数错误：dj_no 格式无效。")
         erp_args.extend(["-DjNo", dj])
 
+    def_loc = ""
     raw_loc = args.get("location")
     if raw_loc is not None and str(raw_loc).strip() != "":
         if not isinstance(raw_loc, str):
@@ -871,6 +913,33 @@ def handle_request(
         if len(def_loc) > 40 or def_loc.startswith("-") or _LOC_ORD_BAD_RE.search(def_loc):
             raise AdapterError("INVALID_ARG", "参数错误：location 格式无效。")
         erp_args.extend(["-Location", def_loc])
+
+    caller_ch, _caller_raw, caller_bare = _caller_identity(caller)
+    digest_payload: dict[str, Any] = {
+        "tool": "erp_stock_pick",
+        "action": "create",
+        "db": db,
+        "operator": bh,
+        "caller_contact": f"{caller_ch}:{caller_bare}",
+        "warehouse": warehouse,
+        "dept_no": dept_no,
+        "by_man": bm,
+        "dj_no": dj,
+        "location": def_loc,
+        "items": serialized,
+    }
+    raw_token = args.get("preview_token")
+    if raw_token is not None and not isinstance(raw_token, str):
+        raise AdapterError("INVALID_ARG", "preview_token 必须为字符串。")
+    preview_token = raw_token.strip() if isinstance(raw_token, str) else ""
+    guard = _make_guard(cfg)
+    if commit:
+        if not preview_token:
+            raise AdapterError(
+                "PREVIEW_REQUIRED",
+                "正式落库（commit=true）必须先执行 commit=false 预演并传入返回的 preview_token（不可同轮提交）。",
+            )
+        guard.preflight_commit_guard(preview_token, caller)
 
     run_ps = ps_runner or _default_ps_runner
     ensure_rc, ensure_out = run_ps(
@@ -888,6 +957,7 @@ def handle_request(
 
     erp_args.extend(["-Database", db, "-SessionFile", str(session_file)])
     if commit:
+        guard.consume(preview_token, digest_payload, caller)
         erp_args.extend(["-Commit", "-Note", note])
 
     exec_timeout = LARGE_EXEC_TIMEOUT_S if len(items) > 200 else EXEC_TIMEOUT_S
@@ -905,12 +975,7 @@ def handle_request(
     if exec_rc != 0:
         raise AdapterError("ERP_WRITE_FAILED", f"{header}\n执行未通过：\n{clean_out or '未知错误'}")
 
-    footer = (
-        "\n提示：单据已生成为『新单』，未扣减库存；请在桌面 ERP『车间生产领料出库』核对后交仓库审核（如为模拟练习，核对完可直接删除该新单）。"
-        if commit
-        else "\n提示：以上为 DRY-RUN 事务预演结果，尚未写入 ERP；经对方明确确认后再使用 commit=true 落库。"
-    )
-    return {
+    res: dict[str, Any] = {
         "ok": True,
         "tool": "erp_stock_pick",
         "action": "create",
@@ -919,8 +984,22 @@ def handle_request(
         "dept_no": dept_no,
         "operator": bh,
         "commit": commit,
-        "text": f"{header}\n{clean_out}{footer}",
+        "text": "",
     }
+    if commit:
+        footer = (
+            "\n提示：单据已生成为『新单』，未扣减库存；请在桌面 ERP『车间生产领料出库』核对后交仓库审核（如为模拟练习，核对完可直接删除该新单）。"
+        )
+        res["text"] = f"{header}\n{clean_out}{footer}"
+    else:
+        minted = guard.mint(digest_payload, caller)
+        res["preview_token"] = minted
+        footer = (
+            f"\npreview_token={minted}"
+            "\n提示：以上为 DRY-RUN 事务预演结果，尚未写入 ERP；经对方下一轮明确确认后，传入 commit=true、上述 preview_token 及 note 落库（严禁同轮自批）。"
+        )
+        res["text"] = f"{header}\n{clean_out}{footer}"
+    return res
 
 
 def main() -> int:

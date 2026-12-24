@@ -88,13 +88,35 @@ def _isolated_adapter_env(base_dir: Path) -> Generator[None, None, None]:
     qms_imports = qms_root / "imports"
     for d in (erp_root, qms_root, qms_txt, qms_tpl, qms_official, qms_imports):
         d.mkdir(parents=True, exist_ok=True)
+    fake_bridge = erp_root / "erp-bridge.ps1"
+    fake_bridge.write_text("# stub\n", encoding="utf-8")
+    fake_erp_cli = erp_root / "erp.ps1"
+    fake_erp_cli.write_text("# stub\n", encoding="utf-8")
+    (erp_root / "sessions").mkdir(parents=True, exist_ok=True)
     fake_agent_cfg = base_dir / "agent.json"
     fake_agent_cfg.write_text(
-        json.dumps({"features": {"write": True, "group_write": False}, "protected_ops": ["mll", "agent001"]}),
+        json.dumps(
+            {
+                "features": {"write": True, "group_write": False},
+                "protected_ops": ["mll", "agent001"],
+                "po_write_allowlist": {"dingtalk_ids": ["buyer_demo"], "wecom_ids": []},
+                "stock_pick_allowlist": {"dingtalk_ids": ["wh_demo"], "wecom_ids": []},
+                "purchase_inbound_allowlist": {"dingtalk_ids": ["wh_demo"], "wecom_ids": []},
+                "paths": {
+                    "root": str(erp_root),
+                    "bridge": str(fake_bridge),
+                    "erp_cli": str(fake_erp_cli),
+                    "sessions_dir": str(erp_root / "sessions"),
+                },
+            }
+        ),
         encoding="utf-8",
     )
     fake_wecom_map = base_dir / "erp-wecom-map.json"
-    fake_wecom_map.write_text(json.dumps({"dws:buyer_demo": {"bh": "wxj"}, "dws:wh_demo": {"bh": "zly"}}), encoding="utf-8")
+    fake_wecom_map.write_text(
+        json.dumps({"by_wecom_id": {"dws:buyer_demo": {"bh": "wxj"}, "dws:wh_demo": {"bh": "zly"}}}),
+        encoding="utf-8",
+    )
     fake_erp_query = base_dir / "erp_query.py"
     fake_erp_query.write_text("# stub\n", encoding="utf-8")
     fake_perm_flow = base_dir / "perm_flow.py"

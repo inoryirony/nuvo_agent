@@ -41,6 +41,10 @@ def _clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
         "DWS_ERP_PIPE_PATH",
         "DWS_TASK_CONTEXT",
         "DWS_TASK_CONTEXT_FILE",
+        "NUVO_PREVIEW_SECRET",
+        "NUVO_ERP_PO_PREVIEW_STORE",
+        "NUVO_ERP_STOCK_PICK_PREVIEW_STORE",
+        "NUVO_ERP_PURCHASE_INBOUND_PREVIEW_STORE",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -103,6 +107,12 @@ def _setup_erp_env(
     monkeypatch.setenv("DWS_ERP_QUERY_SCRIPT", str(q_script))
     monkeypatch.setenv("DWS_PERM_FLOW_SCRIPT", str(p_script))
     monkeypatch.setenv("DWS_ERP_EXPORT_DIR", str(exports))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-secret-key-erp-legacy")
+    state_dir = root / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("NUVO_ERP_PO_PREVIEW_STORE", str(state_dir / "erp_po_preview_used.json"))
+    monkeypatch.setenv("NUVO_ERP_STOCK_PICK_PREVIEW_STORE", str(state_dir / "erp_stock_pick_preview_used.json"))
+    monkeypatch.setenv("NUVO_ERP_PURCHASE_INBOUND_PREVIEW_STORE", str(state_dir / "erp_purchase_inbound_preview_used.json"))
 
     map_path = root / "erp-wecom-map.json"
     if create_wecom_map:
@@ -521,6 +531,8 @@ def test_erp_po_gates_validation_and_ps_invocation(tmp_path: Path, monkeypatch: 
         ps_runner=fake_ps,
     )
     assert r_dry["ok"] is True and r_dry["commit"] is False
+    assert r_dry["preview_token"].startswith("ppo.")
+    assert f"preview_token={r_dry['preview_token']}" in r_dry["text"]
     assert "[internal-path]" in r_dry["text"] and "ERP基础表" in r_dry["text"] and "erp.ps1" not in r_dry["text"]
     assert ps_calls[0][1] == ["ensure", "-Bh", "kss", "-Database", "newnuvo"]
     exec_args = ps_calls[1][1]
@@ -536,8 +548,22 @@ def test_erp_po_gates_validation_and_ps_invocation(tmp_path: Path, monkeypatch: 
         )
     assert exc_note.value.code == "INVALID_ARG"
 
+    r_cancel_dry = erp_po.handle_request(
+        {"arguments": {"action": "cancel", "stock_no": "PO1234", "commit": False}, "caller": {**caller, "run_id": "po-run-1"}},
+        ps_runner=fake_ps,
+    )
+    assert r_cancel_dry["preview_token"].startswith("ppo.")
     r_cancel = erp_po.handle_request(
-        {"arguments": {"action": "cancel", "stock_no": "PO1234", "commit": True, "note": "柯尚水同意取消"}, "caller": caller},
+        {
+            "arguments": {
+                "action": "cancel",
+                "stock_no": "PO1234",
+                "commit": True,
+                "preview_token": r_cancel_dry["preview_token"],
+                "note": "柯尚水同意取消",
+            },
+            "caller": {**caller, "run_id": "po-run-2"},
+        },
         ps_runner=fake_ps,
     )
     assert r_cancel["commit"] is True
@@ -689,19 +715,30 @@ def test_erp_stock_pick_plan_lines_and_create(tmp_path: Path, monkeypatch: pytes
         ps_calls.append(args)
         return 0, "ok f2026122301 kc_kczz"
 
+    create_items = [
+        {"item_no": "IT1", "qty": 5},
+        {"item_no": "IT2", "qty": 3, "price": 1.5, "location": "A-01", "order_no": "PO1", "plan_xh": "123"},
+    ]
+    r_create_dry = erp_stock_pick.handle_request(
+        {
+            "arguments": {"action": "create", "warehouse": "01", "items": create_items, "commit": False},
+            "caller": {**caller, "run_id": "sp-run-1"},
+        },
+        ps_runner=fake_ps,
+    )
+    assert r_create_dry["preview_token"].startswith("pspick.")
+    ps_calls.clear()
     r_create = erp_stock_pick.handle_request(
         {
             "arguments": {
                 "action": "create",
                 "warehouse": "01",
-                "items": [
-                    {"item_no": "IT1", "qty": 5},
-                    {"item_no": "IT2", "qty": 3, "price": 1.5, "location": "A-01", "order_no": "PO1", "plan_xh": "123"},
-                ],
+                "items": create_items,
                 "commit": True,
+                "preview_token": r_create_dry["preview_token"],
                 "note": "王晓莲同意开立领料单",
             },
-            "caller": caller,
+            "caller": {**caller, "run_id": "sp-run-2"},
         },
         ps_runner=fake_ps,
     )
@@ -869,20 +906,30 @@ def test_erp_purchase_inbound_po_lines_create_and_safety(tmp_path: Path, monkeyp
         ps_calls.append(args)
         return 0, "AC202612001~s202612345~新单~2~S001~30~36.00"
 
+    in_args = {
+        "action": "create",
+        "po_no": "2026003089",
+        "delivery_no": "2103238",
+        "items": [{"po_xh": 1, "qty": 10, "location": "A1"}, {"po_xh": 2, "qty": 20}],
+        "allow_over": True,
+        "allow_loc_mismatch": True,
+        "remark": "加急",
+    }
+    r_in_dry = erp_purchase_inbound.handle_request(
+        {"arguments": {**in_args, "commit": False}, "caller": {**caller, "run_id": "pi-run-1"}},
+        ps_runner=fake_ps,
+    )
+    assert r_in_dry["preview_token"].startswith("ppinb.")
+    ps_calls.clear()
     r_in = erp_purchase_inbound.handle_request(
         {
             "arguments": {
-                "action": "create",
-                "po_no": "2026003089",
-                "delivery_no": "2103238",
-                "items": [{"po_xh": 1, "qty": 10, "location": "A1"}, {"po_xh": 2, "qty": 20}],
-                "allow_over": True,
-                "allow_loc_mismatch": True,
-                "remark": "加急",
+                **in_args,
                 "commit": True,
+                "preview_token": r_in_dry["preview_token"],
                 "note": "赵利燕确认：PO 2026003089 入库",
             },
-            "caller": caller,
+            "caller": {**caller, "run_id": "pi-run-2"},
         },
         ps_runner=fake_ps,
     )
@@ -1467,4 +1514,169 @@ def test_erp_stock_pick_items_file_containment_and_large_draft(tmp_path: Path, m
     props = tool_spec["inputSchema"]["properties"]
     assert "items_file" in props
     assert "1~2000" in props["items"]["description"]
+    assert "preview_token" in props
+
+
+def test_legacy_write_adapters_two_phase_guard_security(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        po_allow=["u_po"],
+        pick_allow=["u_pick"],
+        inbound_allow=["u_in"],
+        wecom_map={
+            "by_wecom_id": {
+                "u_po": {"bh": "kss"},
+                "u_pick": {"bh": "wxl"},
+                "u_in": {"bh": "zly"},
+            }
+        },
+    )
+    for bh in ("kss", "wxl", "zly"):
+        _make_session(paths, bh, "newnuvo")
+
+    lane_dir = tmp_path / "lane_sp"
+    (lane_dir / "tmp").mkdir(parents=True)
+    sp_items_file = lane_dir / "tmp" / "pick.json"
+    sp_items_file.write_text(json.dumps([{"item_no": "IT1", "qty": 2}]), encoding="utf-8")
+
+    cases = [
+        (
+            erp_po,
+            "ppo",
+            {"contact_id": "dws:u_po", "chat_type": "dm"},
+            {"action": "cancel", "stock_no": "PO20261201"},
+            {"action": "cancel", "stock_no": "PO20261202"},
+        ),
+        (
+            erp_stock_pick,
+            "pspick",
+            {"contact_id": "dws:u_pick", "chat_type": "dm", "lane_dir": str(lane_dir)},
+            {"action": "create", "warehouse": "01", "items_file": "tmp/pick.json"},
+            {"action": "create", "warehouse": "01", "items": [{"item_no": "IT1", "qty": 9}]},
+        ),
+        (
+            erp_purchase_inbound,
+            "ppinb",
+            {"contact_id": "dws:u_in", "chat_type": "dm"},
+            {"action": "create", "po_no": "2026003089", "delivery_no": "D1", "items": [{"po_xh": 1, "qty": 10}]},
+            {"action": "create", "po_no": "2026003089", "delivery_no": "D1", "items": [{"po_xh": 1, "qty": 11}]},
+        ),
+    ]
+
+    ps_calls: list[tuple[str, list[str]]] = []
+
+    def fake_ps(_script: Path, args: list[str], _t: float) -> tuple[int, str]:
+        ps_calls.append((str(args[0]), list(args)))
+        return 0, "ok"
+
+    minted_tokens: dict[str, str] = {}
+    for mod, prefix, base_caller, base_args, tampered_args in cases:
+        ps_calls.clear()
+        # 1) Missing preview_token -> PREVIEW_REQUIRED before any ps call
+        with pytest.raises(AdapterError) as exc_miss:
+            mod.handle_request(
+                {"arguments": {**base_args, "commit": True, "note": "确认正式提交测试单"}, "caller": {**base_caller, "run_id": "r-miss"}},
+                ps_runner=fake_ps,
+            )
+        assert exc_miss.value.code == "PREVIEW_REQUIRED"
+        assert ps_calls == []
+
+        # 2) Dry-run mints token with expected prefix
+        dry = mod.handle_request(
+            {"arguments": {**base_args, "commit": False}, "caller": {**base_caller, "run_id": "r-dry"}},
+            ps_runner=fake_ps,
+        )
+        tok = dry["preview_token"]
+        assert tok.startswith(f"{prefix}.")
+        assert f"preview_token={tok}" in dry["text"]
+        minted_tokens[prefix] = tok
+
+        # 3) Same-turn commit -> SAME_TURN_COMMIT_FORBIDDEN before any ps call
+        ps_calls.clear()
+        with pytest.raises(AdapterError) as exc_same:
+            mod.handle_request(
+                {"arguments": {**base_args, "commit": True, "preview_token": tok, "note": "确认正式提交测试单"}, "caller": {**base_caller, "run_id": "r-dry"}},
+                ps_runner=fake_ps,
+            )
+        assert exc_same.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+        assert ps_calls == []
+
+        # 4) Tampered payload (e.g. qty/stock_no) -> PREVIEW_MISMATCH before -Commit
+        ps_calls.clear()
+        with pytest.raises(AdapterError) as exc_tamper:
+            mod.handle_request(
+                {"arguments": {**tampered_args, "commit": True, "preview_token": tok, "note": "确认正式提交测试单"}, "caller": {**base_caller, "run_id": "r-next"}},
+                ps_runner=fake_ps,
+            )
+        assert exc_tamper.value.code == "PREVIEW_MISMATCH"
+        assert not any("-Commit" in a for _, a in ps_calls)
+
+        # 5) Legitimate next-turn commit succeeds
+        ps_calls.clear()
+        ok_res = mod.handle_request(
+            {"arguments": {**base_args, "commit": True, "preview_token": tok, "note": "确认正式提交测试单"}, "caller": {**base_caller, "run_id": "r-next"}},
+            ps_runner=fake_ps,
+        )
+        assert ok_res["ok"] is True and ok_res["commit"] is True
+        assert any("-Commit" in a for _, a in ps_calls)
+
+        # 6) Replay -> PREVIEW_ALREADY_USED before any ps call
+        ps_calls.clear()
+        with pytest.raises(AdapterError) as exc_replay:
+            mod.handle_request(
+                {"arguments": {**base_args, "commit": True, "preview_token": tok, "note": "确认正式提交测试单"}, "caller": {**base_caller, "run_id": "r-next-2"}},
+                ps_runner=fake_ps,
+            )
+        assert exc_replay.value.code == "PREVIEW_ALREADY_USED"
+        assert ps_calls == []
+
+    # 7) Cross-tool token prefix mix rejected with PREVIEW_MISMATCH
+    for mod, wrong_prefix, base_caller, base_args, _ in (
+        (erp_po, "pspick", cases[0][2], cases[0][3], cases[0][4]),
+        (erp_stock_pick, "ppinb", cases[1][2], cases[1][3], cases[1][4]),
+        (erp_purchase_inbound, "ppo", cases[2][2], cases[2][3], cases[2][4]),
+    ):
+        ps_calls.clear()
+        with pytest.raises(AdapterError) as exc_cross:
+            mod.handle_request(
+                {
+                    "arguments": {**base_args, "commit": True, "preview_token": minted_tokens[wrong_prefix], "note": "跨工具令牌测试"},
+                    "caller": {**base_caller, "run_id": "r-cross"},
+                },
+                ps_runner=fake_ps,
+            )
+        assert exc_cross.value.code == "PREVIEW_MISMATCH"
+        assert ps_calls == []
+
+    # 8) Read-only actions stay unaffected (no preview_token needed or minted)
+    r_pl = erp_stock_pick.handle_request(
+        {"arguments": {"action": "plan_lines", "order_no": "PO.1"}, "caller": cases[1][2]},
+        pipe_query=lambda _d, _s, _m: {"ok": True, "cols": ["plan_xh"], "rows": []},
+    )
+    assert r_pl["ok"] is True and "preview_token" not in r_pl
+    r_po_l = erp_purchase_inbound.handle_request(
+        {"arguments": {"action": "po_lines", "po_no": "2026003089"}, "caller": cases[2][2]},
+        pipe_query=lambda _d, _s, _m: {"ok": True, "cols": [], "rows": []},
+    )
+    assert r_po_l["ok"] is True and "preview_token" not in r_po_l
+
+    # 9) Mutating items_file between dry-run and commit is blocked by digest check
+    sp_items_file.write_text(json.dumps([{"item_no": "IT1", "qty": 3}]), encoding="utf-8")
+    dry_file = erp_stock_pick.handle_request(
+        {"arguments": {**cases[1][3], "commit": False}, "caller": {**cases[1][2], "run_id": "rf-1"}},
+        ps_runner=fake_ps,
+    )
+    sp_items_file.write_text(json.dumps([{"item_no": "IT1", "qty": 99}]), encoding="utf-8")
+    ps_calls.clear()
+    with pytest.raises(AdapterError) as exc_file:
+        erp_stock_pick.handle_request(
+            {
+                "arguments": {**cases[1][3], "commit": True, "preview_token": dry_file["preview_token"], "note": "文件篡改测试"},
+                "caller": {**cases[1][2], "run_id": "rf-2"},
+            },
+            ps_runner=fake_ps,
+        )
+    assert exc_file.value.code == "PREVIEW_MISMATCH"
+    assert not any("-Commit" in a for _, a in ps_calls)
 
