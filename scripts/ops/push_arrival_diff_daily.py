@@ -273,7 +273,6 @@ def main(argv: list[str] | None = None) -> int:
         target_flag, target,
         "--file", f"./{os.path.basename(xlsx_path)}",
         "--idempotency-key", f"arrival-diff-{date_str}-{month}-xlsx",
-        "--wait-delivery",
         "--yes",
         "-f", "json",
     ]

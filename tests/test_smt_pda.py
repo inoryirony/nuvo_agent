@@ -2770,6 +2770,7 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
         assert "--file" in cmd_file
         file_arg = cmd_file[cmd_file.index("--file") + 1]
         assert file_arg.startswith("./arrival_diff_") and file_arg.endswith(".xlsx")
+        assert "--wait-delivery" not in cmd_file
         assert "--yes" in cmd_file
 
         # Verify --group flag routing and failedCount error detection
