@@ -483,7 +483,10 @@ def describe_tools() -> dict[str, Any]:
                             "description": "修理结果 (required, non-empty).",
                         },
                         "repairer": {"type": "string", "description": "修理员 (optional)."},
-                        "material_model": {"type": "string", "description": "物料型号 (optional)."},
+                        "material_model": {
+                            "type": "string",
+                            "description": "物料型号 (optional; pass empty string '' to clear to NULL).",
+                        },
                         "recheck_date": {"type": "string", "description": "复检日期 (YYYY-MM-DD, optional)."},
                         "recheck_result": {"type": "string", "description": "复检结果, e.g. '合格' / '不合格' (optional)."},
                         "recheck_inspector": {"type": "string", "description": "复检检验员 (optional)."},
@@ -987,8 +990,8 @@ def build_repair_plan(
     }
     if repairer:
         updates["修理员"] = repairer
-    if material_model:
-        updates["物料型号"] = material_model
+    if "material_model" in args and args.get("material_model") is not None:
+        updates["物料型号"] = material_model if material_model else None
     if recheck_date:
         updates["复检日期"] = recheck_date
     if recheck_result:

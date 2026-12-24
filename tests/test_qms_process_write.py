@@ -1074,3 +1074,85 @@ def test_process_commit_requires_dm_only() -> None:
                 }
             )
         assert exc_repair.value.code == "DM_ONLY"
+
+
+def test_repair_clear_material_model_with_empty_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    existing_row = _sample_db_row(过程ID=1001, 班组="二工段装配一", 物料型号="V100")
+    monkeypatch.setattr(qpw, "lookup_process_rows", lambda **kwargs: [dict(existing_row)])
+    exec_calls: list[dict] = []
+
+    def fake_exec(**kwargs: object) -> dict:
+        exec_calls.append(dict(kwargs))
+        updates = kwargs["updates"]
+        assert isinstance(updates, dict)
+        return {
+            "ok": True,
+            "before": {"物料型号": "V100"},
+            "after": {"物料型号": updates.get("物料型号")},
+            "diff": [{"column": "物料型号", "before": "V100", "after": updates.get("物料型号")}],
+            "audit_log": "audit.jsonl",
+        }
+
+    monkeypatch.setattr(qpw, "execute_process_repair", fake_exec)
+
+    # 1) Omitting material_model or passing None preserves existing value
+    dry_omit = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_id": 1001, "repair_result": "调整"},
+        }
+    )
+    assert "物料型号" not in dry_omit["updates"]
+
+    dry_none = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_id": 1001, "repair_result": "调整", "material_model": None},
+        }
+    )
+    assert "物料型号" not in dry_none["updates"]
+
+    # 2) Explicit "" and whitespace-only strings clear 物料型号 to SQL NULL
+    dry_ws = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_id": 1001, "repair_result": "调整", "material_model": "   "},
+        }
+    )
+    assert "物料型号" in dry_ws["updates"]
+    assert dry_ws["updates"]["物料型号"] is None
+
+    dry_empty = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_id": 1001, "repair_result": "调整", "material_model": ""},
+        }
+    )
+    assert "物料型号" in dry_empty["updates"]
+    assert dry_empty["updates"]["物料型号"] is None
+    assert {"column": "物料型号", "before": "V100", "after": None} in dry_empty["diff"]
+
+    # 3) Commit consumes preview_token and passes {"物料型号": None} to executor
+    commit_res = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {
+                "process_id": 1001,
+                "repair_result": "调整",
+                "material_model": "",
+                "commit": True,
+                "preview_token": dry_empty["preview_token"],
+                "note": "王晓连确认清空物料型号",
+            },
+        }
+    )
+    assert commit_res["ok"] is True
+    assert len(exec_calls) == 1
+    assert "物料型号" in exec_calls[0]["updates"]
+    assert exec_calls[0]["updates"]["物料型号"] is None
+    assert commit_res["after"]["物料型号"] is None
