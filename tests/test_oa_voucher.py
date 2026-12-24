@@ -1078,6 +1078,13 @@ def _detail_with_attachments() -> dict:
                     },
                     {
                         "spaceId": "30122444787",
+                        "fileName": "archive.zip",
+                        "fileSize": 4096,
+                        "fileType": "zip",
+                        "fileId": "248023426465",
+                    },
+                    {
+                        "spaceId": "30122444787",
                         "fileName": "bad_host.pdf",
                         "fileSize": 512,
                         "fileType": "pdf",
@@ -1139,13 +1146,23 @@ def test_render_lists_attachments_without_downloading_by_default(
     assert res["ok"] is True
     assert res["attachments_truncated"] is False
     assert res["attachment_counts"] == {
-        "total": 6,
+        "total": 7,
         "downloaded": 0,
-        "printable": 5,
+        "printable": 6,
         "skipped": 0,
         "failed": 0,
     }
     assert res["printable_files"] == [res["pdf_path"]]
+    assert res["total_printable_pages"] == 1
+    assert res["printable_items"] == [
+        {
+            "path": res["pdf_path"],
+            "file_name": Path(res["pdf_path"]).name,
+            "print_settings_hint": "portrait,noscale",
+            "pages": 1,
+            "layout": "a4_portrait",
+        }
+    ]
     assert all(cmd[1:5] != ["oa", "approval", "attachment", "download-url"] for cmd in called_cmds)
     assert all(a["status"] == "not_downloaded" for a in res["attachments"])
     assert all("url" not in a for a in res["attachments"])
@@ -1171,6 +1188,17 @@ def test_render_include_attachments_downloads_skips_and_isolates_failures(
                     ),
                     "",
                 )
+            if fid == "248023426464":
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "data": {"downloadUri": "https://lippi-space-zjk.oss-cn-zhangjiakou.aliyuncs.com/po.xlsx"},
+                        }
+                    ),
+                    "",
+                )
             if fid == "999000111222":
                 return 0, json.dumps({"ok": True, "data": {"downloadUri": "http://169.254.169.254/latest"}}), ""
             if fid == "248085541261":
@@ -1189,6 +1217,8 @@ def test_render_include_attachments_downloads_skips_and_isolates_failures(
     def _fetcher(url: str, _max_bytes: int) -> bytes:
         if url.endswith("inv.pdf"):
             return b"%PDF-1.7\nfake-invoice-pdf\n"
+        if url.endswith(".xlsx"):
+            return b"PK\x03\x04fake-xlsx"
         if url.endswith(".jpg"):
             return b"\xff\xd8\xff\xe0fake-jpeg"
         raise AssertionError(f"unexpected URL fetched: {url}")
@@ -1198,7 +1228,14 @@ def test_render_include_attachments_downloads_skips_and_isolates_failures(
         out_pdf.write_bytes(b"%PDF-1.4\nimg-a4\n")
         return "half_a4_top_of_a4_portrait"
 
+    def _fake_office_to_pdf(_src: Path, out_pdf: Path, *, ext: str) -> None:
+        assert ext == "xlsx"
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(b"%PDF-1.4\noffice-a4-landscape\n")
+
     monkeypatch.setattr(oa_voucher, "_render_image_to_a4_pdf", _fake_img_to_pdf)
+    monkeypatch.setattr(oa_voucher, "_render_office_to_a4_landscape_pdf", _fake_office_to_pdf)
+    monkeypatch.setattr(oa_voucher, "_count_pdf_pages", lambda p: 2 if p.name.endswith("_A4横向.pdf") else 1)
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335", "include_attachments": True},
@@ -1211,27 +1248,40 @@ def test_render_include_attachments_downloads_skips_and_isolates_failures(
     by_name = {a["file_name"]: a for a in res["attachments"]}
     assert by_name["dzfp_26312000008311107481.pdf"]["status"] == "downloaded"
     assert by_name["dzfp_26312000008311107481.pdf"]["print_settings_hint"] == "portrait,noscale"
-    assert by_name["苏州谷景.xlsx"]["status"] == "skipped_unsupported"
-    assert by_name["苏州谷景.xlsx"]["printable"] is False
+    assert by_name["dzfp_26312000008311107481.pdf"]["pages"] == 1
+    assert by_name["苏州谷景.xlsx"]["status"] == "downloaded"
+    assert by_name["苏州谷景.xlsx"]["printable"] is True
+    assert by_name["苏州谷景.xlsx"]["layout"] == "a4_landscape"
+    assert by_name["苏州谷景.xlsx"]["print_settings_hint"] == "landscape,fit"
+    assert by_name["苏州谷景.xlsx"]["pages"] == 2
+    assert by_name["苏州谷景.xlsx"]["print_path"].endswith("_A4横向.pdf")
+    assert by_name["archive.zip"]["status"] == "skipped_unsupported"
+    assert by_name["archive.zip"]["printable"] is False
     assert by_name["bad_host.pdf"]["status"] == "download_failed"
     assert "白名单" in by_name["bad_host.pdf"]["error"]
     assert by_name["paper_receipt.jpg"]["status"] == "downloaded"
     assert by_name["paper_receipt.jpg"]["layout"] == "half_a4_top_of_a4_portrait"
+    assert by_name["paper_receipt.jpg"]["pages"] == 1
     assert by_name["图片_01.jpg"]["status"] == "downloaded"
     assert by_name["图片_02.jpg"]["status"] == "download_failed"
     assert res["attachment_counts"] == {
-        "total": 6,
-        "downloaded": 3,
-        "printable": 3,
+        "total": 7,
+        "downloaded": 4,
+        "printable": 4,
         "skipped": 1,
         "failed": 2,
     }
     assert res["printable_files"] == [
         res["pdf_path"],
         by_name["dzfp_26312000008311107481.pdf"]["print_path"],
+        by_name["苏州谷景.xlsx"]["print_path"],
         by_name["paper_receipt.jpg"]["print_path"],
         by_name["图片_01.jpg"]["print_path"],
     ]
+    assert res["total_printable_pages"] == 1 + 1 + 2 + 1 + 1
+    hints_by_path = {i["path"]: i["print_settings_hint"] for i in res["printable_items"]}
+    assert hints_by_path[res["pdf_path"]] == "portrait,noscale"
+    assert hints_by_path[by_name["苏州谷景.xlsx"]["print_path"]] == "landscape,fit"
     assert Path(by_name["dzfp_26312000008311107481.pdf"]["print_path"]).read_bytes().startswith(b"%PDF-1.7")
 
 
@@ -1302,3 +1352,70 @@ def test_describe_tools_exposes_include_attachments() -> None:
     props = tools[oa_voucher.TOOL_NAME]["inputSchema"]["properties"]
     assert props["include_attachments"]["type"] == "boolean"
     assert props["include_attachments"]["default"] is False
+    assert "print_settings_hint" in tools[oa_voucher.TOOL_NAME]["description"]
+
+
+def test_prepare_docx_a4_landscape_rewrites_and_inserts_pgsz(tmp_path: Path) -> None:
+    import zipfile
+
+    src = tmp_path / "src.docx"
+    dst = tmp_path / "dst.docx"
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        '<w:p><w:r><w:t>sec1</w:t></w:r><w:pPr><w:sectPr>'
+        '<w:pgSz w:w="11906" w:h="16838" w:orient="portrait"/>'
+        '<w:pgMar w:top="1440"/>'
+        "</w:sectPr></w:pPr></w:p>"
+        '<w:sectPr w:rsidR="001">'
+        '<w:pgMar w:top="1440"/>'
+        "</w:sectPr>"
+        "</w:body></w:document>"
+    )
+    with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", doc_xml)
+        zf.writestr("word/media/image1.png", b"\x89PNGKEEP")
+
+    out = oa_voucher._prepare_docx_a4_landscape(src, dst)
+    assert out == dst
+    with zipfile.ZipFile(dst, "r") as zf:
+        assert zf.read("word/media/image1.png") == b"\x89PNGKEEP"
+        assert zf.read("[Content_Types].xml") == b"<Types/>"
+        updated_xml = zf.read("word/document.xml").decode("utf-8")
+        assert 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"' in updated_xml
+        assert updated_xml.count('<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>') == 2
+        assert 'w:orient="portrait"' not in updated_xml
+        assert updated_xml.find('<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>') < updated_xml.find(
+            '<w:pgMar w:top="1440"/>'
+        )
+
+
+def test_prepare_xlsx_a4_landscape_sets_page_setup(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+
+    src = tmp_path / "src.xlsx"
+    dst = tmp_path / "dst.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "采购订单"
+    ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
+    ws.page_setup.fitToWidth = 0
+    ws2 = wb.create_sheet("Sheet2")
+    ws2["A1"] = "明细"
+    wb.save(str(src))
+    wb.close()
+
+    out = oa_voucher._prepare_xlsx_a4_landscape(src, dst)
+    assert out == dst
+    wb2 = openpyxl.load_workbook(str(dst))
+    try:
+        for s in wb2.worksheets:
+            assert s.page_setup.orientation == s.ORIENTATION_LANDSCAPE
+            assert int(s.page_setup.paperSize) == int(s.PAPERSIZE_A4)
+            assert int(s.page_setup.fitToWidth) == 1
+            assert int(s.page_setup.fitToHeight) == 0
+            assert bool(s.sheet_properties.pageSetUpPr.fitToPage) is True
+    finally:
+        wb2.close()

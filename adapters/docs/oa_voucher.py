@@ -98,6 +98,26 @@ _HALF_A4_MAX_H_MM = 148.5 - 2.0 * _ATTACH_MARGIN_MM
 _FULL_A4_MAX_W_MM = 210.0 - 2.0 * _ATTACH_MARGIN_MM
 _FULL_A4_MAX_H_MM = 297.0 - 2.0 * _ATTACH_MARGIN_MM
 _IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "webp", "bmp"})
+_OFFICE_EXTS = frozenset({"xlsx", "xls", "docx", "doc"})
+_SOFFICE_CANDIDATES = (
+    r"D:\tools\LibreOffice\program\soffice.exe",
+    r"C:\Program Files\LibreOffice\program\soffice.exe",
+    r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    "/usr/bin/soffice",
+    "/usr/local/bin/soffice",
+)
+_SOFFICE_ALLOWED_ENV_KEYS = (
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "FONTCONFIG_PATH",
+    "PULSAR_SOFFICE_BIN",
+    "NUVO_SOFFICE_BIN",
+)
+_DOCX_SECTPR_RE = re.compile(r"(<w:sectPr\b[^>]*>)(.*?)(</w:sectPr>)", re.DOTALL)
+_DOCX_PGSZ_RE = re.compile(r"<w:pgSz\b[^>]*?(?:/>|></w:pgSz>)")
+_DOCX_PGMAR_RE = re.compile(r"<w:pgMar\b")
+_DOCX_A4_LANDSCAPE_PGSZ = '<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>'
 _ALLOWED_DOWNLOAD_HOST_SUFFIXES = (".aliyuncs.com", ".dingtalk.com", ".dingtalkapps.com")
 UrlFetcher = Callable[[str, int], bytes]
 
@@ -2483,6 +2503,8 @@ def _printable_kind_for_ext(ext: str) -> str:
         return "pdf"
     if low in _IMAGE_EXTS:
         return "image"
+    if low in _OFFICE_EXTS:
+        return "office"
     return "unsupported"
 
 
@@ -2736,6 +2758,175 @@ def _render_image_to_a4_pdf(img_path: Path, out_pdf: Path) -> str:
     return layout
 
 
+def _resolve_soffice_bin() -> str | None:
+    for env_key in ("PULSAR_SOFFICE_BIN", "NUVO_SOFFICE_BIN"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if raw and Path(raw).is_file():
+            return raw
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for cand in _SOFFICE_CANDIDATES:
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _prepare_xlsx_a4_landscape(src_xlsx: Path, dst_xlsx: Path) -> Path:
+    try:
+        openpyxl = importlib.import_module("openpyxl")
+        wb = openpyxl.load_workbook(str(src_xlsx))
+        try:
+            for ws in wb.worksheets:
+                ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+                ws.page_setup.paperSize = ws.PAPERSIZE_A4
+                ws.page_setup.fitToWidth = 1
+                ws.page_setup.fitToHeight = 0
+                ws.sheet_properties.pageSetUpPr.fitToPage = True
+            dst_xlsx.parent.mkdir(parents=True, exist_ok=True)
+            wb.save(str(dst_xlsx))
+        finally:
+            wb.close()
+        return dst_xlsx
+    except Exception:
+        return src_xlsx
+
+
+def _rewrite_docx_document_xml_a4_landscape(xml_bytes: bytes) -> bytes:
+    xml_text = xml_bytes.decode("utf-8")
+
+    def _replace_sectpr(match: re.Match[str]) -> str:
+        open_tag, body, close_tag = match.group(1), match.group(2), match.group(3)
+        if _DOCX_PGSZ_RE.search(body):
+            new_body = _DOCX_PGSZ_RE.sub(_DOCX_A4_LANDSCAPE_PGSZ, body)
+        elif _DOCX_PGMAR_RE.search(body):
+            new_body = _DOCX_PGMAR_RE.sub(
+                lambda m: f"{_DOCX_A4_LANDSCAPE_PGSZ}{m.group(0)}",
+                body,
+                count=1,
+            )
+        else:
+            new_body = f"{_DOCX_A4_LANDSCAPE_PGSZ}{body}"
+        return f"{open_tag}{new_body}{close_tag}"
+
+    updated = _DOCX_SECTPR_RE.sub(_replace_sectpr, xml_text)
+    return updated.encode("utf-8")
+
+
+def _prepare_docx_a4_landscape(src_docx: Path, dst_docx: Path) -> Path:
+    import zipfile
+
+    try:
+        dst_docx.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(src_docx, "r") as zin:
+            if "word/document.xml" not in zin.namelist():
+                return src_docx
+            with zipfile.ZipFile(dst_docx, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if info.filename == "word/document.xml":
+                        data = _rewrite_docx_document_xml_a4_landscape(data)
+                    zout.writestr(info, data)
+        return dst_docx
+    except Exception:
+        return src_docx
+
+
+def _run_soffice_convert(
+    soffice_bin: str,
+    src: Path,
+    target_format: str,
+    out_dir: Path,
+    *,
+    timeout_sec: float = 45.0,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nuvo_lo_profile_") as profile_dir:
+        profile_uri = Path(profile_dir).resolve().as_uri()
+        cmd = [
+            soffice_bin,
+            "--headless",
+            "--nologo",
+            "--nodefault",
+            "--nofirststartwizard",
+            f"-env:UserInstallation={profile_uri}",
+            "--convert-to",
+            target_format,
+            "--outdir",
+            str(out_dir),
+            str(src),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=build_safe_subprocess_env(_SOFFICE_ALLOWED_ENV_KEYS),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                shell=False,
+                check=False,
+            )
+        except OSError as exc:
+            raise AdapterError("OFFICE_CONVERT_FAILED", f"启动 LibreOffice 失败：{exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AdapterError("OFFICE_CONVERT_TIMEOUT", f"LibreOffice 转换超时（>{timeout_sec:.0f}s）。") from exc
+    out_ext = target_format.split(":", 1)[0].strip().lower()
+    expected = out_dir / f"{src.stem}.{out_ext}"
+    if proc.returncode != 0 or not expected.is_file() or expected.stat().st_size == 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:240]
+        raise AdapterError("OFFICE_CONVERT_FAILED", f"LibreOffice 转换 {target_format} 失败：{detail}")
+    return expected
+
+
+def _render_office_to_a4_landscape_pdf(office_path: Path, out_pdf: Path, *, ext: str) -> None:
+    soffice_bin = _resolve_soffice_bin()
+    if not soffice_bin:
+        raise AdapterError("OFFICE_CONVERTER_UNAVAILABLE", "未找到 LibreOffice（soffice），无法转换 Excel/Word 附件。")
+
+    low_ext = ext.lower().lstrip(".")
+    with tempfile.TemporaryDirectory(prefix="nuvo_office_pdf_") as work_dir_str:
+        work_dir = Path(work_dir_str)
+        src_for_pdf = office_path
+        if low_ext == "xls":
+            converted_xlsx = _run_soffice_convert(soffice_bin, office_path, "xlsx", work_dir / "stage_xlsx")
+            src_for_pdf = _prepare_xlsx_a4_landscape(converted_xlsx, work_dir / "prep.xlsx")
+        elif low_ext == "xlsx":
+            src_for_pdf = _prepare_xlsx_a4_landscape(office_path, work_dir / "prep.xlsx")
+        elif low_ext == "doc":
+            converted_docx = _run_soffice_convert(soffice_bin, office_path, "docx", work_dir / "stage_docx")
+            src_for_pdf = _prepare_docx_a4_landscape(converted_docx, work_dir / "prep.docx")
+        elif low_ext == "docx":
+            src_for_pdf = _prepare_docx_a4_landscape(office_path, work_dir / "prep.docx")
+        else:
+            raise AdapterError("UNSUPPORTED_OFFICE_EXT", f"不支持的 Office 附件格式：.{low_ext}")
+
+        rendered_pdf = _run_soffice_convert(soffice_bin, src_for_pdf, "pdf", work_dir / "stage_pdf")
+        data = rendered_pdf.read_bytes()
+        if not data or b"%PDF-" not in data[:1024]:
+            raise AdapterError("OFFICE_CONVERT_FAILED", "LibreOffice 生成的 PDF 内容无效。")
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(data)
+
+
+def _count_pdf_pages(pdf_path: Path) -> int | None:
+    try:
+        pymupdf = importlib.import_module("pymupdf")
+        with pymupdf.open(str(pdf_path)) as doc:
+            return len(doc)
+    except Exception:
+        pass
+    try:
+        pypdf = importlib.import_module("pypdf")
+        reader = pypdf.PdfReader(str(pdf_path))
+        return len(reader.pages)
+    except Exception:
+        return None
+
+
 def _materialize_voucher_attachments(
     items: list[dict[str, Any]],
     *,
@@ -2797,9 +2988,43 @@ def _materialize_voucher_attachments(
                         "local_path": str(dst),
                         "print_path": str(dst),
                         "bytes": len(raw_bytes),
+                        "pages": _count_pdf_pages(dst),
                         "print_settings_hint": "portrait,noscale",
                     }
                 )
+            elif pkind == "office":
+                if not raw_bytes:
+                    raise AdapterError("INVALID_OFFICE_CONTENT", "下载的 Office 附件内容为空。")
+                resolved_dir.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(raw_bytes)
+                out_pdf = (resolved_dir / f"{idx:02d}_{stem}_A4横向.pdf").resolve()
+                if not out_pdf.is_relative_to(export_root):
+                    raise AdapterError("INVALID_OUTPUT_PATH", "Office 转换 PDF 路径超出允许导出目录。")
+                try:
+                    _render_office_to_a4_landscape_pdf(dst, out_pdf, ext=ext)
+                except Exception as conv_exc:
+                    rec.update(
+                        {
+                            "status": "convert_failed",
+                            "printable": False,
+                            "local_path": str(dst),
+                            "bytes": len(raw_bytes),
+                            "error": str(conv_exc),
+                        }
+                    )
+                else:
+                    rec.update(
+                        {
+                            "status": "downloaded",
+                            "printable": True,
+                            "local_path": str(dst),
+                            "print_path": str(out_pdf),
+                            "bytes": len(raw_bytes),
+                            "layout": "a4_landscape",
+                            "pages": _count_pdf_pages(out_pdf),
+                            "print_settings_hint": "landscape,fit",
+                        }
+                    )
             else:
                 if not raw_bytes:
                     raise AdapterError("INVALID_IMAGE_CONTENT", "下载的图片内容为空。")
@@ -2829,6 +3054,7 @@ def _materialize_voucher_attachments(
                             "print_path": str(out_pdf),
                             "bytes": len(raw_bytes),
                             "layout": layout,
+                            "pages": 1,
                             "print_settings_hint": "portrait,noscale",
                         }
                     )
@@ -2980,18 +3206,38 @@ def handle_render(
             {
                 **{k: v for k, v in item.items() if k != "url"},
                 "status": "not_downloaded",
-                "printable": item.get("printable_kind") in {"pdf", "image"},
+                "printable": item.get("printable_kind") in {"pdf", "image", "office"},
             }
             for item in raw_attachments
         ]
 
-    printable_files = [str(pdf_path)]
+    printable_items: list[dict[str, Any]] = [
+        {
+            "path": str(pdf_path),
+            "file_name": pdf_path.name,
+            "print_settings_hint": "portrait,noscale",
+            "pages": pages,
+            "layout": "a4_portrait",
+        }
+    ]
     if include_attachments:
-        printable_files.extend(
-            str(att["print_path"])
-            for att in attachments
-            if att.get("printable") and att.get("print_path")
-        )
+        for att in attachments:
+            if att.get("printable") and att.get("print_path"):
+                printable_items.append(
+                    {
+                        "path": str(att["print_path"]),
+                        "file_name": str(att.get("file_name") or Path(str(att["print_path"])).name),
+                        "print_settings_hint": str(att.get("print_settings_hint") or "portrait,noscale"),
+                        "pages": att.get("pages"),
+                        "layout": att.get("layout"),
+                    }
+                )
+    printable_files = [item["path"] for item in printable_items]
+    total_printable_pages = sum(
+        int(item["pages"])
+        for item in printable_items
+        if isinstance(item.get("pages"), int) and not isinstance(item.get("pages"), bool) and item["pages"] > 0
+    )
 
     return {
         "ok": True,
@@ -3006,6 +3252,8 @@ def handle_render(
         "attachments_truncated": attachments_truncated,
         "attachment_counts": _build_attachment_counts(attachments),
         "printable_files": printable_files,
+        "printable_items": printable_items,
+        "total_printable_pages": total_printable_pages,
     }
 
 
@@ -3023,9 +3271,10 @@ def describe_tools() -> dict[str, Any]:
                     "校验私聊 + 模板白名单 + 审批参与者权限后，自动按模板对应 A4 竖版格式生成"
                     "正式凭证 PDF 与 150dpi 预览 PNG（底栏印电子审批文字记录，不含手写签名图与免责脚注）。"
                     "返回 pdf_path、preview_png_path 及附件清单 attachments；"
-                    "若用户要求连同 PDF 发票/图片附件一起打印，传 include_attachments=true，"
-                    "工具会自动下载并把图片转为 A4 PDF（横版排上半页）写入 printable_files。"
-                    "请先用 read 视觉验收后再调用 printers / print_file 打印。"
+                    "若用户要求连同 PDF 发票、图片或 Excel/Word 附件一起打印，传 include_attachments=true，"
+                    "工具会自动下载并把图片转为 A4 PDF（横版排上半页）、把 Excel/Word（.xlsx/.xls/.docx/.doc）"
+                    "转为 A4 横向 PDF，汇总至 printable_files / printable_items / total_printable_pages。"
+                    "请先用 read 视觉验收，再按 printable_items 每项各自的 print_settings_hint 调用 print_file 打印。"
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -3040,8 +3289,9 @@ def describe_tools() -> dict[str, Any]:
                             "type": "boolean",
                             "default": False,
                             "description": (
-                                "是否同时下载申请单里的 PDF 与图片附件（图片自动转为 A4 PDF，横版置顶上半页）"
-                                "并加入 printable_files；默认 false（仅返回附件清单）。"
+                                "是否同时下载并转换申请单里的 PDF、图片（横版置顶上半页）及 "
+                                "Excel/Word（.xlsx/.xls/.docx/.doc 自动转 A4 横向 PDF）附件，"
+                                "汇总到 printable_files / printable_items；默认 false（仅返回附件清单）。"
                             ),
                         },
                     },
