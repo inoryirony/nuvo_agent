@@ -2754,11 +2754,39 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
         assert proc.returncode == 0, proc.stderr or proc.stdout
         payload = json.loads(proc.stdout)
         assert payload["ok"] is True and payload["dry_run"] is True
-        assert payload["target"] == "D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj"
-        assert payload["target_flag"] == "--open-dingtalk-id"
+        assert payload["target"] == "015362621635481857"
+        assert payload["target_flag"] == "--user"
         assert Path(payload["xlsx_path"]).is_file() and payload["xlsx_bytes"] > 0
         assert "PO20269999" in payload["markdown"]
-        assert payload["dws_commands"][0][:6] == [payload["dws_bin"] or "dws", "chat", "message", "send", "--open-dingtalk-id", "D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj"]
+        dws_exe = payload["dws_bin"] or "dws"
+        assert payload["dws_commands"][0][:8] == [
+            dws_exe, "chat", "+messages-send", "--identity", "user",
+            "--user", "015362621635481857", "--title",
+        ]
+        cmd_file = payload["dws_commands"][1]
+        assert cmd_file[:6] == [
+            dws_exe, "chat", "+messages-send", "--identity", "user", "--user",
+        ]
+        assert "--file" in cmd_file
+        file_arg = cmd_file[cmd_file.index("--file") + 1]
+        assert file_arg.startswith("./arrival_diff_") and file_arg.endswith(".xlsx")
+        assert "--yes" in cmd_file
+
+        # Verify --group flag routing and failedCount error detection
+        import importlib.util
+        from unittest.mock import patch as _patch
+        spec = importlib.util.spec_from_file_location("push_arrival_diff_daily", str(script_path))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod._detect_target_flag("cidABC123==") == "--group"
+        assert mod._detect_target_flag("015362621635481857") == "--user"
+        fake_proc = subprocess.CompletedProcess(
+            args=["dws"], returncode=0, stdout=json.dumps({"failedCount": 1}), stderr="",
+        )
+        with _patch.object(mod.subprocess, "run", return_value=fake_proc):
+            with pytest.raises(RuntimeError, match="dws 发送返回失败"):
+                mod._send_via_dws(["dws"], cwd=str(out_dir))
     finally:
         app.close()
 

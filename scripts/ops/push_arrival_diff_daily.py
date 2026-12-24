@@ -6,7 +6,7 @@ from `smt.sqlite3` (or the live PDA HTTP API), exports the 10-column Excel sheet
 matching `2026年Nuvo到货差异表.xlsx`, and sends both a Markdown summary and the
 `.xlsx` attachment via DingTalk `dws`.
 
-Defaults to Zhao Liyan's openDingTalkId (`D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj`),
+Defaults to Zhao Liyan's enterprise userId (`015362621635481857`),
 overridable via `--config`, `--target`, or environment variables.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ from integration.smt_store import (  # noqa: E402  # ty: ignore[import-not-found
     SmtStore,
 )
 
-DEFAULT_RECIPIENT_ID = "D5c3uOG4jACbnNfcQHhpxagSUGSg6nqcj"
+DEFAULT_RECIPIENT_ID = "015362621635481857"
 DEFAULT_RECIPIENT_NAME = "赵利燕"
 
 
@@ -50,14 +50,14 @@ def _default_output_dir() -> str:
 def _detect_target_flag(target: str, target_type: str = "") -> str:
     tt = (target_type or "").strip().lower()
     if tt in ("conversation", "conversation_id", "group"):
-        return "--conversation-id"
+        return "--group"
     if tt in ("user", "userid", "user_id"):
         return "--user"
     if tt in ("open_dingtalk_id", "opendingtalkid", "open_id"):
         return "--open-dingtalk-id"
     t = (target or "").strip()
     if t.startswith("cid"):
-        return "--conversation-id"
+        return "--group"
     if t.isdigit():
         return "--user"
     return "--open-dingtalk-id"
@@ -160,9 +160,10 @@ def build_markdown_summary(summary: dict[str, Any], *, recipient_name: str = "")
     return title, "\n".join(lines)
 
 
-def _send_via_dws(cmd: list[str], timeout_s: int = 120) -> dict[str, Any]:
+def _send_via_dws(cmd: list[str], *, cwd: str | None = None, timeout_s: int = 120) -> dict[str, Any]:
     proc = subprocess.run(
         cmd,
+        cwd=cwd,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -174,9 +175,14 @@ def _send_via_dws(cmd: list[str], timeout_s: int = 120) -> dict[str, Any]:
         raise RuntimeError(f"dws 发送失败 (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
     raw = (proc.stdout or "").strip()
     try:
-        return json.loads(raw) if raw else {"ok": True}
+        data = json.loads(raw) if raw else {"ok": True}
     except json.JSONDecodeError:
         return {"ok": True, "stdout": raw[:400]}
+    if isinstance(data, dict):
+        if data.get("ok") is False or int(data.get("failedCount") or 0) > 0:
+            raise RuntimeError(f"dws 发送返回失败: {json.dumps(data, ensure_ascii=False)[:400]}")
+        return data
+    return {"ok": True, "data": data}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -186,7 +192,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--api-base", default="", help="PDA HTTP base URL, e.g. http://127.0.0.1:8860")
     ap.add_argument("--date", default="", help="Report date YYYY-MM-DD (default: today)")
     ap.add_argument("--month", default="", help="Report month YYYY-MM (default: date[:7])")
-    ap.add_argument("--target", default="", help="Recipient ID (default: Zhao Liyan openDingTalkId)")
+    ap.add_argument("--target", default="", help="Recipient ID (default: Zhao Liyan enterprise userId)")
     ap.add_argument("--target-name", default="", help="Recipient display name")
     ap.add_argument("--target-type", default="", choices=["", "open_dingtalk_id", "user", "conversation"])
     ap.add_argument("--dws-bin", default="", help="Path to dws binary (overrides NUVO_DWS_BIN)")
@@ -251,18 +257,25 @@ def main(argv: list[str] | None = None) -> int:
     title, markdown = build_markdown_summary(summary, recipient_name=target_name)
     dws_exe = dws_bin or "dws"
     cmd_md = [
-        dws_exe, "chat", "message", "send",
+        dws_exe, "chat", "+messages-send",
+        "--identity", "user",
         target_flag, target,
         "--title", title,
-        "--content", markdown,
+        "--markdown", markdown,
         "--idempotency-key", f"arrival-diff-{date_str}-{month}-md",
+        "--wait-delivery",
+        "--yes",
+        "-f", "json",
     ]
     cmd_file = [
-        dws_exe, "chat", "message", "send",
+        dws_exe, "chat", "+messages-send",
+        "--identity", "user",
         target_flag, target,
-        "--msg-type", "file",
-        "--file", xlsx_path,
+        "--file", f"./{os.path.basename(xlsx_path)}",
         "--idempotency-key", f"arrival-diff-{date_str}-{month}-xlsx",
+        "--wait-delivery",
+        "--yes",
+        "-f", "json",
     ]
 
     result: dict[str, Any] = {
@@ -301,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         md_resp = _send_via_dws(cmd_md)
-        file_resp = _send_via_dws(cmd_file)
+        file_resp = _send_via_dws(cmd_file, cwd=output_dir)
         result["sent"] = True
         result["md_response"] = md_resp
         result["file_response"] = file_resp
