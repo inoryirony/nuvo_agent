@@ -399,6 +399,8 @@ def test_default_qms_query_pins_ps51_module_path(tmp_path: Path, monkeypatch: py
     def fake_run(cmd: list[str], **kwargs: Any) -> Any:
         captured["cmd"] = cmd
         captured["env"] = kwargs["env"]
+        job_path = Path(cmd[cmd.index("-Job") + 1])
+        captured["jobs"] = json.loads(job_path.read_text(encoding="utf-8"))
         out_path = Path(cmd[cmd.index("-Out") + 1])
         out_path.write_text(json.dumps({"id": "q0", "ok": True, "rows": [["N1", "DJ1", "2026-12-23", 10, 10, "合格", ""]]}), encoding="utf-8")
         return type("P", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
@@ -406,6 +408,14 @@ def test_default_qms_query_pins_ps51_module_path(tmp_path: Path, monkeypatch: py
     monkeypatch.setattr(subprocess, "run", fake_run)
     res = erp_kit_check._default_qms_query(["N1"])
     assert res["ok"] is True
+    assert res["db"] == "NUVOSQL"
     assert len(res["rows"]) == 1
+    assert "FROM [NUVOSQL].dbo.检验单" in captured["jobs"][0]["sql"]
+    assert "CAST(ISNULL(送货单号,'') AS varchar(64))" in captured["jobs"][0]["sql"]
     assert captured["env"]["PSModulePath"] == erp_kit_check.WIN_PS51_MODULE_PATH
     assert "DEEPSEEK_API_KEY" not in captured["env"]
+
+    monkeypatch.setenv("NUVO_QMS_SQL_DB", "NUVOSQL];DROP TABLE x--")
+    bad_res = erp_kit_check._default_qms_query(["N1"])
+    assert bad_res["ok"] is False
+    assert "非法字符" in bad_res["error"]

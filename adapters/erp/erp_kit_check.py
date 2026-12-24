@@ -59,6 +59,8 @@ DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
 DEFAULT_ROOT = r"D:\work\sksoft-erp"
 DEFAULT_PIPE_PATH = r"\\.\pipe\erp-exec"
 DEFAULT_QMS_ROOT = r"D:\work\kustom-qms"
+DEFAULT_QMS_DB = "NUVOSQL"
+_QMS_DB_RE = re.compile(r"^[A-Za-z0-9_]+$")
 WIN_PS51_MODULE_PATH = r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
 PIPE_TIMEOUT_S = 20.0
 QMS_TIMEOUT_S = 35.0
@@ -429,7 +431,18 @@ def _check_erp_permissions(pipe_query: PipeQueryFn, db: str, bh: str, is_admin: 
         )
 
 
+def _resolve_qms_db() -> str:
+    qms_db = (os.environ.get("NUVO_QMS_SQL_DB") or DEFAULT_QMS_DB).strip() or DEFAULT_QMS_DB
+    if not _QMS_DB_RE.fullmatch(qms_db):
+        raise ValueError("NUVO_QMS_SQL_DB 包含非法字符")
+    return qms_db
+
+
 def _default_qms_query(item_nos: list[str]) -> dict[str, Any]:
+    try:
+        qms_db = _resolve_qms_db()
+    except ValueError as exc:
+        return {"ok": False, "rows": [], "error": str(exc)}
     qms_cfg = (os.environ.get("NUVO_QMS_RO_DB_CONFIG") or "").strip()
     qms_root = (os.environ.get("NUVO_QMS_ROOT") or DEFAULT_QMS_ROOT).strip()
     if not qms_cfg:
@@ -444,19 +457,19 @@ def _default_qms_query(item_nos: list[str]) -> dict[str, Any]:
         return {"ok": False, "rows": [], "error": f"存在 {len(unsafe_items)} 个含非法字符的料号，无法安全查询 QMS"}
     clean_items = sorted({it for it in item_nos if it})
     if not clean_items:
-        return {"ok": True, "rows": []}
+        return {"ok": True, "rows": [], "db": qms_db}
 
     jobs: list[dict[str, str]] = []
     for idx, chunk in enumerate(_chunked(clean_items, QUERY_CHUNK_SIZE)):
         sql = (
             "SELECT RTRIM(ISNULL(物料编码,'')) AS item_no, "
-            "RTRIM(ISNULL(送货单号,'')) AS dj_no, "
+            "RTRIM(CAST(ISNULL(送货单号,'') AS varchar(64))) AS dj_no, "
             "CONVERT(varchar(10), 送货日期, 120) AS arrive_date, "
             "ISNULL(数量, 0) AS qty_total, "
             "ISNULL(合格数, 0) AS qty_ok, "
             "RTRIM(ISNULL(检验结果,'')) AS result, "
             "RTRIM(ISNULL(不合格处理,'')) AS disposition "
-            "FROM dbo.检验单 "
+            f"FROM [{qms_db}].dbo.检验单 "
             f"WHERE 物料编码 IN ({_sql_in(chunk)}) "
             "AND 送货日期 >= DATEADD(day, -90, GETDATE()) "
             "AND (RTRIM(ISNULL(检验结果,'')) = N'合格' "
@@ -527,7 +540,7 @@ def _default_qms_query(item_nos: list[str]) -> dict[str, Any]:
         rows = entry.get("rows")
         if isinstance(rows, list):
             all_rows.extend(rows)
-    return {"ok": True, "rows": all_rows}
+    return {"ok": True, "rows": all_rows, "db": qms_db}
 
 
 def _parse_str_list(
@@ -1300,6 +1313,7 @@ def handle_request(
     erp_draft_details: dict[str, list[dict[str, Any]]] = {}
     erp_iqc_checked = False
     qms_checked = False
+    qms_db_used: str | None = None
     qms_qty: dict[str, Decimal] = {}
     qms_details: dict[str, list[dict[str, Any]]] = {}
 
@@ -1313,6 +1327,14 @@ def handle_request(
             q_res = qq(active_items)
             if isinstance(q_res, dict) and q_res.get("ok") is True:
                 qms_checked = True
+                raw_qdb = q_res.get("db")
+                if isinstance(raw_qdb, str) and raw_qdb.strip():
+                    qms_db_used = raw_qdb.strip()
+                else:
+                    try:
+                        qms_db_used = _resolve_qms_db()
+                    except ValueError:
+                        qms_db_used = None
                 seen_qms_dj: set[tuple[str, str]] = set()
                 for qr in q_res.get("rows") or []:
                     if not isinstance(qr, (list, tuple)) or len(qr) < 7:
@@ -1447,6 +1469,7 @@ def handle_request(
         "include_unposted_iqc": include_unposted,
         "unposted_iqc_erp_checked": erp_iqc_checked,
         "unposted_iqc_qms_checked": qms_checked,
+        "qms_db": qms_db_used if qms_checked else None,
         "include_outsourcing": include_outsourcing,
         "outsourcing_rule": "kc_ddjh item_source='X' 且 remark 不含「车间贴/K车间」，状态属于 发料/已排定/已编制",
         "po_open_checked": po_open_checked,
