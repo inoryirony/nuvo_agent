@@ -386,7 +386,7 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
     monkeypatch.setenv("NUVO_PRINTER_ROUTE_CONFIG", str(route_cfg))
 
     pt_per_mm = 72.0 / 25.4
-    state: dict[str, Any] = {"size_mm": (210.0, 140.0), "saved": [], "placements": []}
+    state: dict[str, Any] = {"size_mm": (210.0, 140.0), "saved": [], "placements": [], "baked": []}
 
     class _FakeRect:
         def __init__(self, x0: float, y0: float, x1: float, y1: float) -> None:
@@ -447,6 +447,9 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
             self.pages.append(page)
             return page
 
+        def bake(self, *, annots: bool = True, widgets: bool = True) -> None:
+            state["baked"].append((annots, widgets))
+
         def save(self, out_path: str) -> None:
             Path(out_path).write_bytes(b"%PDF-1.4-norm")
             state["saved"].append(out_path)
@@ -472,6 +475,7 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
     assert res["layout_normalized"] == "half_a4_top_of_a4_portrait"
     assert res["original_size_mm"] == [210.0, 140.0]
     assert res["normalized_pages"] == [1]
+    assert state["baked"] == [(True, True)]
 
     cmd = seen_calls[-1]
     norm_path = Path(cmd[cmd.index("-Path") + 1])
@@ -511,6 +515,11 @@ def test_printer_normalizes_half_a4_real_pymupdf_roundtrip(tmp_path: Path) -> No
         page = doc.new_page(width=595.28, height=396.85)
         page.draw_rect(pymupdf.Rect(10, 10, 585, 386), color=(0, 0, 0), width=2)
         page.insert_text((40, 80), "TEST INVOICE 2370.00", fontsize=24)
+        # Simulate Chinese e-invoice SWStamp annotation (must survive bake + show_pdf_page)
+        annot = page.add_circle_annot(pymupdf.Rect(255, 22, 340, 79))
+        annot.set_colors(stroke=(0.8, 0.1, 0.1))
+        annot.set_border(width=3)
+        annot.update()
         doc.save(str(src))
 
     out_path, rewritten, meta, tmpdir = printer_service._maybe_normalize_half_a4_pdf(src, "fit")
@@ -543,6 +552,14 @@ def test_printer_normalizes_half_a4_real_pymupdf_roundtrip(tmp_path: Path) -> No
             )
             assert top_dark > 0
             assert bot_dark == 0
+            # Verify red annotation pixels survived baking inside the upper-center stamp zone
+            red_stamp_px = sum(
+                1
+                for y in range(25, 110, 2)
+                for x in range(245, 355, 2)
+                if samples[y * stride + x * n] > 150 and samples[y * stride + x * n + 1] < 100
+            )
+            assert red_stamp_px > 0
     finally:
         tmpdir.cleanup()
 

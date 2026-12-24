@@ -111,6 +111,10 @@ def _maybe_normalize_half_a4_pdf(
             if not matched_pages:
                 return pdf_path, print_settings, None, None
 
+            # Flatten PDF annotations (e.g. e-invoice SWStamp tax seal) in memory
+            # because show_pdf_page drops unbaked Stamp annotations and widgets.
+            src_doc.bake(annots=True, widgets=True)
+
             matched_set = set(matched_pages)
             tmpdir = tempfile.TemporaryDirectory(prefix="nuvo_print_norm_")
             out_path = Path(tmpdir.name) / f"{pdf_path.stem}_A4上半页.pdf"
