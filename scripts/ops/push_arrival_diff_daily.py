@@ -172,7 +172,10 @@ def _send_via_dws(cmd: list[str], *, cwd: str | None = None, timeout_s: int = 12
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"dws 发送失败 (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:400]}")
+        err_text = (proc.stderr or proc.stdout).strip()
+        if "Request is repeated with uuid" in err_text:
+            return {"ok": True, "deduplicated": True, "detail": err_text[:400]}
+        raise RuntimeError(f"dws 发送失败 (rc={proc.returncode}): {err_text[:400]}")
     raw = (proc.stdout or "").strip()
     try:
         data = json.loads(raw) if raw else {"ok": True}

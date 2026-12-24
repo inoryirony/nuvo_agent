@@ -2788,6 +2788,15 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
         with _patch.object(mod.subprocess, "run", return_value=fake_proc):
             with pytest.raises(RuntimeError, match="dws 发送返回失败"):
                 mod._send_via_dws(["dws"], cwd=str(out_dir))
+        dup_proc = subprocess.CompletedProcess(
+            args=["dws"],
+            returncode=1,
+            stdout="sendPersonalMessageByServerPush error: Request is repeated with uuid 'k'.",
+            stderr="",
+        )
+        with _patch.object(mod.subprocess, "run", return_value=dup_proc):
+            dup_res = mod._send_via_dws(["dws"], cwd=str(out_dir))
+        assert dup_res["ok"] is True and dup_res["deduplicated"] is True
     finally:
         app.close()
 
