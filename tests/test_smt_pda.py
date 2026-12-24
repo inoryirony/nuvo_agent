@@ -3043,8 +3043,9 @@ def test_print_label_unc_direct_guest_auth_and_no_spooler_fallback(tmp_path: Pat
 def test_export_arrival_diff_xlsx_style_and_red_highlight(tmp_path: Path) -> None:
     openpyxl = pytest.importorskip("openpyxl")
     store = SmtStore(tmp_path / "arr_style.db")
-    r1 = store.add_exception(
+    r1 = store.create_exception(
         ex_type="short_over",
+        detail="超收20",
         item_no="N11C1EL817CAQ",
         item_name="集成电路",
         po_no="2026001001",
@@ -3053,10 +3054,11 @@ def test_export_arrival_diff_xlsx_style_and_red_highlight(tmp_path: Path) -> Non
         actual_qty=120,
         buyer="叶贵桃",
         followup_po="2026002002",
-        resolve_note="补开差异单",
     )
-    r2 = store.add_exception(
+    store.resolve_exception(r1["id"], resolved_by="ygt", resolve_note="补开差异单")
+    r2 = store.create_exception(
         ex_type="no_po",
+        detail="无单来料",
         item_no="1SR0800621AQ",
         item_name="电阻",
         delivery_no="2401584",
