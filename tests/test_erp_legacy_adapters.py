@@ -623,8 +623,59 @@ def test_erp_stock_pick_plan_lines_and_create(tmp_path: Path, monkeypatch: pytes
         pipe_query=fake_pipe,
     )
     assert r_plan["ok"] is True
+    assert r_plan["truncated"] is False
     assert "电阻/贴片" in r_plan["text"]
     assert "ISNULL(m.xqsl, 0) > ISNULL(m.sfsl, 0)" in sql_seen[0]
+
+    # exact_order + product_no + limit=2000 + truncated flag
+    sql_exact: list[str] = []
+
+    def fake_pipe_exact(db: str, sql: str, max_rows: int) -> dict[str, Any]:
+        sql_exact.append(sql)
+        assert db == "newnuvo" and max_rows == 2000
+        return {
+            "ok": True,
+            "cols": ["plan_xh"],
+            "rows": [["1", "PO.211490", "02X6000001AQ", "01X600DYZJAQ", "N0SX300DYZJAQ", "板", "01", "", "100", "0", "100", "50", "1", "发料"]],
+        }
+
+    r_exact = erp_stock_pick.handle_request(
+        {
+            "arguments": {
+                "action": "plan_lines",
+                "order_no": "PO.211490",
+                "product_no": "02X6000001AQ",
+                "exact_order": True,
+                "limit": 2500,
+            },
+            "caller": caller,
+        },
+        pipe_query=fake_pipe_exact,
+    )
+    assert r_exact["ok"] is True
+    assert r_exact["truncated"] is False
+    assert "RTRIM(ISNULL(m.order_no,'')) = 'PO.211490'" in sql_exact[0]
+    assert "RTRIM(ISNULL(m.m_item_no,'')) = '02X6000001AQ'" in sql_exact[0]
+
+    r_trunc = erp_stock_pick.handle_request(
+        {"arguments": {"action": "plan_lines", "order_no": "PO.26", "limit": 1}, "caller": caller},
+        pipe_query=lambda _d, _s, m: {
+            "ok": True,
+            "cols": ["plan_xh"],
+            "rows": [["1", "PO.26", "P1", "C1", "I1", "N", "01", "", "10", "0", "10", "0", "0", "发料"]] if m == 1 else [],
+        },
+    )
+    assert r_trunc["truncated"] is True
+    assert "结果可能不完整" in r_trunc["text"]
+
+    for bad_filter in (
+        {"action": "plan_lines", "order_no": "PO.26", "product_no": "-flag"},
+        {"action": "plan_lines", "order_no": "PO.26", "product_no": "P';DROP TABLE x"},
+        {"action": "plan_lines", "order_no": "PO.26", "exact_order": "yes"},
+    ):
+        with pytest.raises(AdapterError) as exc_bad:
+            erp_stock_pick.handle_request({"arguments": bad_filter, "caller": caller}, pipe_query=fake_pipe)
+        assert exc_bad.value.code == "INVALID_ARG"
 
     with pytest.raises(AdapterError):
         erp_stock_pick.handle_request(

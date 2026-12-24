@@ -68,7 +68,9 @@ _ALLOWED_ARGS = frozenset(
         "action",
         "db",
         "order_no",
+        "product_no",
         "component_no",
+        "exact_order",
         "only_pending",
         "limit",
         "warehouse",
@@ -434,9 +436,11 @@ def describe_tools() -> dict[str, Any]:
                             "description": "账套库：newnuvo=新罗孚（默认）、nuvo=老罗孚、maixu=迈旭、hangka=杭咖",
                         },
                         "order_no": {"type": "string", "description": "action=plan_lines 必填：生产订单号或其关键字"},
+                        "product_no": {"type": "string", "description": "action=plan_lines 可选：按主成品料号精确筛选（m.m_item_no = product_no，如 02X6000001AQ）"},
                         "component_no": {"type": "string", "description": "action=plan_lines 可选：按组件/父件料号筛选"},
+                        "exact_order": {"type": "boolean", "description": "action=plan_lines 可选：是否按订单号精确匹配（避免 PO.211488-4 混入 PO.211488-4-中），默认 false"},
                         "only_pending": {"type": "boolean", "description": "action=plan_lines 可选：是否仅显示尚未领完的行，默认 true"},
-                        "limit": {"type": "number", "description": "action=plan_lines 可选：返回行数上限，默认 100，最大 200"},
+                        "limit": {"type": "number", "description": "action=plan_lines 可选：返回行数上限，默认 100，最大 2000"},
                         "warehouse": {"type": "string", "description": "仓库编码（action=create 必填，action=plan_lines 可选筛选）"},
                         "dept_no": {"type": "string", "description": "action=create 可选：领料部门编码，默认 010501"},
                         "by_man": {"type": "string", "description": "action=create 可选：领料人/经办人姓名"},
@@ -552,6 +556,15 @@ def _handle_plan_lines(
     if not order_no or len(order_no) > 40 or order_no.startswith("-") or _SQL_BAD_RE.search(order_no):
         raise AdapterError("INVALID_ARG", "参数错误：plan_lines 必须提供有效的 order_no（如 PO.PO26B05005）。")
 
+    prod = ""
+    raw_prod = args.get("product_no")
+    if raw_prod is not None:
+        if not isinstance(raw_prod, str):
+            raise AdapterError("INVALID_ARG", "参数错误：product_no 必须为字符串。")
+        prod = raw_prod.strip()
+        if prod and (len(prod) > 40 or prod.startswith("-") or _SQL_BAD_RE.search(prod)):
+            raise AdapterError("INVALID_ARG", "参数错误：product_no 格式无效。")
+
     comp = ""
     raw_comp = args.get("component_no")
     if raw_comp is not None:
@@ -560,6 +573,14 @@ def _handle_plan_lines(
         comp = raw_comp.strip()
         if comp and (len(comp) > 40 or comp.startswith("-") or _SQL_BAD_RE.search(comp)):
             raise AdapterError("INVALID_ARG", "参数错误：component_no 格式无效。")
+
+    raw_exact = args.get("exact_order")
+    if raw_exact is None:
+        exact_order = False
+    elif isinstance(raw_exact, bool):
+        exact_order = raw_exact
+    else:
+        raise AdapterError("INVALID_ARG", "参数错误：exact_order 必须为布尔值。")
 
     wh = ""
     raw_wh = args.get("warehouse")
@@ -585,11 +606,16 @@ def _handle_plan_lines(
         floored = int(math.floor(float(raw_limit)))
         if floored < 1:
             raise AdapterError("INVALID_ARG", f"参数错误：limit 必须大于等于 1（收到：{raw_limit}）。")
-        lim = min(200, floored)
+        lim = min(2000, floored)
     else:
         raise AdapterError("INVALID_ARG", "参数错误：limit 必须为数字。")
 
-    conds = [f"RTRIM(ISNULL(m.order_no,'')) LIKE {_sql_lit('%' + order_no + '%')}"]
+    if exact_order:
+        conds = [f"RTRIM(ISNULL(m.order_no,'')) = {_sql_lit(order_no)}"]
+    else:
+        conds = [f"RTRIM(ISNULL(m.order_no,'')) LIKE {_sql_lit('%' + order_no + '%')}"]
+    if prod:
+        conds.append(f"RTRIM(ISNULL(m.m_item_no,'')) = {_sql_lit(prod)}")
     if comp:
         conds.append(f"RTRIM(ISNULL(m.f_item_no,'')) LIKE {_sql_lit('%' + comp + '%')}")
     if wh:
@@ -627,14 +653,28 @@ def _handle_plan_lines(
         )
     rows = q.get("rows") if isinstance(q.get("rows"), list) else []
     if not rows:
-        extra = (f", component={comp}" if comp else "") + (f", wh={wh}" if wh else "")
+        extra = (
+            (f", product_no={prod}" if prod else "")
+            + (f", component={comp}" if comp else "")
+            + (f", wh={wh}" if wh else "")
+        )
         text = f"[生产领料计划查询 | {DB_LABELS[db]}] 未查到匹配的待领料计划行（order_no={order_no}{extra}）。"
-        return {"ok": True, "tool": "erp_stock_pick", "action": "plan_lines", "db": db, "rows": [], "cols": q.get("cols", []), "text": text}
+        return {
+            "ok": True,
+            "tool": "erp_stock_pick",
+            "action": "plan_lines",
+            "db": db,
+            "rows": [],
+            "cols": q.get("cols", []),
+            "truncated": False,
+            "text": text,
+        }
 
+    truncated = len(rows) >= lim
     header = "| plan_xh | 订单号 | 成品 | 组件 | 料号 | 名称 | 仓 | 库位 | 需求 | 已发 | 待发 | 现存 | 计划价 | 状态 |"
     sep = "|---|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|"
     lines = ["| " + " | ".join(str("" if c is None else c).replace("|", "/").strip() for c in r) + " |" for r in rows]
-    cap_hint = f"（已达上限 {lim}，可按 warehouse/component_no 细化）" if len(rows) >= lim else ""
+    cap_hint = f"（已达上限 {lim}，结果可能不完整，请按 product_no/warehouse/component_no 细化）" if truncated else ""
     text = "\n".join(
         [
             f"[生产领料计划查询 | {DB_LABELS[db]} | 共 {len(rows)} 行{cap_hint}]",
@@ -650,6 +690,7 @@ def _handle_plan_lines(
         "db": db,
         "rows": rows,
         "cols": q.get("cols", []),
+        "truncated": truncated,
         "text": text,
     }
 

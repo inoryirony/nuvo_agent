@@ -58,6 +58,7 @@
 - 四库统一中文名（不得自造）：newnuvo=新罗孚、nuvo=老罗孚、maixu=迈旭（MAIXU）、hangka=杭咖（HANGKA）；回复中写成「新罗孚（newnuvo）」。
 - 查询优先一次给全业务条件（`erp_query(query="list")` 看可查项）；单据/物料明细以工具返回为准，禁止猜字段。
 - 写入统一红线（Draft-Only）：`erp_po` / `erp_stock_pick` / `erp_purchase_inbound` 仅在当前私聊会话可见该工具时使用，具体参数与校验以各工具自身说明为准——**必须先 `commit=false` DRY-RUN 展示明细待对方明确确认后，再 `commit=true` 带 `note` 落库；一律只开「新单」草稿，严禁代审或代扣账。**
+- **缺料/齐套核算铁律**：查订单缺料/齐套时需求一律取生产领料计划待发（`erp_query(query="shortage", no=..., item=...)` 可带 `export`，或 `erp_stock_pick(action="plan_lines", order_no=..., product_no=..., exact_order=true, limit=2000)`），严禁因工具截断或少筛选项私自降级成 `bom_tree` 单耗×订单数；若工具截断（`truncated=true`）或口径无法严格执行，必须停手如实说明，严禁回复里写「已扣已发/已计未过账/已剔 01」而实际未执行。
 </domain>
 
 <approval_receipt>
