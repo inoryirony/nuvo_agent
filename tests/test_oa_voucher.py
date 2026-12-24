@@ -187,6 +187,56 @@ def test_cc_recipient_in_operation_records_and_lowercase_key(
     assert exc.value.code == "ACCESS_DENIED"
 
 
+def test_scoped_read_grant_allows_only_configured_voucher_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    monkeypatch.setenv("NUVO_OA_VOUCHER_READ_GRANTS", "WYY:payment,reimbursement; malformed ; ")
+
+    # Non-participant WYY can print payment voucher
+    detail = _ye_detail()
+    detail.pop("ccUserIds", None)
+    detail["operationRecords"] = [
+        {"type": "EXECUTE_TASK_NORMAL", "userId": "014816034226327945", "ccUserIds": [None]}
+    ]
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+        {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "WYY"},
+        dws_runner=_fake_runner_for(detail),
+        pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
+    )
+    assert res["ok"] is True
+
+    # Non-participant OTHER is still denied
+    with pytest.raises(AdapterError) as exc:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER"},
+            dws_runner=_fake_runner_for(detail),
+            pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
+        )
+    assert exc.value.code == "ACCESS_DENIED"
+
+    # WYY is NOT granted material_issue (scoped only to payment,reimbursement)
+    mat_detail = dict(detail)
+    mat_detail["processCode"] = oa_voucher.MATERIAL_ISSUE_PROCESS_CODE
+    with pytest.raises(AdapterError) as exc2:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+            {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "WYY"},
+            dws_runner=_fake_runner_for(mat_detail),
+            pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
+        )
+    assert exc2.value.code == "ACCESS_DENIED"
+
+    # WYY is NOT promoted to template admin
+    assert "WYY" not in oa_voucher._admin_principals()
+
+    # Duplicate entries merge cleanly
+    monkeypatch.setenv("NUVO_OA_VOUCHER_READ_GRANTS", "WYY:payment; WYY:reimbursement")
+    assert oa_voucher._voucher_read_grants() == {"WYY": frozenset({"payment", "reimbursement"})}
+
+
 def test_ye_guitao_blank_bank_fields_and_named_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
     captured: dict[str, str] = {}

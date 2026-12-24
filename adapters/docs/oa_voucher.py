@@ -137,6 +137,25 @@ def _admin_principals() -> frozenset[str]:
     return frozenset(x.strip() for x in raw.split(",") if x.strip())
 
 
+def _voucher_read_grants() -> dict[str, frozenset[str]]:
+    raw = (os.environ.get("NUVO_OA_VOUCHER_READ_GRANTS") or "").strip()
+    if not raw:
+        return {}
+    grants: dict[str, set[str]] = {}
+    for raw_entry in raw.split(";"):
+        entry = raw_entry.strip()
+        if not entry or ":" not in entry:
+            continue
+        principal, raw_types = entry.split(":", 1)
+        p = principal.strip()
+        if not p:
+            continue
+        types = {t.strip() for t in raw_types.split(",") if t.strip()}
+        if types:
+            grants.setdefault(p, set()).update(types)
+    return {k: frozenset(v) for k, v in grants.items()}
+
+
 def _export_root() -> Path:
     raw = (os.environ.get("NUVO_OA_VOUCHER_EXPORT_DIR") or DEFAULT_EXPORT_DIR).strip()
     return Path(raw or DEFAULT_EXPORT_DIR)
@@ -2488,7 +2507,9 @@ def handle_render(
         )
 
     participants = _collect_participants(detail)
-    if caller_uid not in participants and caller_principal not in _admin_principals():
+    read_types = _voucher_read_grants().get(caller_principal, frozenset())
+    has_read_grant = spec.voucher_type in read_types or "*" in read_types
+    if caller_uid not in participants and caller_principal not in _admin_principals() and not has_read_grant:
         raise AdapterError(
             "ACCESS_DENIED",
             "你不是该审批单的发起人、审批人或抄送人，无权读取并打印该单据。",
