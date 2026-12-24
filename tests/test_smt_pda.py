@@ -3207,6 +3207,71 @@ def test_shortage_arrival_includes_components_and_month_section(tmp_path: Path) 
         app.close()
 
 
+def test_iqc_decide_dedups_repeated_same_result_notification(tmp_path: Path) -> None:
+    pass_calls: list[dict] = []
+    reject_calls: list[dict] = []
+
+    class _SpyNotifier:
+        def notify_pass(self, info: dict) -> dict:
+            pass_calls.append(dict(info))
+            return {"sent": True, "recipients": ["u-yxm"]}
+
+        def notify_reject(self, info: dict) -> dict:
+            reject_calls.append(dict(info))
+            return {"sent": True, "recipients": ["u-kss"]}
+
+    store = SmtStore(tmp_path / "iqc_dedup.db")
+    app = SmtPdaApp(ops=StubOps(), store=store, commit=True, notifier=_SpyNotifier(), erp_iqc_sync=False)
+    try:
+        base_body = {
+            "inspector": "汪燕玲",
+            "accept_no": "2026005492",
+            "record": 1,
+            "item_no": "N1J204M1620AQ",
+            "item_name": "二极管",
+            "qty": 2000,
+            "result": "pass",
+            "sync_qms": False,
+        }
+        # First pass sends once
+        r1 = app.iqc_decide({**base_body, "client_tx_id": "iqc-tx-1"})
+        assert r1["ok"] is True
+        assert r1["result"]["dingtalk_notify"]["sent"] is True
+        assert len(pass_calls) == 1
+
+        # Second pass with different client_tx_id (retry after QMS failure) skips duplicate notification
+        r2 = app.iqc_decide({**base_body, "client_tx_id": "iqc-tx-2"})
+        assert r2["ok"] is True
+        assert r2["result"]["dingtalk_notify"] == {
+            "sent": False,
+            "skipped": True,
+            "reason": "duplicate_iqc_decision",
+        }
+        assert len(pass_calls) == 1
+
+        # Explicit force_notify=True allows manual resend
+        r3 = app.iqc_decide({**base_body, "client_tx_id": "iqc-tx-3", "force_notify": True})
+        assert r3["ok"] is True
+        assert r3["result"]["dingtalk_notify"]["sent"] is True
+        assert len(pass_calls) == 2
+
+        # Decision change (pass -> reject) still notifies normally
+        r4 = app.iqc_decide({**base_body, "client_tx_id": "iqc-tx-4", "result": "reject"})
+        assert r4["ok"] is True
+        assert r4["result"]["dingtalk_notify"]["sent"] is True
+        assert len(reject_calls) == 1
+
+        # Repeating reject skips duplicate
+        r5 = app.iqc_decide({**base_body, "client_tx_id": "iqc-tx-5", "result": "reject"})
+        assert r5["ok"] is True
+        assert r5["result"]["dingtalk_notify"]["skipped"] is True
+        assert r5["result"]["dingtalk_notify"]["reason"] == "duplicate_iqc_decision"
+        assert len(reject_calls) == 1
+    finally:
+        app.close()
+
+
+
 
 
 

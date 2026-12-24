@@ -3487,6 +3487,16 @@ class SmtPdaApp:
 
             with self.store.transaction() as conn:
                 eff_accept_no = accept_no or self.store.next_drill_accept_no(conn=conn)
+                prev_flow_row = conn.execute(
+                    "SELECT qc_result, erp_mode FROM smt_pda_iqc_flow "
+                    "WHERE accept_no = ? AND record = ? AND erp_mode = ?",
+                    (eff_accept_no, record, eff_mode),
+                ).fetchone()
+                prev_same_decision = bool(
+                    prev_flow_row
+                    and str(prev_flow_row["qc_result"] or "").strip().lower() == result
+                    and str(prev_flow_row["erp_mode"] or "").strip().lower() == eff_mode
+                )
                 if result == "pass" and override_reject and eff_accept_no:
                     self.store.resolve_exceptions_by_dedup_prefix(
                         f"iqc_reject:{eff_mode}:{eff_accept_no}:{record}",
@@ -3562,7 +3572,20 @@ class SmtPdaApp:
             eff_qty = qty or float(flow_rec.get("qty") or 0)
 
             dingtalk_notify: dict[str, Any] | None = None
-            if result == "reject" and self.notifier and bool(body.get("notify_dingtalk", True)):
+            force_notify = bool(body.get("force_notify", False))
+            if (
+                prev_same_decision
+                and not force_notify
+                and result in ("pass", "reject")
+                and self.notifier
+                and bool(body.get("notify_dingtalk", True))
+            ):
+                dingtalk_notify = {
+                    "sent": False,
+                    "skipped": True,
+                    "reason": "duplicate_iqc_decision",
+                }
+            elif result == "reject" and self.notifier and bool(body.get("notify_dingtalk", True)):
                 buyer = self._resolve_buyer(body, res=erp_res, flow_rec=flow_rec)
                 try:
                     dingtalk_notify = self.notifier.notify_reject({
