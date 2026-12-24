@@ -1051,3 +1051,254 @@ def test_default_dws_runner_uses_safe_subprocess_env(monkeypatch: pytest.MonkeyP
     assert rc == 0 and out == "{}"
     assert "UNRELATED_SECRET_TOKEN" not in captured_env
     assert captured_env.get("DWS_PROFILE") == "corp"
+
+
+def _detail_with_attachments() -> dict:
+    d = _ye_detail()
+    d["formValueVOS"] = [
+        *d["formValueVOS"],
+        {
+            "name": "附件",
+            "componentType": "DDAttachment",
+            "value": json.dumps(
+                [
+                    {
+                        "spaceId": "30122444787",
+                        "fileName": "dzfp_26312000008311107481.pdf",
+                        "fileSize": 1024,
+                        "fileType": "pdf",
+                        "fileId": "248085541260",
+                    },
+                    {
+                        "spaceId": "30122444787",
+                        "fileName": "苏州谷景.xlsx",
+                        "fileSize": 26295,
+                        "fileType": "xlsx",
+                        "fileId": "248023426464",
+                    },
+                    {
+                        "spaceId": "30122444787",
+                        "fileName": "bad_host.pdf",
+                        "fileSize": 512,
+                        "fileType": "pdf",
+                        "fileId": "999000111222",
+                    },
+                    {
+                        "spaceId": "30122444787",
+                        "fileName": "paper_receipt.jpg",
+                        "fileSize": 2048,
+                        "fileType": "jpg",
+                        "fileId": "248085541261",
+                    },
+                ],
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "name": "图片",
+            "componentType": "DDPhotoField",
+            "value": json.dumps(
+                [
+                    "https://static.dingtalk.com/media/sample_invoice.jpg",
+                    "https://evil.example.com/ssrf.jpg",
+                ],
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    return d
+
+
+def _noop_pdf_renderer(_html: str, pdf_path: Path, png_path: Path) -> int:
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf_path.write_bytes(b"%PDF-1.4\n%main\n")
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    return 1
+
+
+def test_render_lists_attachments_without_downloading_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    called_cmds: list[list[str]] = []
+
+    def _runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
+        called_cmds.append(cmd)
+        return _fake_runner_for(_detail_with_attachments())(cmd, timeout_s)
+
+    def _fail_fetch(_url: str, _max_bytes: int) -> bytes:
+        raise AssertionError("url_fetcher must not be called when include_attachments=False")
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+        {"chat_type": "single", "contact_id": "dws:123545315221803044"},
+        dws_runner=_runner,
+        pdf_renderer=_noop_pdf_renderer,
+        url_fetcher=_fail_fetch,
+    )
+    assert res["ok"] is True
+    assert res["attachments_truncated"] is False
+    assert res["attachment_counts"] == {
+        "total": 6,
+        "downloaded": 0,
+        "printable": 5,
+        "skipped": 0,
+        "failed": 0,
+    }
+    assert res["printable_files"] == [res["pdf_path"]]
+    assert all(cmd[1:5] != ["oa", "approval", "attachment", "download-url"] for cmd in called_cmds)
+    assert all(a["status"] == "not_downloaded" for a in res["attachments"])
+    assert all("url" not in a for a in res["attachments"])
+
+
+def test_render_include_attachments_downloads_skips_and_isolates_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    base_runner = _fake_runner_for(_detail_with_attachments())
+
+    def _runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
+        if cmd[1:5] == ["oa", "approval", "attachment", "download-url"]:
+            fid = cmd[cmd.index("--file-id") + 1]
+            if fid == "248085541260":
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "data": {"downloadUri": "http://lippi-space-zjk.oss-cn-zhangjiakou.aliyuncs.com/inv.pdf"},
+                        }
+                    ),
+                    "",
+                )
+            if fid == "999000111222":
+                return 0, json.dumps({"ok": True, "data": {"downloadUri": "http://169.254.169.254/latest"}}), ""
+            if fid == "248085541261":
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "data": {"downloadUri": "https://lippi-space-zjk.oss-cn-zhangjiakou.aliyuncs.com/paper.jpg"},
+                        }
+                    ),
+                    "",
+                )
+        return base_runner(cmd, timeout_s)
+
+    def _fetcher(url: str, _max_bytes: int) -> bytes:
+        if url.endswith("inv.pdf"):
+            return b"%PDF-1.7\nfake-invoice-pdf\n"
+        if url.endswith(".jpg"):
+            return b"\xff\xd8\xff\xe0fake-jpeg"
+        raise AssertionError(f"unexpected URL fetched: {url}")
+
+    def _fake_img_to_pdf(_img: Path, out_pdf: Path) -> str:
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(b"%PDF-1.4\nimg-a4\n")
+        return "half_a4_top_of_a4_portrait"
+
+    monkeypatch.setattr(oa_voucher, "_render_image_to_a4_pdf", _fake_img_to_pdf)
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335", "include_attachments": True},
+        {"chat_type": "single", "contact_id": "dws:123545315221803044"},
+        dws_runner=_runner,
+        pdf_renderer=_noop_pdf_renderer,
+        url_fetcher=_fetcher,
+    )
+    assert res["ok"] is True
+    by_name = {a["file_name"]: a for a in res["attachments"]}
+    assert by_name["dzfp_26312000008311107481.pdf"]["status"] == "downloaded"
+    assert by_name["dzfp_26312000008311107481.pdf"]["print_settings_hint"] == "portrait,noscale"
+    assert by_name["苏州谷景.xlsx"]["status"] == "skipped_unsupported"
+    assert by_name["苏州谷景.xlsx"]["printable"] is False
+    assert by_name["bad_host.pdf"]["status"] == "download_failed"
+    assert "白名单" in by_name["bad_host.pdf"]["error"]
+    assert by_name["paper_receipt.jpg"]["status"] == "downloaded"
+    assert by_name["paper_receipt.jpg"]["layout"] == "half_a4_top_of_a4_portrait"
+    assert by_name["图片_01.jpg"]["status"] == "downloaded"
+    assert by_name["图片_02.jpg"]["status"] == "download_failed"
+    assert res["attachment_counts"] == {
+        "total": 6,
+        "downloaded": 3,
+        "printable": 3,
+        "skipped": 1,
+        "failed": 2,
+    }
+    assert res["printable_files"] == [
+        res["pdf_path"],
+        by_name["dzfp_26312000008311107481.pdf"]["print_path"],
+        by_name["paper_receipt.jpg"]["print_path"],
+        by_name["图片_01.jpg"]["print_path"],
+    ]
+    assert Path(by_name["dzfp_26312000008311107481.pdf"]["print_path"]).read_bytes().startswith(b"%PDF-1.7")
+
+
+def test_validate_attachment_download_url_blocks_ssrf() -> None:
+    assert oa_voucher._validate_attachment_download_url(
+        "https://static.dingtalk.com/media/a.jpg", require_https=True
+    )
+    assert oa_voucher._validate_attachment_download_url(
+        "http://lippi-space-zjk.oss-cn-zhangjiakou.aliyuncs.com/a.file", require_https=False
+    )
+    for bad in (
+        "http://static.dingtalk.com/media/a.jpg",  # require_https=True
+        "https://user:pass@static.dingtalk.com/media/a.jpg",
+        "https://static.dingtalk.com.evil.com/a.jpg",
+        "https://169.254.169.254/latest/meta-data",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(AdapterError):
+            oa_voucher._validate_attachment_download_url(bad, require_https=True)
+
+
+def test_render_image_to_a4_pdf_real_pymupdf(tmp_path: Path) -> None:
+    pymupdf = pytest.importorskip("pymupdf")
+
+    land_png = tmp_path / "land.png"
+    with pymupdf.open() as d:
+        p = d.new_page(width=400, height=200)
+        p.draw_rect(pymupdf.Rect(10, 10, 390, 190), fill=(0.1, 0.1, 0.1))
+        p.get_pixmap(dpi=72).save(str(land_png))
+    land_pdf = tmp_path / "land_A4.pdf"
+    assert oa_voucher._render_image_to_a4_pdf(land_png, land_pdf) == "half_a4_top_of_a4_portrait"
+    with pymupdf.open(str(land_pdf)) as out:
+        assert len(out) == 1
+        assert abs(out[0].rect.width - 595.28) < 1.0
+        assert abs(out[0].rect.height - 841.89) < 1.0
+        pix = out[0].get_pixmap(dpi=72)
+        half = pix.height // 2
+        top_dark = sum(
+            1
+            for y in range(half)
+            for x in range(0, pix.width, 4)
+            if pix.pixel(x, y)[0] < 128
+        )
+        bot_dark = sum(
+            1
+            for y in range(half + 20, pix.height)
+            for x in range(0, pix.width, 4)
+            if pix.pixel(x, y)[0] < 128
+        )
+        assert top_dark > 500
+        assert bot_dark == 0
+
+    port_png = tmp_path / "port.png"
+    with pymupdf.open() as d:
+        p = d.new_page(width=200, height=350)
+        p.draw_rect(pymupdf.Rect(10, 10, 190, 340), fill=(0.1, 0.1, 0.1))
+        p.get_pixmap(dpi=72).save(str(port_png))
+    port_pdf = tmp_path / "port_A4.pdf"
+    assert oa_voucher._render_image_to_a4_pdf(port_png, port_pdf) == "a4_portrait"
+    with pymupdf.open(str(port_pdf)) as out:
+        assert len(out) == 1
+        assert abs(out[0].rect.width - 595.28) < 1.0
+        assert abs(out[0].rect.height - 841.89) < 1.0
+
+
+def test_describe_tools_exposes_include_attachments() -> None:
+    tools = {t["name"]: t for t in oa_voucher.describe_tools()["tools"]}
+    props = tools[oa_voucher.TOOL_NAME]["inputSchema"]["properties"]
+    assert props["include_attachments"]["type"] == "boolean"
+    assert props["include_attachments"]["default"] is False

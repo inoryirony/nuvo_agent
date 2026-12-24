@@ -75,9 +75,9 @@ for idx in pages_to_check:
 ## 9. 转发钉钉审批卡片自动套打与自助建模板闭环
 
 - **已注册模板直接套打**：收到 `[审批卡片 procInstId=<id>]`（用户直接从钉钉审批转发卡片，未导出 PDF）时：
-  1. 先调用 `mcp__oa_voucher__oa_payment_voucher_render(proc_inst_id="<id>")`；
-  2. 工具会强制校验私聊 + 模板白名单 + 审批参与者权限，并按审批模板自动路由生成 A4 竖版正式凭证 `pdf_path` 与 `preview_png_path`（底栏印实时反查的电子审批文字记录，不含电子手写签名图与免责脚注）；
-  3. 用 `read` 查看 `preview_png_path` 视觉验收无误后，调 `printers` 查设备再用 `print_file(path=pdf_path, print_settings="fit")` 提交打印。
+  1. 先调用 `mcp__oa_voucher__oa_payment_voucher_render(proc_inst_id="<id>")`；若用户明确要求连同附件/发票/图片一起打印，传 `include_attachments=true`（工具自动下载 PDF 并把图片转为 A4 PDF，横版置顶上半页，全部汇总在 `printable_files` 中；`.xlsx`/`.docx` 等非 PDF/图片附件标记为 `skipped_unsupported`，需如实告知用户）；
+  2. 工具会强制校验私聊 + 模板白名单 + 审批参与者权限，并按审批模板自动路由生成 A4 竖版正式凭证 `pdf_path` 与 `preview_png_path`（底栏印实时反查的电子审批文字记录，不含电子手写签名图与免责脚注）；未传 `include_attachments=true` 时也会返回 `attachments` 清单，打完正文后可顺带告知并询问是否连附件一起打；
+  3. 用 `read` 查看 `preview_png_path` 视觉验收无误后，调 `printers` 查设备再用 `print_file(path=..., print_settings="portrait,noscale")` 提交打印（附件亦按 `printable_files` 逐份打印，超过 5 页或未指定机位仍先确认）。
 - 若用户直接上传现成 `.pdf`（例如需保留手写签名原图），**仍然一律原样打印，严禁重画或套模板重排**。
 - **新单据自助建模板（三步闭环，严禁自造临时脚本绕过审批）**：
   1. **生成草稿与真机预览**：让对方在私聊里转发一张同流程已通过的审批卡片并提供版式要求，调用 `oa_template_propose(template=..., sample_proc_inst_id=...)` 生成声明式模板草稿和真实 PDF/PNG 预览图；用 `read` 肉眼自检无乱码/裁切/裸数字 UID 后，用 `deliver_file` 把预览发给对方确认。修改现有模板时先调 `oa_template_status(template_id=...)` 获取 `active_template` 完整 JSON 底稿微调；新建审批单模板优先使用 `layout_kind="generic_kv_table"`（无明细表时 `detail_table` 传 `null`）。

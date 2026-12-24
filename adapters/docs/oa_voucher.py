@@ -12,6 +12,8 @@ No handwritten signature images are embedded.
 from __future__ import annotations
 
 import html
+import importlib
+import io
 import json
 import math
 import os
@@ -21,6 +23,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -82,6 +87,19 @@ SUPPORTED_LAYOUT_KINDS = (
 
 _PROC_INST_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
 _BAD_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_MAX_ATTACHMENTS = 20
+_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_PT_PER_MM = 72.0 / 25.4
+_A4_PORTRAIT_W_PT = 210.0 * _PT_PER_MM
+_A4_PORTRAIT_H_PT = 297.0 * _PT_PER_MM
+_ATTACH_MARGIN_MM = 6.0
+_HALF_A4_MAX_W_MM = 210.0 - 2.0 * _ATTACH_MARGIN_MM
+_HALF_A4_MAX_H_MM = 148.5 - 2.0 * _ATTACH_MARGIN_MM
+_FULL_A4_MAX_W_MM = 210.0 - 2.0 * _ATTACH_MARGIN_MM
+_FULL_A4_MAX_H_MM = 297.0 - 2.0 * _ATTACH_MARGIN_MM
+_IMAGE_EXTS = frozenset({"jpg", "jpeg", "png", "webp", "bmp"})
+_ALLOWED_DOWNLOAD_HOST_SUFFIXES = (".aliyuncs.com", ".dingtalk.com", ".dingtalkapps.com")
+UrlFetcher = Callable[[str, int], bytes]
 
 
 def _safe_filename_title(raw: str, default: str = "voucher") -> str:
@@ -2448,12 +2466,401 @@ def _default_render_pdf_and_png(
     )
 
 
+def _infer_file_ext(file_name: str, file_type: str = "", url: str = "") -> str:
+    ft = str(file_type or "").strip().lower().lstrip(".")
+    if ft and re.fullmatch(r"[a-z0-9]{1,10}", ft):
+        return ft
+    for candidate in (file_name, urllib.parse.urlsplit(url).path if url else ""):
+        suffix = Path(str(candidate or "")).suffix.lower().lstrip(".")
+        if suffix and re.fullmatch(r"[a-z0-9]{1,10}", suffix):
+            return suffix
+    return ""
+
+
+def _printable_kind_for_ext(ext: str) -> str:
+    low = ext.lower().lstrip(".")
+    if low == "pdf":
+        return "pdf"
+    if low in _IMAGE_EXTS:
+        return "image"
+    return "unsupported"
+
+
+def _extract_voucher_attachments(detail: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    truncated = False
+    photo_seq = 0
+    for fv in detail.get("formValueVOS") or ():
+        if not isinstance(fv, dict):
+            continue
+        field_name = str(fv.get("name") or "").strip()
+        comp_type = str(fv.get("componentType") or "").strip()
+        raw_val = fv.get("value")
+        parsed_list = _parse_json_list(raw_val)
+        if not parsed_list:
+            continue
+
+        is_att_field = comp_type == "DDAttachment" or (
+            "附件" in field_name and any(isinstance(x, dict) and x.get("fileId") for x in parsed_list)
+        )
+        is_photo_field = comp_type == "DDPhotoField" or (
+            ("图片" in field_name or "照片" in field_name)
+            and any(isinstance(x, str) and x.strip().lower().startswith(("http://", "https://")) for x in parsed_list)
+        )
+
+        if is_att_field:
+            for entry in parsed_list:
+                if not isinstance(entry, dict):
+                    continue
+                file_id = str(entry.get("fileId") or "").strip()
+                if not file_id:
+                    continue
+                key = ("attachment", file_id)
+                if key in seen:
+                    continue
+                if len(items) >= _MAX_ATTACHMENTS:
+                    truncated = True
+                    continue
+                seen.add(key)
+                file_name = str(entry.get("fileName") or f"attachment_{file_id}").strip()
+                ext = _infer_file_ext(file_name, str(entry.get("fileType") or ""))
+                try:
+                    file_size = int(entry["fileSize"]) if entry.get("fileSize") is not None else None
+                except (TypeError, ValueError):
+                    file_size = None
+                items.append(
+                    {
+                        "kind": "attachment",
+                        "field": field_name or "附件",
+                        "file_id": file_id,
+                        "file_name": file_name,
+                        "file_type": ext,
+                        "file_size": file_size,
+                        "printable_kind": _printable_kind_for_ext(ext),
+                    }
+                )
+        elif is_photo_field:
+            for entry in parsed_list:
+                if not isinstance(entry, str):
+                    continue
+                url = entry.strip()
+                if not url.lower().startswith(("http://", "https://")):
+                    continue
+                key = ("photo", url)
+                if key in seen:
+                    continue
+                if len(items) >= _MAX_ATTACHMENTS:
+                    truncated = True
+                    continue
+                seen.add(key)
+                photo_seq += 1
+                ext = _infer_file_ext("", "", url) or "jpg"
+                items.append(
+                    {
+                        "kind": "photo",
+                        "field": field_name or "图片",
+                        "file_id": "",
+                        "file_name": f"{field_name or '图片'}_{photo_seq:02d}.{ext}",
+                        "file_type": ext,
+                        "file_size": None,
+                        "url": url,
+                        "printable_kind": "image",
+                    }
+                )
+    return items, truncated
+
+
+def _validate_attachment_download_url(url: str, *, require_https: bool = False) -> str:
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise AdapterError("INVALID_DOWNLOAD_URL", "附件下载链接为空。")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    allowed_schemes = ("https",) if require_https else ("http", "https")
+    if scheme not in allowed_schemes:
+        raise AdapterError("INVALID_DOWNLOAD_URL", f"不支持的下载协议：{scheme!r}")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise AdapterError("INVALID_DOWNLOAD_URL", "下载链接不允许包含用户凭证。")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or not any(host == suf[1:] or host.endswith(suf) for suf in _ALLOWED_DOWNLOAD_HOST_SUFFIXES):
+        raise AdapterError("INVALID_DOWNLOAD_URL", f"下载域名不在允许白名单内：{host!r}")
+    return cleaned
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, *, require_https: bool) -> None:
+        super().__init__()
+        self._require_https = require_https
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        _validate_attachment_download_url(newurl, require_https=self._require_https)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_url_bytes(
+    url: str,
+    max_bytes: int = _MAX_ATTACHMENT_BYTES,
+    *,
+    timeout_sec: float = 15.0,
+    require_https: bool = False,
+) -> bytes:
+    validated = _validate_attachment_download_url(url, require_https=require_https)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(require_https=require_https))
+    req = urllib.request.Request(validated, headers={"User-Agent": "nuvo-oa-voucher/1.0"})
+    chunks: list[bytes] = []
+    total = 0
+    with opener.open(req, timeout=timeout_sec) as resp:
+        while True:
+            buf = resp.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise AdapterError("ATTACHMENT_TOO_LARGE", f"附件超过大小上限（{max_bytes} 字节）。")
+            chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _fetch_attachment_download_url(proc_inst_id: str, file_id: str, *, runner: DwsRunner) -> str:
+    cmd = [
+        _dws_bin(),
+        "oa",
+        "approval",
+        "attachment",
+        "download-url",
+        "--instance-id",
+        proc_inst_id,
+        "--file-id",
+        file_id,
+        "--format",
+        "json",
+    ]
+    rc, stdout, stderr = runner(cmd, 30.0)
+    if rc != 0:
+        raise AdapterError(
+            "ATTACHMENT_URL_FAILED",
+            f"获取附件下载链接失败（rc={rc}）：{(stderr or stdout).strip()[:200]}",
+        )
+    try:
+        payload = json.loads((stdout or "").strip())
+    except json.JSONDecodeError as exc:
+        raise AdapterError("ATTACHMENT_URL_FAILED", f"附件下载链接返回非 JSON：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise AdapterError("ATTACHMENT_URL_FAILED", "附件下载链接返回结构异常。")
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else None
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else None
+    uri = ""
+    for node in (data, result, payload):
+        if isinstance(node, dict):
+            val = node.get("downloadUri") or node.get("downloadUrl") or node.get("url")
+            if isinstance(val, str) and val.strip():
+                uri = val.strip()
+                break
+    return _validate_attachment_download_url(uri, require_https=False)
+
+
+def _maybe_exif_transpose_image_bytes(img_path: Path) -> tuple[bytes, str] | None:
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+        pil_ops = importlib.import_module("PIL.ImageOps")
+    except Exception:
+        return None
+    try:
+        with pil_image.open(str(img_path)) as img:
+            exif = img.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            if orientation == 1:
+                return None
+            fixed = pil_ops.exif_transpose(img)
+            out = io.BytesIO()
+            fmt = (img.format or "JPEG").upper()
+            if fmt not in ("JPEG", "PNG", "WEBP", "BMP"):
+                fmt = "PNG"
+            if fmt == "JPEG" and fixed.mode not in ("RGB", "L"):
+                fixed = fixed.convert("RGB")
+            fixed.save(out, format=fmt)
+            return out.getvalue(), fmt.lower()
+    except Exception:
+        return None
+
+
+def _render_image_to_a4_pdf(img_path: Path, out_pdf: Path) -> str:
+    try:
+        pymupdf = importlib.import_module("pymupdf")
+    except ImportError as exc:
+        raise AdapterError("PDF_CONVERSION_UNAVAILABLE", "缺少 pymupdf，无法将图片附件转为 A4 PDF。") from exc
+
+    transposed = _maybe_exif_transpose_image_bytes(img_path)
+    if transposed is not None:
+        raw_bytes, filetype = transposed
+        img_ctx = pymupdf.open(stream=raw_bytes, filetype=filetype)
+    else:
+        img_ctx = pymupdf.open(str(img_path))
+
+    with img_ctx as img_doc:
+        pdf_bytes = img_doc.convert_to_pdf()
+
+    with pymupdf.open("pdf", pdf_bytes) as src_pdf:
+        if len(src_pdf) < 1:
+            raise AdapterError("IMAGE_CONVERT_FAILED", "图片转换 PDF 后页数为 0。")
+        rect = src_pdf[0].rect
+        w_mm = float(rect.width) / _PT_PER_MM
+        h_mm = float(rect.height) / _PT_PER_MM
+        if w_mm <= 0 or h_mm <= 0:
+            raise AdapterError("IMAGE_CONVERT_FAILED", "图片尺寸非法。")
+        is_landscape = w_mm > h_mm
+        max_w_mm = _HALF_A4_MAX_W_MM if is_landscape else _FULL_A4_MAX_W_MM
+        max_h_mm = _HALF_A4_MAX_H_MM if is_landscape else _FULL_A4_MAX_H_MM
+        scale = min(max_w_mm / w_mm, max_h_mm / h_mm)
+        draw_w_mm = w_mm * scale
+        draw_h_mm = h_mm * scale
+        x0_pt = ((210.0 - draw_w_mm) / 2.0) * _PT_PER_MM
+        if is_landscape:
+            y0_pt = _ATTACH_MARGIN_MM * _PT_PER_MM
+            layout = "half_a4_top_of_a4_portrait"
+        else:
+            y0_pt = ((297.0 - draw_h_mm) / 2.0) * _PT_PER_MM
+            layout = "a4_portrait"
+        target_rect = pymupdf.Rect(
+            x0_pt,
+            y0_pt,
+            x0_pt + draw_w_mm * _PT_PER_MM,
+            y0_pt + draw_h_mm * _PT_PER_MM,
+        )
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        with pymupdf.open() as dst_doc:
+            dst_page = dst_doc.new_page(width=_A4_PORTRAIT_W_PT, height=_A4_PORTRAIT_H_PT)
+            dst_page.show_pdf_page(target_rect, src_pdf, 0, keep_proportion=True)
+            dst_doc.save(str(out_pdf))
+    return layout
+
+
+def _materialize_voucher_attachments(
+    items: list[dict[str, Any]],
+    *,
+    proc_inst_id: str,
+    att_dir: Path,
+    export_root: Path,
+    runner: DwsRunner,
+    url_fetcher: UrlFetcher | None = None,
+) -> list[dict[str, Any]]:
+    resolved_dir = att_dir.resolve()
+    if not resolved_dir.is_relative_to(export_root):
+        raise AdapterError("INVALID_OUTPUT_PATH", "附件输出目录超出允许导出目录。")
+    if resolved_dir.exists() and is_reparse_or_symlink(resolved_dir):
+        raise AdapterError("INVALID_OUTPUT_PATH", "附件输出目录不能是符号链接。")
+
+    results: list[dict[str, Any]] = []
+    for idx, item in enumerate(items, start=1):
+        rec = {k: v for k, v in item.items() if k != "url"}
+        pkind = str(item.get("printable_kind") or "unsupported")
+        if pkind == "unsupported":
+            ext_label = item.get("file_type") or "未知格式"
+            rec["status"] = "skipped_unsupported"
+            rec["printable"] = False
+            rec["skip_reason"] = f"不支持自动打印的附件格式（.{ext_label}），请单独确认版式后打印。"
+            results.append(rec)
+            continue
+
+        ext = str(item.get("file_type") or ("pdf" if pkind == "pdf" else "jpg")).lower()
+        stem = _safe_filename_title(Path(str(item.get("file_name") or f"file_{idx}")).stem, f"file_{idx}")
+        dst = (resolved_dir / f"{idx:02d}_{stem}.{ext}").resolve()
+        if not dst.is_relative_to(export_root):
+            rec["status"] = "download_failed"
+            rec["printable"] = False
+            rec["error"] = "附件保存路径超出允许导出目录。"
+            results.append(rec)
+            continue
+
+        try:
+            require_https = item.get("kind") == "photo"
+            if require_https:
+                dl_url = _validate_attachment_download_url(str(item.get("url") or ""), require_https=True)
+            else:
+                dl_url = _fetch_attachment_download_url(proc_inst_id, str(item["file_id"]), runner=runner)
+
+            if url_fetcher is not None:
+                raw_bytes = url_fetcher(dl_url, _MAX_ATTACHMENT_BYTES)
+            else:
+                raw_bytes = _download_url_bytes(dl_url, _MAX_ATTACHMENT_BYTES, require_https=require_https)
+
+            if pkind == "pdf":
+                if not raw_bytes or b"%PDF-" not in raw_bytes[:1024]:
+                    raise AdapterError("INVALID_PDF_CONTENT", "下载内容不是有效的 PDF 文件。")
+                resolved_dir.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(raw_bytes)
+                rec.update(
+                    {
+                        "status": "downloaded",
+                        "printable": True,
+                        "local_path": str(dst),
+                        "print_path": str(dst),
+                        "bytes": len(raw_bytes),
+                        "print_settings_hint": "portrait,noscale",
+                    }
+                )
+            else:
+                if not raw_bytes:
+                    raise AdapterError("INVALID_IMAGE_CONTENT", "下载的图片内容为空。")
+                resolved_dir.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(raw_bytes)
+                out_pdf = (resolved_dir / f"{idx:02d}_{stem}_A4.pdf").resolve()
+                if not out_pdf.is_relative_to(export_root):
+                    raise AdapterError("INVALID_OUTPUT_PATH", "图片转换 PDF 路径超出允许导出目录。")
+                try:
+                    layout = _render_image_to_a4_pdf(dst, out_pdf)
+                except Exception as conv_exc:
+                    rec.update(
+                        {
+                            "status": "convert_failed",
+                            "printable": False,
+                            "local_path": str(dst),
+                            "bytes": len(raw_bytes),
+                            "error": str(conv_exc),
+                        }
+                    )
+                else:
+                    rec.update(
+                        {
+                            "status": "downloaded",
+                            "printable": True,
+                            "local_path": str(dst),
+                            "print_path": str(out_pdf),
+                            "bytes": len(raw_bytes),
+                            "layout": layout,
+                            "print_settings_hint": "portrait,noscale",
+                        }
+                    )
+        except (AdapterError, OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
+            rec.update(
+                {
+                    "status": "download_failed",
+                    "printable": False,
+                    "error": str(exc),
+                }
+            )
+        results.append(rec)
+    return results
+
+
+def _build_attachment_counts(attachments: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "total": len(attachments),
+        "downloaded": sum(1 for a in attachments if a.get("status") == "downloaded"),
+        "printable": sum(1 for a in attachments if a.get("printable")),
+        "skipped": sum(1 for a in attachments if str(a.get("status") or "").startswith("skipped_")),
+        "failed": sum(1 for a in attachments if str(a.get("status") or "").endswith("_failed")),
+    }
+
+
 def handle_render(
     args: dict[str, Any],
     caller: dict[str, Any],
     *,
     dws_runner: DwsRunner | None = None,
     pdf_renderer: Callable[[str, Path, Path], int] | None = None,
+    url_fetcher: UrlFetcher | None = None,
 ) -> dict[str, Any]:
     require_dm_only(caller, message="审批单套打仅支持在私聊中使用。")
     caller_uid = _extract_caller_uid(caller)
@@ -2556,6 +2963,36 @@ def handle_render(
             expected_pages=spec.expected_pages,
         )
 
+    raw_attachments, attachments_truncated = _extract_voucher_attachments(detail)
+    include_attachments = bool(args.get("include_attachments", False))
+    if include_attachments and raw_attachments:
+        att_dir = out_dir / f"{safe_biz}_attachments"
+        attachments = _materialize_voucher_attachments(
+            raw_attachments,
+            proc_inst_id=proc_inst_id,
+            att_dir=att_dir,
+            export_root=export_root,
+            runner=runner,
+            url_fetcher=url_fetcher,
+        )
+    else:
+        attachments = [
+            {
+                **{k: v for k, v in item.items() if k != "url"},
+                "status": "not_downloaded",
+                "printable": item.get("printable_kind") in {"pdf", "image"},
+            }
+            for item in raw_attachments
+        ]
+
+    printable_files = [str(pdf_path)]
+    if include_attachments:
+        printable_files.extend(
+            str(att["print_path"])
+            for att in attachments
+            if att.get("printable") and att.get("print_path")
+        )
+
     return {
         "ok": True,
         "business_id": data["business_id"],
@@ -2565,6 +3002,10 @@ def handle_render(
         "pages": pages,
         "warnings": [],
         "summary": summary,
+        "attachments": attachments,
+        "attachments_truncated": attachments_truncated,
+        "attachment_counts": _build_attachment_counts(attachments),
+        "printable_files": printable_files,
     }
 
 
@@ -2581,7 +3022,10 @@ def describe_tools() -> dict[str, Any]:
                     "只读拉取钉钉已审批通过且已注册模板的 OA 审批单（通过 procInstId），"
                     "校验私聊 + 模板白名单 + 审批参与者权限后，自动按模板对应 A4 竖版格式生成"
                     "正式凭证 PDF 与 150dpi 预览 PNG（底栏印电子审批文字记录，不含手写签名图与免责脚注）。"
-                    "返回 pdf_path 与 preview_png_path，请先用 read 视觉验收后再调用 printers / print_file 打印。"
+                    "返回 pdf_path、preview_png_path 及附件清单 attachments；"
+                    "若用户要求连同 PDF 发票/图片附件一起打印，传 include_attachments=true，"
+                    "工具会自动下载并把图片转为 A4 PDF（横版排上半页）写入 printable_files。"
+                    "请先用 read 视觉验收后再调用 printers / print_file 打印。"
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -2591,6 +3035,14 @@ def describe_tools() -> dict[str, Any]:
                         "proc_inst_id": {
                             "type": "string",
                             "description": "钉钉审批实例 ID（来自 [审批卡片 procInstId=...]）。",
+                        },
+                        "include_attachments": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "是否同时下载申请单里的 PDF 与图片附件（图片自动转为 A4 PDF，横版置顶上半页）"
+                                "并加入 printable_files；默认 false（仅返回附件清单）。"
+                            ),
                         },
                     },
                 },
