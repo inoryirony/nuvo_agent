@@ -2739,13 +2739,15 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
             srv.shutdown()
             srv.server_close()
 
-        # 3. scripts/ops/push_arrival_diff_daily.py --dry-run (default robot transport)
+        # 3. scripts/ops/push_arrival_diff_daily.py --dry-run (default robot transport, hermetic fallback)
         script_path = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "push_arrival_diff_daily.py"
         out_dir = tmp_path / "reports"
+        missing_targets = tmp_path / "no-targets.json"
         proc = subprocess.run(
             [
                 sys.executable, str(script_path),
                 "--db", str(tmp_path / "loop.db"),
+                "--targets-file", str(missing_targets),
                 "--output-dir", str(out_dir),
                 "--dry-run",
             ],
@@ -2816,6 +2818,7 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
                 sys.executable, str(script_path),
                 "--transport", "dws",
                 "--db", str(tmp_path / "loop.db"),
+                "--targets-file", str(missing_targets),
                 "--output-dir", str(out_dir),
                 "--dry-run",
             ],
