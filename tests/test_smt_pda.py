@@ -2739,7 +2739,7 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
             srv.shutdown()
             srv.server_close()
 
-        # 3. scripts/ops/push_arrival_diff_daily.py --dry-run
+        # 3. scripts/ops/push_arrival_diff_daily.py --dry-run (default robot transport)
         script_path = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "push_arrival_diff_daily.py"
         out_dir = tmp_path / "reports"
         proc = subprocess.run(
@@ -2754,26 +2754,93 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
         assert proc.returncode == 0, proc.stderr or proc.stdout
         payload = json.loads(proc.stdout)
         assert payload["ok"] is True and payload["dry_run"] is True
+        assert payload["transport"] == "robot"
         assert payload["target"] == "015362621635481857"
-        assert payload["target_flag"] == "--user"
+        assert len(payload["recipients"]) == 1
         assert Path(payload["xlsx_path"]).is_file() and payload["xlsx_bytes"] > 0
         assert "PO20269999" in payload["markdown"]
-        dws_exe = payload["dws_bin"] or "dws"
-        assert payload["dws_commands"][0][:8] == [
+
+        # 3b. --targets-file resolves Zhao Liyan + purchasing dept only (deduped)
+        targets_file = tmp_path / "iqc-notify-targets.json"
+        targets_file.write_text(json.dumps({
+            "recipients": [
+                {"dept": "仓库", "name": "赵利燕", "userId": "015362621635481857"},
+                {"dept": "采购部", "name": "柯尚水", "userId": "014816034226327945"},
+                {"dept": "总经理", "name": "马凌良", "userId": "021928301638672783"},
+            ],
+            "buyer_directory": {
+                "杨建芳": {"dept": "采购部", "name": "杨建芳", "userId": "032061211026226785"},
+                "柯尚水": {"dept": "采购部", "name": "柯尚水", "userId": "014816034226327945"},
+                "叶贵桃": {"dept": "采购部", "name": "叶贵桃", "userId": "123545315221803044"},
+                "翁杏娟": {"dept": "采购部", "name": "翁杏娟", "userId": "076151555432272433"},
+                "蔡丽娟": {"dept": "外贸助理", "name": "蔡丽娟", "userId": "130626685533395811"},
+                "徐理杰": {"dept": "业务副总", "name": "徐理杰", "userId": "183464445124457146"},
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        proc_t = subprocess.run(
+            [
+                sys.executable, str(script_path),
+                "--db", str(tmp_path / "loop.db"),
+                "--targets-file", str(targets_file),
+                "--output-dir", str(out_dir),
+                "--dry-run",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        assert proc_t.returncode == 0, proc_t.stderr or proc_t.stdout
+        pt = json.loads(proc_t.stdout)
+        rec_names = [r["name"] for r in pt["recipients"]]
+        assert rec_names == ["赵利燕", "杨建芳", "柯尚水", "叶贵桃", "翁杏娟"]
+        assert "请仓库与采购部相关同事查收" in pt["markdown"]
+
+        # 3c. Explicit --target isolates to single user even when --targets-file is provided
+        proc_iso = subprocess.run(
+            [
+                sys.executable, str(script_path),
+                "--db", str(tmp_path / "loop.db"),
+                "--targets-file", str(targets_file),
+                "--target", "286629500638725728",
+                "--target-name", "马天泽",
+                "--output-dir", str(out_dir),
+                "--dry-run",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        assert proc_iso.returncode == 0, proc_iso.stderr or proc_iso.stdout
+        p_iso = json.loads(proc_iso.stdout)
+        assert [r["userId"] for r in p_iso["recipients"]] == ["286629500638725728"]
+
+        # 3d. Legacy --transport dws preserves dws_commands contract
+        proc_dws = subprocess.run(
+            [
+                sys.executable, str(script_path),
+                "--transport", "dws",
+                "--db", str(tmp_path / "loop.db"),
+                "--output-dir", str(out_dir),
+                "--dry-run",
+            ],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        assert proc_dws.returncode == 0, proc_dws.stderr or proc_dws.stdout
+        p_dws = json.loads(proc_dws.stdout)
+        assert p_dws["transport"] == "dws"
+        assert p_dws["target_flag"] == "--user"
+        dws_exe = p_dws["dws_bin"] or "dws"
+        assert p_dws["dws_commands"][0][:8] == [
             dws_exe, "chat", "+messages-send", "--identity", "user",
             "--user", "015362621635481857", "--title",
         ]
-        cmd_file = payload["dws_commands"][1]
+        cmd_file = p_dws["dws_commands"][1]
         assert cmd_file[:6] == [
             dws_exe, "chat", "+messages-send", "--identity", "user", "--user",
         ]
-        assert "--file" in cmd_file
         file_arg = cmd_file[cmd_file.index("--file") + 1]
         assert file_arg.startswith("./arrival_diff_") and file_arg.endswith(".xlsx")
         assert "--wait-delivery" not in cmd_file
         assert "--yes" in cmd_file
 
-        # Verify --group flag routing and failedCount error detection
+        # 3e. Verify robot OpenAPI chain (accessToken -> media/upload -> sampleMarkdown + sampleFile),
+        #     token redaction, arrival_diff_recipients override, and legacy dws helpers
         import importlib.util
         from unittest.mock import patch as _patch
         spec = importlib.util.spec_from_file_location("push_arrival_diff_daily", str(script_path))
@@ -2782,6 +2849,57 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
         spec.loader.exec_module(mod)
         assert mod._detect_target_flag("cidABC123==") == "--group"
         assert mod._detect_target_flag("015362621635481857") == "--user"
+
+        targets_ovr = tmp_path / "iqc-notify-ovr.json"
+        targets_ovr.write_text(json.dumps({
+            "arrival_diff_recipients": [{"userId": "u-custom", "name": "定制接收人", "dept": "采购部"}],
+            "buyer_directory": {"杨建芳": {"dept": "采购部", "name": "杨建芳", "userId": "032061211026226785"}},
+        }, ensure_ascii=False), encoding="utf-8")
+        ns_empty = mod._build_parser().parse_args([])
+        assert [r["userId"] for r in mod._resolve_recipients(ns_empty, {}, str(targets_ovr))] == ["u-custom"]
+
+        class _FakeResp:
+            def __init__(self, body: dict):
+                self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            def read(self) -> bytes:
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        seen_calls: list[tuple[str, bytes, dict]] = []
+        xlsx_bytes = Path(payload["xlsx_path"]).read_bytes()
+
+        def _fake_urlopen(req, timeout=15.0):
+            url = req.full_url
+            data = req.data or b""
+            seen_calls.append((url, data, dict(req.header_items())))
+            if "oauth2/accessToken" in url:
+                return _FakeResp({"accessToken": "SECRET_TOK_123", "expireIn": 7200})
+            if "media/upload" in url:
+                assert b'name="media"' in data and xlsx_bytes[:4] in data
+                return _FakeResp({"errcode": 0, "media_id": "@media_xlsx_001"})
+            if "oToMessages/batchSend" in url:
+                return _FakeResp({"processQueryKey": f"pqk-{len(seen_calls)}", "invalidStaffIdList": []})
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with _patch.object(mod.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            r_res = mod._send_via_robot(
+                "cid_app", "sec_app", pt["recipients"], "日报标题", "日报正文", payload["xlsx_path"],
+            )
+        assert r_res["ok"] is True and r_res["media_id"] == "@media_xlsx_001"
+        assert r_res["valid_dm_count"] == 5 and r_res["invalid_staff_ids"] == []
+        md_body = json.loads(seen_calls[2][1].decode("utf-8"))
+        file_body = json.loads(seen_calls[3][1].decode("utf-8"))
+        assert md_body["msgKey"] == "sampleMarkdown" and len(md_body["userIds"]) == 5
+        assert file_body["msgKey"] == "sampleFile"
+        assert json.loads(file_body["msgParam"])["fileType"] == "xlsx"
+        assert json.loads(file_body["msgParam"])["mediaId"] == "@media_xlsx_001"
+        assert "SECRET_TOK_123" not in mod._redact_secret_url(
+            "HTTP 400 https://oapi.dingtalk.com/media/upload?access_token=SECRET_TOK_123&type=file"
+        )
+
         fake_proc = subprocess.CompletedProcess(
             args=["dws"], returncode=0, stdout=json.dumps({"failedCount": 1}), stderr="",
         )
