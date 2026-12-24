@@ -3271,6 +3271,123 @@ def test_iqc_decide_dedups_repeated_same_result_notification(tmp_path: Path) -> 
         app.close()
 
 
+def test_notify_pass_includes_board_components_and_month_section(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    class _UsageClient:
+        def __init__(self, open_rows=None, recent_rows=None, err: Exception | None = None):
+            self._open = open_rows if open_rows is not None else []
+            self._recent = recent_rows if recent_rows is not None else []
+            self._err = err
+            self.calls: list[str] = []
+
+        def query_dicts(self, sql: str, max_rows: int = 50):
+            self.calls.append(sql)
+            if self._err is not None:
+                raise self._err
+            if "DATEADD(day, -30, GETDATE())" in sql:
+                return list(self._recent)
+            return list(self._open)
+
+    class _OpsWithClient(StubOps):
+        def __init__(self, client):
+            super().__init__()
+            self.client = client
+
+    targets = tmp_path / "targets.json"
+    targets.write_text(json.dumps({
+        "enabled": True,
+        "pass_recipients": {
+            "board": [{"name": "于小敏", "userId": "u-yxm"}],
+            "assembly": [{"name": "杨金武", "userId": "u-yjw"}],
+        },
+    }), encoding="utf-8")
+
+    # 1. Active open gap rows -> iqc_decide enriches notify_pass markdown
+    open_rows = [
+        {
+            "order_no": "PO.PO26C04010",
+            "main_item_no": "02WB12V161AQ",
+            "main_item_name": "WBXPSUC12V16A16",
+            "comp_item_no": "01SF16AN50AQ",
+            "comp_item_name": "SF16A-N5组件",
+            "one_sl": 2,
+            "gap_qty": 1500,
+            "xqrq": "2027-01-11",
+        },
+    ]
+    captured: list[tuple[list[dict], str, str]] = []
+    notifier = _pda_server.DingTalkIqcNotifier(targets_file=str(targets))
+    store1 = SmtStore(tmp_path / "pass_usage1.db")
+    app1 = SmtPdaApp(ops=_OpsWithClient(_UsageClient(open_rows=open_rows)), store=store1, commit=True, notifier=notifier, erp_iqc_sync=False)
+    try:
+        with patch.object(notifier, "_send_markdown", side_effect=lambda recs, t, md, **kw: (captured.append((recs, t, md)) or {"sent": True})):
+            r1 = app1.iqc_decide({
+                "inspector": "汪燕玲",
+                "accept_no": "2026005565",
+                "record": 1,
+                "item_no": "N11C1EL817CAQ",
+                "item_name": "集成电路",
+                "item_spec": "EL817C",
+                "qty": 1500,
+                "result": "pass",
+                "sync_qms": False,
+                "client_tx_id": "tx-u-1",
+            })
+        assert r1["ok"] is True and r1["result"]["dingtalk_notify"]["sent"] is True
+        md1 = captured[-1][2]
+        assert "使用月份 / 工段" in md1 and "2027年1月" in md1 and "三工段（基板）" in md1
+        assert "使用产品组件" in md1 and "SF16A-N5组件（01SF16AN50AQ）" in md1
+        assert "单台用量 2" in md1 and "WBXPSUC12V16A16（02WB12V161AQ）" in md1
+    finally:
+        app1.close()
+
+    # 2. Both open gap and 30d fallback empty -> prints routine stock hint
+    empty_client = _UsageClient(open_rows=[], recent_rows=[])
+    store2 = SmtStore(tmp_path / "pass_usage2.db")
+    app2 = SmtPdaApp(ops=_OpsWithClient(empty_client), store=store2, commit=True, notifier=notifier, erp_iqc_sync=False)
+    try:
+        with patch.object(notifier, "_send_markdown", side_effect=lambda recs, t, md, **kw: (captured.append((recs, t, md)) or {"sent": True})):
+            r2 = app2.iqc_decide({
+                "inspector": "汪燕玲",
+                "accept_no": "2026005599",
+                "record": 1,
+                "item_no": "N11C1EL817CAQ",
+                "item_name": "集成电路",
+                "qty": 100,
+                "result": "pass",
+                "sync_qms": False,
+                "client_tx_id": "tx-u-2",
+            })
+        assert r2["ok"] is True and r2["result"]["dingtalk_notify"]["sent"] is True
+        assert len(empty_client.calls) == 2
+        assert "当前无在制月度计划占用（常规备库）" in captured[-1][2]
+    finally:
+        app2.close()
+
+    # 3. SQL error -> fail-open, still notifies cleanly without crashing
+    store3 = SmtStore(tmp_path / "pass_usage3.db")
+    app3 = SmtPdaApp(ops=_OpsWithClient(_UsageClient(err=RuntimeError("db down"))), store=store3, commit=True, notifier=notifier, erp_iqc_sync=False)
+    try:
+        with patch.object(notifier, "_send_markdown", side_effect=lambda recs, t, md, **kw: (captured.append((recs, t, md)) or {"sent": True})):
+            r3 = app3.iqc_decide({
+                "inspector": "汪燕玲",
+                "accept_no": "2026005600",
+                "record": 1,
+                "item_no": "N11C1EL817CAQ",
+                "item_name": "集成电路",
+                "qty": 50,
+                "result": "pass",
+                "sync_qms": False,
+                "client_tx_id": "tx-u-3",
+            })
+        assert r3["ok"] is True and r3["result"]["dingtalk_notify"]["sent"] is True
+        assert "使用产品组件" not in captured[-1][2]
+    finally:
+        app3.close()
+
+
+
 
 
 

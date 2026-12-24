@@ -1169,6 +1169,12 @@ class DingTalkIqcNotifier:
             lines.append(f"- **检验员**：{info.get('inspector') or '-'}")
             if info.get("note"):
                 lines.append(f"- **检验备注**：{info.get('note')}")
+            self._append_usage_lines(
+                lines,
+                info,
+                max_components=6,
+                empty_hint="当前无在制月度计划占用（常规备库）",
+            )
             lines.append("- **下一步**：已进入待上架队列，请知悉并安排后续领料/生产。")
             if is_dry:
                 lines.append("\n> 本条为 PDA 演练模式联调通知，未写入正式 ERP。")
@@ -1511,6 +1517,75 @@ class DingTalkIqcNotifier:
             "shortage_components": components,
         }
 
+    @staticmethod
+    def _append_usage_lines(
+        lines: list[str],
+        info: dict[str, Any],
+        *,
+        max_components: int = 10,
+        empty_hint: str = "",
+        after_schedule_line: str = "",
+    ) -> None:
+        use_months = [str(x).strip() for x in (info.get("use_months") or []) if str(x).strip()]
+        need_dates = [str(x).strip() for x in (info.get("need_dates") or []) if str(x).strip()]
+        sections = [str(x).strip() for x in (info.get("workshop_sections") or []) if str(x).strip()]
+        if use_months or sections:
+            month_part = "、".join(use_months[:3])
+            if len(use_months) > 3:
+                month_part += "等"
+            if need_dates:
+                date_txt = need_dates[0] if len(need_dates) == 1 else (
+                    f"{need_dates[0]}~{need_dates[-1]}" if len(need_dates) > 3 else "、".join(need_dates)
+                )
+                month_part = f"{month_part}（需求日期 {date_txt}）" if month_part else f"需求日期 {date_txt}"
+            sec_part = " / ".join(sections)
+            if month_part and sec_part:
+                lines.append(f"- **使用月份 / 工段**：{month_part} / {sec_part}")
+            else:
+                lines.append(f"- **使用月份 / 工段**：{month_part or sec_part}")
+        if after_schedule_line:
+            lines.append(after_schedule_line)
+        comps = [c for c in (info.get("shortage_components") or []) if isinstance(c, dict)]
+        if comps:
+            if len(comps) <= 3:
+                lines.append("- **使用产品组件**：")
+                for c in comps:
+                    cno = str(c.get("comp_item_no") or "").strip()
+                    cname = str(c.get("comp_item_name") or "").strip()
+                    mno = str(c.get("main_item_no") or "").strip()
+                    mname = str(c.get("main_item_name") or "").strip()
+                    one_sl = float(c.get("one_sl") or 0.0)
+                    cgap = float(c.get("gap_qty") or 0.0)
+                    main_lbl = f"{mname}（{mno}）" if (mname and mno) else (mname or mno or "-")
+                    if c.get("direct"):
+                        lines.append(f"  - 直装整机 {main_lbl}，单台用量 {one_sl:g}，缺料 {cgap:g}")
+                    else:
+                        comp_lbl = f"{cname}（{cno}）" if (cname and cno) else (cname or cno or "-")
+                        lines.append(f"  - {comp_lbl}，单台用量 {one_sl:g} → 整机 {main_lbl}，缺料 {cgap:g}")
+            else:
+                uniq_comps = {str(c.get("comp_item_no") or "").strip() for c in comps if str(c.get("comp_item_no") or "").strip()}
+                uniq_mains = {str(c.get("main_item_no") or "").strip() for c in comps if str(c.get("main_item_no") or "").strip()}
+                lines.append(
+                    f"- **使用产品组件**（共 {len(uniq_comps)} 个组件 / {len(uniq_mains)} 个整机，按缺料量前 {max_components} 项）："
+                )
+                for c in comps[:max_components]:
+                    cno = str(c.get("comp_item_no") or "").strip()
+                    cname = str(c.get("comp_item_name") or "").strip()
+                    mno = str(c.get("main_item_no") or "").strip()
+                    mname = str(c.get("main_item_name") or "").strip()
+                    one_sl = float(c.get("one_sl") or 0.0)
+                    cgap = float(c.get("gap_qty") or 0.0)
+                    main_lbl = f"{mname}（{mno}）" if (mname and mno) else (mname or mno or "-")
+                    if c.get("direct"):
+                        lines.append(f"  - 直装整机 {main_lbl}（单台 {one_sl:g}，缺 {cgap:g}）")
+                    else:
+                        comp_lbl = f"{cname}（{cno}）" if (cname and cno) else (cname or cno or "-")
+                        lines.append(f"  - {comp_lbl}，单台用量 {one_sl:g} → 整机 {main_lbl}（缺 {cgap:g}）")
+                if len(comps) > max_components:
+                    lines.append(f"  - ……其余 {len(comps) - max_components} 项略")
+        elif empty_hint and info.get("usage_checked"):
+            lines.append(f"- **使用产品组件**：{empty_hint}")
+
     def notify_shortage_arrival(self, info: dict[str, Any]) -> dict[str, Any]:
         """Push arrival notice ONLY when ERP shortage still has open gap (shortage group only, never DM)."""
         try:
@@ -1535,60 +1610,12 @@ class DingTalkIqcNotifier:
                 spec = f"（{info.get('item_spec')}）" if info.get("item_spec") else ""
                 lines.append(f"- **品名规格**：{info.get('item_name')}{spec}")
             lines.append(f"- **本次到货**：{info.get('qty') or 0}")
-            use_months = [str(x).strip() for x in (info.get("use_months") or []) if str(x).strip()]
-            need_dates = [str(x).strip() for x in (info.get("need_dates") or []) if str(x).strip()]
-            sections = [str(x).strip() for x in (info.get("workshop_sections") or []) if str(x).strip()]
-            if use_months or sections:
-                month_part = "、".join(use_months[:3])
-                if len(use_months) > 3:
-                    month_part += "等"
-                if need_dates:
-                    date_txt = need_dates[0] if len(need_dates) == 1 else (
-                        f"{need_dates[0]}~{need_dates[-1]}" if len(need_dates) > 3 else "、".join(need_dates)
-                    )
-                    month_part = f"{month_part}（需求日期 {date_txt}）" if month_part else f"需求日期 {date_txt}"
-                sec_part = " / ".join(sections)
-                if month_part and sec_part:
-                    lines.append(f"- **使用月份 / 工段**：{month_part} / {sec_part}")
-                else:
-                    lines.append(f"- **使用月份 / 工段**：{month_part or sec_part}")
-            lines.append(f"- **ERP 当前缺料量**：{gap:g}（共 {int(info.get('shortage_rows') or 0)} 行未齐套）")
-            comps = [c for c in (info.get("shortage_components") or []) if isinstance(c, dict)]
-            if comps:
-                if len(comps) <= 3:
-                    lines.append("- **使用产品组件**：")
-                    for c in comps:
-                        cno = str(c.get("comp_item_no") or "").strip()
-                        cname = str(c.get("comp_item_name") or "").strip()
-                        mno = str(c.get("main_item_no") or "").strip()
-                        mname = str(c.get("main_item_name") or "").strip()
-                        one_sl = float(c.get("one_sl") or 0.0)
-                        cgap = float(c.get("gap_qty") or 0.0)
-                        main_lbl = f"{mname}（{mno}）" if (mname and mno) else (mname or mno or "-")
-                        if c.get("direct"):
-                            lines.append(f"  - 直装整机 {main_lbl}，单台用量 {one_sl:g}，缺料 {cgap:g}")
-                        else:
-                            comp_lbl = f"{cname}（{cno}）" if (cname and cno) else (cname or cno or "-")
-                            lines.append(f"  - {comp_lbl}，单台用量 {one_sl:g} → 整机 {main_lbl}，缺料 {cgap:g}")
-                else:
-                    uniq_comps = {str(c.get("comp_item_no") or "").strip() for c in comps if str(c.get("comp_item_no") or "").strip()}
-                    uniq_mains = {str(c.get("main_item_no") or "").strip() for c in comps if str(c.get("main_item_no") or "").strip()}
-                    lines.append(f"- **使用产品组件**（共 {len(uniq_comps)} 个组件 / {len(uniq_mains)} 个整机，按缺料量前 10 项）：")
-                    for c in comps[:10]:
-                        cno = str(c.get("comp_item_no") or "").strip()
-                        cname = str(c.get("comp_item_name") or "").strip()
-                        mno = str(c.get("main_item_no") or "").strip()
-                        mname = str(c.get("main_item_name") or "").strip()
-                        one_sl = float(c.get("one_sl") or 0.0)
-                        cgap = float(c.get("gap_qty") or 0.0)
-                        main_lbl = f"{mname}（{mno}）" if (mname and mno) else (mname or mno or "-")
-                        if c.get("direct"):
-                            lines.append(f"  - 直装整机 {main_lbl}（单台 {one_sl:g}，缺 {cgap:g}）")
-                        else:
-                            comp_lbl = f"{cname}（{cno}）" if (cname and cno) else (cname or cno or "-")
-                            lines.append(f"  - {comp_lbl}，单台用量 {one_sl:g} → 整机 {main_lbl}（缺 {cgap:g}）")
-                    if len(comps) > 10:
-                        lines.append(f"  - ……其余 {len(comps) - 10} 项略")
+            self._append_usage_lines(
+                lines,
+                info,
+                max_components=10,
+                after_schedule_line=f"- **ERP 当前缺料量**：{gap:g}（共 {int(info.get('shortage_rows') or 0)} 行未齐套）",
+            )
             orders = [o for o in (info.get("shortage_orders") or []) if isinstance(o, dict) and str(o.get("order_no") or "").strip()]
             if orders:
                 ord_parts = [f"`{str(o['order_no']).strip()}`（缺 {float(o.get('gap_qty') or 0.0):g}）" for o in orders[:6]]
@@ -2143,6 +2170,57 @@ class SmtPdaApp:
         except Exception:
             return ""
 
+    @staticmethod
+    def _mrp_usage_detail_sql(lit: str, *, recent_fallback: bool = False) -> str:
+        if recent_fallback:
+            where = f"m.item_no = {lit} AND m.xqrq >= DATEADD(day, -30, GETDATE())"
+            order = "ORDER BY m.xqrq DESC, m.order_no, m.m_item_no, m.id"
+        else:
+            where = f"ISNULL(m.xqsl, 0) > ISNULL(m.sfsl, 0) AND m.item_no = {lit}"
+            order = "ORDER BY m.xqrq, m.order_no, m.m_item_no, m.id"
+        return (
+            "SELECT TOP 50 "
+            "LTRIM(RTRIM(ISNULL(m.order_no, ''))) AS order_no, "
+            "LTRIM(RTRIM(ISNULL(m.m_item_no, ''))) AS main_item_no, "
+            "LTRIM(RTRIM(ISNULL(mp.item_name, ''))) AS main_item_name, "
+            "LTRIM(RTRIM(ISNULL(m.f_item_no, ''))) AS comp_item_no, "
+            "LTRIM(RTRIM(ISNULL(p.item_name, ''))) AS comp_item_name, "
+            "ISNULL(m.one_sl, 0) AS one_sl, "
+            "ISNULL(m.xqsl, 0) - ISNULL(m.sfsl, 0) AS gap_qty, "
+            "CONVERT(varchar(10), m.xqrq, 120) AS xqrq "
+            "FROM kc_mrp m "
+            "LEFT JOIN jc_itemdata p ON p.item_no = m.f_item_no "
+            "LEFT JOIN jc_itemdata mp ON mp.item_no = m.m_item_no "
+            f"WHERE {where} "
+            f"{order}"
+        )
+
+    def lookup_item_usage_context(self, item_no: str) -> dict[str, Any]:
+        """Read-only fail-open lookup of board components and schedule month/section from kc_mrp."""
+        code = str(item_no or "").strip()
+        if not code or not re.fullmatch(r"[A-Za-z0-9._-]+", code):
+            return {}
+        client = getattr(self.ops, "client", None)
+        query_fn = getattr(client, "query_dicts", None)
+        if not callable(query_fn):
+            return {}
+        lit = "'" + code.replace("'", "''") + "'"
+        try:
+            detail_rows = list(query_fn(self._mrp_usage_detail_sql(lit, recent_fallback=False), max_rows=50) or [])
+            if not detail_rows:
+                detail_rows = list(query_fn(self._mrp_usage_detail_sql(lit, recent_fallback=True), max_rows=50) or [])
+            if detail_rows and not any(
+                isinstance(dr, dict)
+                and ("comp_item_no" in dr or "main_item_no" in dr or "xqrq" in dr)
+                for dr in detail_rows
+            ):
+                return {}
+            summary = DingTalkIqcNotifier._summarize_shortage_details(detail_rows)
+            summary["usage_checked"] = True
+            return summary
+        except Exception:
+            return {}
+
     def check_item_shortage(self, item_no: str) -> dict[str, Any]:
         """Read-only ERP shortage check via kc_mrp (010610 canonical formula). Fail-open."""
         code = str(item_no or "").strip()
@@ -2172,22 +2250,7 @@ class SmtPdaApp:
                 "sample_order": str(row.get("sample_order") or "").strip(),
             }
             if result["shortage"]:
-                detail_sql = (
-                    "SELECT TOP 50 "
-                    "LTRIM(RTRIM(ISNULL(m.order_no, ''))) AS order_no, "
-                    "LTRIM(RTRIM(ISNULL(m.m_item_no, ''))) AS main_item_no, "
-                    "LTRIM(RTRIM(ISNULL(mp.item_name, ''))) AS main_item_name, "
-                    "LTRIM(RTRIM(ISNULL(m.f_item_no, ''))) AS comp_item_no, "
-                    "LTRIM(RTRIM(ISNULL(p.item_name, ''))) AS comp_item_name, "
-                    "ISNULL(m.one_sl, 0) AS one_sl, "
-                    "ISNULL(m.xqsl, 0) - ISNULL(m.sfsl, 0) AS gap_qty, "
-                    "CONVERT(varchar(10), m.xqrq, 120) AS xqrq "
-                    "FROM kc_mrp m "
-                    "LEFT JOIN jc_itemdata p ON p.item_no = m.f_item_no "
-                    "LEFT JOIN jc_itemdata mp ON mp.item_no = m.m_item_no "
-                    f"WHERE ISNULL(m.xqsl, 0) > ISNULL(m.sfsl, 0) AND m.item_no = {lit} "
-                    "ORDER BY m.xqrq, m.order_no, m.m_item_no, m.id"
-                )
+                detail_sql = self._mrp_usage_detail_sql(lit, recent_fallback=False)
                 try:
                     detail_rows = query_fn(detail_sql, max_rows=50)
                     has_detail_keys = any(
@@ -3614,7 +3677,7 @@ class SmtPdaApp:
                     except Exception:
                         item_type = ""
                 try:
-                    dingtalk_notify = self.notifier.notify_pass({
+                    pass_payload: dict[str, Any] = {
                         "mode": eff_mode,
                         "inspector": ins["name"],
                         "accept_no": eff_accept_no,
@@ -3629,7 +3692,15 @@ class SmtPdaApp:
                         "delivery_no": eff_delivery_no,
                         "qty": eff_qty,
                         "note": note,
-                    })
+                    }
+                    try:
+                        usage_ctx = self.lookup_item_usage_context(flow_rec["item_no"])
+                        for k, v in (usage_ctx or {}).items():
+                            if v:
+                                pass_payload[k] = v
+                    except Exception:
+                        pass
+                    dingtalk_notify = self.notifier.notify_pass(pass_payload)
                 except Exception as exc:
                     dingtalk_notify = {"sent": False, "error": str(exc)}
 
