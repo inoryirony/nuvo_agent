@@ -67,9 +67,13 @@ def _is_half_a4_landscape_mm(w_mm: float, h_mm: float) -> bool:
     return 185.0 <= w_mm <= 230.0 and 115.0 <= h_mm <= 158.0 and w_mm > h_mm
 
 
-def _rewrite_print_settings_for_half_a4(print_settings: str | None) -> str:
+def _is_full_a4_landscape_mm(w_mm: float, h_mm: float) -> bool:
+    return 250.0 <= w_mm <= 320.0 and 175.0 <= h_mm <= 235.0 and w_mm > h_mm
+
+
+def _rewrite_print_settings_for_a4_portrait(print_settings: str | None) -> str:
     tokens = [tok.strip() for tok in (print_settings or "").split(",") if tok.strip()]
-    kept = [tok for tok in tokens if tok.casefold() not in {"fit", "shrink"}]
+    kept = [tok for tok in tokens if tok.casefold() not in {"landscape", "fit", "shrink"}]
     lower_kept = {tok.casefold() for tok in kept}
     if "portrait" not in lower_kept:
         kept.append("portrait")
@@ -78,12 +82,18 @@ def _rewrite_print_settings_for_half_a4(print_settings: str | None) -> str:
     return ",".join(kept)
 
 
+def _rewrite_print_settings_for_half_a4(print_settings: str | None) -> str:
+    return _rewrite_print_settings_for_a4_portrait(print_settings)
+
+
 def _maybe_normalize_half_a4_pdf(
     pdf_path: Path,
     print_settings: str | None,
 ) -> tuple[Path, str | None, dict[str, Any] | None, tempfile.TemporaryDirectory[str] | None]:
     tokens = {tok.strip().casefold() for tok in (print_settings or "").split(",") if tok.strip()}
-    if "landscape" in tokens:
+    allow_half_a4 = "landscape" not in tokens
+    allow_full_landscape = "portrait" not in tokens
+    if not allow_half_a4 and not allow_full_landscape:
         return pdf_path, print_settings, None, None
     try:
         pymupdf = importlib.import_module("pymupdf")
@@ -96,32 +106,41 @@ def _maybe_normalize_half_a4_pdf(
             page_count = len(src_doc)
             if page_count <= 0:
                 return pdf_path, print_settings, None, None
-            matched_pages: list[int] = []
-            first_size_mm: list[float] | None = None
+            half_pages: list[int] = []
+            full_land_pages: list[int] = []
+            first_half_mm: list[float] | None = None
+            first_full_mm: list[float] | None = None
             page_sizes_mm: list[tuple[float, float]] = []
             for idx in range(page_count):
                 rect = src_doc[idx].rect
                 w_mm = float(rect.width) / _PT_PER_MM
                 h_mm = float(rect.height) / _PT_PER_MM
                 page_sizes_mm.append((w_mm, h_mm))
-                if _is_half_a4_landscape_mm(w_mm, h_mm):
-                    matched_pages.append(idx)
-                    if first_size_mm is None:
-                        first_size_mm = [round(w_mm, 1), round(h_mm, 1)]
-            if not matched_pages:
+                if allow_half_a4 and _is_half_a4_landscape_mm(w_mm, h_mm):
+                    half_pages.append(idx)
+                    if first_half_mm is None:
+                        first_half_mm = [round(w_mm, 1), round(h_mm, 1)]
+                elif allow_full_landscape and _is_full_a4_landscape_mm(w_mm, h_mm):
+                    full_land_pages.append(idx)
+                    if first_full_mm is None:
+                        first_full_mm = [round(w_mm, 1), round(h_mm, 1)]
+            if not half_pages and not full_land_pages:
                 return pdf_path, print_settings, None, None
 
             # Flatten PDF annotations (e.g. e-invoice SWStamp tax seal) in memory
             # because show_pdf_page drops unbaked Stamp annotations and widgets.
             src_doc.bake(annots=True, widgets=True)
 
-            matched_set = set(matched_pages)
+            half_set = set(half_pages)
+            full_land_set = set(full_land_pages)
+            is_full_rotate = bool(full_land_pages)
+            suffix = "_A4横向转竖排.pdf" if is_full_rotate else "_A4上半页.pdf"
             tmpdir = tempfile.TemporaryDirectory(prefix="nuvo_print_norm_")
-            out_path = Path(tmpdir.name) / f"{pdf_path.stem}_A4上半页.pdf"
+            out_path = Path(tmpdir.name) / f"{pdf_path.stem}{suffix}"
             with pymupdf.open() as dst_doc:
                 for idx in range(page_count):
                     w_mm, h_mm = page_sizes_mm[idx]
-                    if idx in matched_set:
+                    if idx in half_set:
                         dst_page = dst_doc.new_page(
                             width=_A4_PORTRAIT_W_PT,
                             height=_A4_PORTRAIT_H_PT,
@@ -135,6 +154,20 @@ def _maybe_normalize_half_a4_pdf(
                         y1_pt = y0_pt + draw_h_mm * _PT_PER_MM
                         target_rect = pymupdf.Rect(x0_pt, y0_pt, x1_pt, y1_pt)
                         dst_page.show_pdf_page(target_rect, src_doc, idx, keep_proportion=True)
+                    elif idx in full_land_set:
+                        # Rotate 90 deg clockwise (-90 in PyMuPDF) so Windows IPP drivers
+                        # print full A4 landscape sheets at 1:1 scale on A4 portrait trays.
+                        dst_page = dst_doc.new_page(
+                            width=_A4_PORTRAIT_W_PT,
+                            height=_A4_PORTRAIT_H_PT,
+                        )
+                        dst_page.show_pdf_page(
+                            dst_page.rect,
+                            src_doc,
+                            idx,
+                            keep_proportion=True,
+                            rotate=-90,
+                        )
                     else:
                         orig_rect = src_doc[idx].rect
                         dst_page = dst_doc.new_page(
@@ -144,12 +177,19 @@ def _maybe_normalize_half_a4_pdf(
                         dst_page.show_pdf_page(dst_page.rect, src_doc, idx, keep_proportion=True)
                 dst_doc.save(str(out_path))
 
-        rewritten = _rewrite_print_settings_for_half_a4(print_settings)
-        meta: dict[str, Any] = {
-            "layout_normalized": "half_a4_top_of_a4_portrait",
-            "original_size_mm": first_size_mm,
-            "normalized_pages": [idx + 1 for idx in matched_pages],
-        }
+        rewritten = _rewrite_print_settings_for_a4_portrait(print_settings)
+        if is_full_rotate:
+            meta: dict[str, Any] = {
+                "layout_normalized": "a4_landscape_rotated_to_a4_portrait",
+                "original_size_mm": first_full_mm,
+                "normalized_pages": [idx + 1 for idx in sorted(half_set | full_land_set)],
+            }
+        else:
+            meta = {
+                "layout_normalized": "half_a4_top_of_a4_portrait",
+                "original_size_mm": first_half_mm,
+                "normalized_pages": [idx + 1 for idx in half_pages],
+            }
         return out_path, rewritten, meta, tmpdir
     except Exception:
         if tmpdir is not None:

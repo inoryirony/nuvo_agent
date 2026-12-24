@@ -354,6 +354,12 @@ def test_half_a4_helpers_and_boundaries() -> None:
     assert printer_service._is_half_a4_landscape_mm(100.0, 70.0) is False
     assert printer_service._is_half_a4_landscape_mm(140.0, 210.0) is False
 
+    assert printer_service._is_full_a4_landscape_mm(297.0, 210.0) is True
+    assert printer_service._is_full_a4_landscape_mm(279.4, 215.9) is True  # Letter landscape
+    assert printer_service._is_full_a4_landscape_mm(210.0, 140.0) is False
+    assert printer_service._is_full_a4_landscape_mm(210.0, 297.0) is False
+    assert printer_service._is_full_a4_landscape_mm(420.0, 297.0) is False  # A3 landscape
+
     assert printer_service._rewrite_print_settings_for_half_a4(None) == "portrait,noscale"
     assert printer_service._rewrite_print_settings_for_half_a4("fit") == "portrait,noscale"
     assert (
@@ -363,6 +369,11 @@ def test_half_a4_helpers_and_boundaries() -> None:
     assert (
         printer_service._rewrite_print_settings_for_half_a4("noscale,portrait,duplex")
         == "noscale,portrait,duplex"
+    )
+    assert printer_service._rewrite_print_settings_for_a4_portrait("landscape,fit") == "portrait,noscale"
+    assert (
+        printer_service._rewrite_print_settings_for_a4_portrait("LANDSCAPE,monochrome,shrink,1-3")
+        == "monochrome,1-3,portrait,noscale"
     )
 
 
@@ -408,6 +419,7 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
             pno: int,
             *,
             keep_proportion: bool = True,
+            rotate: int = 0,
         ) -> None:
             state["placements"].append(
                 {
@@ -419,6 +431,7 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
                     "x1_mm": rect.x1 / pt_per_mm,
                     "y1_mm": rect.y1 / pt_per_mm,
                     "keep_proportion": keep_proportion,
+                    "rotate": rotate,
                 }
             )
 
@@ -489,10 +502,35 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
     assert abs(place["y0_mm"] - 6.0) < 0.2
     assert place["y1_mm"] < 148.5
 
-    # A4 portrait, A4 landscape, and explicit landscape print_settings pass through unchanged
+    # Full A4 landscape PDF pre-rotates 90 deg clockwise (-90) onto A4 portrait for 1:1 driver-safe output
+    state["size_mm"] = (297.0, 210.0)
+    state["baked"].clear()
+    state["placements"].clear()
+    res_rot = printer_service.handle_print_file(
+        {"path": str(pdf), "print_settings": "landscape,fit"},
+        caller,
+        ps_runner=_capture_runner,
+    )
+    assert res_rot["ok"] is True
+    assert res_rot["layout_normalized"] == "a4_landscape_rotated_to_a4_portrait"
+    assert res_rot["original_size_mm"] == [297.0, 210.0]
+    assert res_rot["normalized_pages"] == [1]
+    assert state["baked"] == [(True, True)]
+    cmd_rot = seen_calls[-1]
+    rot_path = Path(cmd_rot[cmd_rot.index("-Path") + 1])
+    assert rot_path.name == "dzfp_invoice_A4横向转竖排.pdf"
+    assert not rot_path.exists()
+    assert cmd_rot[cmd_rot.index("-PrintSettings") + 1] == "portrait,noscale"
+    place_rot = state["placements"][0]
+    assert abs(place_rot["dst_w_mm"] - 210.0) < 0.2
+    assert abs(place_rot["dst_h_mm"] - 297.0) < 0.2
+    assert place_rot["rotate"] == -90
+    assert place_rot["keep_proportion"] is True
+
+    # A4 portrait, explicit portrait on A4 landscape, and explicit landscape on half-A4 pass through unchanged
     for size_mm, settings in (
         ((210.0, 297.0), "fit"),
-        ((297.0, 210.0), "fit"),
+        ((297.0, 210.0), "portrait"),
         ((210.0, 140.0), "landscape,fit"),
     ):
         state["size_mm"] = size_mm
@@ -560,6 +598,65 @@ def test_printer_normalizes_half_a4_real_pymupdf_roundtrip(tmp_path: Path) -> No
                 if samples[y * stride + x * n] > 150 and samples[y * stride + x * n + 1] < 100
             )
             assert red_stamp_px > 0
+    finally:
+        tmpdir.cleanup()
+
+
+def test_printer_rotates_full_a4_landscape_real_pymupdf_roundtrip(tmp_path: Path) -> None:
+    pymupdf = pytest.importorskip("pymupdf")
+    src = tmp_path / "po_landscape.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=841.89, height=595.28)
+        # Draw a solid black block near the top-left of the landscape page (x=40..120, y=30..90).
+        # After 90 deg clockwise rotation onto 595.28 x 841.89 portrait, it must land near top-right.
+        page.draw_rect(pymupdf.Rect(40, 30, 120, 90), color=(0, 0, 0), fill=(0, 0, 0))
+        annot = page.add_circle_annot(pymupdf.Rect(680, 40, 740, 100))
+        annot.set_colors(stroke=(0.8, 0.1, 0.1))
+        annot.set_border(width=4)
+        annot.update()
+        doc.save(str(src))
+
+    out_path, rewritten, meta, tmpdir = printer_service._maybe_normalize_half_a4_pdf(src, "landscape,fit")
+    assert tmpdir is not None
+    try:
+        assert meta is not None
+        assert meta["layout_normalized"] == "a4_landscape_rotated_to_a4_portrait"
+        assert meta["normalized_pages"] == [1]
+        assert rewritten == "portrait,noscale"
+        assert out_path.name == "po_landscape_A4横向转竖排.pdf"
+        with pymupdf.open(str(out_path)) as out_doc:
+            assert len(out_doc) == 1
+            r = out_doc[0].rect
+            assert abs(r.width - 595.28) < 0.5
+            assert abs(r.height - 841.89) < 0.5
+            pix = out_doc[0].get_pixmap(dpi=72)
+            samples = pix.samples
+            stride = pix.stride
+            n = pix.n
+            # Top-right must contain the rotated black block (x=505..565, y=40..120)
+            tr_dark = sum(
+                1
+                for y in range(40, 120, 4)
+                for x in range(505, 565, 4)
+                if samples[y * stride + x * n] < 100
+            )
+            # Top-left must remain blank white (proving clockwise, not CCW or unrotated)
+            tl_dark = sum(
+                1
+                for y in range(40, 120, 4)
+                for x in range(20, 120, 4)
+                if samples[y * stride + x * n] < 200
+            )
+            # Red annotation at landscape top-right (680..740, 40..100) lands at portrait bottom-right (495..555, 680..740)
+            br_red = sum(
+                1
+                for y in range(675, 745, 2)
+                for x in range(490, 560, 2)
+                if samples[y * stride + x * n] > 150 and samples[y * stride + x * n + 1] < 100
+            )
+            assert tr_dark > 50
+            assert tl_dark == 0
+            assert br_red > 0
     finally:
         tmpdir.cleanup()
 
