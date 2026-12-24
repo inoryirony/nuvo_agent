@@ -31,7 +31,11 @@ from adapters._export_deliver import (  # noqa: E402
 )
 from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
-from adapters.erp._erp_cli import ALLOWED_DATABASES, resolve_erp_bh  # noqa: E402
+from adapters.erp._erp_cli import (  # noqa: E402
+    ALLOWED_DATABASES,
+    extract_wecom_map_bh,
+    resolve_erp_bh,
+)
 
 DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
 QUERY_TIMEOUT_S = 30.0
@@ -225,7 +229,7 @@ def _resolve_query_identity(
                 if key not in by_wecom:
                     continue
                 ent = by_wecom[key]
-                bh = str(ent.get("bh") or "").strip() if isinstance(ent, dict) else ""
+                bh = extract_wecom_map_bh(ent, db)
                 if not bh or bh.lower() == "ask":
                     raise AdapterError(
                         "UNBOUND_ERP_ACCOUNT",

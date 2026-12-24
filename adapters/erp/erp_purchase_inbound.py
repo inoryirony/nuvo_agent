@@ -35,7 +35,12 @@ from adapters._export_deliver import (  # noqa: E402
     parse_caller_identity,
 )
 from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
-from adapters.erp._erp_cli import ALLOWED_DATABASES, powershell_bin, resolve_erp_bh  # noqa: E402
+from adapters.erp._erp_cli import (  # noqa: E402
+    ALLOWED_DATABASES,
+    extract_wecom_map_bh,
+    powershell_bin,
+    resolve_erp_bh,
+)
 
 DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
 DEFAULT_ROOT = r"D:\work\sksoft-erp"
@@ -220,7 +225,7 @@ def _resolve_operator_bh(caller: dict[str, Any], cfg: PurchaseInboundConfig, db:
                 if key not in by_wecom:
                     continue
                 ent = by_wecom[key]
-                bh = str(ent.get("bh") or "").strip() if isinstance(ent, dict) else ""
+                bh = extract_wecom_map_bh(ent, db)
                 if not bh or bh.lower() == "ask":
                     raise AdapterError("UNBOUND_ERP_ACCOUNT", "当前账号尚未绑定个人 ERP 操作员，无法开具采购入库单。")
                 raw_dbs = ent.get("dbs") if isinstance(ent, dict) else None

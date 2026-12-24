@@ -1143,3 +1143,92 @@ def test_legacy_erpquery_scripts_honor_env_overrides(tmp_path: Path) -> None:
     assert data["approver_bh"] == "envadm"
     assert data["entries"]["2002"]["bh"] == "newop"
     assert data["node"] == "custom-node"
+
+
+def test_bh_by_db_override_across_adapters_and_query_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        wecom_map={
+            "by_wecom_id": {
+                "dws:u_zly": {
+                    "bh": "zly",
+                    "bh_by_db": {"hangka": "CKZW"},
+                    "approved_by": "mll",
+                },
+                "dws:u_plain": {"bh": "wxj"},
+            }
+        },
+    )
+    caller_zly = {"contact_id": "dws:u_zly", "chat_type": "dm"}
+    caller_plain = {"contact_id": "dws:u_plain", "chat_type": "dm"}
+
+    # Adapter helper resolution: hangka -> CKZW, newnuvo -> zly, omitted bh_by_db unchanged.
+    in_cfg = erp_purchase_inbound._load_config()
+    po_cfg = erp_po._load_config()
+    sp_cfg = erp_stock_pick._load_config()
+    assert in_cfg is not None and po_cfg is not None and sp_cfg is not None
+    assert erp_purchase_inbound._resolve_operator_bh(caller_zly, in_cfg, "hangka") == "CKZW"
+    assert erp_purchase_inbound._resolve_operator_bh(caller_zly, in_cfg, "newnuvo") == "zly"
+    assert erp_purchase_inbound._resolve_operator_bh(caller_plain, in_cfg, "hangka") == "wxj"
+    assert erp_po._resolve_operator_bh(caller_zly, po_cfg, "hangka") == "CKZW"
+    assert erp_po._resolve_operator_bh(caller_zly, po_cfg, "newnuvo") == "zly"
+    assert erp_stock_pick._resolve_operator_bh(caller_zly, sp_cfg, "hangka") == "CKZW"
+    assert erp_stock_pick._resolve_operator_bh(caller_zly, sp_cfg, "newnuvo") == "zly"
+    assert erp_query._resolve_query_identity(caller_zly, paths["q_script"], "hangka") == ("dws:u_zly", "CKZW")
+    assert erp_query._resolve_query_identity(caller_zly, paths["q_script"], "newnuvo") == ("dws:u_zly", "zly")
+    assert erp_query._resolve_query_identity(caller_zly, paths["q_script"], None) == ("dws:u_zly", "zly")
+
+    # _erp_cli._extract_wecom_map_entry_bh also honors bh_by_db.
+    from adapters.erp._erp_cli import _extract_wecom_map_entry_bh
+
+    ent = {"bh": "zly", "bh_by_db": {"HANGKA": "CKZW"}}
+    assert _extract_wecom_map_entry_bh(ent, "hangka", caller_zly, key="dws:u_zly", is_bridge_schema=True) == "CKZW"
+    assert _extract_wecom_map_entry_bh(ent, "newnuvo", caller_zly, key="dws:u_zly", is_bridge_schema=True) == "zly"
+
+    # Legacy services/sksoft_erp/erpquery/erp_query.py strict per-db checks + fanout perm_job.
+    map_path = paths["map"]
+    cfg_path = tmp_path / "agent-config.json"
+    ctx_path = tmp_path / "ctx.json"
+    cfg_path.write_text(json.dumps({"admin": {"bh": "mll", "dingtalk_ids": ["admin_id"]}}), encoding="utf-8")
+    ctx_path.write_text(json.dumps({"contact_id": "dws:u_zly"}), encoding="utf-8")
+    env = dict(os.environ)
+    env["DWS_ERP_WECOM_MAP"] = str(map_path)
+    env["DWS_AGENT_CONFIG"] = str(cfg_path)
+    env["DWS_TASK_CONTEXT_FILE"] = str(ctx_path)
+    script = (
+        "import json, sys, types\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'services' / 'sksoft_erp' / 'erpquery')!r})\n"
+        "sys.modules['queries_v1'] = types.SimpleNamespace(\n"
+        "    QUERIES=[{'key':'po','cdbh':'010714','name':'PO','params':[],'intent':''}],\n"
+        "    BY_KEY={'po':{'key':'po','cdbh':'010714','name':'PO','params':[],'intent':''}},\n"
+        ")\n"
+        "sys.modules['build'] = types.SimpleNamespace(render=lambda *a, **k: 'SELECT 1', MAX_LIMIT=100)\n"
+        "import erp_query\n"
+        "seen = []\n"
+        "erp_query.perm_job = lambda k, b, d: seen.append((d, b)) or {'id': f'perm:{d}', 'db': d, 'sql': 'SELECT 1'}\n"
+        "erp_query.exec_jobs = lambda jobs: ({j['id']: ({'ok': True, 'allowed': True} if j['id'].startswith('perm:') else {'ok': True, 'n': 0, 'cols': [], 'rows': [], 'ms': 1, 'error': ''}) for j in jobs}, 'pipe', 1)\n"
+        "erp_query.run('po', {}, bh='zly', all_dbs=True, fmt='json', bh_by_db={'hangka': 'CKZW'})\n"
+        "print(json.dumps({\n"
+        "  'hangka': erp_query.bh_for_wecom('dws:u_zly', 'hangka')[0],\n"
+        "  'newnuvo': erp_query.bh_for_wecom('dws:u_zly', 'newnuvo')[0],\n"
+        "  'default': erp_query.bh_for_wecom('dws:u_zly')[0],\n"
+        "  'err_newnuvo_ckzw': erp_query.session_identity_error('dws:u_zly', 'CKZW', db='newnuvo'),\n"
+        "  'err_hangka_ckzw': erp_query.session_identity_error('dws:u_zly', 'CKZW', db='hangka'),\n"
+        "  'err_nodb_ckzw': erp_query.session_identity_error('dws:u_zly', 'CKZW'),\n"
+        "  'fanout': seen,\n"
+        "}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    data = json.loads(proc.stdout)
+    assert data["hangka"] == "CKZW"
+    assert data["newnuvo"] == "zly"
+    assert data["default"] == "zly"
+    assert data["err_newnuvo_ckzw"] and "拒绝" in data["err_newnuvo_ckzw"]
+    assert data["err_hangka_ckzw"] is None
+    assert data["err_nodb_ckzw"] and "拒绝" in data["err_nodb_ckzw"]
+    fanout_map = dict(data["fanout"])
+    assert fanout_map["hangka"] == "CKZW"
+    assert fanout_map["newnuvo"] == "zly"
+    assert fanout_map["nuvo"] == "zly"
+    assert fanout_map["maixu"] == "zly"

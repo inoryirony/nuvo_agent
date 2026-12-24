@@ -81,6 +81,23 @@ def _extract_db_bh_from_mapping(mapping: dict[str, Any], database: str) -> str:
     return lowered.get(database) or lowered.get("*") or ""
 
 
+def extract_wecom_map_bh(entry: Any, database: str | None) -> str:
+    """Extract ERP operator code from a wecom-map entry, honoring optional `bh_by_db`."""
+    if not isinstance(entry, dict):
+        return ""
+    if database:
+        norm_db = database.strip().lower()
+        raw_by_db = entry.get("bh_by_db")
+        if norm_db and isinstance(raw_by_db, dict):
+            for k, v in raw_by_db.items():
+                if isinstance(k, str) and k.strip().lower() == norm_db and isinstance(v, str):
+                    override = v.strip()
+                    if override:
+                        return override
+    raw_bh = entry.get("bh")
+    return raw_bh.strip() if isinstance(raw_bh, str) else ""
+
+
 def _extract_wecom_map_entry_bh(
     entry: Any,
     database: str,
@@ -94,16 +111,30 @@ def _extract_wecom_map_entry_bh(
     if isinstance(entry, dict):
         if isinstance(entry.get("erp"), dict):
             return _extract_db_bh_from_mapping(entry["erp"], database)
-        if is_bridge_schema and "bh" in entry:
-            raw_bh = entry.get("bh")
-            if raw_bh is None:
-                return ""
-            if not isinstance(raw_bh, str):
-                raise AdapterError(
-                    "INVALID_ERP_ACCOUNT",
-                    f"ERP wecom map bh for {key!r} must be a string, got {type(raw_bh).__name__}.",
-                )
-            bh_val = raw_bh.strip()
+        if is_bridge_schema and ("bh" in entry or "bh_by_db" in entry):
+            raw_by_db = entry.get("bh_by_db")
+            bh_val = ""
+            if isinstance(raw_by_db, dict):
+                norm_db = database.strip().lower()
+                for k, v in raw_by_db.items():
+                    if isinstance(k, str) and k.strip().lower() == norm_db and v is not None:
+                        if not isinstance(v, str):
+                            raise AdapterError(
+                                "INVALID_ERP_ACCOUNT",
+                                f"ERP wecom map bh_by_db[{k!r}] for {key!r} must be a string, got {type(v).__name__}.",
+                            )
+                        bh_val = v.strip()
+                        break
+            if not bh_val:
+                raw_bh = entry.get("bh")
+                if raw_bh is None:
+                    return ""
+                if not isinstance(raw_bh, str):
+                    raise AdapterError(
+                        "INVALID_ERP_ACCOUNT",
+                        f"ERP wecom map bh for {key!r} must be a string, got {type(raw_bh).__name__}.",
+                    )
+                bh_val = raw_bh.strip()
             if not bh_val or bh_val.lower() == "ask":
                 raise AdapterError(
                     "UNBOUND_ERP_ACCOUNT",

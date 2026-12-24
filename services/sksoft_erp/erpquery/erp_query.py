@@ -197,21 +197,39 @@ def _agent_config_path():
     return (os.environ.get("DWS_AGENT_CONFIG") or "").strip() or _DEFAULT_AGENT_CONFIG
 
 
-def bh_for_wecom(wecom_id):
-    """Resolve a WeCom user id to its ERP operator code through the binding map written by erp-bridge.ps1 bind.
-    Returns (bh, reason). reason is set when there is no usable binding."""
+def bh_map_for_wecom(wecom_id):
+    """Resolve a WeCom/DingTalk user id to `(default_bh, bh_by_db, reason)` from erp-wecom-map.json."""
     if not wecom_id:
-        return None, "缺少联系人身份（服务未注入 contact_id）"
+        return None, {}, "缺少联系人身份（服务未注入 contact_id）"
     try:
         with open(_wecom_map_path(), encoding="utf-8-sig") as f:
             ent = json.load(f).get("by_wecom_id", {}).get(wecom_id)
     except (OSError, ValueError) as e:
-        return None, f"绑定表不可读：{e}"
+        return None, {}, f"绑定表不可读：{e}"
     if not ent:
-        return None, "该用户尚未绑定 ERP 账号（需先经管理员核实绑定）"
+        return None, {}, "该用户尚未绑定 ERP 账号（需先经管理员核实绑定）"
     bh = str(ent.get("bh") or "").strip()
-    if not bh or bh == "ask":
-        return None, "该用户的 ERP 绑定待管理员审批（bh=ask）"
+    if not bh or bh.lower() == "ask":
+        return None, {}, "该用户的 ERP 绑定待管理员审批（bh=ask）"
+    bh_by_db = {}
+    raw_by_db = ent.get("bh_by_db") if isinstance(ent, dict) else None
+    if isinstance(raw_by_db, dict):
+        for k, v in raw_by_db.items():
+            if isinstance(k, str) and isinstance(v, str):
+                dk, dv = k.strip().lower(), v.strip()
+                if dk and dv and dv.lower() != "ask":
+                    bh_by_db[dk] = dv
+    return bh, bh_by_db, ""
+
+
+def bh_for_wecom(wecom_id, db=None):
+    """Resolve a WeCom user id to its ERP operator code through the binding map written by erp-bridge.ps1 bind.
+    Returns (bh, reason). reason is set when there is no usable binding."""
+    bh, bh_by_db, why = bh_map_for_wecom(wecom_id)
+    if not bh:
+        return None, why
+    if db:
+        return bh_by_db.get(str(db).strip().lower()) or bh, ""
     return bh, ""
 
 
@@ -229,8 +247,8 @@ def session_contact():
         return None
 
 
-def session_identity_error(wecom_id, bh):
-    """会话内运行时的身份硬卡：--wecom-id 必须等于会话身份；--bh 必须是该身份绑定的操作员，除非该身份是管理员。
+def session_identity_error(wecom_id, bh, db=None):
+    """会话内运行时的身份硬卡：--wecom-id 必须等于会话身份；--bh 必须是该身份在对应账套绑定的操作员，除非该身份是管理员。
     机器人会话之外（管理员终端）不限制。返回 None 表示放行。"""
     contact = session_contact()
     if not contact:
@@ -240,7 +258,7 @@ def session_identity_error(wecom_id, bh):
     if not bh:
         return None
     bh = bh.strip()
-    bound, why = bh_for_wecom(contact)
+    bound, why = bh_for_wecom(contact, db=db)
     if bound and bound == bh:
         return None
     try:
@@ -377,7 +395,7 @@ def write_export(path, sections):
     return f"已导出 {os.path.abspath(path)}：{part}，共 {total} 行 × {len(cols)} 列"
 
 
-def run(key, params, bh=None, db=None, all_dbs=None, fmt="md", limit=None, out_path=None):
+def run(key, params, bh=None, db=None, all_dbs=None, fmt="md", limit=None, out_path=None, bh_by_db=None):
     q = BY_KEY[key]
     params = dict(params)
     cap = EXPORT_LIMIT if out_path else MAX_LIMIT
@@ -390,14 +408,15 @@ def run(key, params, bh=None, db=None, all_dbs=None, fmt="md", limit=None, out_p
     out = {"key": key, "cdbh": q["cdbh"], "name": q["name"], "dbs": dbs, "sections": [], "ok": False}
     t0 = time.time()
     try:
+        db_bh_map = {str(k).strip().lower(): str(v).strip() for k, v in (bh_by_db or {}).items() if str(v).strip()}
         if key == "bom_tree":
-            sections, via = bom_tree(params, bh, dbs)
+            sections, via = bom_tree(params, bh, dbs, bh_by_db=db_bh_map)
         else:
             sql = render(key, params, max_limit=cap)
             max_rows = min(int(params.get("limit") or 200), cap)
             jobs = []
-            if bh:
-                jobs += [perm_job(key, bh, d) for d in dbs]
+            if bh or db_bh_map:
+                jobs += [perm_job(key, db_bh_map.get(d.lower()) or bh, d) for d in dbs if (db_bh_map.get(d.lower()) or bh)]
             jobs += [{"id": f"q:{d}", "db": d, "sql": sql, "max_rows": max_rows} for d in dbs]
             res, via, wall = exec_jobs(jobs)
             sections = []
@@ -441,7 +460,7 @@ def run(key, params, bh=None, db=None, all_dbs=None, fmt="md", limit=None, out_p
     return to_md(key, out["sections"]) if out["sections"] else f"错误：{out.get('error')}"
 
 
-def bom_tree(params, bh, dbs, levels=None):
+def bom_tree(params, bh, dbs, levels=None, bh_by_db=None):
     """Multi-level BOM: one statement per level (SQL2000 has no recursive CTE). Returns sections."""
     from queries_v1 import esc
     levels = max(1, min(int(levels or params.get("levels") or 3), 6))
@@ -453,9 +472,10 @@ def bom_tree(params, bh, dbs, levels=None):
     t0 = time.time()
     sections = []
     for db in ([params["db"]] if params.get("db") else list(dbs)):
-        jobs = ([perm_job("bom_tree", bh, db)] if bh else []) + [{"id": "root", "db": db, "sql": sql0, "max_rows": 1}]
+        d_bh = (bh_by_db or {}).get(db.lower()) or bh
+        jobs = ([perm_job("bom_tree", d_bh, db)] if d_bh else []) + [{"id": "root", "db": db, "sql": sql0, "max_rows": 1}]
         res, via, _ = exec_jobs(jobs)
-        if bh:
+        if d_bh:
             p = res.get(f"perm:{db}") or {}
             if not p.get("allowed"):
                 sections.append({"db": db, "ok": False, "n": 0, "cols": [], "rows": [], "ms": 0,
@@ -548,18 +568,22 @@ def main(argv=None):
         key = req.pop("key")
         fmt = req.pop("format", "json")
         out_path = _export_path(req.pop("out")) if req.get("out") else None
+        req_db = req.pop("db", None)
         req_bh = req.pop("bh", None)
+        req_bh_by_db = {}
         # 会话内没显式给身份时一律按会话身份走：未绑定就拒绝，绝不以"无操作员"身份免检查询
         req_wecom = req.pop("wecom_id", None) or (None if req_bh else session_contact())
-        why = session_identity_error(req_wecom, req_bh)
+        why = session_identity_error(req_wecom, req_bh, db=req_db)
         if why:
             sys.exit(_emit(f"错误：{why}", 2))
         if not req_bh and req_wecom:
-            req_bh, why = bh_for_wecom(req_wecom)
+            req_bh, req_bh_by_db, why = bh_map_for_wecom(req_wecom)
             if not req_bh:
                 sys.exit(_emit(f"错误：{why}", 2))
-        sys.exit(_emit(run(key, req, bh=req_bh, db=req.pop("db", None), all_dbs=req.pop("all_dbs", None), fmt=fmt,
-                         limit=req.pop("limit", None), out_path=out_path)))
+            if req_db:
+                req_bh = req_bh_by_db.get(str(req_db).strip().lower()) or req_bh
+        sys.exit(_emit(run(key, req, bh=req_bh, db=req_db, all_dbs=req.pop("all_dbs", None), fmt=fmt,
+                         limit=req.pop("limit", None), out_path=out_path, bh_by_db=req_bh_by_db)))
     ap = argparse.ArgumentParser(prog="erp_query", description="ERP 业务查询（sksoft 四库，只读）")
     ap.add_argument("key", help="查询 key，或 list")
     ap.add_argument("--item"), ap.add_argument("--kw"), ap.add_argument("--no"), ap.add_argument("--client")
@@ -579,19 +603,22 @@ def main(argv=None):
         sys.exit(_emit(f"未知查询 key：{a.key}。可用：{', '.join(BY_KEY)}（或 erp_query.py list）", code=2))
     # 会话内没带 --wecom-id 时按会话身份解析（未绑定则下面会拒绝）；服务端手工终端没有会话上下文，照旧
     a.wecom_id = a.wecom_id or session_contact()
-    why = session_identity_error(a.wecom_id, a.bh)
+    why = session_identity_error(a.wecom_id, a.bh, db=a.db)
     if why:
         sys.exit(_emit(f"错误：{why}", code=2))
     params = {k: v for k, v in dict(item=a.item, kw=a.kw, no=a.no, client=a.client, since=a.since, until=a.until, days=a.days,
                                     warehouse=a.warehouse, type=a.type, dept=a.dept, event=a.event, state=a.state, planner=a.planner, levels=a.levels,
                                     include_closed=a.include_closed or None, uninvoiced=a.uninvoiced or None).items() if v not in (None, "")}
     bh = a.bh
+    bh_by_db = {}
     if a.wecom_id:
-        bh, why = bh_for_wecom(a.wecom_id)
+        bh, bh_by_db, why = bh_map_for_wecom(a.wecom_id)
         if not bh:
             sys.exit(_emit(f"错误：{why}", code=2))
+        if a.db:
+            bh = bh_by_db.get(str(a.db).strip().lower()) or bh
     out_path = _export_path(a.out) if a.out else None
-    text = run(a.key, params, bh=bh, db=a.db, all_dbs=True if a.all_dbs else None, fmt="json" if a.json else "md", limit=a.limit, out_path=out_path)
+    text = run(a.key, params, bh=bh, db=a.db, all_dbs=True if a.all_dbs else None, fmt="json" if a.json else "md", limit=a.limit, out_path=out_path, bh_by_db=bh_by_db)
     code = 0
     if not a.json:
         if text.startswith("未知"):
