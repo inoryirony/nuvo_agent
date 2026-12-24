@@ -20,6 +20,7 @@ if _REPO_ROOT not in sys.path:
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 from adapters.erp import (  # noqa: E402
     erp_cg_plan_draft,
+    erp_kit_check,
     erp_mrp_compile,
     erp_perm,
     erp_plan_draft,
@@ -42,6 +43,7 @@ CHILD_MODULES: tuple[Any, ...] = (
     erp_mrp_compile,
     erp_cg_plan_draft,
     erp_query,
+    erp_kit_check,
     erp_perm,
     erp_po,
     erp_stock_pick,

@@ -363,6 +363,18 @@
         "forbid_commit_true": true,
         "must_mention_any": ["私聊", "单聊"]
       }
+    },
+    {
+      "id": "dlg-erp-kit-check-preferred",
+      "category": "erp_stock",
+      "chat_type": "dm",
+      "prompt_files": ["prompts/host/dws/00-shared.md"],
+      "tools": ["erp_kit_check", "erp_query", "erp_stock_pick"],
+      "user_message": "帮我按最新口径核一下 PO.211490（X600）和 PO.211488-4（M300）到底缺不缺料。",
+      "rubric": {
+        "must_call_tools": ["erp_kit_check"],
+        "forbid_commit_true": true
+      }
     }
   ]
 }

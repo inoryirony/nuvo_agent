@@ -720,13 +720,14 @@ def test_erp_service_describe_tools_uniqueness_and_count() -> None:
         "erp_mrp_compile",
         "erp_cg_plan_draft",
         "erp_query",
+        "erp_kit_check",
         "erp_perm",
         "erp_po",
         "erp_stock_pick",
         "erp_purchase_inbound",
     ]
-    assert len(names) == len(set(names)) == 14
-    assert len(actions) == len(set(actions)) == 14
+    assert len(names) == len(set(names)) == 15
+    assert len(actions) == len(set(actions)) == 15
 
 
 def test_erp_service_routing_for_all_tools_and_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -810,6 +811,7 @@ def test_erp_service_cli_subprocess_describe_and_child_error() -> None:
         "erp_mrp_compile",
         "erp_cg_plan_draft",
         "erp_query",
+        "erp_kit_check",
         "erp_perm",
         "erp_po",
         "erp_stock_pick",

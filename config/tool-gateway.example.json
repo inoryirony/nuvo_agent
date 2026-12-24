@@ -6,7 +6,7 @@
   "board_db": "D:/work/erp-pilot/aide-board.db",
   "services": {
     "erp": {
-      "comment": "Unified SKSoft ERP service (14 tools: check_stock, stock_out_2001, stock_draft, erp_plan_draft, erp_po_confirm_list, erp_po_confirm, erp_mrp_compile_list, erp_mrp_compile, erp_cg_plan_draft, erp_query, erp_perm, erp_po, erp_stock_pick, erp_purchase_inbound); per-tool lock and dry_run_when declared by erp_service.py --describe.",
+      "comment": "Unified SKSoft ERP service (15 tools: check_stock, stock_out_2001, stock_draft, erp_plan_draft, erp_po_confirm_list, erp_po_confirm, erp_mrp_compile_list, erp_mrp_compile, erp_cg_plan_draft, erp_query, erp_kit_check, erp_perm, erp_po, erp_stock_pick, erp_purchase_inbound); per-tool lock and dry_run_when declared by erp_service.py --describe.",
       "kind": "exec",
       "lock": "erp_read",
       "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/erp/erp_service.py"],
@@ -23,6 +23,8 @@
         "DWS_PERM_FLOW_SCRIPT": "D:/work/sksoft-erp/erpquery/perm_flow.py",
         "DWS_ERP_EXPORT_DIR": "D:/work/sksoft-erp/exports",
         "DWS_EXPORT_DELIVER_SCRIPT": "D:/work/sksoft-erp/erpquery/export_deliver.mjs",
+        "NUVO_QMS_ROOT": "D:/work/kustom-qms",
+        "NUVO_QMS_RO_DB_CONFIG": "D:/work/kustom-qms/qms-db-ro.json",
         "DWS_CLIENT_ID": "env:DWS_CLIENT_ID",
         "DWS_CLIENT_SECRET": "env:DWS_CLIENT_SECRET"
       },

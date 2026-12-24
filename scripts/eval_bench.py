@@ -274,6 +274,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
     )
     from adapters.erp import (
         erp_cg_plan_draft,
+        erp_kit_check,
         erp_mrp_compile,
         erp_perm,
         erp_po,
@@ -528,6 +529,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
 
             generic_handlers = {
                 "erp_cg_plan_draft": erp_cg_plan_draft,
+                "erp_kit_check": erp_kit_check,
                 "erp_mrp_compile": erp_mrp_compile,
                 "erp_query": erp_query,
                 "erp_perm": erp_perm,
