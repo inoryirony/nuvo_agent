@@ -379,15 +379,29 @@ def _collect_raw_numeric_uids(detail: dict[str, Any]) -> set[str]:
         v = str(detail.get(k) or "").strip()
         if _NUMERIC_UID_RE.fullmatch(v):
             uids.add(v)
-    for cc in detail.get("ccUserIds") or ():
-        v = str(cc or "").strip()
-        if _NUMERIC_UID_RE.fullmatch(v):
-            uids.add(v)
+    for k in ("ccUserIds", "ccUserids"):
+        cc_list = detail.get(k)
+        if isinstance(cc_list, (list, tuple)):
+            for cc in cc_list:
+                if cc is None:
+                    continue
+                v = str(cc).strip()
+                if _NUMERIC_UID_RE.fullmatch(v):
+                    uids.add(v)
     for rec in detail.get("operationRecords") or ():
         if isinstance(rec, dict):
             v = str(rec.get("userId") or "").strip()
             if _NUMERIC_UID_RE.fullmatch(v):
                 uids.add(v)
+            for k in ("ccUserIds", "ccUserids"):
+                cc_list = rec.get(k)
+                if isinstance(cc_list, (list, tuple)):
+                    for cc in cc_list:
+                        if cc is None:
+                            continue
+                        cv = str(cc).strip()
+                        if _NUMERIC_UID_RE.fullmatch(cv):
+                            uids.add(cv)
     for task in detail.get("tasks") or ():
         if isinstance(task, dict):
             v = str(task.get("userId") or "").strip()

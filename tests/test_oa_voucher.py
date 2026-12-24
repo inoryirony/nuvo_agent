@@ -138,6 +138,55 @@ def test_non_participant_access_denied(tmp_path: Path, monkeypatch: pytest.Monke
     assert exc.value.code == "ACCESS_DENIED"
 
 
+def test_cc_recipient_in_operation_records_and_lowercase_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
+    detail = _ye_detail()
+    detail.pop("ccUserIds", None)
+    detail["ccUserids"] = [None, "111222333444"]
+    ops = list(detail.get("operationRecords") or [])
+    ops.append(
+        {
+            "type": "EXECUTE_TASK_NORMAL",
+            "userId": "014816034226327945",
+            "ccUserIds": [None],
+        }
+    )
+    ops.append(
+        {
+            "type": "PROCESS_CC",
+            "showName": "抄送人",
+            "result": "NONE",
+            "userId": "123545315221803044",
+            "ccUserIds": ["176625000629264569"],
+        }
+    )
+    detail["operationRecords"] = ops
+
+    participants = oa_voucher._collect_participants(detail)
+    assert "176625000629264569" in participants
+    assert "111222333444" in participants
+    assert "None" not in participants
+
+    res = oa_voucher.handle_render(
+        {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+        {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "CC_ONLY"},
+        dws_runner=_fake_runner_for(detail),
+        pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
+    )
+    assert res["ok"] is True
+
+    with pytest.raises(AdapterError) as exc:
+        oa_voucher.handle_render(
+            {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
+            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER"},
+            dws_runner=_fake_runner_for(detail),
+            pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
+        )
+    assert exc.value.code == "ACCESS_DENIED"
+
+
 def test_ye_guitao_blank_bank_fields_and_named_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path))
     captured: dict[str, str] = {}

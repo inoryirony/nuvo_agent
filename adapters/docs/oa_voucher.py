@@ -328,10 +328,15 @@ def _collect_participants(detail: dict[str, Any]) -> set[str]:
         v = str(detail.get(k) or "").strip()
         if v:
             users.add(v)
-    for cc in detail.get("ccUserIds") or ():
-        v = str(cc or "").strip()
-        if v:
-            users.add(v)
+    for k in ("ccUserIds", "ccUserids"):
+        cc_list = detail.get(k)
+        if isinstance(cc_list, (list, tuple)):
+            for cc in cc_list:
+                if cc is None:
+                    continue
+                v = str(cc).strip()
+                if v:
+                    users.add(v)
     for task in detail.get("tasks") or ():
         if isinstance(task, dict):
             v = str(task.get("userId") or "").strip()
@@ -342,6 +347,15 @@ def _collect_participants(detail: dict[str, Any]) -> set[str]:
             v = str(op.get("userId") or "").strip()
             if v:
                 users.add(v)
+            for k in ("ccUserIds", "ccUserids"):
+                cc_list = op.get(k)
+                if isinstance(cc_list, (list, tuple)):
+                    for cc in cc_list:
+                        if cc is None:
+                            continue
+                        cv = str(cc).strip()
+                        if cv:
+                            users.add(cv)
     return users
 
 
