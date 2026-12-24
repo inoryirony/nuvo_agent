@@ -36,6 +36,7 @@ from adapters._export_deliver import (  # noqa: E402
     is_bare_id_allowed_for_channel,
     parse_caller_identity,
 )
+from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
 from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
 from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
@@ -57,6 +58,7 @@ ENSURE_TIMEOUT_S = 30.0
 EXEC_TIMEOUT_S = 60.0
 LARGE_EXEC_TIMEOUT_S = 180.0
 MAX_CREATE_ITEMS = 2000
+MAX_ITEMS_FILE_BYTES = 2 * 1024 * 1024
 ITEMS_FILE_THRESHOLD_CHARS = 8000
 PIPE_TIMEOUT_S = 12.0
 ALLOWED_ACTIONS = ("plan_lines", "create")
@@ -75,6 +77,7 @@ _ALLOWED_ARGS = frozenset(
         "dj_no",
         "location",
         "items",
+        "items_file",
         "commit",
         "note",
     }
@@ -412,6 +415,7 @@ def describe_tools() -> dict[str, Any]:
                     "以当前私聊发件人绑定的 ERP 操作员身份办理『车间生产领料出库』（菜单 011008，事务类型 2002）：\n"
                     "A) action='plan_lines'：只读查询某生产订单的待领料计划行。\n"
                     "B) action='create'：开具『新单』状态的生产领料出库单（不扣库存、不触发审核）。\n"
+                    "单张领料单上限 2000 行；明细超过 200 行时请先写成会话目录内 JSON 文件再用 items_file 传入。\n"
                     "默认 commit=false（DRY-RUN 事务预演并回滚）；commit=true 必须填写 4~200 字单行 note。"
                 ),
                 "inputSchema": {
@@ -440,7 +444,7 @@ def describe_tools() -> dict[str, Any]:
                         "location": {"type": "string", "description": "action=create 可选：单据默认库位"},
                         "items": {
                             "type": "array",
-                            "description": "action=create 必填：领料明细数组（1~2000 行）",
+                            "description": "action=create 领料明细数组（1~2000 行；与 items_file 二选一；超过 200 行时优先将明细写为会话目录内 JSON 文件后改用 items_file 传入）",
                             "items": {
                                 "type": "object",
                                 "additionalProperties": False,
@@ -455,6 +459,10 @@ def describe_tools() -> dict[str, Any]:
                                 },
                             },
                         },
+                        "items_file": {
+                            "type": "string",
+                            "description": "action=create 可选：会话工作目录内（如 tmp/items.json）的领料明细 JSON 数组文件路径（1~2000 行，≤2MB，与 items 二选一，大批量领料单优先使用以节省输出 token）",
+                        },
                         "commit": {"type": "boolean", "description": "action=create 有效：默认 false（DRY-RUN 预演不落库）"},
                         "note": {"type": "string", "description": "commit=true 时必填：4~200 字单行审批说明"},
                     },
@@ -462,6 +470,77 @@ def describe_tools() -> dict[str, Any]:
             }
         ]
     }
+
+
+def _load_items_from_file(raw_path: str, caller: dict[str, Any]) -> list[Any]:
+    lane_raw = str(caller.get("lane_dir") or "").strip()
+    if not lane_raw:
+        raise AdapterError("PATH_NOT_ALLOWED", "items_file 仅允许读取当前会话工作目录内的 JSON 文件（缺少 lane_dir）。")
+    try:
+        lane_root = Path(lane_raw).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise AdapterError("PATH_NOT_ALLOWED", f"会话工作目录不可访问：{exc}") from exc
+    if not lane_root.is_dir():
+        raise AdapterError("PATH_NOT_ALLOWED", "会话工作目录不是有效目录。")
+
+    cleaned = raw_path.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise AdapterError("INVALID_ARG", "参数错误：items_file 路径无效。")
+    segments = re.split(r"[\\/]+", cleaned)
+    if ".." in segments:
+        raise AdapterError("PATH_NOT_ALLOWED", "items_file 不允许包含路径穿越（'..'）。")
+    if not cleaned.lower().endswith(".json"):
+        raise AdapterError("INVALID_ARG", "参数错误：items_file 必须为 .json 文件。")
+
+    candidate = Path(cleaned)
+    raw_abs = Path(os.path.abspath(str(candidate if candidate.is_absolute() else (lane_root / candidate))))
+    if is_reparse_or_symlink(raw_abs):
+        raise AdapterError("PATH_NOT_ALLOWED", "items_file 不允许使用符号链接或重解析点。")
+
+    try:
+        resolved = raw_abs.resolve(strict=True)
+    except OSError as exc:
+        raise AdapterError("INVALID_ARG", f"items_file 不存在或无法读取：{exc}") from exc
+    if not resolved.is_file():
+        raise AdapterError("INVALID_ARG", "items_file 必须是普通文件。")
+    if not resolved.is_relative_to(lane_root):
+        raise AdapterError("PATH_NOT_ALLOWED", "items_file 必须位于当前会话工作目录内。")
+
+    cur = raw_abs
+    matched_root = False
+    while True:
+        if is_reparse_or_symlink(cur):
+            raise AdapterError("PATH_NOT_ALLOWED", "items_file 路径中不允许包含符号链接或重解析点。")
+        try:
+            cur_resolved = cur.resolve(strict=True)
+        except OSError as exc:
+            raise AdapterError("PATH_NOT_ALLOWED", "items_file 路径校验失败。") from exc
+        if cur_resolved == lane_root:
+            matched_root = True
+            break
+        if not cur_resolved.is_relative_to(lane_root):
+            raise AdapterError("PATH_NOT_ALLOWED", "items_file 必须位于当前会话工作目录内。")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if not matched_root:
+        raise AdapterError("PATH_NOT_ALLOWED", "items_file 必须位于当前会话工作目录内。")
+
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        raise AdapterError("INVALID_ARG", f"items_file 读取文件信息失败：{exc}") from exc
+    if st.st_size > MAX_ITEMS_FILE_BYTES:
+        raise AdapterError("INVALID_ARG", f"items_file 超过大小上限（最大 {MAX_ITEMS_FILE_BYTES // (1024 * 1024)}MB）。")
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AdapterError("INVALID_ARG", "items_file 格式错误：需为 UTF-8 编码的领料明细 JSON 数组。") from exc
+    if not isinstance(data, list) or not data:
+        raise AdapterError("INVALID_ARG", "items_file 格式错误：需为非空领料明细 JSON 数组。")
+    return data
 
 
 def _handle_plan_lines(
@@ -650,7 +729,17 @@ def handle_request(
     if not _DEPT_RE.match(dept_no) or ".." in dept_no or dept_no.startswith("-"):
         raise AdapterError("INVALID_ARG", f"参数错误：dept_no 格式无效（收到：{dept_no}；常用 010501 制造部）。")
 
-    items = args.get("items")
+    raw_items = args.get("items")
+    raw_items_file = args.get("items_file")
+    if raw_items_file is not None and not isinstance(raw_items_file, str):
+        raise AdapterError("INVALID_ARG", "参数错误：items_file 必须为字符串路径。")
+    items_file = raw_items_file.strip() if isinstance(raw_items_file, str) else ""
+    if raw_items is not None and items_file:
+        raise AdapterError("INVALID_ARG", "参数错误：items 与 items_file 不能同时传入，请二选一。")
+    if items_file:
+        items = _load_items_from_file(items_file, caller)
+    else:
+        items = raw_items
     if not isinstance(items, list) or not items or len(items) > MAX_CREATE_ITEMS:
         raise AdapterError("INVALID_ARG", f"参数错误：items 必须包含 1~{MAX_CREATE_ITEMS} 条领料明细。")
 

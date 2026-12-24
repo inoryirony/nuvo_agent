@@ -1302,3 +1302,118 @@ def test_bh_by_db_override_across_adapters_and_query_script(tmp_path: Path, monk
     assert fanout_map["newnuvo"] == "zly"
     assert fanout_map["nuvo"] == "zly"
     assert fanout_map["maixu"] == "zly"
+
+
+def test_erp_stock_pick_items_file_containment_and_large_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _setup_erp_env(
+        tmp_path,
+        monkeypatch,
+        pick_allow=["dws:u_wxl"],
+        wecom_map={"by_wecom_id": {"dws:u_wxl": {"bh": "wxl"}}},
+    )
+    _make_session(paths, "wxl", "newnuvo")
+
+    lane_dir = tmp_path / "lane_wxl"
+    tmp_dir = lane_dir / "tmp"
+    tmp_dir.mkdir(parents=True)
+    caller = {"contact_id": "dws:u_wxl", "chat_type": "dm", "lane_dir": str(lane_dir)}
+
+    items_350 = [
+        {"item_no": f"1R{i:04d}AQ", "qty": 2, "location": "1-01-1", "plan_xh": str(900000 + i)}
+        for i in range(350)
+    ]
+    rel_file = tmp_dir / "items_350.json"
+    rel_file.write_text(json.dumps(items_350, ensure_ascii=False), encoding="utf-8")
+
+    seen_counts: list[int] = []
+
+    def fake_ps(_script: Path, args: list[str], timeout: float) -> tuple[int, str]:
+        if args and args[0] == "ensure":
+            return 0, "ok"
+        assert "-ItemsFile" in args
+        idx = args.index("-ItemsFile")
+        content = Path(args[idx + 1]).read_text(encoding="utf-8")
+        seen_counts.append(len([ln for ln in content.split(";") if ln]))
+        assert timeout >= erp_stock_pick.LARGE_EXEC_TIMEOUT_S
+        return 0, "c0\nf202609999~2002~f~新单~350~-~350~350~350~700.0000\n[dry-run] rolled back"
+
+    # Relative path inside lane_dir
+    r1 = erp_stock_pick.handle_request(
+        {"arguments": {"action": "create", "warehouse": "01", "items_file": "tmp/items_350.json", "commit": False}, "caller": caller},
+        ps_runner=fake_ps,
+    )
+    assert r1["ok"] is True and seen_counts[-1] == 350
+
+    # Absolute path inside lane_dir
+    r2 = erp_stock_pick.handle_request(
+        {"arguments": {"action": "create", "warehouse": "01", "items_file": str(rel_file), "commit": False}, "caller": caller},
+        ps_runner=fake_ps,
+    )
+    assert r2["ok"] is True and seen_counts[-1] == 350
+
+    # Reject items + items_file together
+    with pytest.raises(AdapterError) as exc:
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "items": items_350[:1], "items_file": "tmp/items_350.json"}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc.value.code == "INVALID_ARG"
+
+    # Reject traversal and outside lane_dir
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(items_350[:1]), encoding="utf-8")
+    for bad in ("../outside.json", str(outside)):
+        with pytest.raises(AdapterError) as exc:
+            erp_stock_pick.handle_request(
+                {"arguments": {"action": "create", "warehouse": "01", "items_file": bad}, "caller": caller},
+                ps_runner=fake_ps,
+            )
+        assert exc.value.code == "PATH_NOT_ALLOWED"
+
+    # Reject symlink pointing outside or inside
+    sym = tmp_dir / "sym.json"
+    sym.symlink_to(outside)
+    with pytest.raises(AdapterError) as exc:
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "items_file": "tmp/sym.json"}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc.value.code == "PATH_NOT_ALLOWED"
+
+    # Reject non-.json extension
+    txt_file = tmp_dir / "items.txt"
+    txt_file.write_text(json.dumps(items_350[:1]), encoding="utf-8")
+    with pytest.raises(AdapterError) as exc:
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "items_file": "tmp/items.txt"}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc.value.code == "INVALID_ARG"
+
+    # Reject oversized file (>2MB)
+    big_file = tmp_dir / "big.json"
+    big_file.write_bytes(b" " * (erp_stock_pick.MAX_ITEMS_FILE_BYTES + 1))
+    with pytest.raises(AdapterError) as exc:
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "items_file": "tmp/big.json"}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc.value.code == "INVALID_ARG"
+
+    # Reject invalid JSON / non-list without echoing secret file contents
+    secret_file = tmp_dir / "bad.json"
+    secret_file.write_text('{"secret": "SUPER_SECRET_TOKEN_123"}', encoding="utf-8")
+    with pytest.raises(AdapterError) as exc:
+        erp_stock_pick.handle_request(
+            {"arguments": {"action": "create", "warehouse": "01", "items_file": "tmp/bad.json"}, "caller": caller},
+            ps_runner=fake_ps,
+        )
+    assert exc.value.code == "INVALID_ARG"
+    assert "SUPER_SECRET_TOKEN_123" not in str(exc.value)
+
+    # Describe schema includes items_file and 1~2000 行
+    tool_spec = erp_stock_pick.describe_tools()["tools"][0]
+    props = tool_spec["inputSchema"]["properties"]
+    assert "items_file" in props
+    assert "1~2000" in props["items"]["description"]
+
