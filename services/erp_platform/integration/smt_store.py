@@ -733,7 +733,7 @@ class SmtStore:
                     cell.font = row_font
                     cell.border = border
                     if col_i == 1 and isinstance(v, _dt.date):
-                        cell.number_format = "yyyy/m/d"
+                        cell.number_format = 'm"月"d"日"'
                         cell.alignment = center
                     elif col_i in (6, 7, 8):
                         cell.alignment = center

@@ -3084,6 +3084,8 @@ def test_export_arrival_diff_xlsx_style_and_red_highlight(tmp_path: Path) -> Non
         c_norm = ws.cell(norm_row, col)
         assert c_norm.font.name == "宋体" and c_norm.font.size == 12
         assert not str(getattr(c_norm.font.color, "rgb", "")).endswith("FF0000")
+    assert ws.cell(red_row, 1).number_format == 'm"月"d"日"'
+    assert ws.cell(norm_row, 1).number_format == 'm"月"d"日"'
 
 
 def test_shortage_arrival_includes_components_and_month_section(tmp_path: Path) -> None:
@@ -3385,6 +3387,91 @@ def test_notify_pass_includes_board_components_and_month_section(tmp_path: Path)
         assert "使用产品组件" not in captured[-1][2]
     finally:
         app3.close()
+
+
+def test_api_exceptions_autofills_item_name_buyer_and_saves_delivery_no(tmp_path: Path) -> None:
+    import threading
+    import urllib.request
+
+    class _ItemClient:
+        def __init__(self, fail: bool = False):
+            self.fail = fail
+
+        def query_dicts(self, sql: str, max_rows: int = 1):
+            if self.fail:
+                raise RuntimeError("erp offline")
+            if "N11CMAP2171AQ" in sql:
+                return [{"item_name": "集成电路   "}]
+            return []
+
+    class _OpsWithLookup(StubOps):
+        def __init__(self, client):
+            super().__init__()
+            self.client = client
+            self.buyer_calls: list[str] = []
+
+        def resolve_buyer(self, *, stock_no: str = "", accept_no: str = "", record: int = 1, item_no: str = "") -> str:
+            self.buyer_calls.append(stock_no)
+            return "叶贵桃" if stock_no == "2026003456" else ""
+
+    ops = _OpsWithLookup(_ItemClient())
+    store = SmtStore(tmp_path / "exc_autofill.db")
+    app = SmtPdaApp(ops=ops, store=store, commit=True, erp_iqc_sync=False)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/exceptions",
+            data=json.dumps({
+                "ex_type": "no_po",
+                "item_no": "N11CMAP2171AQ",
+                "delivery_no": "2600017",
+                "supplier_name": "云汉芯城",
+                "followup_po": "2026003456",
+                "actual_qty": 6000,
+                "detail": "无订单",
+                "operator_bh": "wly",
+                "notify_dingtalk": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        assert body["ok"] is True
+        ex = body["exception"]
+        assert ex["item_name"] == "集成电路"
+        assert ex["buyer"] == "叶贵桃"
+        assert ex["delivery_no"] == "2600017"
+        assert ex["followup_po"] == "2026003456"
+        assert ops.buyer_calls == ["2026003456"]
+
+        # Fail-open when ERP lookup raises
+        ops.client = _ItemClient(fail=True)
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/exceptions",
+            data=json.dumps({
+                "ex_type": "no_po",
+                "item_no": "N1S3DTC114EAQ",
+                "delivery_no": "2600004",
+                "actual_qty": 100,
+                "detail": "离线测试",
+                "operator_bh": "zly",
+                "notify_dingtalk": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as resp2:
+            body2 = json.loads(resp2.read().decode("utf-8"))
+        assert body2["ok"] is True and body2["exception"]["item_name"] == ""
+        assert body2["exception"]["delivery_no"] == "2600004"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        app.close()
 
 
 

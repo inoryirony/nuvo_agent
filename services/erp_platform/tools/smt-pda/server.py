@@ -2161,7 +2161,15 @@ class SmtPdaApp:
         resolver = getattr(self.ops, "resolve_buyer", None)
         if not callable(resolver):
             return ""
-        stock_no = str((body or {}).get("stock_no") or (res or {}).get("stock_no") or (res or {}).get("po_no") or (flow_rec or {}).get("stock_no") or "").strip()
+        stock_no = str(
+            (body or {}).get("stock_no")
+            or (body or {}).get("po_no")
+            or (body or {}).get("followup_po")
+            or (res or {}).get("stock_no")
+            or (res or {}).get("po_no")
+            or (flow_rec or {}).get("stock_no")
+            or ""
+        ).strip()
         accept_no = str((body or {}).get("accept_no") or (res or {}).get("accept_no") or (flow_rec or {}).get("accept_no") or "").strip()
         record = int((body or {}).get("record") or (res or {}).get("record") or (flow_rec or {}).get("record") or 1)
         item_no = str((body or {}).get("item_no") or (res or {}).get("item_no") or (flow_rec or {}).get("item_no") or "").strip()
@@ -2169,6 +2177,24 @@ class SmtPdaApp:
             return str(resolver(stock_no=stock_no, accept_no=accept_no, record=record, item_no=item_no) or "").strip()
         except Exception:
             return ""
+
+    def _lookup_item_name(self, item_no: str) -> str:
+        """Read-only fail-open lookup of item_name from jc_itemdata."""
+        code = str(item_no or "").strip()
+        if not code or not re.fullmatch(r"[A-Za-z0-9._-]+", code):
+            return ""
+        client = getattr(self.ops, "client", None)
+        query_fn = getattr(client, "query_dicts", None)
+        if not callable(query_fn):
+            return ""
+        try:
+            lit = "'" + code.replace("'", "''") + "'"
+            rows = query_fn(f"SELECT TOP 1 item_name FROM jc_itemdata WHERE item_no = {lit}", max_rows=1)
+            if rows and isinstance(rows[0], dict):
+                return str(rows[0].get("item_name") or "").strip()
+        except Exception:
+            return ""
+        return ""
 
     @staticmethod
     def _mrp_usage_detail_sql(lit: str, *, recent_fallback: bool = False) -> str:
@@ -4084,12 +4110,16 @@ def make_handler(app: SmtPdaApp):
                     return self._send_json(res, status=200 if res.get("ok") else 400)
                 if u.path == "/api/exceptions":
                     buyer = app._resolve_buyer(body)
+                    item_no_val = str(body.get("item_no", "")).strip()
+                    item_name_val = str(body.get("item_name", "")).strip()
+                    if item_no_val and not item_name_val:
+                        item_name_val = app._lookup_item_name(item_no_val)
                     ex = app.store.create_exception(
                         ex_type=str(body.get("ex_type", "")),
                         detail=str(body.get("detail", "")),
                         operator_bh=str(body.get("operator_bh", "")),
-                        item_no=str(body.get("item_no", "")),
-                        item_name=str(body.get("item_name", "")),
+                        item_no=item_no_val,
+                        item_name=item_name_val,
                         po_no=str(body.get("po_no", "")),
                         accept_no=str(body.get("accept_no", "")),
                         delivery_no=str(body.get("delivery_no", "")),
@@ -4108,8 +4138,8 @@ def make_handler(app: SmtPdaApp):
                                 "ex_type": str(body.get("ex_type", "")),
                                 "detail": str(body.get("detail", "")),
                                 "operator_bh": str(body.get("operator_bh", "")),
-                                "item_no": str(body.get("item_no", "")),
-                                "item_name": str(body.get("item_name", "")),
+                                "item_no": item_no_val,
+                                "item_name": item_name_val,
                                 "po_no": str(body.get("po_no", "")),
                                 "delivery_no": str(body.get("delivery_no", "")),
                                 "supplier_name": str(body.get("supplier_name", "")),

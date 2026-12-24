@@ -287,14 +287,17 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang 
           <div class="field"><label>物料编码</label><input id="exItem" placeholder="可空"></div>
         </div>
         <div class="grid2">
-          <div class="field"><label>供应商/送货单</label><input id="exSup" placeholder="供应商或送货单号"></div>
-          <div class="field"><label>实收数量</label><input id="exQty" type="number" step="any"></div>
+          <div class="field"><label>供应商</label><input id="exSup" placeholder="供应商名称"></div>
+          <div class="field"><label>送货单号</label><input id="exDeliveryNo" placeholder="送货单号（可空）"></div>
         </div>
         <div class="grid2">
+          <div class="field"><label>实收数量</label><input id="exQty" type="number" step="any"></div>
           <div class="field"><label>采购员</label><input id="exBuyer" placeholder="可空，自动按单据解析"></div>
-          <div class="field"><label>后续订单</label><input id="exFollowupPo" placeholder="补PO/后续单号"></div>
         </div>
-        <div class="field"><label>处理意见</label><input id="exResolveNote" placeholder="采购员处理意见（可空）"></div>
+        <div class="grid2">
+          <div class="field"><label>后续订单</label><input id="exFollowupPo" placeholder="补PO/后续单号"></div>
+          <div class="field"><label>处理意见</label><input id="exResolveNote" placeholder="采购员处理意见（可空）"></div>
+        </div>
         <div class="field"><label>异常说明</label><textarea id="exDetail" placeholder="现场情况简述"></textarea></div>
         <button class="btn btn-warn btn-block" style="margin-top:8px" onclick="submitException()">提交异常台账</button>
       </div>
@@ -1117,6 +1120,7 @@ async function submitException(){
     ex_type: document.getElementById('exType').value,
     item_no: document.getElementById('exItem').value.trim(),
     supplier_name: document.getElementById('exSup').value.trim(),
+    delivery_no: document.getElementById('exDeliveryNo').value.trim(),
     actual_qty: parseFloat(document.getElementById('exQty').value || '0'),
     buyer: document.getElementById('exBuyer').value.trim(),
     followup_po: document.getElementById('exFollowupPo').value.trim(),
@@ -1137,6 +1141,7 @@ async function submitException(){
     }
     toast('已登记异常台账', 'ok');
     document.getElementById('exDetail').value = '';
+    document.getElementById('exDeliveryNo').value = '';
     document.getElementById('exBuyer').value = '';
     document.getElementById('exFollowupPo').value = '';
     document.getElementById('exResolveNote').value = '';
