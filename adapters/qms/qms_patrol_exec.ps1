@@ -116,6 +116,12 @@ function Format-SqlStr {
     return [string]$Val
 }
 
+function Format-SqlIntOrZero {
+    param($Val)
+    if ($null -eq $Val -or $Val -is [DBNull]) { return 0 }
+    return [Convert]::ToInt32($Val)
+}
+
 function Format-ExcelText {
     param([AllowNull()][string]$Value)
     if ($null -eq $Value) { return "" }
@@ -382,13 +388,13 @@ ORDER BY [ID] DESC
         try {
             while ($rdr.Read()) {
                 $rows.Add([ordered]@{
-                    id            = [int]$rdr["ID"]
-                    patrol_int    = [int]$rdr["巡检单号"]
+                    id            = (Format-SqlIntOrZero $rdr["ID"])
+                    patrol_int    = (Format-SqlIntOrZero $rdr["巡检单号"])
                     patrol_no     = (Format-SqlStr $rdr["单号名"])
                     department    = (Format-SqlStr $rdr["受检部门"])
                     inspector     = (Format-SqlStr $rdr["巡检员"])
                     patrol_date   = (Format-SqlDateOrEmpty $rdr["巡检日期"])
-                    month_yymm    = [int]$rdr["月份"]
+                    month_yymm    = (Format-SqlIntOrZero $rdr["月份"])
                     item_summary  = (Format-SqlStr $rdr["巡检项目"])
                     models        = @(
                         (Format-SqlStr $rdr["机型1"]),
@@ -405,7 +411,7 @@ ORDER BY [ID] DESC
                     verify_date   = (Format-SqlDateOrEmpty $rdr["验证日期"])
                     record_name   = (Format-SqlStr $rdr["记录名称"])
                     link_name     = (Format-SqlStr $rdr["链接名"])
-                    batch_no      = [int]$rdr["巡检批"]
+                    batch_no      = (Format-SqlIntOrZero $rdr["巡检批"])
                 })
             }
         } finally {
@@ -861,7 +867,7 @@ SELECT @nextId AS next_id, @nextPatrolInt AS next_patrol_int, @nextListSeq AS ne
                 $cmdDup.CommandText = @"
 SELECT [ID], [单号名], [巡检员], [机型1], [异常描述及处理意见]
 FROM dbo.[质量巡检记录]
-WHERE [巡检日期] >= @patrolDate AND [巡检日期] < @patrolDateNext AND [受检部门] = @department
+WHERE [巡检日期] >= @patrolDate AND [巡检日期] < @patrolDateNext AND LTRIM(RTRIM(REPLACE(REPLACE(ISNULL([受检部门],N''),CHAR(13),N''),CHAR(10),N''))) = @department
 ORDER BY [ID] DESC
 "@
                 [void](Add-SqlParam $cmdDup "@patrolDate" ([System.Data.SqlDbType]::DateTime) $patrolDt)

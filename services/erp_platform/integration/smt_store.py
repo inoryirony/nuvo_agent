@@ -25,6 +25,19 @@ from contextlib import contextmanager
 from typing import Any
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    import math
+
+    try:
+        s = str(val if val is not None else "").strip()
+        if not s:
+            return default
+        num = float(s)
+        return num if math.isfinite(num) else default
+    except (ValueError, TypeError):
+        return default
+
+
 def _default_db_path() -> str:
     env = os.environ.get("SMT_STATE_DB", "").strip()
     if env:
@@ -770,9 +783,9 @@ class SmtStore:
                     str(rec.get("supplier_name", "")).strip(),
                     str(rec.get("delivery_no", "")).strip(),
                     str(rec.get("inspect_date", "")).strip(),
-                    float(rec.get("qty", 0) or 0),
-                    float(rec.get("pass_qty", 0) or 0),
-                    float(rec.get("reject_qty", 0) or 0),
+                    _safe_float(rec.get("qty")),
+                    _safe_float(rec.get("pass_qty")),
+                    _safe_float(rec.get("reject_qty")),
                     str(rec.get("qc_result", "")).strip(),
                     str(rec.get("handle_note", "")).strip(),
                     str(rec.get("inspector", "")).strip(),
@@ -1065,8 +1078,10 @@ class SmtStore:
             try:
                 cur = json.loads(row["qms_sync_json"] or "{}")
             except Exception:
-                cur = {}
-            cur_attempt = str(cur.get("attempt_id") or "").strip() if isinstance(cur, dict) else ""
+                return False
+            if not isinstance(cur, dict):
+                return False
+            cur_attempt = str(cur.get("attempt_id") or "").strip()
             if attempt_id and cur_attempt and cur_attempt != attempt_id:
                 return False
             conn.execute(

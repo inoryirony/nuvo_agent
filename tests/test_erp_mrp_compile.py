@@ -1205,3 +1205,26 @@ def test_write_db_allowlist_restricts_compile_and_reports_in_list(
             now_ts=1_700_000_040,
         )
     assert exc_closed.value.code == "DB_WRITE_RESTRICTED"
+
+
+def test_pseudo_order_filter_list_only_and_truncation_flag(env_setup: Path) -> None:
+    captured_sqls: list[str] = []
+    backend = _FakeErpBackend()
+
+    def spy_query(session_file: Path | None, db: str, sql: str) -> str:
+        captured_sqls.append(sql)
+        return backend.query(session_file, db, sql)
+
+    res_list = mod.handle_request(
+        {"action": "erp_mrp_compile_list", "arguments": {"db": "newnuvo", "limit": 1}, "caller": _caller()},
+        query_fn=spy_query,
+    )
+    list_sql = next(s for s in captured_sqls if "FROM kc_ddjh d" in s and "SELECT TOP" in s)
+    assert "NOT LIKE" in list_sql and "SELECT TOP 2" in list_sql
+    assert res_list["summary"]["truncated"] is True
+    assert res_list["summary"]["by_db"]["newnuvo"]["truncated"] is True
+
+    captured_sqls.clear()
+    mod._query_plans(None, "newnuvo", pairs=(mod.TargetPair(order_no="EMC测试板", item_no="02P1"),), query_fn=spy_query)
+    pair_sql = captured_sqls[0]
+    assert "NOT LIKE" not in pair_sql

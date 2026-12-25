@@ -51,6 +51,23 @@ _DI_COMPACT_MULTI_RE = re.compile(
 _DI_COMPACT_P_RE = re.compile(r"^P([A-Z0-9][A-Za-z0-9._/\-+#]{4,})$")
 
 
+def _safe_load_result_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {"ok": False, "code": "corrupt_idempotent_cache", "error": "幂等缓存记录已损坏，请核实单据状态"}
+    return parsed if isinstance(parsed, dict) else {"ok": False, "code": "corrupt_idempotent_cache", "error": "幂等缓存记录格式异常，请核实单据状态"}
+
+
+def _replay_or_corrupt(raw: Any) -> dict[str, Any]:
+    cached = _safe_load_result_json(raw)
+    if cached.get("code") == "corrupt_idempotent_cache":
+        return cached
+    return {"ok": True, "idempotent_replay": True, "result": cached}
+
+
 def _dedupe_tokens(tokens: list[str]) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -2794,7 +2811,7 @@ class SmtPdaApp:
         if tx_id:
             prev = self.store.get_tx(tx_id)
             if prev:
-                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+                return _replay_or_corrupt(prev["result_json"])
 
         operator_bh = str(body.get("operator_bh", "")).strip()
         stock_no = str(body.get("stock_no", "")).strip()
@@ -2973,7 +2990,7 @@ class SmtPdaApp:
         if tx_id:
             prev = self.store.get_tx(tx_id)
             if prev:
-                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+                return _replay_or_corrupt(prev["result_json"])
 
         operator_bh = str(body.get("operator_bh", "")).strip()
         delivery_no = str(body.get("delivery_no", "")).strip()
@@ -3126,7 +3143,7 @@ class SmtPdaApp:
         if tx_id:
             prev = self.store.get_tx(tx_id)
             if prev:
-                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+                return _replay_or_corrupt(prev["result_json"])
 
         operator_bh = str(body.get("operator_bh", "")).strip()
         accept_no = str(body.get("accept_no", "")).strip()
@@ -3143,7 +3160,7 @@ class SmtPdaApp:
             if tx_id:
                 prev = self.store.get_tx(tx_id)
                 if prev:
-                    return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+                    return _replay_or_corrupt(prev["result_json"])
 
             is_drill = not do_commit and accept_no.startswith("DRILL-")
             flow_rec = self.store.get_iqc_flow(accept_no, record=rec_key, erp_mode="dry_run" if is_drill else "commit")
@@ -3498,7 +3515,7 @@ class SmtPdaApp:
         if tx_id:
             prev = self.store.get_tx(tx_id)
             if prev:
-                return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+                return _replay_or_corrupt(prev["result_json"])
 
         raw_ins = str(body.get("inspector") or body.get("operator_bh") or "").strip()
         inspectors, ins_by_key = self._get_inspectors()
@@ -3575,7 +3592,7 @@ class SmtPdaApp:
             if tx_id:
                 prev = self.store.get_tx(tx_id)
                 if prev:
-                    return {"ok": True, "idempotent_replay": True, "result": json.loads(prev["result_json"])}
+                    return _replay_or_corrupt(prev["result_json"])
             if accept_no:
                 existing_flow = self.store.get_iqc_flow(accept_no, record=record, erp_mode=eff_mode)
                 if existing_flow and existing_flow.get("stage") == "completed":

@@ -179,9 +179,9 @@ def _perm_sql_jobs(pj):
     bh, cl = pj["perm"]["bh"], pj["perm"]["cdbh"]
     inl = ",".join(f"'{c}'" for c in cl)
     return [{"id": pj["id"] + ":n", "db": pj["db"], "max_rows": 1,
-             "sql": f"SELECT COUNT(*) AS n FROM xt_yhqx WHERE bh = '{bh}' AND cdbh IN ({inl}) AND qx = 1 AND ks = 1"},
+             "sql": f"SELECT COUNT(*) AS n FROM xt_yhqx WHERE LTRIM(RTRIM(bh)) = '{bh}' AND cdbh IN ({inl}) AND qx = 1 AND ks = 1"},
             {"id": pj["id"] + ":any", "db": pj["db"], "max_rows": 1,
-             "sql": f"SELECT COUNT(*) AS n FROM xt_yhqx WHERE bh = '{bh}'"}]
+             "sql": f"SELECT COUNT(*) AS n FROM xt_yhqx WHERE LTRIM(RTRIM(bh)) = '{bh}'"}]
 
 
 _DEFAULT_WECOM_MAP = os.path.join(os.path.dirname(HERE), "erp-wecom-map.json")
@@ -440,7 +440,7 @@ def run(key, params, bh=None, db=None, all_dbs=None, fmt="md", limit=None, out_p
                     sections.append({"db": d, "ok": False, "n": 0, "cols": [], "rows": [], "ms": r["ms"], "error": "该库无此功能"})
                     continue
                 sec = {"db": d, "ok": r["ok"], "n": r["n"], "cols": r["cols"], "rows": r["rows"], "ms": r["ms"], "error": err}
-                sec["truncated"] = r["n"] > len(r["rows"])
+                sec["truncated"] = bool(r.get("truncated")) or (r["n"] > len(r["rows"]))
                 sections.append(sec)
         out.update(sections=sections, ok=any(s["ok"] for s in sections), via=via, ms=int((time.time() - t0) * 1000))
     except Exception as e:  # noqa: BLE001
@@ -477,24 +477,45 @@ def bom_tree(params, bh, dbs, levels=None, bh_by_db=None):
         res, via, _ = exec_jobs(jobs)
         if d_bh:
             p = res.get(f"perm:{db}") or {}
+            if p.get("ok") is False:
+                sections.append({"db": db, "ok": False, "n": 0, "cols": [], "rows": [], "ms": p.get("ms", 0),
+                                 "error": f"权限核查异常：{p.get('error') or '未知错误'}"})
+                continue
             if not p.get("allowed"):
                 sections.append({"db": db, "ok": False, "n": 0, "cols": [], "rows": [], "ms": 0,
                                  "error": "该库无此操作员账号" if p.get("noacct") else "无权限：物料清单查询（菜单 010409）。可以让我帮你向马凌良申请开通"})
                 continue
-        root_row = ((res.get("root") or {}).get("rows") or [[]])[0]
+        root_res = res.get("root") or {}
+        if root_res.get("ok") is False:
+            sections.append({"db": db, "ok": False, "n": 0, "cols": [], "rows": [], "ms": root_res.get("ms", 0),
+                             "error": f"查询物料根节点失败：{root_res.get('error') or '未知错误'}"})
+            continue
+        root_row = (root_res.get("rows") or [[]])[0]
         if not root_row:
             continue
         rows = []  # [level, item_no, name, xhgg, unit, per_unit, cumulative, stock]
-        frontier = [(root, 1.0)]
-        seen = set()
+        # Track active ancestor sets per path to reject true cycles while preserving
+        # cross-level shared subassemblies (e.g. R->A(2) and R->B(1)->A(3)).
+        root_key = str(root or "").strip().upper()
+        frontier = [(root, root_key, 1.0, frozenset({root_key}))]
+        any_truncated = False
+        edge_budget = MAX_LIMIT * 4
         for lvl in range(1, levels + 1):
-            parents = [i for i, _ in frontier if i not in seen]
+            # Collapse identical (item_key, ancestors) only when safe; keep distinct ancestor sets for cycle safety.
+            mult_by_key = {}
+            anc_by_key = {}
+            disp_by_key = {}
+            for raw_item, ik, m, ancs in frontier:
+                if not ik:
+                    continue
+                mult_by_key[ik] = mult_by_key.get(ik, 0.0) + m
+                disp_by_key.setdefault(ik, str(raw_item or "").strip())
+                anc_by_key[ik] = anc_by_key.get(ik, frozenset()) | ancs
+            parents = list(disp_by_key.values())
             if not parents:
                 break
-            seen.update(parents)
-            mult = dict(frontier)
             inlist = ",".join(f"'{esc(i)}'" for i in parents)
-            sql = ("SELECT b.f_item_no, b.item_no, c.item_name, c.xhgg, c.unit, b.amount, ISNULL(v.amount_now,0) "
+            sql = ("SELECT b.f_item_no, b.item_no, c.item_name, c.xhgg, c.unit, ISNULL(b.amount, 0), ISNULL(v.amount_now,0) "
                    "FROM jc_bom b JOIN jc_itemdata c ON c.item_no = b.item_no LEFT JOIN v_kc_kczz_01 v ON v.item_no = b.item_no "
                    f"WHERE b.f_item_no IN ({inlist}) ORDER BY b.f_item_no, b.item_no")
             r, via, _ = exec_jobs([{"id": "lvl", "db": db, "sql": sql, "max_rows": MAX_LIMIT}])
@@ -503,20 +524,40 @@ def bom_tree(params, bh, dbs, levels=None, bh_by_db=None):
                 sections.append({"db": db, "ok": False, "n": 0, "cols": [], "rows": [], "ms": 0, "error": r.get("error", "")})
                 rows = None
                 break
-            frontier = []
+            any_truncated = any_truncated or bool(r.get("truncated")) or (r.get("n", 0) > len(r.get("rows") or []))
+            next_frontier = {}
             for f_item, item, name, xhgg, unit, amount, stock in r["rows"]:
+                f_disp = str(f_item or "").strip()
+                i_disp = str(item or "").strip()
+                f_key = f_disp.upper()
+                i_key = i_disp.upper()
+                if not i_key or i_key == f_key or i_key in anc_by_key.get(f_key, frozenset()):
+                    continue
+                if f_key not in mult_by_key:
+                    any_truncated = True
+                    continue
                 try:
                     per = float(amount or 0)
                 except ValueError:
-                    per = 0
-                cum = mult.get(f_item, 1.0) * per
-                rows.append([str(lvl), item, name, xhgg, unit, fmt_cell(amount), fmt_cell(f"{cum:.6f}"), fmt_cell(stock)])
-                frontier.append((item, cum))
+                    per = 0.0
+                cum = mult_by_key[f_key] * per
+                rows.append([str(lvl), i_disp, name, xhgg, unit, fmt_cell(amount), fmt_cell(f"{cum:.6f}"), fmt_cell(stock)])
+                if len(rows) >= edge_budget:
+                    any_truncated = True
+                    break
+                if i_key in next_frontier:
+                    raw_i, prev_m, prev_ancs = next_frontier[i_key]
+                    next_frontier[i_key] = (raw_i, prev_m + cum, prev_ancs | anc_by_key.get(f_key, frozenset()) | {i_key})
+                else:
+                    next_frontier[i_key] = (i_disp, cum, anc_by_key.get(f_key, frozenset()) | {i_key})
+            if len(rows) >= edge_budget:
+                break
+            frontier = [(raw_i, ik, m, ancs) for ik, (raw_i, m, ancs) in next_frontier.items()]
         if rows is None:
             continue
         root_name = " ".join(x for x in root_row[1:3] if x)
         sections.append({"db": db, "ok": True, "n": len(rows), "cols": [], "rows": rows, "ms": int((time.time() - t0) * 1000),
-                         "truncated": False, "root": f"{root} {root_name}".strip()})
+                         "truncated": any_truncated, "root": f"{root} {root_name}".strip()})
         if rows:
             break                     # the first db that has this item's BOM wins
     if not sections:

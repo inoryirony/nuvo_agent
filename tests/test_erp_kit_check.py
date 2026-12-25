@@ -128,11 +128,11 @@ def test_kit_check_full_deterministic_arithmetic_and_dedup(tmp_path: Path, monke
             ["PO.211490", "02V2500001AQ", 100],
         ],
         stock_rows=[
-            ["N0SX300DYB0AQ", 3, 3, "2026-11-14 14:28:00"],
-            ["N0SX300HMB0AQ", 51, 51, "2026-12-11 15:57:00"],
-            ["N1CD00D0336AQ", 6, 6, "2026-12-11 15:57:00"],
-            ["N7241839381AQ", 0, 0, "2025-08-28 10:01:00"],
-            ["N3216BAL2S11Q", -5, -5, "2026-11-14 14:26:00"],
+            ["N0SX300DYB0AQ", 3, 3, 0, "2026-11-14 14:28:00"],
+            ["N0SX300HMB0AQ", 51, 51, 0, "2026-12-11 15:57:00"],
+            ["N1CD00D0336AQ", 6, 6, 0, "2026-12-11 15:57:00"],
+            ["N7241839381AQ", 0, 0, 0, "2025-08-28 10:01:00"],
+            ["N3216BAL2S11Q", 0, 0, -5, "2026-11-14 14:26:00"],
         ],
         erp_1001_rows=[
             ["N1CD00D0336AQ", "审核", "DJ-POSTED", 500, "2026-12-20", "s202606001", ""],
@@ -306,7 +306,7 @@ def test_kit_check_qms_failure_honest_warning_and_hangka_isolation(tmp_path: Pat
     _setup_env(tmp_path, monkeypatch)
     pipe = _make_pipe(
         mrp_rows=[["PO.1", "02P1", "01C1", "N100", "电容", 10, 0, "发料"]],
-        stock_rows=[["N100", 2, 2, "2026-12-01 00:00:00"]],
+        stock_rows=[["N100", 2, 2, 0, "2026-12-01 00:00:00"]],
     )
     # QMS error on newnuvo must NOT pretend QMS was checked
     res_fail = erp_kit_check.handle_request(
@@ -330,7 +330,7 @@ def test_kit_check_qms_failure_honest_warning_and_hangka_isolation(tmp_path: Pat
 
     pipe_hk = _make_pipe(
         mrp_rows=[["PO.1", "02P1", "01C1", "N100", "电容", 10, 0, "发料"]],
-        stock_rows=[["N100", 2, 2, "2026-12-01 00:00:00"]],
+        stock_rows=[["N100", 2, 2, 0, "2026-12-01 00:00:00"]],
         seen_sqls=hk_sqls,
     )
     res_hk = erp_kit_check.handle_request(
@@ -446,7 +446,7 @@ def test_kit_check_dedups_qms_against_outsourcing_and_other_inbounds(tmp_path: P
             ["PO.211490", "02X6000001AQ", "01X300ZB00AQ", "N0SX300ZB00AQ", "贴片板 X300主板组件", 100, 0, "新计划"],
         ],
         ddjh_finished=[["PO.211490", "02X6000001AQ", 100, 0, "发料"]],
-        stock_rows=[["N0SX300ZB00AQ", 54, 54, "2026-10-22 11:18:40"]],
+        stock_rows=[["N0SX300ZB00AQ", 54, 54, 0, "2026-10-22 11:18:40"]],
         erp_other_posted_rows=[
             ["N0SX300ZB00AQ", "2101435"],
             ["N0SX300ZB00AQ", "2101451"],
@@ -557,7 +557,7 @@ def test_kit_check_dedups_qms_with_canonical_dj_no_and_30d_window(
             ["PO.PO26B05005", "02TEST0001AQ", "02TEST0001AQ", "N31112002011Q", "测试铁箱", 1000, 0, "发料"],
         ],
         ddjh_finished=[["PO.PO26B05005", "02TEST0001AQ", 1000, 0, "发料"]],
-        stock_rows=[["N31112002011Q", 100, 100, "2026-12-20 10:00:00"]],
+        stock_rows=[["N31112002011Q", 100, 100, 0, "2026-12-20 10:00:00"]],
         erp_1001_rows=[
             ["N31112002011Q", "审核", "0001758", 300, "2026-10-29", "s1", ""],
             ["N31112002011Q", "审核", "0001773-1", 50, "2026-11-05", "s2", ""],
@@ -645,3 +645,27 @@ def test_kit_check_dedups_qms_with_canonical_dj_no_and_30d_window(
     )
     assert res_hk["applied_rules"]["qms_iqc_lookback_days"] is None
     assert res_hk["applied_rules"]["dj_no_canonical_dedup"] is False
+
+
+def test_kit_check_warns_negative_stock_and_filters_pseudo_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_env(tmp_path, monkeypatch)
+    seen_sqls: list[str] = []
+    pipe = _make_pipe(
+        mrp_rows=[["PO.1", "02P1", "01C1", "N-NEG", "电容", 10, 0, "发料"]],
+        stock_rows=[["N-NEG", 20, 20, -7, "2026-12-20 10:00:00"]],
+        seen_sqls=seen_sqls,
+    )
+    res = erp_kit_check.handle_request(
+        {"arguments": {"orders": ["PO.1"]}, "caller": {"contact_id": "dws:yh"}},
+        pipe_query=pipe,
+        qms_query=lambda _i: {"ok": True, "rows": []},
+    )
+    assert res["ok"] is True
+    assert any("负库存分仓" in w and "N-NEG(-7)" in w for w in res["warnings"])
+    ddjh_sqls = [s for s in seen_sqls if "FROM kc_ddjh" in s and "AS open_qty" in s]
+    assert len(ddjh_sqls) == 1
+    assert "NOT LIKE '统计用%'" in ddjh_sqls[0]
+    assert "<> '安全库存'" in ddjh_sqls[0]
+    assert "NOT LIKE '%-测试'" in ddjh_sqls[0]
+    assert "NOT LIKE '测试%'" in ddjh_sqls[0]
+    assert "NOT LIKE '%测试%'" not in ddjh_sqls[0]

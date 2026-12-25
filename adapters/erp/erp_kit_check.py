@@ -515,18 +515,20 @@ def _default_qms_query(item_nos: list[str]) -> dict[str, Any]:
 
     jobs: list[dict[str, str]] = []
     for idx, chunk in enumerate(_chunked(clean_items, QUERY_CHUNK_SIZE)):
+        clean_sku = "LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(物料编码,N''),CHAR(13),N''),CHAR(10),N'')))"
+        clean_res = "LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(检验结果,N''),CHAR(13),N''),CHAR(10),N'')))"
         sql = (
-            "SELECT RTRIM(ISNULL(物料编码,'')) AS item_no, "
+            f"SELECT {clean_sku} AS item_no, "
             "RTRIM(CAST(ISNULL(送货单号,'') AS varchar(64))) AS dj_no, "
             "CONVERT(varchar(10), 送货日期, 120) AS arrive_date, "
             "ISNULL(数量, 0) AS qty_total, "
             "ISNULL(合格数, 0) AS qty_ok, "
-            "RTRIM(ISNULL(检验结果,'')) AS result, "
+            f"{clean_res} AS result, "
             "RTRIM(ISNULL(不合格处理,'')) AS disposition "
             f"FROM [{qms_db}].dbo.检验单 "
-            f"WHERE 物料编码 IN ({_sql_in(chunk)}) "
+            f"WHERE {clean_sku} IN ({_sql_in(chunk)}) "
             f"AND 送货日期 >= DATEADD(day, -{QMS_IQC_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)) "
-            "AND (RTRIM(ISNULL(检验结果,'')) = N'合格' "
+            f"AND ({clean_res} = N'合格' "
             "OR ISNULL(不合格处理,'') LIKE N'%回用%' "
             "OR ISNULL(不合格处理,'') LIKE N'%特采%' "
             "OR ISNULL(不合格处理,'') LIKE N'%让步%')"
@@ -787,10 +789,12 @@ def _query_stock(
     any_trunc = False
     for chunk in _chunked(item_nos, QUERY_CHUNK_SIZE):
         sql = (
-            f"SELECT TOP {AUX_CAP_STOCK + 1} "
+            "SELECT TOP "
+            f"{AUX_CAP_STOCK + 1} "
             "RTRIM(item_no) AS item_no, "
-            "SUM(ISNULL(amount_now, 0)) AS amount_now, "
-            "SUM(ISNULL(amount_ava, 0)) AS amount_ava, "
+            "SUM(CASE WHEN ISNULL(amount_now, 0) > 0 THEN amount_now ELSE 0 END) AS amount_now, "
+            "SUM(CASE WHEN ISNULL(amount_ava, 0) > 0 THEN amount_ava ELSE 0 END) AS amount_ava, "
+            "SUM(CASE WHEN ISNULL(amount_now, 0) < 0 THEN amount_now ELSE 0 END) AS neg_now, "
             "CONVERT(varchar(19), MAX(update_date), 120) AS update_date "
             f"FROM kc_kczz WHERE RTRIM(item_no) IN ({_sql_in(chunk)}) "
             "GROUP BY RTRIM(item_no)"
@@ -806,14 +810,22 @@ def _query_stock(
             warnings=warnings,
         )
         any_trunc = any_trunc or tr
+        neg_items: list[str] = []
         for r in rows:
             k = _norm_key(r[0])
+            neg_qty = _to_dec(r[3])
+            if neg_qty < 0:
+                neg_items.append(f"{k}({neg_qty.normalize()})")
             stock_map[k] = {
                 "stock_now": _to_dec(r[1]),
                 "stock_ava": _to_dec(r[2]),
-                "update_dt": _parse_dt(r[3]),
-                "update_str": str(r[3] or "").strip(),
+                "neg_stock_qty": neg_qty,
+                "update_dt": _parse_dt(r[4]),
+                "update_str": str(r[4] or "").strip(),
             }
+        if neg_items:
+            sample = "、".join(neg_items[:5])
+            warnings.append(f"kc_kczz 存在负库存分仓已按 0 参与汇总（未跨仓抵扣）：{sample}")
     return stock_map, any_trunc
 
 
@@ -967,7 +979,11 @@ def _query_ddjh_supply(
             "RTRIM(ISNULL(status,'')) AS st, RTRIM(ISNULL(remark,'')) AS rmk "
             "FROM kc_ddjh "
             f"WHERE RTRIM(item_no) IN ({_sql_in(chunk)}) "
-            f"AND ISNULL(scsl, 0) > ISNULL(wcsl, 0) AND RTRIM(ISNULL(status,'')) IN ({st_in})"
+            f"AND ISNULL(scsl, 0) > ISNULL(wcsl, 0) AND RTRIM(ISNULL(status,'')) IN ({st_in}) "
+            "AND RTRIM(ISNULL(order_no,'')) NOT LIKE '统计用%' "
+            "AND RTRIM(ISNULL(order_no,'')) <> '安全库存' "
+            "AND RTRIM(ISNULL(order_no,'')) NOT LIKE '%-测试' "
+            "AND RTRIM(ISNULL(order_no,'')) NOT LIKE '测试%'"
         )
         rows, tr = _must_query(
             pipe_query,

@@ -170,10 +170,26 @@ def _qc_daily(a):
             % (top(a), KUST, join(_qc_cols(a))))
 
 
+def _clean_num_expr(col):
+    return "LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(ISNULL(%s, N''), CHAR(13), N''), CHAR(10), N''), CHAR(9), N'')))" % col
+
+
+def _is_safe_num(col):
+    c = _clean_num_expr(col)
+    return (
+        "(%(c)s <> N'' AND %(c)s COLLATE Latin1_General_BIN NOT LIKE N'%%[^0-9.-]%%' "
+        "AND %(c)s NOT LIKE N'_%%-%%' "
+        "AND %(c)s NOT LIKE N'%%.%%.%%' "
+        "AND %(c)s NOT IN (N'-', N'.', N'-.') "
+        "AND LEN(%(c)s) <= 15)"
+        % {"c": c}
+    )
+
+
 def _qc_month(a):
-    return ("SELECT %s%s AS 月份, 生产线, COUNT(*) AS 记录数, SUM(检验数量) AS 检验数量, SUM(不良数量) AS 不良数量, "
-            "CAST(100.0 * (1 - SUM(不良数量) * 1.0 / NULLIF(SUM(检验数量), 0)) AS decimal(6,2)) AS 合格率, "
-            "CAST(AVG(不良率) AS decimal(6,2)) AS 平均不良率 FROM %sQC工序表%s GROUP BY %s, 生产线 ORDER BY 月份 DESC, 生产线"
+    return ("SELECT %s%s AS 月份, 生产线, COUNT(*) AS 记录数, SUM(ISNULL(检验数量, 0)) AS 检验数量, SUM(ISNULL(不良数量, 0)) AS 不良数量, "
+            "CAST(100.0 * (1 - SUM(ISNULL(不良数量, 0)) * 1.0 / NULLIF(SUM(ISNULL(检验数量, 0)), 0)) AS decimal(10,2)) AS 合格率, "
+            "CAST(AVG(不良率) AS decimal(10,2)) AS 平均不良率 FROM %sQC工序表%s GROUP BY %s, 生产线 ORDER BY 月份 DESC, 生产线"
             % (top(a), month_of("生产日期"), KUST, join(dates(a, "生产日期", 365) + like(["生产线"], a.line)), month_of("生产日期")))
 
 
@@ -215,11 +231,22 @@ def _goal_progress(a):
     if a.since or a.until or a.month or a.year:
         w += ym_filter(a, "月份")
     else:
-        w.append("月份 >= CONVERT(varchar(7), DATEADD(month, -3, CAST((SELECT MAX(月份) FROM %s目标完成统计) + '-01' AS datetime)), 120)" % KUST)
+        c_ym = _clean_crlf("月份")
+        max_ym = (
+            "(SELECT MAX(%(c)s) FROM %(db)s目标完成统计 "
+            "WHERE %(c)s COLLATE Latin1_General_BIN LIKE N'[12][0-9][0-9][0-9]-0[1-9]' "
+            "OR %(c)s COLLATE Latin1_General_BIN LIKE N'[12][0-9][0-9][0-9]-1[0-2]')"
+            % {"c": c_ym, "db": KUST}
+        )
+        w.append(
+            "月份 >= CONVERT(varchar(7), DATEADD(month, -3, "
+            "CONVERT(datetime, REPLACE(ISNULL(%s, '1900-01'), '-', '') + '01', 112)), 120)"
+            % max_ym
+        )
     return ("SELECT %s月份, 部门, 生产线, 项目, 目标, 实际达成, "
-            "CASE WHEN ISNUMERIC(目标) = 1 AND ISNUMERIC(实际达成) = 1 THEN CASE WHEN CAST(实际达成 AS float) + 0.000001 >= CAST(目标 AS float) "
+            "CASE WHEN %s AND %s THEN CASE WHEN CAST(%s AS float) + 0.000001 >= CAST(%s AS float) "
             "THEN N'达成' ELSE N'未达成' END ELSE N'' END AS 达成%s FROM %s目标完成统计%s ORDER BY 月份 DESC, 部门, 生产线, 项目"
-            % (top(a), extra, KUST, join(w)))
+            % (top(a), _is_safe_num("目标"), _is_safe_num("实际达成"), _clean_num_expr("实际达成"), _clean_num_expr("目标"), extra, KUST, join(w)))
 
 
 def _goal_annual(a):
@@ -269,38 +296,48 @@ def _iqc_records(a):
 
 
 def _iqc_reject(a):
-    w = _iqc_where(a) + ["(ISNULL(不合格数, 0) > 0 OR ISNULL(检验结果, N'') <> N'合格')"]
+    w = _iqc_where(a) + ["(ISNULL(不合格数, 0) > 0 OR %s <> N'合格')" % _clean_crlf("检验结果")]
     return ("SELECT %s%s, CAST(ISNULL(不合格内容, N'') AS nvarchar(1000)) AS 不合格内容 FROM %s检验单%s ORDER BY 送货日期 DESC, id DESC"
             % (top(a), IQC_COLS, NUVO, join(w)))
 
 
-_OK = "SUM(CASE WHEN 检验结果 = N'合格' THEN 1 ELSE 0 END)"
+_OK = "SUM(CASE WHEN %s = N'合格' THEN 1 ELSE 0 END)"
+
+
+def _ok_expr():
+    return _OK % _clean_crlf("检验结果")
 
 
 def _iqc_supplier(a):
     w = (dates(a, "送货日期") + like(["供应商名", "物料名", "物料编码", "型号规格"], a.kw)
          + like(["供应商名"], a.supplier) + like(["物料名", "型号规格"], a.model) + eq("物料编码", a.item))
-    return ("SELECT %s供应商名, COUNT(*) AS 批次, %s AS 合格批, COUNT(*) - %s AS 不合格批, SUM(ISNULL(退货批, 0)) AS 退货批, "
+    sup_clean = _clean_crlf("供应商名")
+    ok_e = _ok_expr()
+    return ("SELECT %s%s AS 供应商名, COUNT(*) AS 批次, %s AS 合格批, COUNT(*) - %s AS 不合格批, SUM(ISNULL(退货批, 0)) AS 退货批, "
             "SUM(ISNULL(回用批, 0)) AS 回用批, SUM(ISNULL(不合格数, 0)) AS 不合格数, "
             "CAST(100.0 * %s / NULLIF(COUNT(*), 0) AS decimal(6,2)) AS 批次合格率 "
-            "FROM %s检验单%s GROUP BY 供应商名 ORDER BY 批次 DESC"
-            % (top(a), _OK, _OK, _OK, NUVO, join(w)))
+            "FROM %s检验单%s GROUP BY %s ORDER BY 批次 DESC"
+            % (top(a), sup_clean, ok_e, ok_e, ok_e, NUVO, join(w), sup_clean))
 
 
 def _iqc_buyer(a):
     w = dates(a, "送货日期") + like(["采购"], a.dept) + like(["采购", "供应商名", "物料名"], a.kw) + like(["供应商名"], a.supplier)
-    return ("SELECT %s采购 AS 采购员, COUNT(*) AS 批次, %s AS 合格批, COUNT(*) - %s AS 不合格批, SUM(ISNULL(不合格数, 0)) AS 不合格数, "
+    buyer_clean = _clean_crlf("采购")
+    ok_e = _ok_expr()
+    return ("SELECT %s%s AS 采购员, COUNT(*) AS 批次, %s AS 合格批, COUNT(*) - %s AS 不合格批, SUM(ISNULL(不合格数, 0)) AS 不合格数, "
             "SUM(ISNULL(退货批, 0)) AS 退货批, SUM(ISNULL(回用批, 0)) AS 回用批, "
             "CAST(100.0 * %s / NULLIF(COUNT(*), 0) AS decimal(6,2)) AS 批次合格率 "
-            "FROM %s检验单%s GROUP BY 采购 ORDER BY 批次 DESC" % (top(a), _OK, _OK, _OK, NUVO, join(w)))
+            "FROM %s检验单%s GROUP BY %s ORDER BY 批次 DESC" % (top(a), buyer_clean, ok_e, ok_e, ok_e, NUVO, join(w), buyer_clean))
 
 
 def _iqc_month(a):
     w = _iqc_where(a)
-    return ("SELECT %sLEFT(月份, 7) AS 月份, COUNT(*) AS 批次, %s AS 合格批, COUNT(*) - %s AS 不合格批, SUM(ISNULL(数量, 0)) AS 来料数, "
+    ym_expr = "COALESCE(NULLIF(LEFT(%s, 7), N''), CONVERT(varchar(7), 送货日期, 120))" % _clean_crlf("月份")
+    ok_e = _ok_expr()
+    return ("SELECT %s%s AS 月份, COUNT(*) AS 批次, %s AS 合格批, COUNT(*) - %s AS 不合格批, SUM(ISNULL(数量, 0)) AS 来料数, "
             "SUM(ISNULL(不合格数, 0)) AS 不合格数, SUM(ISNULL(退货批, 0)) AS 退货批, SUM(ISNULL(回用批, 0)) AS 回用批, "
             "SUM(ISNULL(ROHS测试批, 0)) AS ROHS测试批, CAST(100.0 * %s / NULLIF(COUNT(*), 0) AS decimal(6,2)) AS 批次合格率 "
-            "FROM %s检验单%s GROUP BY LEFT(月份, 7) ORDER BY 月份 DESC" % (top(a), _OK, _OK, _OK, NUVO, join(w)))
+            "FROM %s检验单%s GROUP BY %s ORDER BY 月份 DESC" % (top(a), ym_expr, ok_e, ok_e, ok_e, NUVO, join(w), ym_expr))
 
 
 def _iqc_rohs(a):
@@ -349,12 +386,13 @@ def _qa_records(a):
 
 def _qa_month(a):
     w = dates(a, "检验日期", 365) + like(["整机名称", "型号规格"], a.model) + like(["客户名"], a.supplier)
+    res_clean = _clean_crlf("检验结果")
     return ("SELECT %s%s AS 月份, COUNT(*) AS 检验批, SUM(ISNULL(送检数, 0)) AS 送检数, SUM(ISNULL(抽样数, 0)) AS 抽样数, "
-            "SUM(ISNULL(不合格数, 0)) AS 不合格数, SUM(CASE WHEN 检验结果 = N'合格' THEN 1 ELSE 0 END) AS 合格批, "
-            "SUM(CASE WHEN ISNULL(检验结果, N'') <> N'合格' THEN 1 ELSE 0 END) AS 不合格批, "
-            "CAST(100.0 * SUM(CASE WHEN 检验结果 = N'合格' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) AS decimal(6,2)) AS 批次合格率 "
+            "SUM(ISNULL(不合格数, 0)) AS 不合格数, SUM(CASE WHEN %s = N'合格' THEN 1 ELSE 0 END) AS 合格批, "
+            "SUM(CASE WHEN %s <> N'合格' THEN 1 ELSE 0 END) AS 不合格批, "
+            "CAST(100.0 * SUM(CASE WHEN %s = N'合格' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) AS decimal(6,2)) AS 批次合格率 "
             "FROM %sQA检验单%s GROUP BY %s ORDER BY 月份 DESC"
-            % (top(a), month_of("检验日期"), NUVO, join(w), month_of("检验日期")))
+            % (top(a), month_of("检验日期"), res_clean, res_clean, res_clean, NUVO, join(w), month_of("检验日期")))
 
 
 def _pf_where(a):
@@ -417,8 +455,8 @@ def _patrol_summary(a):
 
 
 def _num(col):
-    """文本里存的百分数 → 数值（不是数字就空）"""
-    return "CAST(CASE WHEN ISNUMERIC(%s) = 1 THEN %s ELSE NULL END AS decimal(18,2))" % (col, col)
+    """文本里存的百分数 → 数值（不是数字就空；避免 SQL Server ISNUMERIC 误判）"""
+    return "CAST(CASE WHEN %s THEN %s ELSE NULL END AS decimal(18,2))" % (_is_safe_num(col), _clean_num_expr(col))
 
 
 def _quality_trend(a):

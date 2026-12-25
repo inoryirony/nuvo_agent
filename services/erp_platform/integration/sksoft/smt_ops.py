@@ -727,6 +727,7 @@ class SmtErpOps:
                     FROM cg_accept_account a
                     WHERE a.stock_no = d.stock_no AND a.stock_xh = d.record
                       AND RTRIM(ISNULL(a.status,'')) IN ('新单', '可入库', '检验')
+                      AND ISNULL(a.should_amount, 0) > 0
                 ), 0) AS pending_accept_qty,
                 RTRIM(ISNULL((
                     SELECT TOP 1 k.location FROM kc_kczz k
@@ -791,6 +792,8 @@ class SmtErpOps:
         where = [
             f"a.accept_date >= {sql_lit(since)}",
             f"(RTRIM(ISNULL(a.store_no,'')) = {sql_lit(self.warehouse, 10)} OR RTRIM(ISNULL(a.store_no,'')) = '')",
+            "ISNULL(a.should_amount, 0) > 0",
+            "RTRIM(ISNULL(a.stock_no,'')) <> '采购退货'",
         ]
         if smt_only:
             where.append(SMT_ITEM_FILTER)
@@ -840,44 +843,59 @@ class SmtErpOps:
             WHERE {' AND '.join(where)}
             ORDER BY a.accept_date DESC, a.accept_no DESC, a.record ASC
         """
-        link_since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)) + 14)).isoformat()
-        link_sql = f"""
-            SELECT
-                RTRIM(d1.plan_no) AS plan_no,
-                ISNULL(d1.plan_xh, 0) AS plan_xh,
-                RTRIM(d1.id) AS linked_1001_id,
-                RTRIM(ISNULL(m1.status,'')) AS linked_1001_status
-            FROM kc_account_master m1
-            JOIN kc_account_detail d1 ON m1.id = d1.id
-            WHERE m1.warehouse = {sql_lit(self.warehouse, 20)}
-              AND m1.event_no = '1001'
-              AND m1.h_date >= {sql_lit(link_since)}
-              AND ISNULL(d1.plan_no, '') <> ''
-            ORDER BY m1.h_date DESC, m1.id DESC
-        """
-        batch = self.client.query_batch([
-            {"id": "q", "sql": sql, "max_rows": limit},
-            {"id": "links", "sql": link_sql, "max_rows": 1000},
+        eff_limit = int(min(max(limit, 1), 500))
+        q_batch = self.client.query_batch([
+            {"id": "q", "sql": sql, "max_rows": eff_limit},
         ])
-        if not batch["q"].get("ok"):
+        if not q_batch["q"].get("ok"):
             raise SmtOpsError(
                 "erp_query_failed",
-                str(batch["q"].get("error") or batch["q"].get("err") or "queue query failed"),
+                str(q_batch["q"].get("error") or q_batch["q"].get("err") or "queue query failed"),
             )
-        if not batch["links"].get("ok"):
-            raise SmtOpsError(
-                "erp_query_failed",
-                str(batch["links"].get("error") or batch["links"].get("err") or "links query failed"),
-            )
-        q_cols = batch["q"].get("cols") or []
-        rows = [dict(zip(q_cols, r, strict=False)) for r in (batch["q"].get("rows") or [])]
+        q_cols = q_batch["q"].get("cols") or []
+        rows = [dict(zip(q_cols, r, strict=False)) for r in (q_batch["q"].get("rows") or [])]
         link_map: dict[tuple[str, int], tuple[str, str]] = {}
-        l_cols = batch["links"].get("cols") or []
-        for lr in batch["links"].get("rows") or []:
-            ld = dict(zip(l_cols, lr, strict=False))
-            key = (_clean(ld.get("plan_no")), _to_int(ld.get("plan_xh")))
-            if key not in link_map:
-                link_map[key] = (_clean(ld.get("linked_1001_id")), _clean(ld.get("linked_1001_status")))
+        accept_nos = sorted({_clean(r.get("accept_no")) for r in rows if _clean(r.get("accept_no"))})
+        if accept_nos:
+            link_since = (_dt.date.today() - _dt.timedelta(days=max(1, int(days)) + 365)).isoformat()
+            for chunk_start in range(0, len(accept_nos), 40):
+                chunk = accept_nos[chunk_start : chunk_start + 40]
+                in_list = ",".join(sql_lit(a_no, 20) for a_no in chunk)
+                link_sql = f"""
+                    SELECT
+                        RTRIM(d1.plan_no) AS plan_no,
+                        ISNULL(d1.plan_xh, 0) AS plan_xh,
+                        RTRIM(d1.id) AS linked_1001_id,
+                        RTRIM(ISNULL(m1.status,'')) AS linked_1001_status
+                    FROM kc_account_master m1
+                    JOIN kc_account_detail d1 ON m1.id = d1.id
+                    WHERE m1.warehouse = {sql_lit(self.warehouse, 20)}
+                      AND m1.event_no = '1001'
+                      AND m1.h_date >= {sql_lit(link_since)}
+                      AND d1.plan_no IN ({in_list})
+                    ORDER BY m1.h_date DESC, m1.id DESC
+                """
+                l_batch = self.client.query_batch([
+                    {"id": "links", "sql": link_sql, "max_rows": 2000},
+                ])
+                l_res = l_batch["links"]
+                if not l_res.get("ok"):
+                    raise SmtOpsError(
+                        "erp_query_failed",
+                        str(l_res.get("error") or l_res.get("err") or "links query failed"),
+                    )
+                l_rows = l_res.get("rows") or []
+                if l_res.get("truncated") or int(l_res.get("n") or 0) > len(l_rows):
+                    raise SmtOpsError(
+                        "erp_query_truncated",
+                        "反查 1001 入库单结果被截断，已中止以防误标待上架状态",
+                    )
+                l_cols = l_res.get("cols") or []
+                for lr in l_rows:
+                    ld = dict(zip(l_cols, lr, strict=False))
+                    key = (_clean(ld.get("plan_no")), _to_int(ld.get("plan_xh")))
+                    if key not in link_map:
+                        link_map[key] = (_clean(ld.get("linked_1001_id")), _clean(ld.get("linked_1001_status")))
         out = []
         for r in rows:
             st = _clean(r.get("status"))
@@ -1060,7 +1078,7 @@ class SmtErpOps:
                 "location": loc,
                 "is_dirty_loc": bool(loc) and not is_standard_location(loc),
                 "stock_now": stock_now,
-                "shortage": max(0.0, round(qty - stock_now, 4)),
+                "shortage": max(0.0, round(qty - max(0.0, stock_now), 4)),
             })
         # Sort by natural physical shelf path
         lines.sort(key=lambda x: (natural_loc_key(x["location"]), x["item_no"], x["xh"]))
@@ -1264,6 +1282,7 @@ class SmtErpOps:
                     FROM cg_accept_account
                     WHERE RTRIM(stock_no) = {sql_lit(po_c, 10)} AND stock_xh = {xh_i}
                       AND RTRIM(ISNULL(status,'')) IN ('新单', '可入库', '检验')
+                      AND ISNULL(should_amount, 0) > 0
                 """,
             },
             {
@@ -1284,7 +1303,7 @@ class SmtErpOps:
                     FROM cg_accept_account
                     WHERE SUBSTRING(accept_no, 1, 4) = {sql_lit(yr, 4)}
                       AND LEN(RTRIM(accept_no)) = 10
-                      AND ISNUMERIC(SUBSTRING(accept_no, 5, 6)) = 1
+                      AND SUBSTRING(accept_no, 5, 6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN
                 """,
             },
         ]
@@ -1349,7 +1368,7 @@ class SmtErpOps:
             "DECLARE @accept_no CHAR(10)",
             f"SELECT @accept_no = {sql_lit(yr, 4)} + RIGHT('000000' + CAST(ISNULL(MAX(CAST(SUBSTRING(accept_no,5,6) AS INT)),0) + 1 AS VARCHAR(6)), 6) "
             f"FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
-            f"WHERE SUBSTRING(accept_no,1,4) = {sql_lit(yr, 4)} AND LEN(RTRIM(accept_no)) = 10 AND ISNUMERIC(SUBSTRING(accept_no,5,6)) = 1",
+            f"WHERE SUBSTRING(accept_no,1,4) = {sql_lit(yr, 4)} AND LEN(RTRIM(accept_no)) = 10 AND SUBSTRING(accept_no,5,6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
             (
                 "INSERT INTO cg_accept_account ("
                 "accept_no, record, client_no, stock_no, stock_xh, accept_date, item_no, unit, price, money_code, "
@@ -1538,7 +1557,7 @@ class SmtErpOps:
                     FROM cg_accept_account
                     WHERE SUBSTRING(accept_no, 1, 4) = {sql_lit(yr, 4)}
                       AND LEN(RTRIM(accept_no)) = 10
-                      AND ISNUMERIC(SUBSTRING(accept_no, 5, 6)) = 1
+                      AND SUBSTRING(accept_no, 5, 6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN
                 """,
             },
         ]
@@ -1573,6 +1592,7 @@ class SmtErpOps:
                     FROM cg_accept_account
                     WHERE RTRIM(stock_no) = {sql_lit(po_c, 10)} AND stock_xh = {xh_i}
                       AND RTRIM(ISNULL(status,'')) IN ('新单', '可入库', '检验')
+                      AND ISNULL(should_amount, 0) > 0
                 """,
             })
             jobs.append({
@@ -1715,7 +1735,7 @@ class SmtErpOps:
             "DECLARE @accept_no CHAR(10)",
             f"SELECT @accept_no = {sql_lit(yr, 4)} + RIGHT('000000' + CAST(ISNULL(MAX(CAST(SUBSTRING(accept_no,5,6) AS INT)),0) + 1 AS VARCHAR(6)), 6) "
             f"FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
-            f"WHERE SUBSTRING(accept_no,1,4) = {sql_lit(yr, 4)} AND LEN(RTRIM(accept_no)) = 10 AND ISNUMERIC(SUBSTRING(accept_no,5,6)) = 1",
+            f"WHERE SUBSTRING(accept_no,1,4) = {sql_lit(yr, 4)} AND LEN(RTRIM(accept_no)) = 10 AND SUBSTRING(accept_no,5,6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
             *insert_stmts,
             "SELECT RTRIM(@accept_no) AS created_accept_no",
         ]
@@ -2039,7 +2059,7 @@ class SmtErpOps:
                 "sql": f"""
                     SELECT ISNULL(MAX(CAST(SUBSTRING(id, 6, 5) AS INT)), 0) + 1 AS next_seq
                     FROM kc_account_master
-                    WHERE id LIKE {sql_lit('s' + yr + '%', 10)} AND LEN(RTRIM(id)) = 10 AND ISNUMERIC(SUBSTRING(id, 6, 5)) = 1
+                    WHERE id LIKE {sql_lit('s' + yr + '%', 10)} AND LEN(RTRIM(id)) = 10 AND SUBSTRING(id, 6, 5) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN
                 """,
             },
         ]
@@ -2166,6 +2186,7 @@ class SmtErpOps:
                     "FROM cg_accept_account "
                     f"WHERE RTRIM(stock_no) = {sql_lit(po_no_ln, 10)} AND stock_xh = {po_xh_ln} "
                     "AND RTRIM(ISNULL(status,'')) IN ('新单', '可入库', '检验') "
+                    "AND (ISNULL(amount, 0) > 0 OR ISNULL(should_amount, 0) > 0) "
                     f"AND NOT (RTRIM(accept_no) = {sql_lit(acc_c, 10)} AND record = {rec_i})",
                     max_rows=2,
                 )
@@ -2352,7 +2373,7 @@ class SmtErpOps:
             "DECLARE @rkd_id CHAR(10)",
             f"SELECT @rkd_id = 's' + {sql_lit(yr, 4)} + RIGHT('00000' + CAST(ISNULL(MAX(CAST(SUBSTRING(id,6,5) AS INT)),0) + 1 AS VARCHAR(5)), 5) "
             f"FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) "
-            f"WHERE id LIKE {sql_lit('s' + yr + '%', 10)} AND LEN(RTRIM(id)) = 10 AND ISNUMERIC(SUBSTRING(id,6,5)) = 1",
+            f"WHERE id LIKE {sql_lit('s' + yr + '%', 10)} AND LEN(RTRIM(id)) = 10 AND SUBSTRING(id,6,5) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
             "IF EXISTS (SELECT 1 FROM kc_account_detail WHERE id = @rkd_id) "
             "BEGIN RAISERROR('rkd_id_collision', 16, 1) ROLLBACK TRAN RETURN END",
             (

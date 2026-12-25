@@ -355,3 +355,30 @@ def test_supplier_and_item_sql_strip_crlf():
         assert f"{clean_expr} LIKE" in sql
     assert "CHAR(13)" in sup_sql.split("ORDER BY", 1)[1]
     assert "CHAR(10)" in sup_sql.split("ORDER BY", 1)[1]
+
+
+def test_goal_progress_strict_month_and_iqc_month_coalesce():
+    g_args = argparse.Namespace(
+        dept=None,
+        line=None,
+        status=None,
+        kw=None,
+        since=None,
+        until=None,
+        month=None,
+        year=None,
+        detail=False,
+        limit=20,
+    )
+    g_sql = Q._goal_progress(g_args)
+    assert "COLLATE Latin1_General_BIN LIKE N'[12][0-9][0-9][0-9]-0[1-9]'" in g_sql
+    assert "COLLATE Latin1_General_BIN LIKE N'[12][0-9][0-9][0-9]-1[0-2]'" in g_sql
+    assert "COLLATE Latin1_General_BIN NOT LIKE N'%[^0-9.-]%'" in g_sql
+
+    m_args = argparse.Namespace(
+        since=None, until=None, month=None, year=None, days=None,
+        kw=None, supplier=None, model=None, item=None, status=None, type=None, limit=20,
+    )
+    m_sql = Q._iqc_month(m_args)
+    assert "COALESCE(NULLIF(" in m_sql
+    assert "送货日期" in m_sql

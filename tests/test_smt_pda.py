@@ -3542,6 +3542,42 @@ def test_api_exceptions_autofills_item_name_buyer_and_saves_delivery_no(tmp_path
         app.close()
 
 
+def test_corrupt_idempotent_cache_and_qms_sync_fail_closed(tmp_path: Path) -> None:
+    store = SmtStore(tmp_path / "corrupt.db")
+    store.record_audit("receive", "zly", "dry_run", {}, True, {"ok": True}, client_tx_id="tx-bad-json")
+    with store._conn() as conn:
+        conn.execute("UPDATE scan_audit_log SET result_json = '{not-valid-json' WHERE client_tx_id = 'tx-bad-json'")
+    app = SmtPdaApp(ops=StubOps(), store=store, commit=False, erp_iqc_sync=False)
+    try:
+        res = app.receive({"client_tx_id": "tx-bad-json", "operator_bh": "zly", "stock_no": "PO1", "stock_xh": 1, "qty": 1})
+        assert res["ok"] is False
+        assert res["code"] == "corrupt_idempotent_cache"
+        assert "idempotent_replay" not in res
+    finally:
+        app.close()
+
+    store2 = SmtStore(tmp_path / "corrupt_flow.db")
+    store2.upsert_iqc_flow_receive(
+        accept_no="2026009999",
+        record=1,
+        item_no="N1",
+        qty=10,
+        erp_mode="commit",
+    )
+    with store2._conn() as conn:
+        conn.execute(
+            "UPDATE smt_pda_iqc_flow SET qms_sync_json = '{broken' WHERE accept_no = '2026009999' AND record = 1 AND erp_mode = 'commit'"
+        )
+    updated = store2.update_iqc_flow_qms_sync_if_attempt(
+        accept_no="2026009999",
+        record=1,
+        erp_mode="commit",
+        attempt_id="att-1",
+        qms_sync={"status": "synced"},
+    )
+    assert updated is False
+
+
 
 
 

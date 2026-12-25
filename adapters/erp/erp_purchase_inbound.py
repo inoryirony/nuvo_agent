@@ -534,7 +534,7 @@ def _handle_po_lines(
         else ""
     )
     sql = (
-        "SELECT\n"
+        "SELECT TOP 201\n"
         "  RTRIM(m.stock_no) AS po_no,\n"
         "  RTRIM(ISNULL(m.status,'')) AS po_status,\n"
         "  RTRIM(ISNULL(m.client_no,'')) AS client_no,\n"
@@ -547,7 +547,7 @@ def _handle_po_lines(
         "  COALESCE(NULLIF(RTRIM(ISNULL(d.unit,'')), ''), RTRIM(ISNULL(i.unit,'')), '') AS unit,\n"
         "  ISNULL(d.amount, 0) AS po_qty,\n"
         "  ISNULL(d.delivery_amount, 0) AS delivered_qty,\n"
-        "  ISNULL((SELECT SUM(ISNULL(a.should_amount,0)) FROM cg_accept_account a WHERE RTRIM(a.stock_no)=RTRIM(d.stock_no) AND a.stock_xh=d.record AND RTRIM(ISNULL(a.status,'')) IN ('新单','可入库','检验')), 0) AS pend_qty,\n"
+        "  ISNULL((SELECT SUM(ISNULL(a.should_amount,0)) FROM cg_accept_account a WHERE RTRIM(a.stock_no)=RTRIM(d.stock_no) AND a.stock_xh=d.record AND RTRIM(ISNULL(a.status,'')) IN ('新单','可入库','检验') AND ISNULL(a.should_amount,0) > 0), 0) AS pend_qty,\n"
         "  COALESCE(NULLIF(d.price_tax, 0), NULLIF(d.price, 0), 0) AS price,\n"
         "  RTRIM(ISNULL(d.status,'')) AS line_status,\n"
         f"  ISNULL((SELECT COUNT(*) FROM kc_kczz k WHERE k.warehouse={_sql_lit(warehouse)} AND k.item_no=d.item_no), 0) AS loc_rows,\n"
@@ -561,7 +561,7 @@ def _handle_po_lines(
         "ORDER BY d.record"
     )
 
-    res = pipe_query(db, sql, 200)
+    res = pipe_query(db, sql, 201)
     if not res.get("ok"):
         raise AdapterError(
             "ERP_QUERY_ERROR",
@@ -569,6 +569,11 @@ def _handle_po_lines(
         )
     raw_rows = res.get("rows")
     rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
+    if len(rows) > 200 or res.get("truncated"):
+        raise AdapterError(
+            "RESULT_TRUNCATED",
+            f"采购单「{po_no}」明细超过 200 行上限，已中止以防遗漏行项目。",
+        )
     raw_cols = res.get("cols")
     cols: list[Any] = raw_cols if isinstance(raw_cols, list) else []
     if not rows:

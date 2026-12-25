@@ -399,9 +399,19 @@ def _query_plans(
     since: str | None = None,
     until: str | None = None,
     limit: int | None = None,
+    truncated_out: list[bool] | None = None,
     query_fn: Callable[..., str],
 ) -> list[PlanRow]:
     where_parts: list[str] = []
+    if pairs is None:
+        where_parts.extend(
+            [
+                f"RTRIM(ISNULL(d.order_no,'')) NOT LIKE {sql_ascii_expr('统计用%')}",
+                f"RTRIM(ISNULL(d.order_no,'')) <> {sql_ascii_expr('安全库存')}",
+                f"RTRIM(ISNULL(d.order_no,'')) NOT LIKE {sql_ascii_expr('%-测试')}",
+                f"RTRIM(ISNULL(d.order_no,'')) NOT LIKE {sql_ascii_expr('测试%')}",
+            ]
+        )
     if statuses:
         st_lits = ",".join(sql_ascii_expr(s) for s in statuses)
         where_parts.append(f"LTRIM(RTRIM(ISNULL(d.status,''))) IN ({st_lits})")
@@ -450,7 +460,7 @@ def _query_plans(
         # SQL Server 2000 Msg 104: ORDER BY items inside a query containing UNION must appear in the select list.
         sql = (
             "SELECT c1, c2, c3 FROM ("
-            f"SELECT TOP {limit} {cols_expr}, d.jhrq, d.order_no, d.item_no "
+            f"SELECT TOP {limit + 1} {cols_expr}, d.jhrq, d.order_no, d.item_no "
             f"{from_join} "
             "ORDER BY d.jhrq DESC, d.order_no, d.item_no"
             ") q "
@@ -468,6 +478,10 @@ def _query_plans(
         done_marker="NUVO_MRP_PLAN_DONE",
         expected_cols=20,
     )
+    if limit is not None and len(raw_rows) > limit:
+        raw_rows = raw_rows[:limit]
+        if truncated_out is not None:
+            truncated_out.append(True)
     plans: list[PlanRow] = []
     for r in raw_rows:
         try:
@@ -829,7 +843,7 @@ def handle_mrp_compile_list(
 
     all_plans: list[dict[str, Any]] = []
     perms_by_db: dict[str, dict[str, bool]] = {}
-    by_db_summary: dict[str, dict[str, int]] = {}
+    by_db_summary: dict[str, dict[str, Any]] = {}
     db_errors: dict[str, str] = {}
     ready_count = 0
     compiled_count = 0
@@ -852,6 +866,7 @@ def handle_mrp_compile_list(
                 db_errors[db] = "当前账号未绑定该账套 ERP 操作员"
                 continue
 
+            db_truncated: list[bool] = []
             try:
                 has_perm = _query_has_010604(None, db, bh, query_fn=q_fn)
                 plans = _query_plans(
@@ -863,6 +878,7 @@ def handle_mrp_compile_list(
                     since=since,
                     until=until,
                     limit=limit,
+                    truncated_out=db_truncated,
                     query_fn=q_fn,
                 )
             except AdapterError as exc:
@@ -909,6 +925,7 @@ def handle_mrp_compile_list(
             blocked_other += db_other_blocked
             by_db_summary[db] = {
                 "plan_count": len(plans),
+                "truncated": bool(db_truncated),
                 "ready_count": db_ready,
                 "compiled_count": db_compiled,
                 "blocked_no_bom_count": db_no_bom,
@@ -933,6 +950,7 @@ def handle_mrp_compile_list(
         "caller_permissions": perms_by_db,
         "summary": {
             "total_plan_count": len(all_plans),
+            "truncated": any(bool(v.get("truncated")) for v in by_db_summary.values()),
             "ready_count": ready_count,
             "compiled_count": compiled_count,
             "blocked_no_bom_count": blocked_no_bom,

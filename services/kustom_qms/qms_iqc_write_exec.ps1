@@ -159,7 +159,7 @@ try {
   # 1. Verify item exists in 商品表 and is active (停用 = 0)
   $cmdItem = $conn.CreateCommand()
   $cmdItem.Transaction = $tx
-  $cmdItem.CommandText = "SELECT TOP 1 供应商ID, ISNULL(物料编码, N'') AS sku, ISNULL(物料名称, N'') AS item_name, ISNULL(型号规格, N'') AS spec, ISNULL(供应商编号, N'') AS supplier_code, ISNULL(供应商名称, N'') AS supplier, ISNULL(简拼, N'') AS jp, ISNULL(分类, N'') AS category, 停用 FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = @id"
+  $cmdItem.CommandText = "SELECT TOP 1 供应商ID, ISNULL(物料编码, N'') AS sku, ISNULL(物料名称, N'') AS item_name, ISNULL(型号规格, N'') AS spec, ISNULL(供应商编号, N'') AS supplier_code, ISNULL(供应商名称, N'') AS supplier, ISNULL(简拼, N'') AS jp, ISNULL(分类, N'') AS category, CAST(ISNULL(停用, 0) AS int) AS 停用 FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = @id"
   Add-Param $cmdItem '@id' ([System.Data.SqlDbType]::Int) $itemId
   $rItem = $cmdItem.ExecuteReader()
   if (-not $rItem.Read()) {
@@ -173,7 +173,7 @@ try {
   $supplier = (([string]$rItem['supplier']).Replace("`r", '').Replace("`n", '')).Trim()
   $jp       = ([string]$rItem['jp']).Trim().ToLowerInvariant()
   $category = ([string]$rItem['category']).Trim()
-  $disabled = [bool]$rItem['停用']
+  $disabled = ([int]$rItem['停用'] -ne 0)
   $rItem.Close()
   if ($disabled) { throw "item_id=$itemId ($sku) is disabled (停用=1) in 商品表" }
   if ([string]::IsNullOrWhiteSpace($sku)) { throw "item_id=$itemId has empty 物料编码" }
@@ -182,7 +182,7 @@ try {
   if ([string]::IsNullOrWhiteSpace($supplier) -and -not [string]::IsNullOrWhiteSpace($jp)) {
     $cmdJp = $conn.CreateCommand()
     $cmdJp.Transaction = $tx
-    $cmdJp.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name FROM NUVOSQL.dbo.供应商表 WHERE LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = @jp"
+    $cmdJp.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name FROM NUVOSQL.dbo.供应商表 WHERE ISNULL(停用, 0) = 0 AND LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = @jp"
     Add-Param $cmdJp '@jp' ([System.Data.SqlDbType]::NVarChar) $jp 100
     $rJp = $cmdJp.ExecuteReader()
     $jpNames = New-Object System.Collections.Generic.List[string]
@@ -248,7 +248,7 @@ try {
     }
     $cmdOv = $conn.CreateCommand()
     $cmdOv.Transaction = $tx
-    $cmdOv.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name, LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商编号,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_code FROM NUVOSQL.dbo.供应商表 WHERE LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) = @supOv"
+    $cmdOv.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name, LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商编号,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_code FROM NUVOSQL.dbo.供应商表 WHERE ISNULL(停用, 0) = 0 AND LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) = @supOv"
     Add-Param $cmdOv '@supOv' ([System.Data.SqlDbType]::NVarChar) $supplierOverride 200
     $rOv = $cmdOv.ExecuteReader()
     $ovNames = New-Object System.Collections.Generic.List[string]
@@ -343,15 +343,16 @@ try {
   $txtLines[3] = $seqNo
 
   # 6. INSERT INTO NUVOSQL.dbo.检验单 (审核 = 0, 检验 = '0', 版本 = 'B')
+  $monthYm = $shipDateStr.Substring(0, 7)
   $cmdIns1 = $conn.CreateCommand()
   $cmdIns1.Transaction = $tx
   $cmdIns1.CommandText = @"
 INSERT INTO NUVOSQL.dbo.检验单 (
-  送货序号, 送货单号, 送货日期, 级别, 数量, 物料编码, 型号规格, 供应商名, 订单号, 物料名,
+  送货序号, 送货单号, 送货日期, 月份, 级别, 数量, 物料编码, 型号规格, 供应商名, 订单号, 物料名,
   检验人员, 厂家批次, 物料名称, 合格数, 检验结果, 不合格数, RoHS结论, 不合格内容,
   检验记录, 版本, 审核, 检验, 抽检数, 缺陷数
 ) VALUES (
-  @seqNo, @deliveryNo, CAST(@shipDate AS datetime), @level, @qty, @sku, @spec, @supplier, @poNo, @itemName,
+  @seqNo, @deliveryNo, CAST(@shipDate AS datetime), @monthYm, @level, @qty, @sku, @spec, @supplier, @poNo, @itemName,
   @inspector, @batchNo, @itemId, @passQty, @result, @failQty, @rohsResult, @defectDesc,
   @recordKey, N'B', 0, N'0', @sampleQty, @defectQty
 );
@@ -360,6 +361,7 @@ SELECT CAST(SCOPE_IDENTITY() AS int);
   Add-Param $cmdIns1 '@seqNo'      ([System.Data.SqlDbType]::NVarChar) $seqNo 50
   Add-Param $cmdIns1 '@deliveryNo' ([System.Data.SqlDbType]::Int)      $deliveryNo
   Add-Param $cmdIns1 '@shipDate'   ([System.Data.SqlDbType]::NVarChar) $shipDateStr 20
+  Add-Param $cmdIns1 '@monthYm'    ([System.Data.SqlDbType]::NVarChar) $monthYm 20
   Add-Param $cmdIns1 '@level'      ([System.Data.SqlDbType]::NVarChar) $level 50
   Add-Param $cmdIns1 '@qty'        ([System.Data.SqlDbType]::Decimal)  ([decimal]$qty)
   Add-Param $cmdIns1 '@sku'        ([System.Data.SqlDbType]::NVarChar) $sku50 50

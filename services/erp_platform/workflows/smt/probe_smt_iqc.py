@@ -33,6 +33,19 @@ QMS_ACCOUNT = os.environ.get("SMT_QMS_ACCOUNT", "zhy")
 LOOKBACK_DAYS = int(os.environ.get("SMT_IQC_LOOKBACK_DAYS", "7"))
 
 
+def _to_float(val: Any, default: float = 0.0) -> float:
+    import math
+
+    try:
+        s = str(val if val is not None else "").strip()
+        if not s:
+            return default
+        num = float(s)
+        return num if math.isfinite(num) else default
+    except (ValueError, TypeError):
+        return default
+
+
 def is_smt_item(code: str, name: str) -> bool:
     c = (code or "").strip().upper()
     n = (name or "").strip()
@@ -84,17 +97,20 @@ def fetch_qms_smt_records(days: int = LOOKBACK_DAYS) -> list[dict[str, Any]]:
             continue
         rec_no = str(row[idx["检验记录"]] or "").strip()
         if not rec_no:
-            rec_no = f"{code}@{str(row[idx['送货日期']])[:10]}@{row[idx['送货单号']]}"
+            rec_no = (
+                f"{code}@{str(row[idx['送货日期']] or '').strip()[:10]}"
+                f"@{str(row[idx['送货单号']] or '').strip()}"
+            )
         out.append({
             "qms_record_no": rec_no,
             "item_no": code,
             "item_name": name,
             "supplier_name": str(row[idx["供应商名"]] or "").strip(),
             "delivery_no": str(row[idx["送货单号"]] or "").strip(),
-            "inspect_date": str(row[idx["送货日期"]] or "")[:10],
-            "qty": float(row[idx["数量"]] or 0),
-            "pass_qty": float(row[idx["合格数"]] or 0),
-            "reject_qty": float(row[idx["不合格数"]] or 0),
+            "inspect_date": str(row[idx["送货日期"]] or "").strip()[:10],
+            "qty": _to_float(row[idx["数量"]]),
+            "pass_qty": _to_float(row[idx["合格数"]]),
+            "reject_qty": _to_float(row[idx["不合格数"]]),
             "qc_result": result,
             "handle_note": str(row[idx["不合格处理"]] or "").strip(),
             "inspector": str(row[idx["检验人员"]] or "").strip(),

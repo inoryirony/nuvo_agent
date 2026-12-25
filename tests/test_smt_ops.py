@@ -407,12 +407,21 @@ class TestSmtOps(unittest.TestCase):
         self.assertIn("sql_syntax_boom", ctx_q.exception.message)
 
         fake_links_err = FakePipeClient([
-            {"q": {"ok": True, "cols": ["accept_no"], "rows": []}, "links": {"ok": False, "error": "links_timeout"}}
+            {"q": {"ok": True, "cols": ["accept_no"], "rows": [["2026000001"]]}},
+            {"links": {"ok": False, "error": "links_timeout"}},
         ])
         with self.assertRaises(SmtOpsError) as ctx_l:
             _ops(fake_links_err).list_smt_queue(days=7)
         self.assertEqual(ctx_l.exception.code, "erp_query_failed")
         self.assertIn("links_timeout", ctx_l.exception.message)
+
+        fake_links_trunc = FakePipeClient([
+            {"q": {"ok": True, "cols": ["accept_no"], "rows": [["2026000001"]]}},
+            {"links": {"ok": True, "cols": ["plan_no", "plan_xh", "linked_1001_id", "linked_1001_status"], "rows": [], "truncated": True}},
+        ])
+        with self.assertRaises(SmtOpsError) as ctx_t:
+            _ops(fake_links_trunc).list_smt_queue(days=7)
+        self.assertEqual(ctx_t.exception.code, "erp_query_truncated")
 
     def test_default_erp_ps1_runner_refreshes_session_and_posix_state_dir(self):
         from unittest.mock import MagicMock, patch

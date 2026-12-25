@@ -857,9 +857,9 @@ def _build_recent_doc_query_sql(
     return (
         f"SELECT '{_DUP_SENTINEL}' + RTRIM(m.id) + '~' + "
         "CONVERT(varchar(10), m.i_date, 120) + '~' + "
-        "RTRIM(ISNULL(m.kd_man, '')) + '~' + "
+        "REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(m.kd_man, '')), '~', ' '), CHAR(13), ' '), CHAR(10), ' ') + '~' + "
         "RTRIM(ISNULL(m.status, '')) + '~' + "
-        "RTRIM(ISNULL(m.dj_no, '')) + '~' + "
+        "REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(m.dj_no, '')), '~', ' '), CHAR(13), ' '), CHAR(10), ' ') + '~' + "
         "UPPER(RTRIM(d.item_no)) + '~' + "
         "CAST(ISNULL(d.amount, 0) AS varchar(30)) + '~END' "
         "FROM kc_account_master m JOIN kc_account_detail d ON m.id = d.id "

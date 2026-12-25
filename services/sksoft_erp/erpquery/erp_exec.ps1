@@ -272,10 +272,13 @@ function Run-Jobs($jobs){
           $errs = @($lines | Where-Object { $_ -like '[[]err*' })
           if($errs.Count -gt 0){ $err = ($errs -join ' ') } elseif($script:SawSqlError){ $err = $script:LastSqlError }
           $body = @($lines | Where-Object { $_ -ne '' -and $_ -notlike '[[]err*' })
+          $hasTrunc = $false
           if($err -eq ''){
             if($body.Count -gt 0){
               $cols = [string[]]($body[0].Split("`t"))
-              $data = @($body | Select-Object -Skip 1 | Where-Object { $_ -ne '...[truncated]' })
+              $rawData = @($body | Select-Object -Skip 1)
+              $hasTrunc = (@($rawData | Where-Object { $_ -eq '...[truncated]' })).Count -gt 0
+              $data = @($rawData | Where-Object { $_ -ne '...[truncated]' })
               $n = $data.Count
               foreach($r in ($data | Select-Object -First $mr)){ [void]$rows.Add([string[]]($r.Split("`t"))) }
             }
@@ -290,7 +293,7 @@ function Run-Jobs($jobs){
       }
     }
     $err = ($err -replace "[\r\n\t]", ' ')
-    [void]$out.Add([ordered]@{ id = $id; db = $db; ms = $ms; ok = $ok; n = $n; cols = $cols; rows = @($rows.ToArray()); error = $err })
+    [void]$out.Add([ordered]@{ id = $id; db = $db; ms = $ms; ok = $ok; n = $n; truncated = $hasTrunc; cols = $cols; rows = @($rows.ToArray()); error = $err })
   }
   return ,$out
 }
