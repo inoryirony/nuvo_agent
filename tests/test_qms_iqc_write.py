@@ -659,6 +659,261 @@ class QmsIqcWriteTest(unittest.TestCase):
             )
             self.assertFalse(any("item_notes" in w for w in out_ok.get("warnings", [])))
 
+    def test_cmd_create_supplier_override_and_conflict_guards(self) -> None:
+        tpl = [""] * 128
+        tpl[1], tpl[2], tpl[3], tpl[5] = "一般Ⅱ级", "4", "外观检查", "ok"
+        pilots = {"u1": {"qms_name": "汪艳玲", "inspector_num": 3}}
+
+        def make_args(item_id: int, supplier: str = "") -> argparse.Namespace:
+            return argparse.Namespace(
+                inspector_ding_id="u1",
+                delivery_no="2106260",
+                qty=10000,
+                result="合格",
+                rohs="不测",
+                defect_qty=0,
+                defect_desc="",
+                ship_date="2026-12-25",
+                po_no="2026003179",
+                level="普通",
+                commit=False,
+                note="",
+                item_id=item_id,
+                item_notes_json="",
+                sample_qty=32,
+                remark="",
+                allow_dup=False,
+                supplier=supplier,
+                txt_dir="",
+            )
+
+        captured_payloads: list[dict[str, object]] = []
+
+        def fake_ps1(cmd: list[str], **kwargs: object) -> object:
+            in_idx = cmd.index("-InputJson") + 1
+            out_idx = cmd.index("-OutJson") + 1
+            payload = json.loads(Path(cmd[in_idx]).read_text(encoding="utf-8"))
+            captured_payloads.append(payload)
+            Path(cmd[out_idx]).write_text(json.dumps({"ok": True, "mode": "dry-run", "audit_flag": 0}), encoding="utf-8")
+            return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+        blank_row = [{
+            "item_id": 48699, "sku": "N1RJ1401501AQ", "item_name": "金属膜电阻", "spec": "1.5K",
+            "supplier_code": "", "supplier": "", "category": "电阻", "jp": "", "disabled": 0,
+        }]
+        filled_row = [{
+            "item_id": 70563, "sku": "1RT1400911AQ", "item_name": "碳膜电阻", "spec": "910R",
+            "supplier_code": "22280", "supplier": "杭州亚发泰电子有限公司", "category": "电阻", "jp": "hzyftdzyxgs", "disabled": 0,
+        }]
+        jp_blank_row = [{
+            "item_id": 47387, "sku": "1RT1400911AQ", "item_name": "碳膜电阻", "spec": "910R",
+            "supplier_code": "", "supplier": "", "category": "电阻", "jp": "hzyftdzyxgs", "disabled": 0,
+        }]
+
+        # 1. Empty supplier + empty jp + supplier="亚发泰" -> LIKE unique hit -> supplier_override + TXT line 7
+        def sql_yft_unique(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(blank_row[0])]
+            if "LIKE N'%亚发泰%'" in sql:
+                return [{"name": "杭州亚发泰电子有限公司"}]
+            return []
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_yft_unique),
+            mock.patch.object(q, "find_template", return_value=("category", Path("电阻.txt"), tpl)),
+            mock.patch.object(q.subprocess, "run", side_effect=fake_ps1),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(48699, supplier="亚发泰"))
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(captured_payloads[-1]["supplier_override"], "杭州亚发泰电子有限公司")
+            self.assertEqual(captured_payloads[-1]["txt_lines"][6], "杭州亚发泰电子有限公司")
+
+        # 2. Ambiguous fuzzy supplier -> fail-closed with candidate list
+        def sql_multi(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(blank_row[0])]
+            if "LIKE N'%杭州%'" in sql:
+                return [{"name": "杭州亚发泰电子有限公司"}, {"name": "杭州东昊电子有限公司"}]
+            return []
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_multi),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(48699, supplier="杭州"))
+            self.assertEqual(rc, 1)
+            self.assertIn("杭州亚发泰电子有限公司", buf.getvalue())
+            self.assertIn("杭州东昊电子有限公司", buf.getvalue())
+
+        # 3. Unknown supplier -> fail-closed
+        def sql_none(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(blank_row[0])]
+            return []
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_none),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(48699, supplier="不存在的假厂家XYZ"))
+            self.assertEqual(rc, 1)
+            self.assertIn("未在供应商表中找到", buf.getvalue())
+
+        # 4. Existing supplier + compatible supplier (unique abbrev / code / full name) -> ok, empty override
+        def sql_filled_compat(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(filled_row[0])]
+            if "LIKE N'%亚发泰%'" in sql:
+                return [{"name": "杭州亚发泰电子有限公司"}]
+            return []
+
+        for compat in ("亚发泰", "22280", "杭州亚发泰电子有限公司"):
+            with (
+                mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+                mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_filled_compat),
+                mock.patch.object(q, "find_template", return_value=("category", Path("电阻.txt"), tpl)),
+                mock.patch.object(q.subprocess, "run", side_effect=fake_ps1),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = q.cmd_create(make_args(70563, supplier=compat))
+                self.assertEqual(rc, 0, f"{compat}: {buf.getvalue()}")
+                self.assertEqual(captured_payloads[-1]["supplier_override"], "")
+
+        # 4b. Existing supplier + overly broad substring/single-char must fail-closed (no substring bypass)
+        def sql_filled_broad(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(filled_row[0])]
+            if "LIKE N'%电子%'" in sql or "LIKE N'%杭州%'" in sql:
+                return [{"name": "杭州亚发泰电子有限公司"}, {"name": "杭州东昊电子有限公司"}]
+            return []
+
+        for broad in ("电子", "杭州", "a"):
+            with (
+                mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+                mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_filled_broad),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = q.cmd_create(make_args(70563, supplier=broad))
+                self.assertEqual(rc, 1, f"{broad} should fail-closed")
+                self.assertIn("不一致", buf.getvalue())
+
+        # 5. Existing supplier + conflicting supplier -> fail-closed
+        def sql_filled_conflict(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(filled_row[0])]
+            return [{"name": "杭州东昊电子有限公司"}]
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_filled_conflict),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(70563, supplier="杭州东昊电子有限公司"))
+            self.assertEqual(rc, 1)
+            self.assertIn("不一致", buf.getvalue())
+
+        # 5b. Empty name/jp but non-empty supplier_code conflicts with resolved supplier -> fail-closed
+        code_only_row = [{
+            "item_id": 99999, "sku": "TESTSKU", "item_name": "电阻", "spec": "1K",
+            "supplier_code": "22280", "supplier": "", "category": "电阻", "jp": "", "disabled": 0,
+        }]
+
+        def sql_code_conflict(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(code_only_row[0])]
+            if "AS code" in sql:
+                return [{"code": "99999"}]
+            if "杭州东昊电子有限公司" in sql:
+                return [{"name": "杭州东昊电子有限公司"}]
+            return []
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_code_conflict),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(99999, supplier="杭州东昊电子有限公司"))
+            self.assertEqual(rc, 1)
+            self.assertIn("供应商编号", buf.getvalue())
+
+        # 5c. len(q)==1 on empty supplier hints >=2 chars; >=10 LIKE candidates hint truncation
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_none),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(48699, supplier="亚"))
+            self.assertEqual(rc, 1)
+            self.assertIn("至少需 2 个字符", buf.getvalue())
+
+        def sql_many(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(blank_row[0])]
+            if "LIKE" in sql:
+                return [{"name": f"杭州测试供应商{i}"} for i in range(10)]
+            return []
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_many),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(48699, supplier="杭州"))
+            self.assertEqual(rc, 1)
+            self.assertIn("结果已截断", buf.getvalue())
+
+        # 6. Unique jianpin + conflicting supplier -> fail-closed
+        def sql_jp_conflict(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(jp_blank_row[0])]
+            if "hzyftdzyxgs" in sql:
+                return [{"name": "杭州亚发泰电子有限公司"}]
+            return [{"name": "杭州东昊电子有限公司"}]
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=sql_jp_conflict),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_args(47387, supplier="杭州东昊电子有限公司"))
+            self.assertEqual(rc, 1)
+            self.assertIn("不一致", buf.getvalue())
+
+        # 7. LIKE wildcard escaping prevents %/_/[ injection
+        self.assertEqual(q._escape_sql_like("A[B]%C_D'E"), "A[[]B][%]C[_]D''E")
+
+        # 8. PS1 contract: parameterized @supOv, conflict check, supplier_source in both audit & outObj, UTF-8 BOM + pure CRLF
+        ps1_path = Path(__file__).resolve().parents[1] / "services" / "kustom_qms" / "qms_iqc_write_exec.ps1"
+        raw_ps1 = ps1_path.read_bytes()
+        self.assertTrue(raw_ps1.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(raw_ps1.replace(b"\r\n", b"").count(b"\n"), 0)
+        ps1_text = raw_ps1.decode("utf-8-sig")
+        for needle in (
+            "@supOv",
+            "conflicts with",
+            "供应商编号",
+            "exceeds max length 200",
+            "ambiguous in NUVOSQL.dbo.供应商表",
+            "'supplier_override'",
+            "'item_jp'",
+        ):
+            self.assertIn(needle, ps1_text)
+        self.assertEqual(ps1_text.count("supplier_source = $supplierSource"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

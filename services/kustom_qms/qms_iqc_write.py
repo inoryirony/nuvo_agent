@@ -666,6 +666,66 @@ def _norm_supplier_text(val: Any) -> str:
     return str(val or "").replace("\r", "").replace("\n", "").strip()
 
 
+def _escape_sql_like(s: str) -> str:
+    escaped = (s or "").replace("[", "[[]").replace("%", "[%]").replace("_", "[_]")
+    return sql_escape(escaped)
+
+
+def _resolve_unique_supplier_name_by_query(raw: str) -> tuple[str, list[str]]:
+    """Resolve supplier name/code/jianpin uniquely against NUVOSQL.dbo.供应商表."""
+    q = _norm_supplier_text(raw)
+    if not q:
+        return ("", [])
+    esc = sql_escape(q)
+    esc_lower = sql_escape(q.lower())
+    exact_sql = (
+        f"SELECT DISTINCT {_norm_sql_name_expr('供应商名称')} AS name "
+        f"FROM NUVOSQL.dbo.供应商表 "
+        f"WHERE {_norm_sql_name_expr('供应商名称')} = N'{esc}' "
+        f"OR {_norm_sql_code_expr('供应商编号')} = N'{esc}' "
+        f"OR LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) = N'{esc_lower}'"
+    )
+    rows = run_qms_readonly_sql(exact_sql)
+    names = list(dict.fromkeys(_norm_supplier_text(r.get("name")) for r in rows if _norm_supplier_text(r.get("name"))))
+    if len(names) == 1:
+        return (names[0], names)
+    if len(names) > 1:
+        return ("", names)
+    if len(q) >= 2:
+        like_esc = _escape_sql_like(q)
+        like_sql = (
+            f"SELECT DISTINCT TOP 10 {_norm_sql_name_expr('供应商名称')} AS name "
+            f"FROM NUVOSQL.dbo.供应商表 "
+            f"WHERE {_norm_sql_name_expr('供应商名称')} LIKE N'%{like_esc}%'"
+        )
+        rows = run_qms_readonly_sql(like_sql)
+        names = list(dict.fromkeys(_norm_supplier_text(r.get("name")) for r in rows if _norm_supplier_text(r.get("name"))))
+        if len(names) == 1:
+            return (names[0], names)
+        return ("", names)
+    return ("", [])
+
+
+def _supplier_matches_existing(
+    supplier_arg: str,
+    existing_name: str,
+    existing_code: str,
+    existing_jp: str,
+) -> bool:
+    q = _norm_supplier_text(supplier_arg)
+    if not q:
+        return True
+    q_low = q.lower()
+    if q_low == existing_name.lower():
+        return True
+    if existing_code and q_low == existing_code.lower():
+        return True
+    if existing_jp and q_low == existing_jp.lower():
+        return True
+    resolved, _ = _resolve_unique_supplier_name_by_query(q)
+    return bool(resolved and resolved == existing_name)
+
+
 def _resolve_unique_supplier_name_by_jp(jp: str) -> str:
     jp_norm = (jp or "").strip().lower()
     if not jp_norm:
@@ -993,6 +1053,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     sql = (
         "SELECT TOP 1 供应商ID AS item_id, RTRIM(ISNULL(物料编码,N'')) AS sku, "
         "RTRIM(ISNULL(物料名称,N'')) AS item_name, RTRIM(ISNULL(型号规格,N'')) AS spec, "
+        f"{_norm_sql_code_expr('供应商编号')} AS supplier_code, "
         f"{_norm_sql_name_expr('供应商名称')} AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
         "LOWER(LTRIM(RTRIM(ISNULL(简拼,N'')))) AS jp, "
         "CAST(停用 AS int) AS disabled "
@@ -1006,16 +1067,92 @@ def cmd_create(args: argparse.Namespace) -> int:
     if int(item.get("disabled") or 0) != 0:
         print(json.dumps({"ok": False, "error": f"物料 {item.get('sku')} (供应商ID={args.item_id}) 已停用，禁止录入"}, ensure_ascii=False))
         return 1
+    supplier_arg = _norm_supplier_text(getattr(args, "supplier", ""))
+    supplier_override = ""
     item["supplier"] = _norm_supplier_text(item.get("supplier"))
-    if not item["supplier"]:
-        resolved_sup = _resolve_unique_supplier_name_by_jp(str(item.get("jp") or ""))
-        if not resolved_sup:
+    if item["supplier"]:
+        if not _supplier_matches_existing(
+            supplier_arg,
+            item["supplier"],
+            _norm_supplier_text(item.get("supplier_code")),
+            _norm_supplier_text(item.get("jp")),
+        ):
             print(json.dumps({
                 "ok": False,
-                "error": f"物料 {item.get('sku')} (供应商ID={args.item_id}) 供应商名称为空且无法通过简拼唯一解析，禁止录入",
+                "error": (
+                    f"物料 {item.get('sku')} (供应商ID={args.item_id}) 商品表已有供应商「{item['supplier']}」，"
+                    f"与传入 supplier「{supplier_arg}」不一致，请核对 item_id"
+                ),
             }, ensure_ascii=False))
             return 1
-        item["supplier"] = resolved_sup
+    else:
+        resolved_jp = _resolve_unique_supplier_name_by_jp(str(item.get("jp") or ""))
+        if resolved_jp:
+            if not _supplier_matches_existing(
+                supplier_arg,
+                resolved_jp,
+                _norm_supplier_text(item.get("supplier_code")),
+                _norm_supplier_text(item.get("jp")),
+            ):
+                print(json.dumps({
+                    "ok": False,
+                    "error": (
+                        f"物料 {item.get('sku')} (供应商ID={args.item_id}) 简拼已唯一解析为供应商「{resolved_jp}」，"
+                        f"与传入 supplier「{supplier_arg}」不一致，请核对 item_id"
+                    ),
+                }, ensure_ascii=False))
+                return 1
+            item["supplier"] = resolved_jp
+        elif supplier_arg:
+            resolved_sup, candidates = _resolve_unique_supplier_name_by_query(supplier_arg)
+            if not resolved_sup:
+                if len(candidates) > 1:
+                    preview = "、".join(candidates[:8])
+                    trunc_note = "等（结果已截断）" if len(candidates) >= 10 else ""
+                    err_msg = (
+                        f"传入 supplier「{supplier_arg}」匹配到多个供应商（{preview}{trunc_note}），"
+                        "请传入更精确的完整供应商名称或供应商编号"
+                    )
+                elif len(supplier_arg) < 2:
+                    err_msg = (
+                        f"未在供应商表中找到精确匹配「{supplier_arg}」的供应商（模糊关键词至少需 2 个字符），禁止录入"
+                    )
+                else:
+                    err_msg = f"未在供应商表中找到匹配「{supplier_arg}」的供应商，禁止录入"
+                print(json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False))
+                return 1
+            item_sup_code = _norm_supplier_text(item.get("supplier_code"))
+            if item_sup_code:
+                code_rows = run_qms_readonly_sql(
+                    f"SELECT DISTINCT {_norm_sql_code_expr('供应商编号')} AS code "
+                    f"FROM NUVOSQL.dbo.供应商表 "
+                    f"WHERE {_norm_sql_name_expr('供应商名称')} = N'{sql_escape(resolved_sup)}'"
+                )
+                matched_codes = {
+                    _norm_supplier_text(r.get("code")).lower()
+                    for r in code_rows
+                    if _norm_supplier_text(r.get("code"))
+                }
+                if matched_codes and item_sup_code.lower() not in matched_codes:
+                    print(json.dumps({
+                        "ok": False,
+                        "error": (
+                            f"物料 {item.get('sku')} (供应商ID={args.item_id}) 商品表已有供应商编号「{item_sup_code}」，"
+                            f"与传入 supplier「{resolved_sup}」不一致，请核对 item_id"
+                        ),
+                    }, ensure_ascii=False))
+                    return 1
+            item["supplier"] = resolved_sup
+            supplier_override = resolved_sup
+        else:
+            print(json.dumps({
+                "ok": False,
+                "error": (
+                    f"物料 {item.get('sku')} (供应商ID={args.item_id}) 供应商名称为空且无法通过简拼唯一解析，禁止录入"
+                    "（可传 supplier 参数按供应商表唯一解析）"
+                ),
+            }, ensure_ascii=False))
+            return 1
 
     # 4. Load real inspection template (HARD REQUIREMENT — never fabricate empty TXT)
     tpl_kind, tpl_path, tpl_lines = find_template(item["sku"], item["category"])
@@ -1090,6 +1227,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         "inspector_num": ins["inspector_num"],
         "level": level,
         "allow_dup": bool(args.allow_dup),
+        "supplier_override": supplier_override,
         "txt_lines": lines_147,
     }
 
@@ -1278,6 +1416,7 @@ def main() -> int:
     p_cr.add_argument("--item-notes-json", default="")
     p_cr.add_argument("--remark", default="", help="检验单底部备注栏文字（版本号/厂家生产周期等，写入第 136 行）")
     p_cr.add_argument("--allow-dup", action="store_true")
+    p_cr.add_argument("--supplier", default="", help="商品表供应商为空时可选：按供应商表唯一解析的供应商名称/简称/编号")
     p_cr.add_argument("--txt-dir", default="")
     p_cr.add_argument("--commit", action="store_true")
     p_cr.add_argument("--note", default="")

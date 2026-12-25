@@ -293,7 +293,13 @@ def describe_tools() -> dict[str, Any]:
                             "description": "lookup=查商品表档案与真实检验模板/AQL；create=预演或正式写入未审核检验单草稿",
                         },
                         "sku": {"type": "string", "description": "lookup 必填：物料编码"},
-                        "supplier": {"type": "string", "description": "lookup 可选：供应商名称关键词"},
+                        "supplier": {
+                            "type": "string",
+                            "description": (
+                                "lookup 可选：供应商名称关键词；create 可选：仅在商品表该 item_id 供应商为空且简拼无法唯一解析时"
+                                "按 NUVOSQL.dbo.供应商表 唯一解析（不得与已有供应商冲突）"
+                            ),
+                        },
                         "item_id": {"type": "integer", "description": "create 必填：NUVOSQL.dbo.商品表 供应商ID"},
                         "delivery_no": {"type": "string", "description": "create 必填：送货单号（纯数字整数）"},
                         "po_no": {"type": "string", "description": "create 可选：订单号/采购单号（默认 0000）"},
@@ -398,6 +404,10 @@ def _build_create_args(arguments: dict[str, Any], bare_uid: str) -> tuple[list[s
     po_no = arguments.get("po_no")
     if isinstance(po_no, str) and po_no.strip():
         cli_args.append(f"--po-no={po_no.strip()}")
+
+    supplier = arguments.get("supplier")
+    if isinstance(supplier, str) and supplier.strip():
+        cli_args.append(f"--supplier={supplier.strip()}")
 
     ship_date = arguments.get("ship_date")
     if ship_date is not None and ship_date != "":

@@ -619,6 +619,7 @@ def test_qms_iqc_lookup_create_dry_run_commit_and_audit_guard(
                 "qty": 100,
                 "result": "合格",
                 "remark": "Rev B",
+                "supplier": "亚发泰",
                 "item_notes": {"外观1_min": "ok"},
             },
         }
@@ -630,6 +631,7 @@ def test_qms_iqc_lookup_create_dry_run_commit_and_audit_guard(
     assert not any(a.startswith("--note=") for a in argv_dry)
     assert "--inspector-ding-id=uid_wyl" in argv_dry
     assert "--remark=Rev B" in argv_dry
+    assert "--supplier=亚发泰" in argv_dry
     notes_arg = next(a for a in argv_dry if a.startswith("--item-notes-json="))
     assert json.loads(notes_arg.split("=", 1)[1]) == {"外观1_min": "ok"}
 

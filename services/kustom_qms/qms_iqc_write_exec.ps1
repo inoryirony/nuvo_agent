@@ -83,6 +83,7 @@ $inspector    = [string]$req.inspector
 $inspectorNum = [int]$req.inspector_num
 $level        = if ([string]::IsNullOrWhiteSpace([string]$req.level)) { '普通' } else { [string]$req.level }
 $allowDup     = [bool]$req.allow_dup
+$supplierOverride = if ($null -ne $req.supplier_override) { (([string]$req.supplier_override).Replace("`r", '').Replace("`n", '')).Trim() } else { '' }
 $txtLines     = @($req.txt_lines)
 
 if ($itemId -le 0) { throw 'invalid item_id' }
@@ -157,7 +158,7 @@ try {
   # 1. Verify item exists in 商品表 and is active (停用 = 0)
   $cmdItem = $conn.CreateCommand()
   $cmdItem.Transaction = $tx
-  $cmdItem.CommandText = "SELECT TOP 1 供应商ID, ISNULL(物料编码, N'') AS sku, ISNULL(物料名称, N'') AS item_name, ISNULL(型号规格, N'') AS spec, ISNULL(供应商名称, N'') AS supplier, ISNULL(简拼, N'') AS jp, ISNULL(分类, N'') AS category, 停用 FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = @id"
+  $cmdItem.CommandText = "SELECT TOP 1 供应商ID, ISNULL(物料编码, N'') AS sku, ISNULL(物料名称, N'') AS item_name, ISNULL(型号规格, N'') AS spec, ISNULL(供应商编号, N'') AS supplier_code, ISNULL(供应商名称, N'') AS supplier, ISNULL(简拼, N'') AS jp, ISNULL(分类, N'') AS category, 停用 FROM NUVOSQL.dbo.商品表 WHERE 供应商ID = @id"
   Add-Param $cmdItem '@id' ([System.Data.SqlDbType]::Int) $itemId
   $rItem = $cmdItem.ExecuteReader()
   if (-not $rItem.Read()) {
@@ -167,6 +168,7 @@ try {
   $sku      = ([string]$rItem['sku']).Trim()
   $itemName = ([string]$rItem['item_name']).Trim()
   $spec     = ([string]$rItem['spec']).Trim()
+  $supCode  = (([string]$rItem['supplier_code']).Replace("`r", '').Replace("`n", '')).Trim()
   $supplier = (([string]$rItem['supplier']).Replace("`r", '').Replace("`n", '')).Trim()
   $jp       = ([string]$rItem['jp']).Trim().ToLowerInvariant()
   $category = ([string]$rItem['category']).Trim()
@@ -174,6 +176,7 @@ try {
   $rItem.Close()
   if ($disabled) { throw "item_id=$itemId ($sku) is disabled (停用=1) in 商品表" }
   if ([string]::IsNullOrWhiteSpace($sku)) { throw "item_id=$itemId has empty 物料编码" }
+  $supplierSource = 'item_master'
   if ([string]::IsNullOrWhiteSpace($supplier) -and -not [string]::IsNullOrWhiteSpace($jp)) {
     $cmdJp = $conn.CreateCommand()
     $cmdJp.Transaction = $tx
@@ -190,7 +193,46 @@ try {
     $rJp.Close()
     if ($jpNames.Count -eq 1) {
       $supplier = $jpNames[0]
+      $supplierSource = 'item_jp'
     }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($supplier)) {
+    if (-not [string]::IsNullOrWhiteSpace($supplierOverride) -and $supplierOverride -ne $supplier) {
+      throw "supplier_override ($supplierOverride) conflicts with 商品表 supplier ($supplier)"
+    }
+  } elseif (-not [string]::IsNullOrWhiteSpace($supplierOverride)) {
+    if ($supplierOverride.Length -gt 200) {
+      throw "supplier_override exceeds max length 200"
+    }
+    $cmdOv = $conn.CreateCommand()
+    $cmdOv.Transaction = $tx
+    $cmdOv.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name, LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商编号,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_code FROM NUVOSQL.dbo.供应商表 WHERE LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) = @supOv"
+    Add-Param $cmdOv '@supOv' ([System.Data.SqlDbType]::NVarChar) $supplierOverride 200
+    $rOv = $cmdOv.ExecuteReader()
+    $ovNames = New-Object System.Collections.Generic.List[string]
+    $ovCodes = New-Object System.Collections.Generic.List[string]
+    while ($rOv.Read()) {
+      $nm = (([string]$rOv['sup_name']).Replace("`r", '').Replace("`n", '')).Trim()
+      if (-not [string]::IsNullOrWhiteSpace($nm) -and -not $ovNames.Contains($nm)) {
+        [void]$ovNames.Add($nm)
+      }
+      $cd = (([string]$rOv['sup_code']).Replace("`r", '').Replace("`n", '')).Trim()
+      if (-not [string]::IsNullOrWhiteSpace($cd) -and -not $ovCodes.Contains($cd)) {
+        [void]$ovCodes.Add($cd)
+      }
+    }
+    $rOv.Close()
+    if ($ovNames.Count -eq 0) {
+      throw "supplier_override ($supplierOverride) not found in NUVOSQL.dbo.供应商表"
+    }
+    if ($ovNames.Count -gt 1) {
+      throw "supplier_override ($supplierOverride) ambiguous in NUVOSQL.dbo.供应商表"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($supCode) -and $ovCodes.Count -gt 0 -and -not $ovCodes.Contains($supCode)) {
+      throw "supplier_override ($supplierOverride) conflicts with 商品表 供应商编号 ($supCode)"
+    }
+    $supplier = $ovNames[0]
+    $supplierSource = 'supplier_override'
   }
   if ([string]::IsNullOrWhiteSpace($supplier)) {
     throw "item_id=$itemId has empty 供应商名称 and cannot resolve uniquely via 简拼"
@@ -372,6 +414,7 @@ SELECT CAST(SCOPE_IDENTITY() AS int);
         result = $result
         inspector = $inspector
         txt_path = $txtPath
+        supplier_source = $supplierSource
         txt_bytes = $txtBytes.Length
         note = $Note
       }
@@ -403,6 +446,7 @@ SELECT CAST(SCOPE_IDENTITY() AS int);
     item_name = $itemName50
     spec = $spec50
     supplier = $supplier50
+    supplier_source = $supplierSource
     category = $category
     qty = $qty
     sample_qty = $sampleQty
