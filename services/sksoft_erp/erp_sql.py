@@ -26,9 +26,49 @@ from typing import Any
 SESSION_YHMC_LIT = "{{SESSION_YHMC_LIT}}"
 SESSION_BH_LIT = "{{SESSION_BH_LIT}}"
 
-MAX_TX_PLAN_BYTES = 524288
-MAX_TX_PLAN_STMTS = 1000
+MAX_TX_PLAN_BYTES = 2097152
+MAX_TX_PLAN_STMTS = 2500
 MAX_TX_PLAN_MENUS = 10
+
+EVENT_CDBH_MAP: dict[str, str] = {
+    "1001": "011001",  # PO receipt (writes back cg_stock_detail)
+    "1002": "011002",  # workshop production in
+    "1003": "011002",
+    "1004": "011003",  # outside processing in
+    "1013": "011004",  # outside processing return
+    "1005": "011005",  # misc in
+    "1006": "011005",  # repair in -> misc-in menu
+    "1007": "011005",  # stocktake gain -> misc-in menu
+    "1010": "011001",  # sales return in -> receipt menu
+    "1011": "011002",  # workshop return -> production-in menu
+    "1012": "011005",  # gift in -> misc-in
+    "1014": "011005",  # tool return -> misc-in
+    "2002": "011008",  # production material out
+    "2003": "011009",  # production supplementary out
+    "2009": "011010",  # PO return out
+    "2013": "011011",  # outside processing out
+    "2001": "011012",  # sales/finished goods out
+    "2005": "011013",  # misc out
+    "2004": "011013",  # rework out -> misc-out
+    "2006": "011013",  # stocktake loss -> misc-out
+    "2007": "011013",  # scrap -> misc-out
+    "2010": "011013",  # gift out -> misc-out
+    "2014": "011011",  # outside supplementary -> outside-out
+    "2015": "011013",  # tool issue -> misc-out
+    "2016": "011013",  # tool loss -> misc-out
+}
+_TWO_SIDED_OR_UNSUPPORTED_EVENTS: dict[str, str] = {
+    "1008": "event 1008 (transfer-in) is a two-sided operation - create it in the desktop ERP",
+    "2008": "event 2008 (transfer-out) is a two-sided operation - create it in the desktop ERP",
+    "1009": "event 1009 (bin move) is a two-sided operation - create it in the desktop ERP",
+    "2011": "event 2011/2012 (branch office shipment) unsupported - use desktop ERP",
+    "2012": "event 2011/2012 (branch office shipment) unsupported - use desktop ERP",
+}
+HAS_H_AMOUNT_EVENTS: frozenset[str] = frozenset(
+    {"1001", "1002", "1004", "2009", "2013", "2001", "2002"}
+)
+_PLAIN_POS_DEC_RE = re.compile(r"^\d{1,9}(\.\d{1,4})?$")
+_PLAN_XH_RE = re.compile(r"^\d{1,12}$")
 
 _OP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _MENU_RE = re.compile(r"^\d{6}$")
@@ -84,14 +124,20 @@ class TxPlan:
         }
 
 
-@contextmanager
-def write_tx_plan_file(plan: TxPlan) -> Iterator[Path]:
-    """Write `plan` as UTF-8 JSON to a short-lived temp file and clean up on exit."""
+def validate_tx_plan_size(plan: TxPlan) -> bytes:
+    """Serialize `plan` to UTF-8 JSON and assert it fits `MAX_TX_PLAN_BYTES`."""
     raw = json.dumps(plan.to_dict(), ensure_ascii=False).encode("utf-8")
     if not (0 < len(raw) <= MAX_TX_PLAN_BYTES):
         raise ValueError(
             f"tx-plan payload size {len(raw)} bytes outside 1..{MAX_TX_PLAN_BYTES}"
         )
+    return raw
+
+
+@contextmanager
+def write_tx_plan_file(plan: TxPlan) -> Iterator[Path]:
+    """Write `plan` as UTF-8 JSON to a short-lived temp file and clean up on exit."""
+    raw = validate_tx_plan_size(plan)
     with tempfile.TemporaryDirectory(prefix="nuvo_txplan_") as tmpdir:
         path = Path(tmpdir) / "tx-plan.json"
         path.write_bytes(raw)
@@ -135,6 +181,79 @@ def validate_cp936_field(name: str, val: str, max_bytes: int) -> None:
         raise ValueError(f"{name} exceeds {max_bytes} GBK bytes ({len(encoded)} bytes)")
     if encoded.decode("gbk") != val:
         raise ValueError(f"{name} is not losslessly CP936-representable: {val!r}")
+
+
+def truncate_cp936(val: str, max_bytes: int) -> str:
+    """Truncate `val` to at most `max_bytes` GBK/CP936 bytes without splitting a character."""
+    if not val or max_bytes <= 0:
+        return ""
+    if len(val.encode("gbk")) <= max_bytes:
+        return val
+    out: list[str] = []
+    used = 0
+    for ch in val:
+        cb = len(ch.encode("gbk"))
+        if used + cb > max_bytes:
+            break
+        out.append(ch)
+        used += cb
+    return "".join(out)
+
+
+def resolve_event_cdbh(event_no: str) -> str:
+    """Map a single-sided stock `event_no` to its required SKSoft ERP menu code (`cdbh`)."""
+    ev = str(event_no or "").strip()
+    if ev in _TWO_SIDED_OR_UNSUPPORTED_EVENTS:
+        raise ValueError(_TWO_SIDED_OR_UNSUPPORTED_EVENTS[ev])
+    cdbh = EVENT_CDBH_MAP.get(ev)
+    if not cdbh:
+        raise ValueError(f"unknown event_no {ev} - see kc_event_type (1001-1014 in, 2001-2016 out)")
+    return cdbh
+
+
+def parse_stock_items_arg(items_text: str) -> list[dict[str, Any]]:
+    """Parse `item:qty[:price[:location[:order_no[:plan_xh]]]];...` (matches `ConvertFrom-Items`)."""
+    rows: list[dict[str, Any]] = []
+    for part in re.split(r"[;,]", str(items_text or "")):
+        raw = part.strip()
+        if not raw:
+            continue
+        fields = raw.split(":")
+        if len(fields) < 2:
+            raise ValueError(
+                f"bad -Items spec (want item:qty[:price[:location[:order_no[:plan_xh]]]]): {raw}"
+            )
+        item_no = fields[0].strip()
+        qty_s = fields[1].strip()
+        if not _PLAIN_POS_DEC_RE.match(qty_s) or Decimal(qty_s) <= 0:
+            raise ValueError(f"bad qty (want plain positive decimal like 100 or 1.5): {raw}")
+        has_price = False
+        price_val = Decimal("0")
+        if len(fields) >= 3 and fields[2].strip():
+            price_s = fields[2].strip()
+            if not _PLAIN_POS_DEC_RE.match(price_s):
+                raise ValueError(f"bad price (want plain decimal): {raw}")
+            price_val = Decimal(price_s)
+            has_price = True
+        loc = fields[3].strip() if len(fields) >= 4 else ""
+        ord_no = fields[4].strip() if len(fields) >= 5 else ""
+        plan_xh = fields[5].strip() if len(fields) >= 6 else ""
+        if plan_xh and not _PLAN_XH_RE.match(plan_xh):
+            raise ValueError(f"bad plan reference (want kc_mrp.id digits): {raw}")
+        rows.append(
+            {
+                "item_no": item_no,
+                "qty": Decimal(qty_s),
+                "price": price_val if has_price else None,
+                "has_price": has_price,
+                "location": loc,
+                "order_no": ord_no,
+                "plan_xh": plan_xh,
+            }
+        )
+    if not rows:
+        raise ValueError("empty -Items")
+    return rows
 
 
 def validate_no_forbidden_chars(name: str, val: str) -> None:
@@ -1012,4 +1131,641 @@ def build_cg_plan_new_plan(payload: dict[str, Any], *, note: str = "") -> TxPlan
         verify_sql=verify_sql,
         target=target,
         note=eff_note,
+    )
+
+
+def build_po_new_plan(
+    *,
+    client_no: str,
+    items: list[dict[str, Any]],
+    delivery_date: str = "",
+    money_code: str = "RMB",
+    tax_rate: int | float | Decimal | str | None = 13,
+    dept_no: str = "",
+    stock_man: str = "",
+    note: str = "",
+) -> TxPlan:
+    """Build TxPlan for `po-new` (`010707`, `cg_stock_master` + `cg_stock_detail`)."""
+    client = str(client_no or "").strip()
+    if not client:
+        raise ValueError("client_no is required")
+    validate_no_forbidden_chars("client_no", client)
+    validate_cp936_field("client_no", client, 20)
+
+    if not items or len(items) > 500:
+        raise ValueError("items must contain 1..500 rows")
+
+    dd = str(delivery_date or "").strip()
+    if dd:
+        dd = validate_date_ymd("delivery_date", dd)
+        dd_lit = sql_lit(dd)
+    else:
+        dd_lit = "NULL"
+
+    mc = str(money_code or "RMB").strip().upper() or "RMB"
+    validate_no_forbidden_chars("money_code", mc)
+    validate_cp936_field("money_code", mc, 10)
+
+    tr_dec = Decimal("13") if tax_rate is None else _parse_dec("tax_rate", tax_rate)
+    if tr_dec < 0 or tr_dec > 100:
+        raise ValueError(f"tax_rate must be within 0..100, got {tax_rate!r}")
+    if tr_dec != tr_dec.quantize(Decimal("0.0001")):
+        raise ValueError(f"tax_rate supports at most 4 decimal places, got {tax_rate!r}")
+
+    dept = str(dept_no or "").strip()
+    if dept:
+        validate_no_forbidden_chars("dept_no", dept)
+        validate_cp936_field("dept_no", dept, 16)
+
+    sm = str(stock_man or "").strip()
+    if sm:
+        validate_no_forbidden_chars("stock_man", sm)
+        validate_cp936_field("stock_man", sm, 20)
+
+    clean_rows: list[dict[str, Any]] = []
+    for idx, row in enumerate(items, start=1):
+        item_no = _opt_str(row, "item_no")
+        if not item_no:
+            raise ValueError(f"items[{idx - 1}].item_no is required")
+        validate_no_forbidden_chars(f"items[{idx - 1}].item_no", item_no)
+        validate_cp936_field(f"items[{idx - 1}].item_no", item_no, 40)
+        qty = _parse_dec(f"items[{idx - 1}].qty", row.get("qty"))
+        if qty <= 0 or qty >= Decimal("1000000000"):
+            raise ValueError(f"items[{idx - 1}].qty must be > 0 and < 1e9")
+        raw_price = row.get("price")
+        price: Decimal | None = None
+        if raw_price is not None and str(raw_price).strip() != "":
+            p = _parse_dec(f"items[{idx - 1}].price", raw_price)
+            if p < 0 or p >= Decimal("1000000000"):
+                raise ValueError(f"items[{idx - 1}].price must be >= 0 and < 1e9")
+            if p > 0:
+                price = p
+        clean_rows.append({"item_no": item_no, "qty": qty, "price": price})
+
+    hdr_cols = "stock_no, client_no, stock_date, make_man, make_date, status, money_code"
+    hdr_vals = (
+        f"@no, {sql_lit(client)}, GETDATE(), {SESSION_YHMC_LIT}, GETDATE(), '新单', {sql_lit(mc)}"
+    )
+    if dept:
+        hdr_cols += ", dept_no"
+        hdr_vals += f", {sql_lit(dept)}"
+    hdr_cols += ", stock_man, tax_rate"
+    hdr_vals += f", {sql_lit(sm) if sm else SESSION_YHMC_LIT}, {num_lit(tr_dec)}"
+
+    stmts: list[str] = [
+        "DECLARE @no varchar(10)",
+        "SELECT @no = CAST(YEAR(GETDATE()) AS varchar) + RIGHT('000000' + "
+        "CAST(ISNULL(MAX(CAST(RIGHT(RTRIM(stock_no), 6) AS int)), 0) + 1 AS varchar), 6) "
+        "FROM cg_stock_master WITH (UPDLOCK, HOLDLOCK) "
+        "WHERE stock_no LIKE CAST(YEAR(GETDATE()) AS varchar) + '%' "
+        "AND LEN(RTRIM(stock_no)) = 10 "
+        "AND RIGHT(RTRIM(stock_no), 6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
+        f"INSERT cg_stock_master({hdr_cols}) VALUES({hdr_vals})",
+        "IF EXISTS (SELECT 1 FROM cg_stock_detail d WHERE d.stock_no=@no) "
+        "BEGIN RAISERROR('doc numbering collision - retry', 16, 1); ROLLBACK TRAN; RETURN END",
+    ]
+
+    div_lit = num_lit(Decimal("1") + tr_dec / Decimal("100"))
+    for idx, row in enumerate(clean_rows, start=1):
+        item_lit = sql_lit(row["item_no"])
+        qty_dec: Decimal = row["qty"]
+        qty_lit = num_lit(qty_dec)
+        quoted: Decimal | None = row["price"]
+        if quoted is not None and quoted > 0:
+            pt = quoted.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            pex = (
+                (quoted / (Decimal("1") + tr_dec / Decimal("100"))).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_UP
+                )
+                if tr_dec > 0
+                else pt
+            )
+            money = (qty_dec * pex).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            sum_m = (qty_dec * pt).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            tax = (sum_m - money).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            stmts.append(
+                "INSERT cg_stock_detail(stock_no, record, item_no, amount, delivery_amount, "
+                "price, price_tax, money, tax_money, sum_money, stock_type, delivery_date, status) "
+                f"VALUES(@no, {idx}, {item_lit}, {qty_lit}, 0, {num_lit(pex)}, {num_lit(pt)}, "
+                f"{num_lit(money)}, {num_lit(tax)}, {num_lit(sum_m)}, '生产采购', {dd_lit}, '新单')"
+            )
+        else:
+            # Atomic fallback to jc_itemdata.price_plan (eliminates pre-query TOCTOU)
+            pt_expr = "ROUND(CAST(ISNULL(i.price_plan,0) AS decimal(18,4)), 4)"
+            pex_expr = (
+                f"ROUND(CAST(ISNULL(i.price_plan,0) AS decimal(18,4)) / {div_lit}, 4)"
+                if tr_dec > 0
+                else pt_expr
+            )
+            stmts.append(
+                "INSERT cg_stock_detail(stock_no, record, item_no, amount, delivery_amount, "
+                "price, price_tax, money, tax_money, sum_money, stock_type, delivery_date, status) "
+                f"SELECT @no, {idx}, i.item_no, {qty_lit}, 0, "
+                f"CASE WHEN ISNULL(i.price_plan,0) > 0 THEN {pex_expr} ELSE NULL END, "
+                f"CASE WHEN ISNULL(i.price_plan,0) > 0 THEN {pt_expr} ELSE NULL END, "
+                f"CASE WHEN ISNULL(i.price_plan,0) > 0 THEN ROUND({qty_lit} * ({pex_expr}), 2) ELSE NULL END, "
+                f"CASE WHEN ISNULL(i.price_plan,0) > 0 THEN ROUND({qty_lit} * ({pt_expr}), 2) - ROUND({qty_lit} * ({pex_expr}), 2) ELSE NULL END, "
+                f"CASE WHEN ISNULL(i.price_plan,0) > 0 THEN ROUND({qty_lit} * ({pt_expr}), 2) ELSE NULL END, "
+                f"'生产采购', {dd_lit}, '新单' FROM jc_itemdata i WHERE i.item_no={item_lit}"
+            )
+            stmts.append(
+                "IF @@ROWCOUNT <> 1 "
+                "BEGIN RAISERROR('unknown item_no in -Items (check jc_itemdata)', 16, 1); "
+                "ROLLBACK TRAN; RETURN END"
+            )
+
+    stmts.extend(
+        [
+            "IF EXISTS (SELECT 1 FROM cg_stock_detail d WHERE d.stock_no=@no "
+            "AND NOT EXISTS (SELECT 1 FROM jc_itemdata i WHERE i.item_no=d.item_no)) "
+            "BEGIN RAISERROR('unknown item_no in -Items (check jc_itemdata)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END",
+            f"IF NOT EXISTS (SELECT 1 FROM cg_supply_info WHERE client_no={sql_lit(client)}) "
+            "BEGIN RAISERROR('unknown -Client supplier (check cg_supply_info)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END",
+            "UPDATE cg_stock_master SET sum_money = "
+            "(SELECT ISNULL(SUM(ISNULL(sum_money, money)), 0) FROM cg_stock_detail WHERE stock_no = @no) "
+            "WHERE stock_no = @no",
+        ]
+    )
+    verify_sql = (
+        "SELECT @no + CHAR(126) + RTRIM(status) + CHAR(126) + CAST(sum_money AS varchar) "
+        "FROM cg_stock_master WHERE stock_no=@no"
+    )
+    return TxPlan(
+        op="po-new",
+        menu_cdbhs=("010707",),
+        stmts=tuple(stmts),
+        verify_sql=verify_sql,
+        target=f"{client}({len(clean_rows)})",
+        note=str(note or "").strip(),
+    )
+
+
+def build_po_status_plan(
+    *,
+    stock_no: str,
+    status: str = "confirmed",
+    note: str = "",
+) -> TxPlan:
+    """Build TxPlan for `po-status` (`010708` confirm / `010711` cancel)."""
+    sn = str(stock_no or "").strip()
+    if not sn:
+        raise ValueError("stock_no is required")
+    validate_no_forbidden_chars("stock_no", sn)
+    validate_cp936_field("stock_no", sn, 20)
+
+    st = str(status or "confirmed").strip().lower()
+    if st == "confirmed":
+        op, menu, zh_status, man_col, date_col = (
+            "po-status-confirm",
+            "010708",
+            "已确认",
+            "ok_man",
+            "ok_date",
+        )
+    elif st == "cancelled":
+        op, menu, zh_status, man_col, date_col = (
+            "po-status-cancel",
+            "010711",
+            "已取消",
+            "over_man",
+            "over_date",
+        )
+    else:
+        raise ValueError(f"status must be confirmed|cancelled, got {status!r}")
+
+    sn_lit = sql_lit(sn)
+    stmts = (
+        f"UPDATE cg_stock_master SET status={sql_lit(zh_status)}, "
+        f"{man_col}={SESSION_YHMC_LIT}, {date_col}=GETDATE() "
+        f"WHERE stock_no={sn_lit} AND status='新单'",
+        "IF @@ROWCOUNT = 0 BEGIN RAISERROR('doc is not 新单 (or not found) - cannot change status', 16, 1); "
+        "ROLLBACK TRAN; RETURN END",
+    )
+    verify_sql = (
+        "SELECT stock_no + CHAR(126) + RTRIM(status) + CHAR(126) + "
+        "RTRIM(ISNULL(ok_man, '-')) + CHAR(126) + RTRIM(ISNULL(over_man, '-')) "
+        f"FROM cg_stock_master WHERE stock_no={sn_lit}"
+    )
+    return TxPlan(
+        op=op,
+        menu_cdbhs=(menu,),
+        stmts=stmts,
+        verify_sql=verify_sql,
+        target=sn,
+        note=str(note or "").strip(),
+    )
+
+
+def build_stock_new_plan(
+    *,
+    event_no: str,
+    warehouse: str,
+    items: list[dict[str, Any]],
+    dept_no: str = "",
+    dj_no: str = "",
+    by_man: str = "",
+    po_no: str = "",
+    default_location: str = "",
+    note: str = "",
+) -> TxPlan:
+    """Build TxPlan for `stock-new` (`kc_account_master` + `kc_account_detail`)."""
+    ev = str(event_no or "").strip()
+    cdbh = resolve_event_cdbh(ev)
+
+    wh = str(warehouse or "").strip()
+    if not wh:
+        raise ValueError("warehouse is required")
+    validate_no_forbidden_chars("warehouse", wh)
+    validate_cp936_field("warehouse", wh, 16)
+
+    dj = str(dj_no or "").strip()
+    if dj:
+        validate_no_forbidden_chars("dj_no", dj)
+        validate_cp936_field("dj_no", dj, 20)
+
+    dept = str(dept_no or "").strip()
+    if dept:
+        validate_no_forbidden_chars("dept_no", dept)
+        validate_cp936_field("dept_no", dept, 16)
+
+    bm = str(by_man or "").strip()
+    if bm:
+        validate_no_forbidden_chars("by_man", bm)
+        validate_cp936_field("by_man", bm, 20)
+
+    po = str(po_no or "").strip()
+    if po:
+        validate_no_forbidden_chars("po_no", po)
+        validate_cp936_field("po_no", po, 20)
+
+    def_loc = str(default_location or "").strip()
+    if def_loc:
+        validate_no_forbidden_chars("location", def_loc)
+        validate_cp936_field("location", def_loc, 40)
+
+    if not items or len(items) > 2000:
+        raise ValueError("items must contain 1..2000 rows")
+
+    pfx = "s" if int(ev) < 2000 else "f"
+    has_h = ev in HAS_H_AMOUNT_EVENTS
+
+    hdr_cols = "id, event_no, sf_flag, is_tzd, warehouse, kd_man, h_date, i_date, status"
+    sel_vals = (
+        f"@id, e.event_no, '{pfx}', 'n', {sql_lit(wh)}, {SESSION_YHMC_LIT}, "
+        "CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120), GETDATE(), '新单'"
+    )
+    if dj:
+        hdr_cols += ", dj_no"
+        sel_vals += f", {sql_lit(dj)}"
+    if dept:
+        hdr_cols += ", dept_no"
+        sel_vals += f", {sql_lit(dept)}"
+    if bm:
+        hdr_cols += ", by_man"
+        sel_vals += f", {sql_lit(bm)}"
+
+    stmts: list[str] = [
+        "DECLARE @id varchar(10)",
+        f"SELECT @id = '{pfx}' + CAST(YEAR(GETDATE()) AS varchar) + "
+        "RIGHT('00000' + CAST(ISNULL(MAX(CAST(SUBSTRING(id, 6, 5) AS int)), 0) + 1 AS varchar), 5) "
+        "FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) "
+        f"WHERE id LIKE '{pfx}' + CAST(YEAR(GETDATE()) AS varchar) + '%' "
+        "AND LEN(RTRIM(id)) = 10 "
+        "AND SUBSTRING(id, 6, 5) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
+        f"INSERT kc_account_master({hdr_cols}) SELECT {sel_vals} "
+        f"FROM kc_event_type e WHERE e.event_no={sql_lit(ev)}",
+        f"IF @@ROWCOUNT = 0 BEGIN RAISERROR('unknown event_no {ev}', 16, 1); ROLLBACK TRAN; RETURN END",
+        "IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id) "
+        "BEGIN RAISERROR('doc numbering collision - retry', 16, 1); ROLLBACK TRAN; RETURN END",
+    ]
+
+    any_plan = False
+    for idx, row in enumerate(items, start=1):
+        item_no = _opt_str(row, "item_no")
+        if not item_no:
+            raise ValueError(f"items[{idx - 1}].item_no is required")
+        validate_no_forbidden_chars(f"items[{idx - 1}].item_no", item_no)
+        validate_cp936_field(f"items[{idx - 1}].item_no", item_no, 40)
+
+        qty = _parse_dec(f"items[{idx - 1}].qty", row.get("qty"))
+        if qty <= 0 or qty >= Decimal("1000000000"):
+            raise ValueError(f"items[{idx - 1}].qty must be > 0 and < 1e9")
+        qty_lit = num_lit(qty)
+
+        has_price = bool(row.get("has_price"))
+        price_dec: Decimal | None = None
+        raw_price = row.get("price")
+        if has_price or (raw_price is not None and str(raw_price).strip() != ""):
+            p = _parse_dec(f"items[{idx - 1}].price", raw_price)
+            if p < 0 or p >= Decimal("1000000000"):
+                raise ValueError(f"items[{idx - 1}].price must be >= 0 and < 1e9")
+            price_dec = p
+
+        loc = _opt_str(row, "location") or def_loc or item_no
+        validate_no_forbidden_chars(f"items[{idx - 1}].location", loc)
+        validate_cp936_field(f"items[{idx - 1}].location", loc, 40)
+
+        ord_no = _opt_str(row, "order_no") or po
+        if ord_no:
+            validate_no_forbidden_chars(f"items[{idx - 1}].order_no", ord_no)
+            validate_cp936_field(f"items[{idx - 1}].order_no", ord_no, 20)
+
+        plan_xh = _opt_str(row, "plan_xh") or _opt_str(row, "plan")
+        if plan_xh:
+            if not _PLAN_XH_RE.match(plan_xh):
+                raise ValueError(f"items[{idx - 1}].plan_xh must be digits: {plan_xh!r}")
+            any_plan = True
+
+        cols = "id, xh, item_no, location, h_amount, amount"
+        vals = f"@id, {idx}, {sql_lit(item_no)}, {sql_lit(loc)}, {qty_lit if has_h else 'NULL'}, {qty_lit}"
+        if price_dec is not None:
+            money = (qty * price_dec).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            cols += ", price, money"
+            vals += f", {num_lit(price_dec)}, {num_lit(money)}"
+        if ord_no:
+            cols += ", order_no"
+            vals += f", {sql_lit(ord_no)}"
+        if plan_xh:
+            cols += ", plan_xh"
+            vals += f", {sql_lit(plan_xh)}"
+        stmts.append(f"INSERT kc_account_detail({cols}) VALUES({vals})")
+
+    if any_plan:
+        stmts.append(
+            "UPDATE d SET d.order_no = m.order_no, d.custom2 = m.m_item_no, d.custom4 = m.f_item_no "
+            "FROM kc_account_detail d JOIN kc_mrp m "
+            "ON RTRIM(CAST(m.id AS varchar(20))) = RTRIM(CAST(d.plan_xh AS varchar(20))) "
+            "WHERE d.id=@id AND ISNULL(RTRIM(CAST(d.plan_xh AS varchar(20))), '') <> ''"
+        )
+        stmts.append(
+            "IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id "
+            "AND ISNULL(RTRIM(CAST(d.plan_xh AS varchar(20))), '') <> '' "
+            "AND NOT EXISTS (SELECT 1 FROM kc_mrp m "
+            "WHERE RTRIM(CAST(m.id AS varchar(20))) = RTRIM(CAST(d.plan_xh AS varchar(20))) "
+            "AND RTRIM(m.item_no) = RTRIM(d.item_no))) "
+            "BEGIN RAISERROR('plan reference (kc_mrp.id) not found, or its item_no differs from the line - "
+            "check the 6th -Items field', 16, 1); ROLLBACK TRAN; RETURN END"
+        )
+
+    stmts.extend(
+        [
+            "IF EXISTS (SELECT 1 FROM kc_account_detail d WHERE d.id=@id "
+            "AND NOT EXISTS (SELECT 1 FROM jc_itemdata i WHERE i.item_no=d.item_no)) "
+            "BEGIN RAISERROR('unknown item_no in -Items (check jc_itemdata)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END",
+            f"IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse={sql_lit(wh)}) "
+            "BEGIN RAISERROR('unknown -Warehouse (check kc_warehouse)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END",
+        ]
+    )
+    if dept:
+        stmts.append(
+            f"IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no={sql_lit(dept)}) "
+            "BEGIN RAISERROR('unknown -DeptNo (check rs_dept, e.g. 010501)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+    if po and ev == "1001":
+        po_lit = sql_lit(po)
+        stmts.append(
+            f"IF NOT EXISTS (SELECT 1 FROM cg_stock_master WHERE stock_no={po_lit}) "
+            "BEGIN RAISERROR('unknown -PoNo purchase order (check cg_stock_master)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+        stmts.append(
+            "UPDATE m SET m.client_no = p.client_no FROM kc_account_master m "
+            f"JOIN cg_stock_master p ON p.stock_no={po_lit} WHERE m.id=@id"
+        )
+
+    verify_sql = (
+        "SELECT @id + CHAR(126) + RTRIM(m.event_no) + CHAR(126) + CAST(m.sf_flag AS varchar) + "
+        "CHAR(126) + RTRIM(m.status) + CHAR(126) + "
+        "CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id) AS varchar) + CHAR(126) + "
+        "RTRIM(ISNULL(m.client_no, '-')) + CHAR(126) + "
+        "CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id "
+        "AND ISNULL(RTRIM(CAST(plan_xh AS varchar(20))), '') <> '') AS varchar) + CHAR(126) + "
+        "CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id "
+        "AND ISNULL(RTRIM(order_no), '') <> '') AS varchar) + CHAR(126) + "
+        "CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@id "
+        "AND ISNULL(RTRIM(custom2), '') <> '') AS varchar) + CHAR(126) + "
+        "CAST(ISNULL((SELECT SUM(amount) FROM kc_account_detail WHERE id=@id), 0) AS varchar) "
+        "FROM kc_account_master m WHERE m.id=@id"
+    )
+    return TxPlan(
+        op="stock-new",
+        menu_cdbhs=(cdbh,),
+        stmts=tuple(stmts),
+        verify_sql=verify_sql,
+        target=f"{ev}/{wh}({len(items)})",
+        note=str(note or "").strip(),
+    )
+
+
+def build_po_inbound_new_plan(
+    *,
+    po_no: str,
+    warehouse: str,
+    delivery_no: str,
+    items: list[dict[str, Any]],
+    dept_no: str = "0111",
+    remark: str = "",
+    allow_over: bool = False,
+    allow_loc_mismatch: bool = False,
+    note: str = "",
+) -> TxPlan:
+    """Build TxPlan for atomic `po-inbound-new` (`010718` + `011001`)."""
+    po = str(po_no or "").strip()
+    wh = str(warehouse or "").strip()
+    dj = str(delivery_no or "").strip()
+    if not po or not wh or not dj:
+        raise ValueError("po_no, warehouse, and delivery_no are required")
+    validate_no_forbidden_chars("po_no", po)
+    validate_cp936_field("po_no", po, 20)
+    validate_no_forbidden_chars("warehouse", wh)
+    validate_cp936_field("warehouse", wh, 16)
+    validate_no_forbidden_chars("delivery_no", dj)
+    validate_cp936_field("delivery_no", dj, 30)
+
+    dept = str(dept_no or "0111").strip() or "0111"
+    validate_no_forbidden_chars("dept_no", dept)
+    validate_cp936_field("dept_no", dept, 16)
+
+    rmk = str(remark or "").strip()
+    if rmk:
+        validate_no_forbidden_chars("remark", rmk)
+        validate_cp936_field("remark", rmk, 400)
+
+    if not items or len(items) > 276:
+        raise ValueError("items must contain 1..276 rows")
+
+    parsed_lines: list[dict[str, Any]] = []
+    seen_xh: set[int] = set()
+    for idx, row in enumerate(items, start=1):
+        xh = _parse_int(f"items[{idx - 1}].po_xh", row.get("po_xh"))
+        if xh <= 0:
+            raise ValueError(f"items[{idx - 1}].po_xh must be > 0")
+        if xh in seen_xh:
+            raise ValueError(f"duplicate po_xh in items: {xh}")
+        seen_xh.add(xh)
+        qty = _parse_dec(f"items[{idx - 1}].qty", row.get("qty"))
+        if qty <= 0 or qty >= Decimal("1000000000"):
+            raise ValueError(f"items[{idx - 1}].qty must be > 0 and < 1e9")
+        qty = qty.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        loc = _opt_str(row, "location")
+        if loc:
+            validate_no_forbidden_chars(f"items[{idx - 1}].location", loc)
+            validate_cp936_field(f"items[{idx - 1}].location", loc, 40)
+        parsed_lines.append({"po_xh": xh, "qty": qty, "location": loc})
+
+    dj_short = truncate_cp936(dj, 10)
+    remark_use = truncate_cp936(rmk if rmk else f"采购单号:{po}", 100)
+    acc_remark_sql = sql_lit(truncate_cp936(rmk, 60)) if rmk else f"'AI采购收货:' + {SESSION_BH_LIT}"
+    po_lit = sql_lit(po)
+    wh_lit = sql_lit(wh)
+    dj_lit = sql_lit(dj)
+    dj_short_lit = sql_lit(dj_short)
+    dept_lit = sql_lit(dept)
+
+    stmts: list[str] = [
+        "DECLARE @accept_no varchar(10)",
+        "DECLARE @rkd_id varchar(10)",
+        "DECLARE @yr varchar(4)",
+        "SET @yr = CAST(YEAR(GETDATE()) AS varchar(4))",
+        f"IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse={wh_lit}) "
+        "BEGIN RAISERROR('unknown -Warehouse (check kc_warehouse)', 16, 1); ROLLBACK TRAN; RETURN END",
+        f"IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no={dept_lit}) "
+        "BEGIN RAISERROR('unknown -DeptNo (check rs_dept)', 16, 1); ROLLBACK TRAN; RETURN END",
+        "IF NOT EXISTS (SELECT 1 FROM cg_stock_master WITH (UPDLOCK, HOLDLOCK) "
+        f"WHERE stock_no={po_lit} AND RTRIM(ISNULL(status,''))='已确认') "
+        "BEGIN RAISERROR('PO not found or status is not 已确认', 16, 1); ROLLBACK TRAN; RETURN END",
+        "IF EXISTS (SELECT 1 FROM kc_account_master m WITH (UPDLOCK, HOLDLOCK) "
+        f"JOIN cg_stock_master p WITH (UPDLOCK, HOLDLOCK) ON p.stock_no={po_lit} "
+        f"WHERE m.event_no='1001' AND m.dj_no={dj_short_lit} AND m.client_no=p.client_no "
+        "AND RTRIM(ISNULL(m.status,'')) IN ('新单','审核') "
+        "AND m.i_date >= DATEADD(day, -30, GETDATE())) "
+        "BEGIN RAISERROR('duplicate 1001 dj_no already exists for this supplier within 30 days', 16, 1); "
+        "ROLLBACK TRAN; RETURN END",
+        "SELECT @accept_no = @yr + RIGHT('000000' + "
+        "CAST(ISNULL(MAX(CAST(SUBSTRING(accept_no, 5, 6) AS int)), 0) + 1 AS varchar(6)), 6) "
+        "FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+        "WHERE SUBSTRING(accept_no, 1, 4) = @yr AND LEN(RTRIM(accept_no)) = 10 "
+        "AND SUBSTRING(accept_no, 5, 6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
+        "SELECT @rkd_id = 's' + @yr + RIGHT('00000' + "
+        "CAST(ISNULL(MAX(CAST(SUBSTRING(id, 6, 5) AS int)), 0) + 1 AS varchar(5)), 5) "
+        "FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) "
+        "WHERE SUBSTRING(id, 1, 5) = 's' + @yr AND LEN(RTRIM(id)) = 10 "
+        "AND SUBSTRING(id, 6, 5) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
+        "IF EXISTS (SELECT 1 FROM kc_account_detail WHERE id=@rkd_id) "
+        "BEGIN RAISERROR('1001 doc numbering collision - retry', 16, 1); ROLLBACK TRAN; RETURN END",
+        "INSERT kc_account_master(id, dj_no, event_no, sf_flag, is_tzd, warehouse, client_no, "
+        "dept_no, kd_man, h_date, i_date, by_man, status, remark) "
+        f"SELECT @rkd_id, {dj_short_lit}, '1001', 's', 'n', {wh_lit}, p.client_no, {dept_lit}, "
+        f"{SESSION_YHMC_LIT}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120), "
+        f"GETDATE(), '', '新单', {sql_lit(remark_use)} "
+        f"FROM cg_stock_master p WHERE RTRIM(p.stock_no)={po_lit}",
+        "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('failed to insert kc_account_master', 16, 1); "
+        "ROLLBACK TRAN; RETURN END",
+    ]
+
+    for idx, ln in enumerate(parsed_lines, start=1):
+        xh = ln["po_xh"]
+        qv = num_lit(ln["qty"])
+        loc = ln["location"]
+        stmts.append(
+            "IF NOT EXISTS (SELECT 1 FROM cg_stock_detail WITH (UPDLOCK, HOLDLOCK) "
+            f"WHERE stock_no={po_lit} AND record={xh} "
+            "AND RTRIM(ISNULL(status,'')) NOT IN ('已完成','已取消','中止','关闭')) "
+            f"BEGIN RAISERROR('PO line {xh} not found or already closed', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+        stmts.append(
+            "IF EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+            f"WHERE stock_no={po_lit} AND stock_xh={xh} AND RTRIM(ISNULL(custom2,''))={dj_lit}) "
+            f"BEGIN RAISERROR('duplicate delivery note already received for PO line {xh}', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+        if not allow_over:
+            stmts.append(
+                "IF EXISTS (SELECT 1 FROM cg_stock_detail d WITH (UPDLOCK, HOLDLOCK) "
+                f"WHERE d.stock_no={po_lit} AND d.record={xh} AND {qv} > "
+                "(ISNULL(d.amount,0) - ISNULL(d.delivery_amount,0) - "
+                "ISNULL((SELECT SUM(ISNULL(a.should_amount,0)) FROM cg_accept_account a WITH (UPDLOCK, HOLDLOCK) "
+                "WHERE a.stock_no=d.stock_no AND a.stock_xh=d.record "
+                "AND RTRIM(ISNULL(a.status,'')) IN ('新单','可入库','检验') "
+                "AND ISNULL(a.should_amount,0) > 0), 0) + 0.0001)) "
+                f"BEGIN RAISERROR('over-delivery blocked on PO line {xh} (pass -AllowOver to override)', 16, 1); "
+                "ROLLBACK TRAN; RETURN END"
+            )
+        stmts.append(
+            "IF (SELECT COUNT(*) FROM kc_kczz k JOIN cg_stock_detail d ON k.item_no=d.item_no "
+            f"WHERE d.stock_no={po_lit} AND d.record={xh} AND k.warehouse={wh_lit}) > 1 "
+            f"BEGIN RAISERROR('multi-location kc_kczz redline blocked on PO line {xh}', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+        if loc and not allow_loc_mismatch:
+            stmts.append(
+                "IF EXISTS (SELECT 1 FROM kc_kczz k JOIN cg_stock_detail d ON k.item_no=d.item_no "
+                f"WHERE d.stock_no={po_lit} AND d.record={xh} AND k.warehouse={wh_lit} "
+                "AND RTRIM(ISNULL(k.location,'')) <> '' "
+                f"AND UPPER(RTRIM(k.location)) <> UPPER({sql_lit(loc)})) "
+                f"BEGIN RAISERROR('location mismatch with existing kc_kczz.location on PO line {xh}', 16, 1); "
+                "ROLLBACK TRAN; RETURN END"
+            )
+        stmts.append(
+            "INSERT cg_accept_account(accept_no, record, client_no, stock_no, stock_xh, accept_date, "
+            "item_no, unit, price, money_code, should_amount, fact_amount, refuse_amount, amount, money, "
+            "check_info, check_man, check_date, check_result, store_no, store_man, stock_man, invoice_bz, "
+            "status, remark, custom2) "
+            f"SELECT @accept_no, {idx}, m.client_no, m.stock_no, d.record, "
+            "CONVERT(varchar(10), GETDATE(), 120), d.item_no, "
+            "COALESCE(NULLIF(RTRIM(ISNULL(d.unit,'')), ''), RTRIM(ISNULL(i.unit,'')), ''), "
+            "COALESCE(NULLIF(d.price_tax,0), NULLIF(d.price,0), 0), ISNULL(m.money_code,''), "
+            f"{qv}, {qv}, 0, {qv}, "
+            f"ROUND(COALESCE(NULLIF(d.price_tax,0), NULLIF(d.price,0), 0) * {qv}, 2), "
+            f"'', '', NULL, 'y', {wh_lit}, {SESSION_YHMC_LIT}, ISNULL(m.stock_man,''), 'n', '可入库', "
+            f"{acc_remark_sql}, {dj_lit} "
+            "FROM cg_stock_master m JOIN cg_stock_detail d ON m.stock_no=d.stock_no "
+            f"JOIN jc_itemdata i ON d.item_no=i.item_no WHERE m.stock_no={po_lit} AND d.record={xh}"
+        )
+        stmts.append(
+            f"IF @@ROWCOUNT <> 1 BEGIN RAISERROR('failed to insert cg_accept_account line {xh}', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+        loc_expr = (
+            sql_lit(loc)
+            if loc
+            else "COALESCE(NULLIF(RTRIM(ISNULL(k.location,'')), ''), NULLIF(RTRIM(ISNULL(i.whlocation,'')), ''), '')"
+        )
+        stmts.append(
+            "INSERT kc_account_detail(id, xh, item_no, location, order_no, h_amount, amount, "
+            "price, money, plan_no, plan_xh, status) "
+            f"SELECT @rkd_id, {idx}, d.item_no, {loc_expr}, {po_lit}, {qv}, {qv}, "
+            "COALESCE(NULLIF(d.price_tax,0), NULLIF(d.price,0), 0), "
+            f"ROUND(COALESCE(NULLIF(d.price_tax,0), NULLIF(d.price,0), 0) * {qv}, 2), "
+            "@accept_no, "
+            f"{idx}, '' FROM cg_stock_detail d JOIN jc_itemdata i ON d.item_no=i.item_no "
+            f"LEFT JOIN kc_kczz k ON k.warehouse={wh_lit} AND k.item_no=d.item_no "
+            f"WHERE d.stock_no={po_lit} AND d.record={xh}"
+        )
+        stmts.append(
+            f"IF @@ROWCOUNT <> 1 BEGIN RAISERROR('failed to insert kc_account_detail line {xh}', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
+
+    verify_sql = (
+        "SELECT RTRIM(@accept_no) + CHAR(126) + RTRIM(@rkd_id) + CHAR(126) + RTRIM(m.status) + "
+        "CHAR(126) + CAST((SELECT COUNT(*) FROM kc_account_detail WHERE id=@rkd_id) AS varchar) + "
+        "CHAR(126) + RTRIM(ISNULL(m.client_no, '-')) + CHAR(126) + "
+        "CAST(ISNULL((SELECT SUM(amount) FROM kc_account_detail WHERE id=@rkd_id), 0) AS varchar) + "
+        "CHAR(126) + CAST(ISNULL((SELECT SUM(money) FROM kc_account_detail WHERE id=@rkd_id), 0) AS varchar) "
+        "FROM kc_account_master m WHERE m.id=@rkd_id"
+    )
+    return TxPlan(
+        op="po-inbound-new",
+        menu_cdbhs=("010718", "011001"),
+        stmts=tuple(stmts),
+        verify_sql=verify_sql,
+        target=f"{po}/{dj}",
+        note=str(note or "").strip(),
     )

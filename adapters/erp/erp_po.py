@@ -43,6 +43,12 @@ from adapters.erp._erp_cli import (  # noqa: E402
     extract_wecom_map_bh,
     powershell_bin,
     resolve_erp_bh,
+    run_tx_plan_via_ps,
+)
+from services.sksoft_erp.erp_sql import (  # noqa: E402
+    build_po_new_plan,
+    build_po_status_plan,
+    validate_tx_plan_size,
 )
 
 DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
@@ -102,7 +108,7 @@ _CTRL_LINE_RE = re.compile(r"[\r\n\0]")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`]+")
 _CHANNEL_FILE_RE = re.compile(
-    r"\b(?:erp-bridge\.ps1|erp\.ps1|write-log\.jsonl|erp-wecom-map\.json)\b",
+    r"\b(?:erp-bridge\.ps1|erp\.ps1|write-log\.jsonl|erp-wecom-map\.json|tx-plan)\b|(?:^|(?<=\s))-PlanFile\b",
     re.IGNORECASE,
 )
 _TABLE_NAME_RE = re.compile(
@@ -485,7 +491,6 @@ def handle_request(
     action = raw_action.strip()
 
     caller_ch, _caller_raw, caller_bare = _caller_identity(caller)
-    erp_args: list[str] = []
     digest_payload: dict[str, Any] = {
         "tool": "erp_po",
         "action": action,
@@ -493,6 +498,14 @@ def handle_request(
         "operator": bh,
         "caller_contact": f"{caller_ch}:{caller_bare}",
     }
+    serialized: list[str] = []
+    po_items: list[dict[str, Any]] = []
+    dd = ""
+    mc = ""
+    tr_norm = ""
+    dept = ""
+    sm = ""
+    stock_no = ""
     if action == "create":
         client = str(args.get("client") or "").strip() if isinstance(args.get("client"), str) else ""
         if not _CLIENT_RE.match(client) or ".." in client or client.startswith("-"):
@@ -501,7 +514,6 @@ def handle_request(
         items = args.get("items")
         if not isinstance(items, list) or not items or len(items) > 100:
             raise AdapterError("INVALID_ARG", "参数错误：items 必须包含 1~100 条采购明细。")
-        serialized: list[str] = []
         for idx, row in enumerate(items, start=1):
             if not isinstance(row, dict):
                 raise AdapterError("INVALID_ARG", f"参数错误：第 {idx} 行明细必须为对象。")
@@ -516,22 +528,18 @@ def handle_request(
                 raise AdapterError("INVALID_ARG", f"参数错误：第 {idx} 行数量必须大于 0（{qty_raw}）。")
             qty_str = _format_decimal(float(qty_raw))
             price_raw = row.get("price")
+            po_price: str | None = None
             if price_raw is not None:
                 if not _is_finite_number(price_raw) or float(price_raw) < 0 or float(price_raw) >= 1e9:
                     raise AdapterError("INVALID_ARG", f"参数错误：第 {idx} 行含税单价无效（{price_raw}）。")
                 if float(price_raw) > 0:
-                    serialized.append(f"{item_no}:{qty_str}:{_format_decimal(float(price_raw))}")
+                    po_price = _format_decimal(float(price_raw))
+                    serialized.append(f"{item_no}:{qty_str}:{po_price}")
                 else:
                     serialized.append(f"{item_no}:{qty_str}")
             else:
                 serialized.append(f"{item_no}:{qty_str}")
-
-        erp_args.extend(["po-new", "-Client", client, "-Items", ";".join(serialized)])
-        dd = ""
-        mc = ""
-        tr_norm = ""
-        dept = ""
-        sm = ""
+            po_items.append({"item_no": item_no, "qty": qty_str, "price": po_price})
 
         raw_dd = args.get("delivery_date")
         if raw_dd is not None and str(raw_dd).strip() != "":
@@ -540,7 +548,6 @@ def handle_request(
             dd = raw_dd.strip()
             if not _is_valid_ymd(dd):
                 raise AdapterError("INVALID_ARG", f"参数错误：delivery_date 必须为有效日期 YYYY-MM-DD（收到：{dd}）。")
-            erp_args.extend(["-DeliveryDate", dd])
 
         raw_mc = args.get("money_code")
         if raw_mc is not None and str(raw_mc).strip() != "":
@@ -549,14 +556,12 @@ def handle_request(
             mc = raw_mc.strip().upper()
             if not _MONEY_CODE_RE.match(mc):
                 raise AdapterError("INVALID_ARG", f"参数错误：money_code 格式无效（收到：{mc}）。")
-            erp_args.extend(["-MoneyCode", mc])
 
         raw_tr = args.get("tax_rate")
         if raw_tr is not None:
             if not _is_finite_number(raw_tr) or float(raw_tr) < 0 or float(raw_tr) > 100:
                 raise AdapterError("INVALID_ARG", f"参数错误：tax_rate 须在 0~100 之间（收到：{raw_tr}）。")
             tr_norm = _format_decimal(float(raw_tr))
-            erp_args.extend(["-TaxRate", tr_norm])
 
         raw_dept = args.get("dept_no")
         if raw_dept is not None and str(raw_dept).strip() != "":
@@ -565,7 +570,6 @@ def handle_request(
             dept = raw_dept.strip()
             if not _DEPT_RE.match(dept) or ".." in dept or dept.startswith("-"):
                 raise AdapterError("INVALID_ARG", f"参数错误：dept_no 格式无效（收到：{dept}）。")
-            erp_args.extend(["-DeptNo", dept])
 
         raw_sm = args.get("stock_man")
         if raw_sm is not None and str(raw_sm).strip() != "":
@@ -574,7 +578,6 @@ def handle_request(
             sm = raw_sm.strip()
             if len(sm) > 30 or sm.startswith("-") or _CTRL_LINE_RE.search(sm):
                 raise AdapterError("INVALID_ARG", "参数错误：stock_man 格式无效。")
-            erp_args.extend(["-StockMan", sm])
         digest_payload.update(
             {
                 "client": client,
@@ -590,7 +593,6 @@ def handle_request(
         stock_no = str(args.get("stock_no") or "").strip() if isinstance(args.get("stock_no"), str) else ""
         if not _STOCK_NO_RE.match(stock_no) or ".." in stock_no or stock_no.startswith("-"):
             raise AdapterError("INVALID_ARG", "参数错误：请提供有效的采购单号 stock_no。")
-        erp_args.extend(["po-status", stock_no, "-Status", "cancelled"])
         digest_payload["stock_no"] = stock_no
 
     raw_token = args.get("preview_token")
@@ -606,6 +608,28 @@ def handle_request(
             )
         guard.preflight_commit_guard(preview_token, caller)
 
+    try:
+        if action == "create":
+            tx_plan = build_po_new_plan(
+                client_no=client,
+                items=po_items,
+                delivery_date=dd,
+                money_code=mc or "RMB",
+                tax_rate=tr_norm if tr_norm else 13,
+                dept_no=dept,
+                stock_man=sm,
+                note=note if commit else "",
+            )
+        else:
+            tx_plan = build_po_status_plan(
+                stock_no=stock_no,
+                status="cancelled",
+                note=note if commit else "",
+            )
+        validate_tx_plan_size(tx_plan)
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
+
     run_ps = ps_runner or _default_ps_runner
     ensure_rc, ensure_out = run_ps(
         cfg.bridge_path,
@@ -620,12 +644,21 @@ def handle_request(
     if not session_file.is_file():
         raise AdapterError("ERP_SESSION_MISSING", "ERP 操作员会话文件未生成，无法继续执行。")
 
-    erp_args.extend(["-Database", db, "-SessionFile", str(session_file)])
     if commit:
         guard.consume(preview_token, digest_payload, caller)
-        erp_args.extend(["-Commit", "-Note", note])
 
-    exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, EXEC_TIMEOUT_S)
+    try:
+        exec_rc, exec_out = run_tx_plan_via_ps(
+            tx_plan,
+            erp_cli_path=cfg.erp_cli_path,
+            database=db,
+            session_file=session_file,
+            commit=commit,
+            timeout_s=EXEC_TIMEOUT_S,
+            ps_runner=run_ps,
+        )
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
     clean_out = _sanitize_output(exec_out)
     mode_label = "正式落库（COMMIT）" if commit else "预演模式（DRY-RUN，未落库）"
     action_label = "采购订单录入" if action == "create" else "采购订单取消"

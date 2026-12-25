@@ -1011,35 +1011,39 @@ def run_stock_new(
     erp_ps1 = _erp_root() / "erp.ps1"
     if not erp_ps1.exists():
         raise AdapterError("ERP_SCRIPT_MISSING", f"erp.ps1 not found at {erp_ps1}")
-    ps_args = [
-        "stock-new",
-        "-Event",
-        spec.event_no,
-        "-Warehouse",
-        warehouse,
-    ]
-    if dept_no:
-        ps_args.extend(["-DeptNo", dept_no])
-    ps_args.extend(
-        [
-            "-Items",
-            items_arg,
-            "-Database",
-            database,
-            "-SessionFile",
-            str(session_file),
-        ]
+    from services.sksoft_erp.erp_sql import (
+        build_stock_new_plan,
+        parse_stock_items_arg,
+        write_tx_plan_file,
     )
-    if dj_no:
-        ps_args.extend(["-DjNo", dj_no])
-    if by_man:
-        ps_args.extend(["-ByMan", by_man])
-    if po_no:
-        ps_args.extend(["-PoNo", po_no])
-    if commit:
-        ps_args.extend(["-Commit", "-Note", note])
 
-    rc, out, err = run_powershell(erp_ps1, ps_args)
+    try:
+        parsed_items = parse_stock_items_arg(items_arg)
+        tx_plan = build_stock_new_plan(
+            event_no=spec.event_no,
+            warehouse=warehouse,
+            items=parsed_items,
+            dept_no=dept_no,
+            dj_no=dj_no,
+            by_man=by_man,
+            po_no=po_no,
+            note=note if commit else "",
+        )
+        with write_tx_plan_file(tx_plan) as plan_file:
+            ps_args = [
+                "tx-plan",
+                "-PlanFile",
+                str(plan_file),
+                "-Database",
+                database,
+                "-SessionFile",
+                str(session_file),
+            ]
+            if commit:
+                ps_args.append("-Commit")
+            rc, out, err = run_powershell(erp_ps1, ps_args)
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
     combined = "\n".join(x for x in (out, err) if x).strip()
     has_err_line = any(
         ln.strip().lower().startswith(("[err", "[reject", "[deny"))
@@ -1055,12 +1059,12 @@ def run_stock_new(
     if commit and (not saw_committed or saw_dry_run):
         raise AdapterError(
             "ERP_WRITE_UNCONFIRMED",
-            f"Expected [committed] marker without [dry-run] from erp.ps1 stock-new; got: {combined[:300]}",
+            f"Expected [committed] marker without [dry-run] from erp.ps1 tx-plan; got: {combined[:300]}",
         )
     if not commit and (not saw_dry_run or saw_committed):
         raise AdapterError(
             "ERP_WRITE_UNCONFIRMED",
-            f"Expected [dry-run] marker without [committed] from erp.ps1 stock-new; got: {combined[:300]}",
+            f"Expected [dry-run] marker without [committed] from erp.ps1 tx-plan; got: {combined[:300]}",
         )
     doc_re = re.compile(rf"^({re.escape(spec.doc_prefix)}\d{{8,12}})(?:~|\s|$)")
     account_no = ""
@@ -1280,12 +1284,32 @@ def _handle_stock_draft(
         shortage_sig=shortage_sig,
         items_arg=items_arg,
     )
-    if commit:
-        guard.consume(raw_preview_token, payload_dict, caller, now_ts=now_ts)
-
     effective_note = note
     if commit and shortages and "欠料" not in effective_note and len(effective_note) + 6 <= 200:
         effective_note = f"{effective_note} [含欠料]"
+
+    if commit:
+        from services.sksoft_erp.erp_sql import (
+            build_stock_new_plan,
+            parse_stock_items_arg,
+            validate_tx_plan_size,
+        )
+
+        try:
+            _pre_plan = build_stock_new_plan(
+                event_no=spec.event_no,
+                warehouse=warehouse,
+                items=parse_stock_items_arg(items_arg),
+                dept_no=dept_no,
+                dj_no=dj_no,
+                by_man=by_man,
+                po_no=po_no,
+                note=effective_note,
+            )
+            validate_tx_plan_size(_pre_plan)
+        except ValueError as exc:
+            raise AdapterError("INVALID_ARG", str(exc)) from exc
+        guard.consume(raw_preview_token, payload_dict, caller, now_ts=now_ts)
 
     erp_res = run_stock_new_fn(
         event_no=spec.event_no,

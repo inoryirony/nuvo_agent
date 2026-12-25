@@ -436,9 +436,13 @@ def test_run_stock_new_args_doc_prefix_and_fail_loud_error_lines(
     monkeypatch.delenv("NUVO_ERP_ALLOWED_EVENTS", raising=False)
 
     recorded_args: list[list[str]] = []
+    recorded_plans: list[dict[str, Any]] = []
 
     def _fake_ps(script: Path, args: list[str], *, timeout_sec: float = 25.0) -> tuple[int, str, str]:
         recorded_args.append(args)
+        if "-PlanFile" in args:
+            fp = Path(args[args.index("-PlanFile") + 1])
+            recorded_plans.append(__import__("json").loads(fp.read_text(encoding="utf-8")))
         marker = "[committed]" if "-Commit" in args else "[dry-run] rolled back"
         return 0, f"s2026000456~1013~s~新单~1~-~0~0~0~10\n{marker}\n", ""
 
@@ -459,10 +463,14 @@ def test_run_stock_new_args_doc_prefix_and_fail_loud_error_lines(
     )
     assert res["account_no"] == "s2026000456"
     ps_args = recorded_args[-1]
-    assert "-Event" in ps_args and ps_args[ps_args.index("-Event") + 1] == "1013"
-    assert "-DeptNo" not in ps_args
-    assert "-PoNo" in ps_args and ps_args[ps_args.index("-PoNo") + 1] == "WW-2026-01"
-    assert "-Commit" in ps_args
+    assert ps_args[0] == "tx-plan" and "-PlanFile" in ps_args
+    assert "-Commit" in ps_args and "-Note" not in ps_args
+    plan_doc = recorded_plans[-1]
+    assert plan_doc["op"] == "stock-new" and plan_doc["menu_cdbhs"] == ["011004"]
+    assert plan_doc["note"] == "外协退料确认"
+    plan_sql = "\n".join(plan_doc["stmts"])
+    assert "e.event_no='1013'" in plan_sql
+    assert "'WW-2026-01'" in plan_sql and "dept_no" not in plan_sql
 
     # Missing [committed] or mixed [dry-run] marker fails closed (ERP_WRITE_UNCONFIRMED)
     for bad_out in ("Created draft s2026000456\n", "s2026000456~1013\n[dry-run] rolled back\n", "s2026000456\n[committed]\n[dry-run]\n"):

@@ -539,6 +539,38 @@ def erp_exec_tx_plan(
         return exec_fn("tx-plan", cli_args)
 
 
+def run_tx_plan_via_ps(
+    plan: Any,
+    *,
+    erp_cli_path: Path,
+    database: str,
+    session_file: Path,
+    commit: bool = False,
+    timeout_s: float = 60.0,
+    ps_runner: Callable[[Path, list[str], float], tuple[int, str]],
+) -> tuple[int, str]:
+    """Write `plan` to a short-lived UTF-8 JSON `-PlanFile` and run `erp.ps1 tx-plan`.
+
+    `note` travels inside the JSON payload (never on the PowerShell CLI) so Chinese
+    text, quotes, and newlines bypass Windows CP936/argument-quoting edge cases.
+    """
+    from services.sksoft_erp.erp_sql import write_tx_plan_file
+
+    with write_tx_plan_file(plan) as plan_file:
+        cli_args = [
+            "tx-plan",
+            "-PlanFile",
+            str(plan_file),
+            "-Database",
+            database,
+            "-SessionFile",
+            str(session_file),
+        ]
+        if commit:
+            cli_args.append("-Commit")
+        return ps_runner(erp_cli_path, cli_args, timeout_s)
+
+
 def parse_sentinel_rows(
     stdout: str,
     *,

@@ -9,7 +9,6 @@ Never exposes `stock-audit` or any event other than `2002`.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import os
@@ -17,7 +16,6 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -48,6 +46,11 @@ from adapters.erp._erp_cli import (  # noqa: E402
     extract_wecom_map_bh,
     powershell_bin,
     resolve_erp_bh,
+    run_tx_plan_via_ps,
+)
+from services.sksoft_erp.erp_sql import (  # noqa: E402
+    build_stock_new_plan,
+    validate_tx_plan_size,
 )
 
 DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
@@ -64,7 +67,6 @@ EXEC_TIMEOUT_S = 60.0
 LARGE_EXEC_TIMEOUT_S = 180.0
 MAX_CREATE_ITEMS = 2000
 MAX_ITEMS_FILE_BYTES = 2 * 1024 * 1024
-ITEMS_FILE_THRESHOLD_CHARS = 8000
 PIPE_TIMEOUT_S = 12.0
 ALLOWED_ACTIONS = ("plan_lines", "create")
 PREVIEW_PREFIX = "pspick"
@@ -118,7 +120,7 @@ _CTRL_LINE_RE = re.compile(r"[\r\n\0]")
 _BH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`]+")
 _CHANNEL_FILE_RE = re.compile(
-    r"\b(?:erp-bridge\.ps1|erp\.ps1|write-log\.jsonl|erp-wecom-map\.json)\b",
+    r"\b(?:erp-bridge\.ps1|erp\.ps1|write-log\.jsonl|erp-wecom-map\.json|tx-plan)\b|(?:^|(?<=\s))-PlanFile\b",
     re.IGNORECASE,
 )
 _TABLE_NAME_RE = re.compile(
@@ -824,6 +826,7 @@ def handle_request(
         raise AdapterError("INVALID_ARG", f"参数错误：items 必须包含 1~{MAX_CREATE_ITEMS} 条领料明细。")
 
     serialized: list[str] = []
+    pick_items: list[dict[str, Any]] = []
     for idx, row in enumerate(items, start=1):
         if not isinstance(row, dict):
             raise AdapterError("INVALID_ARG", f"参数错误：第 {idx} 行明细必须为对象。")
@@ -868,21 +871,17 @@ def handle_request(
         while len(fields) > 2 and fields[-1] == "":
             fields.pop()
         serialized.append(":".join(fields))
-
-    items_payload = ";".join(serialized)
-    # Hard-lock event_no=2002 (011008 workshop production picking draft; never stock-audit).
-    erp_args: list[str] = [
-        "stock-new",
-        "-Event",
-        "2002",
-        "-Warehouse",
-        warehouse,
-        "-DeptNo",
-        dept_no,
-    ]
-    use_items_file = len(items_payload) > ITEMS_FILE_THRESHOLD_CHARS
-    if not use_items_file:
-        erp_args.extend(["-Items", items_payload])
+        pick_items.append(
+            {
+                "item_no": item_no,
+                "qty": qty_str,
+                "price": price_str if price_str else None,
+                "has_price": bool(price_str),
+                "location": loc,
+                "order_no": ord_no,
+                "plan_xh": plan_xh,
+            }
+        )
 
     bm = ""
     raw_bm = args.get("by_man")
@@ -892,7 +891,6 @@ def handle_request(
         bm = raw_bm.strip()
         if len(bm) > 30 or bm.startswith("-") or _CTRL_LINE_RE.search(bm):
             raise AdapterError("INVALID_ARG", "参数错误：by_man 格式无效。")
-        erp_args.extend(["-ByMan", bm])
 
     dj = ""
     raw_dj = args.get("dj_no")
@@ -902,7 +900,6 @@ def handle_request(
         dj = raw_dj.strip()
         if len(dj) > 30 or dj.startswith("-") or _SQL_BAD_RE.search(dj):
             raise AdapterError("INVALID_ARG", "参数错误：dj_no 格式无效。")
-        erp_args.extend(["-DjNo", dj])
 
     def_loc = ""
     raw_loc = args.get("location")
@@ -912,7 +909,6 @@ def handle_request(
         def_loc = raw_loc.strip()
         if len(def_loc) > 40 or def_loc.startswith("-") or _LOC_ORD_BAD_RE.search(def_loc):
             raise AdapterError("INVALID_ARG", "参数错误：location 格式无效。")
-        erp_args.extend(["-Location", def_loc])
 
     caller_ch, _caller_raw, caller_bare = _caller_identity(caller)
     digest_payload: dict[str, Any] = {
@@ -941,6 +937,22 @@ def handle_request(
             )
         guard.preflight_commit_guard(preview_token, caller)
 
+    # Hard-lock event_no=2002 (011008 workshop production picking draft; never stock-audit).
+    try:
+        tx_plan = build_stock_new_plan(
+            event_no="2002",
+            warehouse=warehouse,
+            items=pick_items,
+            dept_no=dept_no,
+            dj_no=dj,
+            by_man=bm,
+            default_location=def_loc,
+            note=note if commit else "",
+        )
+        validate_tx_plan_size(tx_plan)
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
+
     run_ps = ps_runner or _default_ps_runner
     ensure_rc, ensure_out = run_ps(
         cfg.bridge_path,
@@ -955,19 +967,22 @@ def handle_request(
     if not session_file.is_file():
         raise AdapterError("ERP_SESSION_MISSING", "ERP 操作员会话文件未生成，无法继续执行。")
 
-    erp_args.extend(["-Database", db, "-SessionFile", str(session_file)])
     if commit:
         guard.consume(preview_token, digest_payload, caller)
-        erp_args.extend(["-Commit", "-Note", note])
 
     exec_timeout = LARGE_EXEC_TIMEOUT_S if len(items) > 200 else EXEC_TIMEOUT_S
-    with contextlib.ExitStack() as stack:
-        if use_items_file:
-            tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="nuvo_stock_pick_"))
-            items_file = Path(tmp_dir) / "items.txt"
-            items_file.write_text(items_payload, encoding="utf-8")
-            erp_args.extend(["-ItemsFile", str(items_file)])
-        exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, exec_timeout)
+    try:
+        exec_rc, exec_out = run_tx_plan_via_ps(
+            tx_plan,
+            erp_cli_path=cfg.erp_cli_path,
+            database=db,
+            session_file=session_file,
+            commit=commit,
+            timeout_s=exec_timeout,
+            ps_runner=run_ps,
+        )
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
     clean_out = _sanitize_output(exec_out)
     mode_label = "正式落库（COMMIT，新单未扣账）" if commit else "预演模式（DRY-RUN，未落库）"
     header = f"[车间生产领料出库 2002 | {DB_LABELS[db]} | 仓库 {warehouse} | 部门 {dept_no} | 操作员 {bh} | {mode_label}]"

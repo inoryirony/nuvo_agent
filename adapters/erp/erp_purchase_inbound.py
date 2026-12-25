@@ -45,6 +45,11 @@ from adapters.erp._erp_cli import (  # noqa: E402
     extract_wecom_map_bh,
     powershell_bin,
     resolve_erp_bh,
+    run_tx_plan_via_ps,
+)
+from services.sksoft_erp.erp_sql import (  # noqa: E402
+    build_po_inbound_new_plan,
+    validate_tx_plan_size,
 )
 
 DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
@@ -108,7 +113,7 @@ _CTRL_LINE_RE = re.compile(r"[\r\n\0]")
 _RKD_RE = re.compile(r"^s\d{9}$", re.IGNORECASE)
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`]+")
 _CHANNEL_FILE_RE = re.compile(
-    r"\b(?:erp-bridge\.ps1|erp\.ps1|write-log\.jsonl|erp-wecom-map\.json)\b",
+    r"\b(?:erp-bridge\.ps1|erp\.ps1|write-log\.jsonl|erp-wecom-map\.json|tx-plan)\b|(?:^|(?<=\s))-PlanFile\b",
     re.IGNORECASE,
 )
 _TABLE_NAME_RE = re.compile(
@@ -752,6 +757,7 @@ def handle_request(
 
     seen_xh: set[int] = set()
     serialized: list[str] = []
+    inbound_items: list[dict[str, Any]] = []
     for idx, row in enumerate(items, start=1):
         if not isinstance(row, dict):
             raise AdapterError("INVALID_ARG", f"参数错误：第 {idx} 行明细必须为对象。")
@@ -779,6 +785,7 @@ def handle_request(
                 raise AdapterError("INVALID_ARG", f"参数错误：第 {idx} 行货位格式无效（{loc}）。")
         qty_str = _format_decimal(float(qty_raw))
         serialized.append(f"{xh_raw}:{qty_str}:{loc}" if loc else f"{xh_raw}:{qty_str}")
+        inbound_items.append({"po_xh": xh_raw, "qty": qty_str, "location": loc})
 
     caller_ch, _caller_raw, caller_bare = _caller_identity(caller)
     digest_payload: dict[str, Any] = {
@@ -809,6 +816,22 @@ def handle_request(
             )
         guard.preflight_commit_guard(preview_token, caller)
 
+    try:
+        tx_plan = build_po_inbound_new_plan(
+            po_no=po_no,
+            warehouse=warehouse,
+            delivery_no=delivery_no,
+            items=inbound_items,
+            dept_no=dept_no,
+            remark=remark,
+            allow_over=allow_over,
+            allow_loc_mismatch=allow_loc_mismatch,
+            note=note if commit else "",
+        )
+        validate_tx_plan_size(tx_plan)
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
+
     run_ps = ps_runner or _default_ps_runner
     ensure_rc, ensure_out = run_ps(
         cfg.bridge_path,
@@ -825,34 +848,21 @@ def handle_request(
     if not session_file.is_file():
         raise AdapterError("ERP_SESSION_MISSING", "ERP 操作员会话文件未生成，无法继续执行。")
 
-    erp_args: list[str] = [
-        "po-inbound-new",
-        "-PoNo",
-        po_no,
-        "-Warehouse",
-        warehouse,
-        "-DjNo",
-        delivery_no,
-        "-DeptNo",
-        dept_no,
-        "-Items",
-        ";".join(serialized),
-        "-Database",
-        db,
-        "-SessionFile",
-        str(session_file),
-    ]
-    if remark:
-        erp_args.extend(["-Remark", remark])
-    if allow_over:
-        erp_args.append("-AllowOver")
-    if allow_loc_mismatch:
-        erp_args.append("-AllowLocMismatch")
     if commit:
         guard.consume(preview_token, digest_payload, caller)
-        erp_args.extend(["-Commit", "-Note", note])
 
-    exec_rc, exec_out = run_ps(cfg.erp_cli_path, erp_args, EXEC_TIMEOUT_S)
+    try:
+        exec_rc, exec_out = run_tx_plan_via_ps(
+            tx_plan,
+            erp_cli_path=cfg.erp_cli_path,
+            database=db,
+            session_file=session_file,
+            commit=commit,
+            timeout_s=EXEC_TIMEOUT_S,
+            ps_runner=run_ps,
+        )
+    except ValueError as exc:
+        raise AdapterError("INVALID_ARG", str(exc)) from exc
     clean_out = _sanitize_output(exec_out)
     mode_label = "正式落库（COMMIT，新单未审核）" if commit else "预演模式（DRY-RUN，未落库）"
     header = (

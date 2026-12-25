@@ -1042,12 +1042,16 @@ def test_p1_list_summary_buckets_sanitization_and_dept_toctou_and_cross_tool_tok
 
 
 def test_p1_erp_ps1_mrp_compile_static_safety_invariants() -> None:
-    """P1-10: Verify services/sksoft_erp/erp.ps1 mrp-compile SQL obeys critical SQL 2000 & security invariants."""
+    """P1-10: Verify erp_sql.py mrp-compile SQL obeys critical SQL 2000 & security invariants."""
     repo = Path(__file__).resolve().parents[1]
     ps1 = (repo / "services" / "sksoft_erp" / "erp.ps1").read_text(encoding="utf-8")
-    start = ps1.index("'mrp-compile' {")
-    end = ps1.index("'smt-accept-new' {", start)
-    block = ps1[start:end]
+    assert "'mrp-compile' {" not in ps1
+    assert "'mrp-compile'" in ps1
+
+    sql_src = (repo / "services" / "sksoft_erp" / "erp_sql.py").read_text(encoding="utf-8")
+    start = sql_src.index("def build_mrp_compile_plan(")
+    end = sql_src.index("def build_cg_plan_new_plan(", start)
+    block = sql_src[start:end]
 
     assert "SET NOCOUNT ON" in block
     assert "DECLARE @mrp_tmp TABLE" in block
@@ -1057,14 +1061,12 @@ def test_p1_erp_ps1_mrp_compile_static_safety_invariants() -> None:
     assert "IF @tot > 5000" in block
     assert "BOM child missing in jc_itemdata" in block
     assert "TOCTOU baseline mismatch before commit" in block
-    assert "Sort-Object order_no, item_no" in block
-    assert "[int]$ksOk[0] -ge 1" in block
+    assert "clean_pairs.sort(" in block
     assert "CREATE TABLE" not in block
-    assert "24000" in block
     assert "CEILING(r_amount)" in block
     assert "ROUND(r_amount, 0)" not in block
     assert "ROUND(CAST(ISNULL(b.amount,0) AS decimal(18,4)), 0)" in block
-    assert "UPPER(LTRIM(RTRIM(ISNULL(t.item_source,'''')))) <> ''X''" in block
+    assert "UPPER(LTRIM(RTRIM(ISNULL(t.item_source,'')))) <> 'X'" in block
     assert "CAST(CONVERT(varchar(10), GETDATE(), 120) AS datetime)" in block
 
     adapter_src = (repo / "adapters" / "erp" / "erp_mrp_compile.py").read_text(encoding="utf-8")

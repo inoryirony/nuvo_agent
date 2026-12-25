@@ -508,9 +508,13 @@ def test_erp_po_gates_validation_and_ps_invocation(tmp_path: Path, monkeypatch: 
 
     # Dry-run create + validation + output sanitization
     ps_calls: list[tuple[Path, list[str]]] = []
+    plan_docs: list[dict[str, Any]] = []
 
     def fake_ps(script: Path, args: list[str], _t: float) -> tuple[int, str]:
         ps_calls.append((script, args))
+        if args and args[0] == "tx-plan" and "-PlanFile" in args:
+            fp = Path(args[args.index("-PlanFile") + 1])
+            plan_docs.append(json.loads(fp.read_text(encoding="utf-8")))
         return 0, r"ok D:\work\sksoft-erp\erp.ps1 cg_stock_master"
 
     r_dry = erp_po.handle_request(
@@ -536,9 +540,12 @@ def test_erp_po_gates_validation_and_ps_invocation(tmp_path: Path, monkeypatch: 
     assert "[internal-path]" in r_dry["text"] and "ERP基础表" in r_dry["text"] and "erp.ps1" not in r_dry["text"]
     assert ps_calls[0][1] == ["ensure", "-Bh", "kss", "-Database", "newnuvo"]
     exec_args = ps_calls[1][1]
-    assert "712KB3:200.5:1.25;A002:10" in exec_args
-    assert "-MoneyCode" in exec_args and "USD" in exec_args
-    assert "-Commit" not in exec_args
+    assert exec_args[0] == "tx-plan" and "-PlanFile" in exec_args
+    assert "-Commit" not in exec_args and "-Note" not in exec_args
+    po_plan = plan_docs[-1]
+    assert po_plan["op"] == "po-new" and po_plan["menu_cdbhs"] == ["010707"]
+    po_sql = "\n".join(po_plan["stmts"])
+    assert "'712KB3'" in po_sql and "'A002'" in po_sql and "'USD'" in po_sql
 
     # Commit requires 4..200 single-line note
     with pytest.raises(AdapterError) as exc_note:
@@ -567,8 +574,10 @@ def test_erp_po_gates_validation_and_ps_invocation(tmp_path: Path, monkeypatch: 
         ps_runner=fake_ps,
     )
     assert r_cancel["commit"] is True
-    assert ps_calls[-1][1][:4] == ["po-status", "PO1234", "-Status", "cancelled"]
-    assert "-Commit" in ps_calls[-1][1] and "-Note" in ps_calls[-1][1]
+    assert ps_calls[-1][1][0] == "tx-plan" and "-Commit" in ps_calls[-1][1] and "-Note" not in ps_calls[-1][1]
+    cancel_plan = plan_docs[-1]
+    assert cancel_plan["op"] == "po-status-cancel" and cancel_plan["menu_cdbhs"] == ["010711"]
+    assert cancel_plan["target"] == "PO1234" and cancel_plan["note"] == "柯尚水同意取消"
 
     # Invalid calendar date rejected
     with pytest.raises(AdapterError):
@@ -745,9 +754,8 @@ def test_erp_stock_pick_plan_lines_and_create(tmp_path: Path, monkeypatch: pytes
     assert r_create["ok"] is True and r_create["commit"] is True
     assert "ERP业务表" in r_create["text"]
     exec_args = ps_calls[1]
-    assert exec_args[:3] == ["stock-new", "-Event", "2002"]
-    assert "IT1:5;IT2:3:1.5:A-01:PO1:123" in exec_args
-    assert "-Commit" in exec_args and "-DeptNo" in exec_args and "010501" in exec_args
+    assert exec_args[0] == "tx-plan" and "-PlanFile" in exec_args
+    assert "-Commit" in exec_args and "-Note" not in exec_args
 
     # Reject non-numeric plan_xh and extra fields
     with pytest.raises(AdapterError):
@@ -788,13 +796,13 @@ def test_erp_stock_pick_large_batch_uses_items_file_and_caps_at_2000(
     captured: dict[str, Any] = {}
 
     def fake_ps(_script: Path, args: list[str], timeout_s: float) -> tuple[int, str]:
-        if args[0] == "stock-new":
+        if args[0] == "tx-plan":
             captured["args"] = list(args)
             captured["timeout_s"] = timeout_s
-            fp = Path(args[args.index("-ItemsFile") + 1])
+            fp = Path(args[args.index("-PlanFile") + 1])
             captured["file_path"] = fp
             captured["file_existed"] = fp.is_file()
-            captured["file_text"] = fp.read_text(encoding="utf-8")
+            captured["plan_doc"] = json.loads(fp.read_text(encoding="utf-8"))
         return 0, "f202605963~2002~f~新单~250~-~250~250~250~31375.0000"
 
     res = erp_stock_pick.handle_request(
@@ -802,13 +810,15 @@ def test_erp_stock_pick_large_batch_uses_items_file_and_caps_at_2000(
         ps_runner=fake_ps,
     )
     assert res["ok"] is True
-    assert "-ItemsFile" in captured["args"]
+    assert "-PlanFile" in captured["args"]
     assert "-Items" not in captured["args"]
     assert captured["timeout_s"] == 180.0
     assert captured["file_existed"] is True
-    lines = captured["file_text"].split(";")
-    assert len(lines) == 250
-    assert lines[0] == "1J201N0000AQ:1::1-12-3-4-02:PO.513915-美-4:930000"
+    plan_doc = captured["plan_doc"]
+    assert plan_doc["op"] == "stock-new" and plan_doc["menu_cdbhs"] == ["011008"]
+    insert_lines = [s for s in plan_doc["stmts"] if s.startswith("INSERT kc_account_detail(")]
+    assert len(insert_lines) == 250
+    assert "'1J201N0000AQ'" in insert_lines[0] and "'PO.513915-美-4'" in insert_lines[0] and "'930000'" in insert_lines[0]
     assert not captured["file_path"].exists()
     assert not captured["file_path"].parent.exists()
 
@@ -901,9 +911,12 @@ def test_erp_purchase_inbound_po_lines_create_and_safety(tmp_path: Path, monkeyp
         )
 
     ps_calls: list[list[str]] = []
+    plan_docs: list[dict[str, Any]] = []
 
     def fake_ps(_script: Path, args: list[str], _t: float) -> tuple[int, str]:
         ps_calls.append(args)
+        if args and args[0] == "tx-plan" and "-PlanFile" in args:
+            plan_docs.append(json.loads(Path(args[args.index("-PlanFile") + 1]).read_text(encoding="utf-8")))
         return 0, "AC202612001~s202612345~新单~2~S001~30~36.00"
 
     in_args = {
@@ -937,10 +950,13 @@ def test_erp_purchase_inbound_po_lines_create_and_safety(tmp_path: Path, monkeyp
     assert "采购收货单号：AC202612001" in r_in["text"]
     assert "1001 入库单号：s202612345" in r_in["text"]
     exec_args = ps_calls[1]
-    assert exec_args[0] == "po-inbound-new"
-    assert "1:10:A1;2:20" in exec_args
-    assert "-AllowOver" in exec_args and "-AllowLocMismatch" in exec_args
-    assert "-Commit" in exec_args and "-Note" in exec_args and "-Remark" in exec_args
+    assert exec_args[0] == "tx-plan" and "-PlanFile" in exec_args
+    assert "-Commit" in exec_args and "-Note" not in exec_args
+    ib_plan = plan_docs[-1]
+    assert ib_plan["op"] == "po-inbound-new" and ib_plan["menu_cdbhs"] == ["010718", "011001"]
+    assert ib_plan["note"] == "赵利燕确认：PO 2026003089 入库"
+    ib_sql = "\n".join(ib_plan["stmts"])
+    assert "'加急'" in ib_sql and "over-delivery blocked" not in ib_sql and "location mismatch" not in ib_sql
 
 
 # --------------------------------------------------------------------------- security regressions
@@ -1428,10 +1444,12 @@ def test_erp_stock_pick_items_file_containment_and_large_draft(tmp_path: Path, m
     def fake_ps(_script: Path, args: list[str], timeout: float) -> tuple[int, str]:
         if args and args[0] == "ensure":
             return 0, "ok"
-        assert "-ItemsFile" in args
-        idx = args.index("-ItemsFile")
-        content = Path(args[idx + 1]).read_text(encoding="utf-8")
-        seen_counts.append(len([ln for ln in content.split(";") if ln]))
+        assert args[0] == "tx-plan" and "-PlanFile" in args
+        idx = args.index("-PlanFile")
+        plan_doc = json.loads(Path(args[idx + 1]).read_text(encoding="utf-8"))
+        assert plan_doc["op"] == "stock-new" and plan_doc["menu_cdbhs"] == ["011008"]
+        inserts = [s for s in plan_doc["stmts"] if s.startswith("INSERT kc_account_detail(")]
+        seen_counts.append(len(inserts))
         assert timeout >= erp_stock_pick.LARGE_EXEC_TIMEOUT_S
         return 0, "c0\nf202609999~2002~f~新单~350~-~350~350~350~700.0000\n[dry-run] rolled back"
 
