@@ -30,6 +30,39 @@ make_handler = _pda_server.make_handler
 parse_barcode_tokens = _pda_server.parse_barcode_tokens
 
 
+@pytest.fixture(autouse=True)
+def _isolate_smt_pda_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent any test in this module from touching live DingTalk configs or smt-write-log.jsonl."""
+    from services.erp_platform.integration.sksoft import smt_ops as _smt_ops
+
+    erp_state = tmp_path / "erp-state"
+    erp_state.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(_smt_ops, "STATE_DIR", str(erp_state))
+    monkeypatch.setattr(_smt_ops, "WRITE_LOG_PATH", str(erp_state / "smt-write-log.jsonl"))
+
+    no_targets = str(erp_state / "iqc-notify-targets.json")
+    no_env = str(tmp_path / "pilot-env.json")
+    monkeypatch.setattr(_pda_server, "DEFAULT_NOTIFY_TARGETS_FILE", no_targets)
+    monkeypatch.setattr(_pda_server, "DEFAULT_PILOT_ENV_FILE", no_env)
+
+    orig_init = _pda_server.DingTalkIqcNotifier.__init__
+
+    def _isolated_init(
+        self: Any,
+        targets_file: str | None = None,
+        pilot_env_file: str | None = None,
+        timeout_s: float = 8.0,
+    ) -> None:
+        orig_init(
+            self,
+            targets_file=no_targets if targets_file is None else targets_file,
+            pilot_env_file=no_env if pilot_env_file is None else pilot_env_file,
+            timeout_s=timeout_s,
+        )
+
+    monkeypatch.setattr(_pda_server.DingTalkIqcNotifier, "__init__", _isolated_init)
+
+
 class StubOps:
     def ping(self):
         return {"ok": True, "ms": 2}
@@ -2254,8 +2287,11 @@ def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> 
             return []
 
     ops = _NonSmtQueueOps()
-    app = SmtPdaApp(ops=ops, store=store, commit=True, erp_iqc_sync=False)
-    app.notifier.enabled = False
+    isolated_notifier = _pda_server.DingTalkIqcNotifier(
+        targets_file=str(tmp_path / "no-iqc-notify-targets.json"),
+        pilot_env_file=str(tmp_path / "no-pilot-env.json"),
+    )
+    app = SmtPdaApp(ops=ops, store=store, commit=True, notifier=isolated_notifier, erp_iqc_sync=False)
 
     # 1. queue() defaults to scope='all' (smt_only=False) so non-SMT item appears natively without extra_accept_nos patch
     q = app.queue(days=14)
@@ -2280,6 +2316,7 @@ def test_commit_iqc_decide_never_silently_creates_drill_rows(tmp_path: Path) -> 
         ok_res = app.iqc_decide({"inspector": "wyl", "result": "pass", "accept_no": "", "item_no": "N1J204M1620AQ", "qty": 0})
     assert ok_res["ok"] is True
     assert ok_res["result"]["accept_no"] == "2026005492"
+    assert ok_res["result"]["dingtalk_notify"]["sent"] is False
     committed = store.get_iqc_flow("2026005492", 1, "commit")
     assert committed is not None and committed["qc_result"] == "pass"
     assert store.list_iqc_flow(erp_mode="dry_run", limit=20) == []
