@@ -9,7 +9,8 @@ multi-table arithmetic to an LLM:
     `1002`/`1005` finished-goods inbound rows (`kc_account_master` joined on `d.id = m.id`).
   - Supply: `max(0, available_stock)` (`SUM(kc_kczz.amount_ava)`) + unposted qualified
     arrivals (ERP un-audited `1001` drafts + QMS `dbo.检验单` deduplicated by `dj_no` /
-    `送货单号` and `kc_kczz.update_date`) + outsourcing in-transit (`kc_ddjh` `item_source='X'`
+    `送货单号` against audited `1001`/`1004`/`1005`/`1006`/`1012` inbound rows and
+    `kc_kczz.update_date`) + outsourcing in-transit (`kc_ddjh` `item_source='X'`
     excluding `车间贴`/`K车间` remarks).
   - Purchase orders in transit (`cg_stock_master`/`cg_stock_detail`): display-only reference
     (`po_open_deducted=False`) + latest buyer lookup (never deducted from shortage).
@@ -73,6 +74,8 @@ QUERY_CHUNK_SIZE = 80
 REQUIRED_SHORTAGE_MENU = "010610"
 REQUIRED_STOCK_MENUS: tuple[str, ...] = ("011030", "020903")
 QMS_ELIGIBLE_DBS = frozenset({"newnuvo", "nuvo"})
+INBOUND_DEDUP_EVENT_NOS: tuple[str, ...] = ("1001", "1004", "1005", "1006", "1012")
+OTHER_INBOUND_DEDUP_EVENT_NOS: tuple[str, ...] = ("1004", "1005", "1006", "1012")
 ACTIVE_PLAN_STATUSES: tuple[str, ...] = ("发料", "已排定", "已编制")
 WORKSHOP_REMARK_MARKERS: tuple[str, ...] = ("车间贴", "K车间", "k车间")
 CLOSED_PO_STATUSES: frozenset[str] = frozenset(
@@ -471,7 +474,7 @@ def _default_qms_query(item_nos: list[str]) -> dict[str, Any]:
             "RTRIM(ISNULL(不合格处理,'')) AS disposition "
             f"FROM [{qms_db}].dbo.检验单 "
             f"WHERE 物料编码 IN ({_sql_in(chunk)}) "
-            "AND 送货日期 >= DATEADD(day, -90, GETDATE()) "
+            "AND 送货日期 >= DATEADD(day, -90, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120))) "
             "AND (RTRIM(ISNULL(检验结果,'')) = N'合格' "
             "OR ISNULL(不合格处理,'') LIKE N'%回用%' "
             "OR ISNULL(不合格处理,'') LIKE N'%特采%' "
@@ -789,8 +792,9 @@ def _query_erp_1001(
             "LEFT JOIN cg_accept_account a ON RTRIM(ISNULL(d.plan_no,'')) = RTRIM(ISNULL(a.accept_no,'')) "
             "AND d.plan_xh = a.record "
             f"WHERE m.event_no = '1001' AND RTRIM(d.item_no) IN ({_sql_in(chunk)}) "
-            "AND m.i_date >= DATEADD(day, -120, GETDATE()) "
-            "AND (RTRIM(ISNULL(m.status,'')) = '审核' OR (RTRIM(ISNULL(m.status,'')) = '新单' AND m.i_date >= DATEADD(day, -90, GETDATE())))"
+            "AND m.i_date >= DATEADD(day, -120, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120))) "
+            "AND (RTRIM(ISNULL(m.status,'')) = '审核' OR (RTRIM(ISNULL(m.status,'')) = '新单' "
+            "AND m.i_date >= DATEADD(day, -90, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120)))))"
         )
         rows, tr = _must_query(
             pipe_query,
@@ -835,6 +839,59 @@ def _query_erp_1001(
                     }
                 )
     return posted_dj, draft_qty, draft_dj, draft_details, any_trunc
+
+
+def _query_erp_other_posted_dj(
+    pipe_query: PipeQueryFn,
+    db: str,
+    item_nos: list[str],
+    *,
+    fail_on_truncate: bool,
+    warnings: list[str],
+) -> tuple[set[tuple[str, str]], bool]:
+    """Fetch distinct (item_no, dj_no) from audited non-1001 inbound types (1004/1005/1006/1012).
+
+    Kept separate from `_query_erp_1001` so:
+      - `cg_accept_account` join never collides with non-1001 `plan_no` IDs;
+      - non-1001 `新单` rows are never counted as `erp_1001_draft` (avoids double-counting outsourcing WIP);
+      - `SELECT DISTINCT` + `dj_no <> ''` keeps row volume tiny and avoids `AUX_CAP_1001` truncation;
+      - `m.event_no IN (...)` stays SARGable on SQL Server 2000 (ANSI PAD SPACE ignores trailing spaces).
+    """
+    posted_dj: set[tuple[str, str]] = set()
+    any_trunc = False
+    event_in = _sql_in(list(OTHER_INBOUND_DEDUP_EVENT_NOS))
+    event_label = "/".join(OTHER_INBOUND_DEDUP_EVENT_NOS)
+    for chunk in _chunked(item_nos, QUERY_CHUNK_SIZE):
+        sql = (
+            f"SELECT DISTINCT TOP {AUX_CAP_1001 + 1} "
+            "RTRIM(d.item_no) AS item_no, RTRIM(m.dj_no) AS dj_no "
+            "FROM kc_account_master m "
+            "JOIN kc_account_detail d ON d.id = m.id "
+            f"WHERE m.event_no IN ({event_in}) "
+            "AND RTRIM(ISNULL(m.status,'')) = '审核' "
+            "AND RTRIM(ISNULL(m.dj_no,'')) <> '' "
+            f"AND RTRIM(d.item_no) IN ({_sql_in(chunk)}) "
+            "AND m.i_date >= DATEADD(day, -120, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120)))"
+        )
+        rows, tr = _must_query(
+            pipe_query,
+            db,
+            sql,
+            AUX_CAP_1001 + 1,
+            f"查询已审其他入库去重单号（{event_label}）",
+            cap=AUX_CAP_1001,
+            fail_on_truncate=fail_on_truncate,
+            warnings=warnings,
+        )
+        any_trunc = any_trunc or tr
+        for r in rows:
+            if not isinstance(r, (list, tuple)) or len(r) < 2:
+                continue
+            item_k = _norm_key(r[0])
+            dj_k = _norm_key(r[1])
+            if item_k and dj_k:
+                posted_dj.add((item_k, dj_k))
+    return posted_dj, any_trunc
 
 
 def _query_ddjh_supply(
@@ -983,7 +1040,8 @@ def describe_tools() -> dict[str, Any]:
                 "description": (
                     "确定性订单齐套/缺料核算工具（只读）：按生产领料计划待发（kc_mrp xqsl - sfsl）精准核算，"
                     "自动剔除顶层成品与 01* 自制件、排除已成品入库单（1002/1005）、合并 ERP 未审 1001 与 QMS 检验合格/回用未过账到料"
-                    "（仅 newnuvo/nuvo，非罗孚账套诚实标注未查 QMS）、合并外协在途（kc_ddjh item_source='X' 且不含车间贴/K车间），"
+                    "（仅 newnuvo/nuvo，已审入库去重含 1001/1004/1005/1006/1012；非罗孚账套诚实标注未查 QMS）、"
+                    "合并外协在途（kc_ddjh item_source='X' 且不含车间贴/K车间），"
                     "采购在途仅展示参考绝不抵扣并带出采购员。超出 max_plan_rows 默认硬拦截（RESULT_TRUNCATED）。"
                     "回复时口径说明必须严格照实复述工具返回的 applied_rules 与 warnings。"
                 ),
@@ -1026,7 +1084,7 @@ def describe_tools() -> dict[str, Any]:
                         },
                         "include_unposted_iqc": {
                             "type": "boolean",
-                            "description": "是否计入未过账合格到料（ERP 未审 1001 + newnuvo/nuvo 下 QMS 合格/回用去重，默认 true）",
+                            "description": "是否计入未过账合格到料（ERP 未审 1001 + newnuvo/nuvo 下 QMS 合格/回用按已审 1001/1004/1005/1006/1012 去重，默认 true）",
                         },
                         "include_outsourcing": {
                             "type": "boolean",
@@ -1110,9 +1168,14 @@ def _render_markdown(
         f"剔除前缀={applied_rules['exclude_prefixes']}）"
     )
     lines.append(f"- 已成品入库排除：{'已执行' if applied_rules['exclude_finished_orders'] else '未开启'}")
+    if applied_rules["unposted_iqc_qms_checked"]:
+        posted_events_label = "/".join(applied_rules["unposted_iqc_posted_event_nos"]) or "无"
+        qms_desc = f"已查并按已审入库类型 {posted_events_label} 去重（ERP 已审 120d / 草稿与 QMS 90d）"
+    else:
+        qms_desc = "未查（未执行 QMS 去重）"
     lines.append(
         f"- 未过账合格到料：ERP 未审 1001={'已查' if applied_rules['unposted_iqc_erp_checked'] else '未开启'}；"
-        f"QMS 检验单={'已查并去重' if applied_rules['unposted_iqc_qms_checked'] else '未查'}"
+        f"QMS 检验单={qms_desc}"
     )
     lines.append(f"- 外协在途：{'已计入抵扣' if applied_rules['include_outsourcing'] else '未计入'}（{applied_rules['outsourcing_rule']}）")
     lines.append(
@@ -1324,6 +1387,11 @@ def handle_request(
         truncated = truncated or tr_1001
         erp_iqc_checked = True
         if db in QMS_ELIGIBLE_DBS:
+            other_posted_dj, tr_other = _query_erp_other_posted_dj(
+                pq, db, active_items, fail_on_truncate=fail_on_truncate, warnings=warnings
+            )
+            truncated = truncated or tr_other
+            posted_dj.update(other_posted_dj)
             q_res = qq(active_items)
             if isinstance(q_res, dict) and q_res.get("ok") is True:
                 qms_checked = True
@@ -1468,6 +1536,7 @@ def handle_request(
         "exclude_finished_orders": exclude_finished,
         "include_unposted_iqc": include_unposted,
         "unposted_iqc_erp_checked": erp_iqc_checked,
+        "unposted_iqc_posted_event_nos": list(INBOUND_DEDUP_EVENT_NOS) if qms_checked else [],
         "unposted_iqc_qms_checked": qms_checked,
         "qms_db": qms_db_used if qms_checked else None,
         "include_outsourcing": include_outsourcing,

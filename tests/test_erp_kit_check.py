@@ -54,6 +54,7 @@ def _make_pipe(
     inbound_finished: list[list[Any]] | None = None,
     stock_rows: list[list[Any]] | None = None,
     erp_1001_rows: list[list[Any]] | None = None,
+    erp_other_posted_rows: list[list[Any]] | None = None,
     ddjh_supply_rows: list[list[Any]] | None = None,
     po_rows: list[list[Any]] | None = None,
     seen_sqls: list[str] | None = None,
@@ -75,6 +76,8 @@ def _make_pipe(
             return {"ok": True, "cols": [], "rows": stock_rows or []}
         if "m.event_no = '1001'" in sql:
             return {"ok": True, "cols": [], "rows": erp_1001_rows or []}
+        if "m.event_no IN ('1004', '1005', '1006', '1012')" in sql:
+            return {"ok": True, "cols": [], "rows": erp_other_posted_rows or []}
         if "FROM kc_ddjh" in sql and "AS open_qty" in sql:
             return {"ok": True, "cols": [], "rows": ddjh_supply_rows or []}
         if "FROM cg_stock_master m" in sql:
@@ -187,10 +190,14 @@ def test_kit_check_full_deterministic_arithmetic_and_dedup(tmp_path: Path, monke
     assert res["ok"] is True
     assert res["truncated"] is False
     assert res["applied_rules"]["unposted_iqc_qms_checked"] is True
+    assert res["applied_rules"]["unposted_iqc_posted_event_nos"] == ["1001", "1004", "1005", "1006", "1012"]
     assert res["applied_rules"]["po_open_deducted"] is False
     assert res["applied_rules"]["exclude_top_level_product"] is True
     assert "TOP 2001 " in next(s for s in seen_sqls if "FROM kc_mrp m" in s)
     assert "TOP (" not in next(s for s in seen_sqls if "FROM kc_mrp m" in s)
+    other_sql = next(s for s in seen_sqls if "m.event_no IN ('1004', '1005', '1006', '1012')" in s)
+    assert "SELECT DISTINCT TOP 5001 " in other_sql
+    assert "RTRIM(ISNULL(m.dj_no,'')) <> ''" in other_sql
 
     # Check exact shortages: N7241839381AQ (100 - 0 = 100, po_open_ref=300 NOT deducted) and N0SX300HMB0AQ (100 - 51 = 49, workshop WIP NOT deducted)
     short_by_no = {it["item_no"]: it for it in res["shortage_items"]}
@@ -312,23 +319,32 @@ def test_kit_check_qms_failure_honest_warning_and_hangka_isolation(tmp_path: Pat
     assert res_fail["applied_rules"]["unposted_iqc_qms_checked"] is False
     assert any("QMS 未过账合格到料未核查成功" in w for w in res_fail["warnings"])
 
-    # hangka must NEVER call QMS (must not leak Rover QMS into Hangka)
+    # hangka must NEVER call QMS or query non-1001 audited dedup events
     qms_called = False
+    hk_sqls: list[str] = []
 
     def boom_qms(_items: list[str]) -> dict[str, Any]:
         nonlocal qms_called
         qms_called = True
         return {"ok": True, "rows": []}
 
+    pipe_hk = _make_pipe(
+        mrp_rows=[["PO.1", "02P1", "01C1", "N100", "电容", 10, 0, "发料"]],
+        stock_rows=[["N100", 2, 2, "2026-12-01 00:00:00"]],
+        seen_sqls=hk_sqls,
+    )
     res_hk = erp_kit_check.handle_request(
         {"arguments": {"db": "hangka", "orders": ["PO.1"]}, "caller": {"contact_id": "dws:zly"}},
-        pipe_query=pipe,
+        pipe_query=pipe_hk,
         qms_query=boom_qms,
     )
     assert qms_called is False
     assert res_hk["operator"] == "CKZW"
     assert res_hk["applied_rules"]["unposted_iqc_qms_checked"] is False
+    assert res_hk["applied_rules"]["unposted_iqc_posted_event_nos"] == []
+    assert not any("1004" in s for s in hk_sqls)
     assert any("未跨库查询 QMS" in w for w in res_hk["warnings"])
+    assert "未执行 QMS 去重" in res_hk["text"]
 
 
 def test_kit_check_fail_closed_truncation_perm_denied_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -419,3 +435,81 @@ def test_default_qms_query_pins_ps51_module_path(tmp_path: Path, monkeypatch: py
     bad_res = erp_kit_check._default_qms_query(["N1"])
     assert bad_res["ok"] is False
     assert "非法字符" in bad_res["error"]
+
+
+def test_kit_check_dedups_qms_against_outsourcing_and_other_inbounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for BUG-20261225-101406-1be3: 1004/1005/1006/1012 audited inbounds must dedup QMS batches."""
+    _setup_env(tmp_path, monkeypatch)
+    seen_sqls: list[str] = []
+    pipe = _make_pipe(
+        mrp_rows=[
+            ["PO.211490", "02X6000001AQ", "01X300ZB00AQ", "N0SX300ZB00AQ", "贴片板 X300主板组件", 100, 0, "新计划"],
+        ],
+        ddjh_finished=[["PO.211490", "02X6000001AQ", 100, 0, "发料"]],
+        stock_rows=[["N0SX300ZB00AQ", 54, 54, "2026-10-22 11:18:40"]],
+        erp_other_posted_rows=[
+            ["N0SX300ZB00AQ", "2101435"],
+            ["N0SX300ZB00AQ", "2101451"],
+            ["N0SX300ZB00AQ", "2101383"],
+            ["N0SX300ZB00AQ", "FIX-001"],
+            ["N0SX300ZB00AQ", "GIFT-01"],
+        ],
+        seen_sqls=seen_sqls,
+    )
+
+    def fake_qms(_items: list[str]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "rows": [
+                ["N0SX300ZB00AQ", "2101435", "2026-10-20", 2, 2, "合格", ""],
+                ["N0SX300ZB00AQ", "2101451", "2026-10-20", 98, 98, "合格", ""],
+                ["N0SX300ZB00AQ", "2101383", "2026-12-01", 10, 10, "合格", ""],
+                ["N0SX300ZB00AQ", "FIX-001", "2026-12-05", 5, 5, "合格", ""],
+                ["N0SX300ZB00AQ", "GIFT-01", "2026-12-10", 3, 3, "合格", ""],
+                ["N0SX300ZB00AQ", "REAL-UNPOSTED", "2026-12-22", 12, 12, "合格", ""],
+            ],
+        }
+
+    res = erp_kit_check.handle_request(
+        {
+            "arguments": {
+                "db": "newnuvo",
+                "orders": ["PO.211490"],
+                "products": ["02X6000001AQ"],
+                "include_outsourcing": False,
+            },
+            "caller": {"contact_id": "dws:yh"},
+        },
+        pipe_query=pipe,
+        qms_query=fake_qms,
+    )
+    assert res["ok"] is True
+    assert res["applied_rules"]["unposted_iqc_posted_event_nos"] == ["1001", "1004", "1005", "1006", "1012"]
+    row = res["shortage_items"][0]
+    assert row["item_no"] == "N0SX300ZB00AQ"
+    assert row["unposted_iqc"] == 12
+    assert row["net_shortage"] == 34  # 100 - 54 - 12
+    assert "1001/1004/1005/1006/1012" in res["text"]
+    inb_1001 = next(s for s in seen_sqls if "m.event_no = '1001'" in s)
+    assert "cg_accept_account" in inb_1001
+    other_sql = next(s for s in seen_sqls if "m.event_no IN ('1004', '1005', '1006', '1012')" in s)
+    assert "cg_accept_account" not in other_sql
+    assert "SELECT DISTINCT TOP 5001 " in other_sql
+    assert "新单" not in other_sql
+
+    res_no_iqc = erp_kit_check.handle_request(
+        {
+            "arguments": {
+                "db": "newnuvo",
+                "orders": ["PO.211490"],
+                "products": ["02X6000001AQ"],
+                "include_unposted_iqc": False,
+                "include_outsourcing": False,
+            },
+            "caller": {"contact_id": "dws:yh"},
+        },
+        pipe_query=pipe,
+        qms_query=fake_qms,
+    )
+    assert res_no_iqc["applied_rules"]["unposted_iqc_posted_event_nos"] == []
+    assert res_no_iqc["shortage_items"][0]["net_shortage"] == 46
