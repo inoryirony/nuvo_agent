@@ -837,10 +837,11 @@ def test_erp_stock_pick_large_batch_uses_items_file_and_caps_at_2000(
         )
     assert exc_max.value.code == "INVALID_ARG"
 
-    # erp.ps1 must stay pure CRLF and advertise -ItemsFile
+    # erp.ps1 must stay pure CRLF and advertise -PlanFile / -TimeoutSec (Wave 3)
     ps1_raw = (Path(__file__).resolve().parents[1] / "services" / "sksoft_erp" / "erp.ps1").read_bytes()
     assert b"\r\n" in ps1_raw and b"\n" not in ps1_raw.replace(b"\r\n", b"")
-    assert b"$ItemsFile" in ps1_raw and b"-ItemsFile" in ps1_raw
+    assert b"$PlanFile" in ps1_raw and b"-PlanFile" in ps1_raw
+    assert b"$TimeoutSec" in ps1_raw and b"-TimeoutSec" in ps1_raw
 
 
 # --------------------------------------------------------------------------- erp_purchase_inbound

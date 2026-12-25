@@ -532,6 +532,8 @@ def erp_exec_tx_plan(
             "-SessionFile",
             str(session_file),
         ]
+        if timeout_sec > 35:
+            cli_args.extend(["-TimeoutSec", str(min(240, max(20, int(timeout_sec) - 10)))])
         if commit:
             cli_args.append("-Commit")
         if exec_fn is None:
@@ -566,6 +568,8 @@ def run_tx_plan_via_ps(
             "-SessionFile",
             str(session_file),
         ]
+        if timeout_s > 35:
+            cli_args.extend(["-TimeoutSec", str(min(240, max(20, int(timeout_s) - 10)))])
         if commit:
             cli_args.append("-Commit")
         return ps_runner(erp_cli_path, cli_args, timeout_s)

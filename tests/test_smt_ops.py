@@ -456,6 +456,67 @@ class TestSmtOps(unittest.TestCase):
             self.assertEqual(boom_ops.resolve_accept_client_no("2026000001", 1), "")
         self.assertEqual(len(cm.output), 3)
 
+    def test_default_erp_smt_runner_uses_tx_plan_file_and_cleans_up(self):
+        import json
+        from unittest.mock import MagicMock, patch
+
+        sess_file = os.path.join(self._td.name, "erp-wly-newnuvo.json")
+        captured: dict[str, Any] = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            pf_idx = cmd.index("-PlanFile") + 1
+            pf = cmd[pf_idx]
+            captured["plan_path"] = pf
+            with open(pf, encoding="utf-8") as fh:
+                captured["plan_data"] = json.loads(fh.read())
+            return MagicMock(returncode=0, stdout="NUVO_SMT_ACCEPT~2026009999~END\n[committed]", stderr="")
+
+        with (
+            patch.object(_smt_ops, "_ensure_fresh_session"),
+            patch("os.path.isfile", return_value=True),
+            patch("subprocess.run", side_effect=_fake_run),
+        ):
+            res = _smt_ops.default_erp_smt_runner(
+                "smt-accept-new",
+                {
+                    "po_no": "2026003466",
+                    "po_xh": 1,
+                    "qty": "5",
+                    "delivery_no": "DN-TEST",
+                    "client_no": "20061",
+                    "item_no": "IT1",
+                },
+                "newnuvo",
+                "PDA收货测试",
+                sess_file,
+            )
+        self.assertEqual(res["returncode"], 0)
+        cmd = captured["cmd"]
+        self.assertIn("tx-plan", cmd)
+        self.assertIn("-TimeoutSec", cmd)
+        self.assertEqual(cmd[cmd.index("-TimeoutSec") + 1], "35")
+        self.assertIn("-Commit", cmd)
+        self.assertNotIn("-SmtJsonB64", cmd)
+        self.assertNotIn("-Note", cmd)
+        self.assertEqual(captured["plan_data"]["op"], "smt-accept-new")
+        self.assertEqual(captured["plan_data"]["note"], "PDA收货测试")
+        self.assertFalse(os.path.exists(captured["plan_path"]))
+
+        with (
+            patch.object(_smt_ops, "_ensure_fresh_session"),
+            patch("os.path.isfile", return_value=True),
+        ):
+            with self.assertRaises(SmtOpsError) as ctx_bad:
+                _smt_ops.default_erp_smt_runner(
+                    "smt-accept-new",
+                    {"po_no": "BAD;SQL", "po_xh": 1, "qty": "1", "delivery_no": "D", "client_no": "C", "item_no": "I"},
+                    "newnuvo",
+                    "PDA收货测试",
+                    sess_file,
+                )
+            self.assertEqual(ctx_bad.exception.code, "invalid_smt_payload")
+
     def test_pipe_client_timeout_parameter(self):
         client = _smt_ops.ErpPipeClient(pipe_path=os.path.join(self._td.name, "nonexistent.pipe"), timeout_s=0.15, retries=50)
         with self.assertRaises(SmtOpsError) as ctx:

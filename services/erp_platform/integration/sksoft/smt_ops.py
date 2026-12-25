@@ -16,8 +16,8 @@ Design principles:
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as _dt
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +25,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -459,6 +460,49 @@ def _ensure_fresh_session(
         )
 
 
+_ERP_SQL_LOCK = threading.Lock()
+_ERP_SQL_CACHE: dict[str, Any] = {}
+
+
+def _load_erp_sql(ps1_path: str = ERP_PS1_PATH) -> Any:
+    """Import `services.sksoft_erp.erp_sql` with thread-safe, path-keyed file fallback."""
+    try:
+        from services.sksoft_erp import erp_sql as mod
+
+        return mod
+    except ImportError as exc:
+        import importlib.util
+        from pathlib import Path
+
+        candidates = [
+            Path(ps1_path).resolve().parent / "erp_sql.py",
+            Path(__file__).resolve().parents[3] / "sksoft_erp" / "erp_sql.py",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                resolved = str(cand.resolve())
+                with _ERP_SQL_LOCK:
+                    cached = _ERP_SQL_CACHE.get(resolved)
+                    if cached is not None:
+                        return cached
+                    mod_name = f"_nuvo_erp_sql_{hashlib.sha256(resolved.encode('utf-8')).hexdigest()[:12]}"
+                    spec = importlib.util.spec_from_file_location(mod_name, resolved)
+                    if spec and spec.loader:
+                        mod = importlib.util.module_from_spec(spec)
+                        sys.modules[mod_name] = mod
+                        try:
+                            spec.loader.exec_module(mod)
+                        except Exception:
+                            sys.modules.pop(mod_name, None)
+                            raise
+                        _ERP_SQL_CACHE[resolved] = mod
+                        return mod
+        raise SmtOpsError(
+            "erp_sql_missing",
+            "未找到 erp_sql.py，无法构建 tx-plan 事务计划",
+        ) from exc
+
+
 def default_erp_smt_runner(
     command: str,
     payload: dict[str, Any],
@@ -467,7 +511,7 @@ def default_erp_smt_runner(
     session_file: str,
     ps1_path: str = ERP_PS1_PATH,
 ) -> dict[str, Any]:
-    """Commit a dedicated guarded SMT verb (`smt-accept-new` / `smt-accept-to-1001`) via erp.ps1."""
+    """Commit a guarded SMT write (`smt-accept-*`) via Python `erp_sql.py` + `erp.ps1 tx-plan`."""
     if not session_file:
         raise SmtOpsError(
             "session_file_required",
@@ -481,26 +525,40 @@ def default_erp_smt_runner(
         )
     if len(_clean(note)) < 4:
         raise SmtOpsError("note_required", "实写提交(-Commit)必须提供至少 4 字审批/业务说明 (-Note)")
-    b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        ps1_path,
-        command,
-        "-Database",
-        db,
-        "-SessionFile",
-        session_file,
-        "-SmtJsonB64",
-        b64,
-        "-Commit",
-        "-Note",
-        note,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45)
+    erp_sql = _load_erp_sql(ps1_path)
+    builders = {
+        "smt-accept-new": erp_sql.build_smt_accept_new_plan,
+        "smt-accept-batch": erp_sql.build_smt_accept_batch_plan,
+        "smt-accept-to-1001": erp_sql.build_smt_accept_to_1001_plan,
+    }
+    builder = builders.get(command)
+    if builder is None:
+        raise SmtOpsError("unsupported_erp_command", f"不支持的 SMT 写入命令: {command}")
+    try:
+        plan = builder(payload, note=note)
+        erp_sql.validate_tx_plan_size(plan)
+    except ValueError as exc:
+        raise SmtOpsError("invalid_smt_payload", f"SMT 事务计划校验失败 ({command}): {exc}") from exc
+    with erp_sql.write_tx_plan_file(plan) as plan_file:
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            ps1_path,
+            "tx-plan",
+            "-PlanFile",
+            str(plan_file),
+            "-Database",
+            db,
+            "-SessionFile",
+            session_file,
+            "-TimeoutSec",
+            "35",
+            "-Commit",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=55)
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
     if proc.returncode != 0:
@@ -509,7 +567,7 @@ def default_erp_smt_runner(
             hint = "（检测到非交互会话 SMB/NTLM 隔离错误 5：实写提交须在宿主机交互桌面会话或交互服务中运行）"
         raise SmtOpsError(
             "erp_commit_failed",
-            f"erp.ps1 {command} 提交失败 (rc={proc.returncode}){hint}: {stdout or stderr}",
+            f"erp.ps1 tx-plan ({command}) 提交失败 (rc={proc.returncode}){hint}: {stdout or stderr}",
             {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr, "command": command},
         )
     return {"returncode": proc.returncode, "stdout": stdout, "stderr": stderr, "command": command}

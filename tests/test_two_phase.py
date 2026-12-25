@@ -953,9 +953,21 @@ def test_ps1_hardening_invariants_and_encodings() -> None:
     assert erp_raw.startswith(b"\xef\xbb\xbf") and b"\r\n" in erp_raw
     erp_src = erp_raw[3:].decode("utf-8")
 
-    # Merged live drift preserved
-    assert "'smt-accept-batch' {" in erp_src
-    assert "NUVO_SMT_SPLIT~" in erp_src
+    # Retired legacy direct write verbs must be gone; SMT/stock logic lives in erp_sql.py + tx-plan policy
+    erp_sql_src = (repo / "services" / "sksoft_erp" / "erp_sql.py").read_text(encoding="utf-8")
+    for retired in (
+        "'po-new' {",
+        "'po-status' {",
+        "'stock-new' {",
+        "'po-inbound-new' {",
+        "'smt-accept-new' {",
+        "'smt-accept-batch' {",
+        "'smt-accept-to-1001' {",
+    ):
+        assert retired not in erp_src
+    for policy_op in ("'smt-accept-new'", "'smt-accept-batch'", "'smt-accept-to-1001'"):
+        assert policy_op in erp_src
+    assert "NUVO_SMT_SPLIT~" in erp_sql_src
     # TDS EOM fail-closed + Show-Result 0xAA/0xAB + DONE=9
     assert "$script:SawEom = $eom" in erp_src
     assert "missing TDS EOM" in erp_src
@@ -970,17 +982,16 @@ def test_ps1_hardening_invariants_and_encodings() -> None:
     # Test-Permit unified & atomic session write
     assert "AND qx=1 AND ks=1" in erp_src
     assert "Write-TextAtomic $SessionFile" in erp_src
-    # Locking & authoritative PO join & po-confirm verification (now in erp_sql.py) & promote guard
-    erp_sql_src = (repo / "services" / "sksoft_erp" / "erp_sql.py").read_text(encoding="utf-8")
+    # Locking & authoritative PO join & po-confirm verification & promote guard (now in erp_sql.py)
     assert "expected_line_count" in erp_sql_src
     assert "expected_total_amount" in erp_sql_src
     assert "expected_total_qty" in erp_sql_src
     assert "detail status already confirmed or closed" in erp_sql_src
-    assert "promote=true requires non-empty iqc_inspector" in erp_src
-    assert "at most one split line is allowed" in erp_src
-    assert "Truncate-Cp936 ('少入:' + $qReason) 30" in erp_src
-    assert "if($r.has_price)" in erp_src
-    assert "NOT LIKE ''%[^0-9]%'' COLLATE Chinese_PRC_BIN" in erp_src
+    assert "promote=true requires non-empty iqc_inspector" in erp_sql_src
+    assert "at most one split line is allowed" in erp_sql_src
+    assert 'truncate_cp936(f"少入:{q_reason}", 30)' in erp_sql_src
+    assert "if has_price or" in erp_sql_src
+    assert "NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN" in erp_sql_src
     assert "WHERE RTRIM(m.stock_no)=" not in erp_src
     assert "WHERE RTRIM(d.plan_no)=" not in erp_src
     assert "WHERE RTRIM(order_no)=" not in erp_src

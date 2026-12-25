@@ -1769,3 +1769,583 @@ def build_po_inbound_new_plan(
         target=f"{po}/{dj}",
         note=str(note or "").strip(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 3: SMT PDA receiving / batch receiving / putaway-to-1001 builders
+# ---------------------------------------------------------------------------
+
+
+_SMT_CTRL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _clean_smt_text(
+    val: Any,
+    field: str,
+    max_bytes: int = 0,
+    *,
+    required: bool = False,
+    default: str = "",
+    strip_semicolon: bool = False,
+) -> str:
+    """Normalize single-line SMT text, guard control/placeholder tokens, and verify CP936 width."""
+    if val is None:
+        text = ""
+    else:
+        raw = str(val)
+        if _SMT_CTRL_RE.search(raw):
+            raise ValueError(f"{field} contains forbidden control character")
+        pattern = r"[\x00\r\n;]" if strip_semicolon else r"[\x00\r\n]"
+        text = re.sub(pattern, " ", raw).strip()
+    if not text:
+        text = default
+    if required and not text:
+        raise ValueError(f"{field} is required")
+    if "{{" in text or "}}" in text:
+        raise ValueError(f"{field} contains forbidden placeholder delimiter")
+    if max_bytes > 0:
+        validate_cp936_field(field, text, max_bytes)
+    return text
+
+
+_SMT_BAD_ID_RE = re.compile(r"[\s;'\"\\]|--|/\*|\*/")
+
+
+def _clean_smt_id(
+    val: Any,
+    field: str,
+    max_bytes: int = 0,
+    *,
+    required: bool = False,
+    default: str = "",
+) -> str:
+    """Validate identifier-like SMT fields (no whitespace, quotes, semicolons, or comments)."""
+    text = _clean_smt_text(val, field, max_bytes, required=required, default=default)
+    if text and _SMT_BAD_ID_RE.search(text):
+        raise ValueError(f"{field} contains forbidden characters")
+    return text
+
+
+def _parse_smt_pos_int(val: Any, field: str) -> int:
+    num = _parse_int(field, val)
+    if num <= 0:
+        raise ValueError(f"{field} must be > 0")
+    return num
+
+
+def _parse_smt_nonneg_int(val: Any, field: str) -> int:
+    num = _parse_int(field, val)
+    if num < 0:
+        raise ValueError(f"{field} must be >= 0")
+    return num
+
+
+def _parse_smt_pos_dec(val: Any, field: str, max_scale: int = 6) -> Decimal:
+    quant = Decimal("1").scaleb(-max_scale)
+    dec = _parse_dec(field, val).quantize(quant, rounding=ROUND_HALF_UP)
+    if dec <= 0 or dec >= Decimal("1000000000"):
+        raise ValueError(f"{field} must be > 0 and < 1e9")
+    return dec
+
+
+def _parse_smt_nonneg_dec(val: Any, field: str, max_scale: int = 6) -> Decimal:
+    quant = Decimal("1").scaleb(-max_scale)
+    dec = _parse_dec(field, val).quantize(quant, rounding=ROUND_HALF_UP)
+    if dec < 0 or dec >= Decimal("1000000000"):
+        raise ValueError(f"{field} must be >= 0 and < 1e9")
+    return dec
+
+
+def _validate_smt_date(val: Any, field: str) -> str:
+    s = "" if val is None else str(val).strip()
+    if not s:
+        return date.today().isoformat()
+    return validate_date_ymd(field, s)
+
+
+def _smt_accept_no_alloc_stmts(yr_lit: str) -> list[str]:
+    return [
+        "DECLARE @accept_no CHAR(10)",
+        f"SELECT @accept_no = {yr_lit} + RIGHT('000000' + "
+        "CAST(ISNULL(MAX(CAST(SUBSTRING(accept_no,5,6) AS INT)),0) + 1 AS VARCHAR(6)), 6) "
+        "FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+        f"WHERE SUBSTRING(accept_no,1,4) = {yr_lit} AND LEN(RTRIM(accept_no)) = 10 "
+        "AND SUBSTRING(accept_no,5,6) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
+    ]
+
+
+def _smt_po_guard_stmts(
+    *,
+    po_no: str,
+    po_xh: int,
+    client_no: str,
+    item_no: str,
+    deliv_no: str,
+    qty_lit: str,
+    allow_over: bool,
+) -> list[str]:
+    po_lit = sql_lit(po_no)
+    client_lit = sql_lit(client_no)
+    item_lit = sql_lit(item_no)
+    deliv_lit = sql_lit(deliv_no)
+    stmts = [
+        "IF NOT EXISTS (SELECT 1 FROM cg_stock_master m WITH (UPDLOCK, HOLDLOCK) "
+        "JOIN cg_stock_detail d WITH (UPDLOCK, HOLDLOCK) ON m.stock_no = d.stock_no "
+        f"WHERE m.stock_no={po_lit} AND d.record={po_xh} AND m.client_no={client_lit} "
+        f"AND d.item_no={item_lit} AND RTRIM(ISNULL(m.status,''))='已确认' "
+        "AND RTRIM(ISNULL(d.status,'')) NOT IN ('已完成','已取消','中止','关闭')) "
+        "BEGIN RAISERROR('po_not_confirmed_or_closed', 16, 1); ROLLBACK TRAN; RETURN END",
+        "IF EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+        f"WHERE stock_no={po_lit} AND stock_xh={po_xh} "
+        f"AND RTRIM(ISNULL(custom2,''))={deliv_lit}) "
+        "BEGIN RAISERROR('duplicate_delivery_scan', 16, 1); ROLLBACK TRAN; RETURN END",
+    ]
+    if not allow_over:
+        stmts.append(
+            "IF EXISTS (SELECT 1 FROM cg_stock_detail d WITH (UPDLOCK, HOLDLOCK) "
+            f"WHERE d.stock_no={po_lit} AND d.record={po_xh} AND {qty_lit} > "
+            "(ISNULL(d.amount,0) - ISNULL(d.delivery_amount,0) - "
+            "ISNULL((SELECT SUM(ISNULL(a.should_amount,0)) FROM cg_accept_account a WITH (UPDLOCK, HOLDLOCK) "
+            "WHERE a.stock_no=d.stock_no AND a.stock_xh=d.record "
+            "AND RTRIM(ISNULL(a.status,'')) IN ('新单','可入库','检验') "
+            "AND ISNULL(a.should_amount,0) > 0), 0) + 0.0001)) "
+            "BEGIN RAISERROR('over_delivery_blocked', 16, 1); ROLLBACK TRAN; RETURN END"
+        )
+    return stmts
+
+
+def _smt_accept_insert_stmts(
+    *,
+    record_idx: int,
+    po_no: str,
+    po_xh: int,
+    client_no: str,
+    item_no: str,
+    dt_lit: str,
+    wh_lit: str,
+    qty_lit: str,
+    unit_lit: str,
+    mcode_lit: str,
+    sman_lit: str,
+    rmk_sql: str,
+    deliv_lit: str,
+) -> list[str]:
+    return [
+        "INSERT INTO cg_accept_account (accept_no, record, client_no, stock_no, stock_xh, "
+        "accept_date, item_no, unit, price, money_code, should_amount, fact_amount, refuse_amount, "
+        "amount, money, check_info, check_man, check_date, check_result, store_no, store_man, "
+        "stock_man, invoice_bz, status, remark, custom2) "
+        f"SELECT @accept_no, {record_idx}, m.client_no, m.stock_no, d.record, {dt_lit}, d.item_no, "
+        f"COALESCE(NULLIF(RTRIM(ISNULL(d.unit,'')),''), RTRIM(ISNULL(i.unit,'')), {unit_lit}), "
+        "COALESCE(NULLIF(d.price_tax,0), NULLIF(d.price,0), 0), "
+        f"COALESCE(NULLIF(RTRIM(ISNULL(m.money_code,'')),''), {mcode_lit}), "
+        f"{qty_lit}, {qty_lit}, 0, {qty_lit}, "
+        f"ROUND(COALESCE(NULLIF(d.price_tax,0), NULLIF(d.price,0), 0) * {qty_lit}, 2), "
+        f"'', '', NULL, 'n', {wh_lit}, '', "
+        f"COALESCE(NULLIF(RTRIM(ISNULL(m.stock_man,'')),''), {sman_lit}), "
+        f"'n', '新单', {rmk_sql}, {deliv_lit} "
+        "FROM cg_stock_master m WITH (UPDLOCK, HOLDLOCK) "
+        "JOIN cg_stock_detail d WITH (UPDLOCK, HOLDLOCK) ON m.stock_no = d.stock_no "
+        "JOIN jc_itemdata i ON d.item_no = i.item_no "
+        f"WHERE m.stock_no={sql_lit(po_no)} AND d.record={po_xh} "
+        f"AND m.client_no={sql_lit(client_no)} AND d.item_no={sql_lit(item_no)} "
+        "AND RTRIM(ISNULL(m.status,''))='已确认' "
+        "AND RTRIM(ISNULL(d.status,'')) NOT IN ('已完成','已取消','中止','关闭')",
+        "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('po_insert_mismatch', 16, 1); ROLLBACK TRAN; RETURN END",
+    ]
+
+
+def build_smt_accept_new_plan(payload: dict[str, Any], *, note: str = "") -> TxPlan:
+    """Build TxPlan for `smt-accept-new` (010718 -> `cg_accept_account`, `status='新单'`)."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    po_no = _clean_smt_id(payload.get("po_no"), "po_no", 20, required=True)
+    po_xh = _parse_smt_pos_int(payload.get("po_xh"), "po_xh")
+    qty = _parse_smt_pos_dec(payload.get("qty"), "qty", max_scale=4)
+    if payload.get("price") is not None and str(payload.get("price")).strip() != "":
+        _parse_smt_nonneg_dec(payload.get("price"), "price", max_scale=6)
+    deliv_no = _clean_smt_text(payload.get("delivery_no"), "delivery_no", 30, required=True)
+    dt_str = _validate_smt_date(payload.get("accept_date"), "accept_date")
+    yr = dt_str[:4]
+    wh = _clean_smt_id(payload.get("warehouse"), "warehouse", 16, default="01")
+    client_no = _clean_smt_id(payload.get("client_no"), "client_no", 20, required=True)
+    item_no = _clean_smt_id(payload.get("item_no"), "item_no", 40, required=True)
+    unit = _clean_smt_text(payload.get("unit"), "unit", 20)
+    m_code = _clean_smt_text(payload.get("money_code"), "money_code", 10, default="RMB")
+    s_man = _clean_smt_text(payload.get("stock_man"), "stock_man", 20)
+    rmk = _clean_smt_text(payload.get("remark"), "remark", 60)
+    rmk_sql = sql_lit(rmk) if rmk else f"'PDA扫码收货:' + {SESSION_BH_LIT}"
+    allow_over = bool(payload.get("allow_over"))
+
+    qty_lit = num_lit(qty)
+    wh_lit = sql_lit(wh)
+    stmts: list[str] = [
+        f"IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse={wh_lit}) "
+        "BEGIN RAISERROR('unknown_warehouse', 16, 1); ROLLBACK TRAN; RETURN END",
+        *_smt_po_guard_stmts(
+            po_no=po_no,
+            po_xh=po_xh,
+            client_no=client_no,
+            item_no=item_no,
+            deliv_no=deliv_no,
+            qty_lit=qty_lit,
+            allow_over=allow_over,
+        ),
+        *_smt_accept_no_alloc_stmts(sql_lit(yr)),
+        *_smt_accept_insert_stmts(
+            record_idx=1,
+            po_no=po_no,
+            po_xh=po_xh,
+            client_no=client_no,
+            item_no=item_no,
+            dt_lit=sql_lit(dt_str),
+            wh_lit=wh_lit,
+            qty_lit=qty_lit,
+            unit_lit=sql_lit(unit),
+            mcode_lit=sql_lit(m_code),
+            sman_lit=sql_lit(s_man),
+            rmk_sql=rmk_sql,
+            deliv_lit=sql_lit(deliv_no),
+        ),
+    ]
+    return TxPlan(
+        op="smt-accept-new",
+        menu_cdbhs=("010718",),
+        stmts=tuple(stmts),
+        verify_sql="SELECT 'NUVO_SMT_ACCEPT~' + RTRIM(@accept_no) + '~END'",
+        target=f"{po_no}#{po_xh}",
+        note=str(note or "").strip(),
+    )
+
+
+def build_smt_accept_batch_plan(payload: dict[str, Any], *, note: str = "") -> TxPlan:
+    """Build TxPlan for `smt-accept-batch` (010718 -> 1..50 lines under one `accept_no`)."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    deliv_no = _clean_smt_text(payload.get("delivery_no"), "delivery_no", 30, required=True)
+    dt_str = _validate_smt_date(payload.get("accept_date"), "accept_date")
+    yr = dt_str[:4]
+    wh = _clean_smt_id(payload.get("warehouse"), "warehouse", 16, default="01")
+    client_no = _clean_smt_id(payload.get("client_no"), "client_no", 20, required=True)
+    rmk = _clean_smt_text(payload.get("remark"), "remark", 60)
+    top_rmk_sql = sql_lit(rmk) if rmk else f"'PDA批量收货:' + {SESSION_BH_LIT}"
+    allow_over = bool(payload.get("allow_over"))
+    lines = payload.get("lines")
+    if not isinstance(lines, list) or not (1 <= len(lines) <= 50):
+        raise ValueError("delivery_no, client_no, and 1..50 lines are required")
+
+    wh_lit = sql_lit(wh)
+    stmts: list[str] = [
+        f"IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse={wh_lit}) "
+        "BEGIN RAISERROR('unknown_warehouse', 16, 1); ROLLBACK TRAN; RETURN END",
+    ]
+    insert_stmts: list[str] = []
+    seen_keys: set[str] = set()
+    for rec_idx, ln in enumerate(lines, start=1):
+        if not isinstance(ln, dict):
+            raise ValueError(f"line {rec_idx} must be a dict")
+        po_no = _clean_smt_id(ln.get("po_no"), f"lines[{rec_idx - 1}].po_no", 20, required=True)
+        po_xh = _parse_smt_pos_int(ln.get("po_xh"), f"lines[{rec_idx - 1}].po_xh")
+        ln_client = _clean_smt_id(ln.get("client_no"), f"lines[{rec_idx - 1}].client_no", 20, default=client_no)
+        if ln_client != client_no:
+            raise ValueError(f"mixed_suppliers_blocked at line {rec_idx}")
+        key = f"{po_no}#{po_xh}"
+        if key in seen_keys:
+            raise ValueError(f"invalid or duplicate po line: {key}")
+        seen_keys.add(key)
+        item_no = _clean_smt_id(ln.get("item_no"), f"lines[{rec_idx - 1}].item_no", 40, required=True)
+        qty = _parse_smt_pos_dec(ln.get("qty"), f"lines[{rec_idx - 1}].qty", max_scale=4)
+        if ln.get("price") is not None and str(ln.get("price")).strip() != "":
+            _parse_smt_nonneg_dec(ln.get("price"), f"lines[{rec_idx - 1}].price", max_scale=6)
+        unit = _clean_smt_text(ln.get("unit"), f"lines[{rec_idx - 1}].unit", 20)
+        m_code = _clean_smt_text(ln.get("money_code"), f"lines[{rec_idx - 1}].money_code", 10, default="RMB")
+        s_man = _clean_smt_text(ln.get("stock_man"), f"lines[{rec_idx - 1}].stock_man", 20)
+        ln_rmk = _clean_smt_text(ln.get("remark"), f"lines[{rec_idx - 1}].remark", 60)
+        ln_rmk_sql = sql_lit(ln_rmk) if ln_rmk else top_rmk_sql
+
+        qty_lit = num_lit(qty)
+        stmts.extend(
+            _smt_po_guard_stmts(
+                po_no=po_no,
+                po_xh=po_xh,
+                client_no=client_no,
+                item_no=item_no,
+                deliv_no=deliv_no,
+                qty_lit=qty_lit,
+                allow_over=allow_over,
+            )
+        )
+        insert_stmts.extend(
+            _smt_accept_insert_stmts(
+                record_idx=rec_idx,
+                po_no=po_no,
+                po_xh=po_xh,
+                client_no=client_no,
+                item_no=item_no,
+                dt_lit=sql_lit(dt_str),
+                wh_lit=wh_lit,
+                qty_lit=qty_lit,
+                unit_lit=sql_lit(unit),
+                mcode_lit=sql_lit(m_code),
+                sman_lit=sql_lit(s_man),
+                rmk_sql=ln_rmk_sql,
+                deliv_lit=sql_lit(deliv_no),
+            )
+        )
+
+    stmts.extend(_smt_accept_no_alloc_stmts(sql_lit(yr)))
+    stmts.extend(insert_stmts)
+    return TxPlan(
+        op="smt-accept-batch",
+        menu_cdbhs=("010718",),
+        stmts=tuple(stmts),
+        verify_sql="SELECT 'NUVO_SMT_ACCEPT~' + RTRIM(@accept_no) + '~END'",
+        target=f"{deliv_no}({len(lines)}行)",
+        note=str(note or "").strip(),
+    )
+
+
+def build_smt_accept_to_1001_plan(payload: dict[str, Any], *, note: str = "") -> TxPlan:
+    """Build TxPlan for `smt-accept-to-1001` (011001 -> optional promote/split/adjust + 1001 draft)."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a dict")
+    acc_no = _clean_smt_id(payload.get("accept_no"), "accept_no", 10, required=True)
+    wh = _clean_smt_id(payload.get("warehouse"), "warehouse", 16, default="01")
+    client_no = _clean_smt_id(payload.get("client_no"), "client_no", 20, required=True)
+    dept_no = _clean_smt_id(payload.get("dept_no"), "dept_no", 16, default="0111")
+    dj_val = _clean_smt_text(payload.get("dj_no"), "dj_no", 10)
+    rmk = _clean_smt_text(payload.get("remark"), "remark", 100)
+    today = _validate_smt_date(payload.get("bill_date"), "bill_date")
+    yr = today[:4]
+    chk_man = _clean_smt_text(payload.get("iqc_inspector"), "iqc_inspector", 10)
+    chk_info = _clean_smt_text(payload.get("iqc_note"), "iqc_note", 60, default="PDA-IQC合格放行")
+    req_lines = payload.get("lines")
+    if not isinstance(req_lines, list) or not (1 <= len(req_lines) <= 50):
+        raise ValueError("accept_no, client_no and 1..50 lines are required")
+
+    has_promote = any(isinstance(ln, dict) and bool(ln.get("promote")) for ln in req_lines)
+    if has_promote and not chk_man:
+        raise ValueError("promote=true requires non-empty iqc_inspector")
+
+    acc_lit = sql_lit(acc_no)
+    wh_lit = sql_lit(wh)
+    client_lit = sql_lit(client_no)
+    dept_lit = sql_lit(dept_no)
+    stmts: list[str] = [
+        f"IF NOT EXISTS (SELECT 1 FROM kc_warehouse WHERE warehouse={wh_lit}) "
+        "BEGIN RAISERROR('unknown_warehouse', 16, 1); ROLLBACK TRAN; RETURN END",
+        f"IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no={dept_lit}) "
+        "BEGIN RAISERROR('unknown_dept', 16, 1); ROLLBACK TRAN; RETURN END",
+    ]
+    detail_stmts: list[str] = []
+    seen_xh: set[int] = set()
+    seen_plan_xh: set[int] = set()
+    has_split = False
+    split_count = 0
+
+    for idx, ln in enumerate(req_lines, start=1):
+        if not isinstance(ln, dict):
+            raise ValueError(f"line {idx} must be a dict")
+        xh = _parse_smt_pos_int(ln.get("xh"), f"lines[{idx - 1}].xh")
+        plan_xh = _parse_smt_pos_int(ln.get("plan_xh"), f"lines[{idx - 1}].plan_xh")
+        if xh in seen_xh or plan_xh in seen_plan_xh:
+            raise ValueError("duplicate xh or plan_xh in lines")
+        seen_xh.add(xh)
+        seen_plan_xh.add(plan_xh)
+
+        amt = _parse_smt_pos_dec(ln.get("amount"), f"lines[{idx - 1}].amount", max_scale=4)
+        prc = _parse_smt_nonneg_dec(ln.get("price"), f"lines[{idx - 1}].price", max_scale=6)
+        q_mode = _clean_smt_text(ln.get("qty_mode"), f"lines[{idx - 1}].qty_mode", default="exact").lower()
+        if q_mode not in ("exact", "split", "adjust"):
+            raise ValueError(f"invalid qty_mode: {q_mode!r}")
+
+        orig_amt_raw = ln.get("orig_amount")
+        if orig_amt_raw is not None and str(orig_amt_raw).strip() != "":
+            orig_amt = _parse_smt_nonneg_dec(orig_amt_raw, f"lines[{idx - 1}].orig_amount")
+        else:
+            orig_amt = amt
+
+        split_rem_raw = ln.get("split_remainder")
+        if split_rem_raw is not None and str(split_rem_raw).strip() != "":
+            split_rem = _parse_smt_nonneg_dec(split_rem_raw, f"lines[{idx - 1}].split_remainder")
+        else:
+            split_rem = Decimal("0")
+
+        stock_xh_raw = ln.get("stock_xh")
+        if stock_xh_raw is not None and str(stock_xh_raw).strip() != "":
+            stock_xh = _parse_smt_nonneg_int(stock_xh_raw, f"lines[{idx - 1}].stock_xh")
+        else:
+            stock_xh = 0
+
+        q_reason = _clean_smt_text(ln.get("qty_reason"), f"lines[{idx - 1}].qty_reason", 40, strip_semicolon=True)
+        if q_mode == "split" and (split_rem <= 0 or len(req_lines) != 1):
+            raise ValueError("split requires single line and positive split_remainder")
+
+        mny = (prc * amt).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        ino = _clean_smt_id(ln.get("item_no"), f"lines[{idx - 1}].item_no", 40, required=True)
+        loc = _clean_smt_text(ln.get("location"), f"lines[{idx - 1}].location", 40, required=True)
+        ord_no = _clean_smt_id(ln.get("order_no"), f"lines[{idx - 1}].order_no", 20)
+        promote = bool(ln.get("promote"))
+
+        ino_lit = sql_lit(ino)
+        loc_lit = sql_lit(loc)
+        ord_lit = sql_lit(ord_no)
+        amt_lit = num_lit(amt)
+        prc_lit = num_lit(prc)
+        mny_lit = num_lit(mny, 2)
+
+        stmts.append(
+            f"IF (SELECT COUNT(*) FROM kc_kczz WHERE item_no={ino_lit} AND warehouse={wh_lit}) > 1 "
+            "BEGIN RAISERROR('multi_location_redline', 16, 1); ROLLBACK TRAN; RETURN END"
+        )
+        stmts.append(
+            "IF EXISTS (SELECT 1 FROM kc_account_detail d WITH (UPDLOCK, HOLDLOCK) "
+            "JOIN kc_account_master m ON d.id = m.id "
+            f"WHERE d.plan_no={acc_lit} AND d.plan_xh={plan_xh} AND m.event_no='1001') "
+            "BEGIN RAISERROR('duplicate_1001_blocked', 16, 1); ROLLBACK TRAN; RETURN END"
+        )
+        if ord_no and stock_xh > 0:
+            tot_need = (amt + split_rem) if q_mode == "split" else amt
+            tot_need_lit = num_lit(tot_need)
+            stmts.extend(
+                [
+                    f"DECLARE @po_qty_{xh} DECIMAL(18,4), @po_deliv_{xh} DECIMAL(18,4), @other_open_{xh} DECIMAL(18,4)",
+                    f"SELECT @po_qty_{xh} = ISNULL(amount,0), @po_deliv_{xh} = ISNULL(delivery_amount,0) "
+                    f"FROM cg_stock_detail WITH (UPDLOCK, HOLDLOCK) WHERE stock_no={ord_lit} AND record={stock_xh}",
+                    f"SELECT @other_open_{xh} = ISNULL(SUM(CASE WHEN ISNULL(amount,0) > 0 THEN ISNULL(amount,0) "
+                    "ELSE ISNULL(should_amount,0) END), 0) FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+                    f"WHERE stock_no={ord_lit} AND stock_xh={stock_xh} "
+                    "AND RTRIM(ISNULL(status,'')) IN ('新单','可入库','检验') "
+                    f"AND NOT (accept_no={acc_lit} AND record={plan_xh})",
+                    f"IF ISNULL(@po_qty_{xh}, 0) > 0 AND "
+                    f"(@po_deliv_{xh} + ISNULL(@other_open_{xh}, 0) + {tot_need_lit}) > (@po_qty_{xh} + 0.0001) "
+                    "BEGIN RAISERROR('over_po_qty_blocked', 16, 1); ROLLBACK TRAN; RETURN END",
+                ]
+            )
+        if q_mode == "split" and split_rem > 0:
+            split_count += 1
+            if split_count > 1:
+                raise ValueError("at most one split line is allowed per smt-accept-to-1001 call")
+            has_split = True
+            rem_lit = num_lit(split_rem)
+            rem_mny = (prc * split_rem).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            rem_mny_lit = num_lit(rem_mny, 2)
+            split_info = f"分批拆自#{plan_xh}"
+            split_chk_expr = (
+                f"CASE WHEN RTRIM(ISNULL(check_man,''))='' THEN {sql_lit(chk_man)} ELSE check_man END"
+                if chk_man
+                else "check_man"
+            )
+            stmts.extend(
+                [
+                    "DECLARE @split_rec INT",
+                    "SELECT @split_rec = ISNULL(MAX(record), 0) + 1 "
+                    f"FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) WHERE accept_no={acc_lit}",
+                    "INSERT INTO cg_accept_account (accept_no, record, client_no, stock_no, stock_xh, "
+                    "accept_date, item_no, unit, price, money_code, should_amount, fact_amount, refuse_amount, "
+                    "amount, money, check_info, check_man, check_date, check_result, store_no, store_man, "
+                    "stock_man, invoice_bz, invoice_no, status, remark, custom2, color) "
+                    "SELECT accept_no, @split_rec, client_no, stock_no, stock_xh, accept_date, item_no, "
+                    f"unit, price, money_code, {rem_lit}, {rem_lit}, 0, {rem_lit}, {rem_mny_lit}, "
+                    f"{sql_lit(split_info)}, {split_chk_expr}, ISNULL(check_date, GETDATE()), 'y', "
+                    "store_no, store_man, stock_man, invoice_bz, invoice_no, '可入库', remark, custom2, color "
+                    f"FROM cg_accept_account WHERE accept_no={acc_lit} AND record={plan_xh} "
+                    f"AND item_no={ino_lit} AND client_no={client_lit} "
+                    "AND RTRIM(ISNULL(status,'')) IN ('新单','可入库')",
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_split_failed', 16, 1); ROLLBACK TRAN; RETURN END",
+                ]
+            )
+        if promote:
+            should_part = f"should_amount={amt_lit}, " if q_mode == "split" else ""
+            stmts.extend(
+                [
+                    f"UPDATE cg_accept_account SET status='可入库', check_result='y', {should_part}"
+                    f"fact_amount={amt_lit}, refuse_amount=0, amount={amt_lit}, money={mny_lit}, "
+                    f"check_man={sql_lit(chk_man)}, check_date=GETDATE(), check_info={sql_lit(chk_info)} "
+                    f"WHERE accept_no={acc_lit} AND record={plan_xh} AND item_no={ino_lit} "
+                    f"AND client_no={client_lit} AND RTRIM(ISNULL(status,''))='新单'",
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_state_changed', 16, 1); "
+                    "ROLLBACK TRAN; RETURN END",
+                ]
+            )
+        elif q_mode == "split":
+            stmts.extend(
+                [
+                    f"UPDATE cg_accept_account SET should_amount={amt_lit}, fact_amount={amt_lit}, "
+                    f"amount={amt_lit}, money={mny_lit} "
+                    f"WHERE accept_no={acc_lit} AND record={plan_xh} AND item_no={ino_lit} "
+                    f"AND client_no={client_lit} AND RTRIM(ISNULL(status,''))='可入库' "
+                    "AND LOWER(RTRIM(ISNULL(check_result,'')))='y'",
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_not_ready', 16, 1); "
+                    "ROLLBACK TRAN; RETURN END",
+                ]
+            )
+        elif q_mode == "adjust" and abs(amt - orig_amt) > Decimal("0.0001"):
+            adj_note = truncate_cp936(f"少入:{q_reason}", 30)
+            stmts.extend(
+                [
+                    "IF NOT EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+                    f"WHERE accept_no={acc_lit} AND record={plan_xh} AND item_no={ino_lit} "
+                    f"AND client_no={client_lit} AND RTRIM(ISNULL(status,''))='可入库' "
+                    "AND LOWER(RTRIM(ISNULL(check_result,'')))='y' "
+                    f"AND ISNULL(amount,0) + 0.0001 >= {amt_lit}) "
+                    "BEGIN RAISERROR('exceeds_iqc_pass_qty', 16, 1); ROLLBACK TRAN; RETURN END",
+                    f"UPDATE cg_accept_account SET fact_amount={amt_lit}, "
+                    f"refuse_amount=ISNULL(refuse_amount,0)+(ISNULL(amount,0)-{amt_lit}), "
+                    f"amount={amt_lit}, money={mny_lit}, "
+                    "remark=CASE WHEN DATALENGTH(RTRIM(ISNULL(remark,''))) <= 25 "
+                    f"THEN RTRIM(ISNULL(remark,'')) + ' ' + {sql_lit(adj_note)} "
+                    "ELSE RTRIM(ISNULL(remark,'')) END "
+                    f"WHERE accept_no={acc_lit} AND record={plan_xh} AND item_no={ino_lit} "
+                    f"AND client_no={client_lit} AND RTRIM(ISNULL(status,''))='可入库' "
+                    "AND LOWER(RTRIM(ISNULL(check_result,'')))='y'",
+                    "IF @@ROWCOUNT <> 1 BEGIN RAISERROR('cg_accept_account_not_ready', 16, 1); "
+                    "ROLLBACK TRAN; RETURN END",
+                ]
+            )
+        else:
+            stmts.append(
+                "IF NOT EXISTS (SELECT 1 FROM cg_accept_account WITH (UPDLOCK, HOLDLOCK) "
+                f"WHERE accept_no={acc_lit} AND record={plan_xh} AND item_no={ino_lit} "
+                f"AND client_no={client_lit} AND RTRIM(ISNULL(status,''))='可入库' "
+                "AND LOWER(RTRIM(ISNULL(check_result,'')))='y') "
+                "BEGIN RAISERROR('cg_accept_account_not_ready', 16, 1); ROLLBACK TRAN; RETURN END"
+            )
+        detail_stmts.append(
+            "INSERT INTO kc_account_detail (id, xh, item_no, location, order_no, h_amount, amount, "
+            "price, money, plan_no, plan_xh, status) VALUES "
+            f"(@rkd_id, {xh}, {ino_lit}, {loc_lit}, {ord_lit}, {amt_lit}, {amt_lit}, {prc_lit}, "
+            f"{mny_lit}, {acc_lit}, {plan_xh}, '')"
+        )
+
+    stmts.extend(
+        [
+            "DECLARE @rkd_id CHAR(10)",
+            f"SELECT @rkd_id = 's' + {sql_lit(yr)} + RIGHT('00000' + "
+            "CAST(ISNULL(MAX(CAST(SUBSTRING(id,6,5) AS INT)),0) + 1 AS VARCHAR(5)), 5) "
+            "FROM kc_account_master WITH (UPDLOCK, HOLDLOCK) "
+            f"WHERE id LIKE {sql_lit('s' + yr + '%')} AND LEN(RTRIM(id)) = 10 "
+            "AND SUBSTRING(id,6,5) NOT LIKE '%[^0-9]%' COLLATE Chinese_PRC_BIN",
+            "IF EXISTS (SELECT 1 FROM kc_account_detail WHERE id = @rkd_id) "
+            "BEGIN RAISERROR('rkd_id_collision', 16, 1); ROLLBACK TRAN; RETURN END",
+            "INSERT INTO kc_account_master (id, dj_no, event_no, sf_flag, is_tzd, warehouse, "
+            "client_no, dept_no, kd_man, h_date, i_date, by_man, status, remark) VALUES "
+            f"(@rkd_id, {sql_lit(dj_val)}, '1001', 's', 'n', {wh_lit}, {client_lit}, {dept_lit}, "
+            f"{SESSION_YHMC_LIT}, {sql_lit(today)}, GETDATE(), '', '新单', {sql_lit(rmk)})",
+            *detail_stmts,
+        ]
+    )
+    verify_sql = (
+        "SELECT 'NUVO_SMT_1001~' + RTRIM(@rkd_id) + '~END' + CHAR(10) + "
+        "'NUVO_SMT_SPLIT~' + CAST(@split_rec AS VARCHAR(10)) + '~END'"
+        if has_split
+        else "SELECT 'NUVO_SMT_1001~' + RTRIM(@rkd_id) + '~END'"
+    )
+    return TxPlan(
+        op="smt-accept-to-1001",
+        menu_cdbhs=("011001",),
+        stmts=tuple(stmts),
+        verify_sql=verify_sql,
+        target=acc_no,
+        note=str(note or "").strip(),
+    )

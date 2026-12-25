@@ -320,7 +320,7 @@ def test_erp_ps1_tx_plan_static_hardening_invariants() -> None:
     ps1 = (REPO_ROOT / "services" / "sksoft_erp" / "erp.ps1").read_text(encoding="utf-8")
     assert "$cDepth = 1" in ps1
     start = ps1.index("'tx-plan' {")
-    end = ps1.index("'smt-accept-new' {", start)
+    end = ps1.index("default {", start)
     block = ps1[start:end]
     assert "-PathType Leaf" in block
     assert "$txItem.FullName" in block
@@ -581,4 +581,258 @@ def test_wave2_review_regressions_sanitizer_and_policy() -> None:
             client_no="00123",
             items=[{"item_no": "A002", "qty": "1"}],
             tax_rate="13.12345",
+        )
+
+
+def test_wave3_smt_builders_and_policy_regex_parity() -> None:
+    # 1. smt-accept-new
+    p_new = erp_sql.build_smt_accept_new_plan(
+        {
+            "po_no": "2026003466",
+            "po_xh": 1,
+            "qty": "10.5",
+            "price": "2.28",
+            "delivery_no": "DN-001",
+            "client_no": "20061",
+            "item_no": "N530FR120011Q",
+            "warehouse": "01",
+            "accept_date": "2026-12-26",
+            "remark": "IQC待检;批次A->B",
+        },
+        note="PDA扫码收货",
+    )
+    _assert_plan_invariants(p_new)
+    assert p_new.op == "smt-accept-new"
+    assert p_new.menu_cdbhs == ("010718",)
+    assert "NUVO_SMT_ACCEPT~" in p_new.verify_sql
+    assert any("duplicate_delivery_scan" in s for s in p_new.stmts)
+    assert any("over_delivery_blocked" in s for s in p_new.stmts)
+    assert any("IQC待检;批次A->B" in s for s in p_new.stmts)
+
+    # 2. smt-accept-batch (single shared accept_no, rejects duplicate po_no#po_xh and mixed suppliers)
+    p_batch = erp_sql.build_smt_accept_batch_plan(
+        {
+            "delivery_no": "DN-B01",
+            "client_no": "20061",
+            "warehouse": "01",
+            "accept_date": "2026-12-26",
+            "lines": [
+                {"po_no": "2026003466", "po_xh": 1, "item_no": "IT1", "qty": "5"},
+                {"po_no": "2026003466", "po_xh": 2, "item_no": "IT2", "qty": "6"},
+            ],
+        },
+        note="PDA批量收货",
+    )
+    _assert_plan_invariants(p_batch)
+    assert p_batch.op == "smt-accept-batch"
+    assert "NUVO_SMT_ACCEPT~" in p_batch.verify_sql
+    assert sum("INSERT INTO cg_accept_account" in s for s in p_batch.stmts) == 2
+
+    with pytest.raises(ValueError, match="duplicate"):
+        erp_sql.build_smt_accept_batch_plan(
+            {
+                "delivery_no": "DN-B02",
+                "client_no": "20061",
+                "lines": [
+                    {"po_no": "2026003466", "po_xh": 1, "item_no": "IT1", "qty": "1"},
+                    {"po_no": "2026003466", "po_xh": 1, "item_no": "IT1", "qty": "2"},
+                ],
+            }
+        )
+    with pytest.raises(ValueError, match="mixed_suppliers_blocked"):
+        erp_sql.build_smt_accept_batch_plan(
+            {
+                "delivery_no": "DN-B03",
+                "client_no": "20061",
+                "lines": [{"po_no": "2026003466", "po_xh": 1, "client_no": "99999", "item_no": "IT1", "qty": "1"}],
+            }
+        )
+
+    # 3. smt-accept-to-1001: exact + promote + split + adjust
+    p_split = erp_sql.build_smt_accept_to_1001_plan(
+        {
+            "accept_no": "2026005614",
+            "warehouse": "01",
+            "client_no": "20061",
+            "dept_no": "0111",
+            "dj_no": "DN-001",
+            "bill_date": "2026-12-26",
+            "iqc_inspector": "张三",
+            "iqc_note": "IQC合格;原10->6:分批",
+            "lines": [
+                {
+                    "xh": 1,
+                    "plan_xh": 1,
+                    "item_no": "IT1",
+                    "location": "A-01",
+                    "order_no": "2026003466",
+                    "stock_xh": 1,
+                    "amount": "6",
+                    "orig_amount": "10",
+                    "split_remainder": "4",
+                    "price": "2.28",
+                    "qty_mode": "split",
+                    "promote": True,
+                }
+            ],
+        },
+        note="PDA分批入库",
+    )
+    _assert_plan_invariants(p_split)
+    assert p_split.op == "smt-accept-to-1001"
+    assert p_split.menu_cdbhs == ("011001",)
+    assert "NUVO_SMT_1001~" in p_split.verify_sql and "NUVO_SMT_SPLIT~" in p_split.verify_sql
+    assert any("multi_location_redline" in s for s in p_split.stmts)
+    assert any("over_po_qty_blocked" in s for s in p_split.stmts)
+    assert any("IQC合格;原10->6:分批" in s for s in p_split.stmts)
+
+    p_adj = erp_sql.build_smt_accept_to_1001_plan(
+        {
+            "accept_no": "2026005614",
+            "warehouse": "01",
+            "client_no": "20061",
+            "bill_date": "2026-12-26",
+            "lines": [
+                {
+                    "xh": 1,
+                    "plan_xh": 1,
+                    "item_no": "IT1",
+                    "location": "A-01",
+                    "amount": "8",
+                    "orig_amount": "10",
+                    "price": "2.28",
+                    "qty_mode": "adjust",
+                    "qty_reason": "少料;缺2",
+                    "promote": False,
+                }
+            ],
+        }
+    )
+    _assert_plan_invariants(p_adj)
+    assert "NUVO_SMT_SPLIT~" not in p_adj.verify_sql
+
+    p_split_no_promote = erp_sql.build_smt_accept_to_1001_plan(
+        {
+            "accept_no": "2026005614",
+            "warehouse": "01",
+            "client_no": "20061",
+            "bill_date": "2026-12-26",
+            "lines": [
+                {
+                    "xh": 1,
+                    "plan_xh": 1,
+                    "item_no": "IT1",
+                    "location": "A-01",
+                    "amount": "6",
+                    "orig_amount": "10",
+                    "split_remainder": "4",
+                    "price": "2.28",
+                    "qty_mode": "split",
+                    "promote": False,
+                }
+            ],
+        }
+    )
+    _assert_plan_invariants(p_split_no_promote)
+
+    # Verify erp.ps1 Wave 3 regex whitelists match REAL builder output character-for-character
+    ps1 = (REPO_ROOT / "services" / "sksoft_erp" / "erp.ps1").read_text(encoding="utf-8")
+
+    def _extract_ps_re(var_name: str) -> str:
+        m = re.search(rf"\${var_name}\s*=\s*'((?:[^']|'')*)'", ps1)
+        assert m is not None, f"missing ${var_name} in erp.ps1"
+        pat = m.group(1).replace("''", "'")
+        pat = re.sub(r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", pat)
+        return re.sub(r"\\k<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P=\1)", pat)
+
+    kc_hdr_re = _extract_ps_re("smtKcHdrRe")
+    split_ins_re = _extract_ps_re("smtSplitInsRe")
+    promote_upd_re = _extract_ps_re("smtPromoteUpdRe")
+    split_upd_re = _extract_ps_re("smtSplitUpdRe")
+    adjust_upd_re = _extract_ps_re("smtAdjustUpdRe")
+
+    kc_hdr = next(s for s in p_split.stmts if s.startswith("INSERT INTO kc_account_master"))
+    split_ins = next(s for s in p_split.stmts if s.startswith("INSERT INTO cg_accept_account"))
+    promote_upd = next(s for s in p_split.stmts if s.startswith("UPDATE cg_accept_account SET status="))
+    split_upd = next(s for s in p_split_no_promote.stmts if s.startswith("UPDATE cg_accept_account SET should_amount="))
+    adjust_upd = next(s for s in p_adj.stmts if s.startswith("UPDATE cg_accept_account SET fact_amount="))
+
+    assert re.match(kc_hdr_re, kc_hdr) is not None
+    assert re.match(split_ins_re, split_ins) is not None
+    assert re.match(promote_upd_re, promote_upd) is not None
+    assert re.match(split_upd_re, split_upd) is not None
+    assert re.match(adjust_upd_re, adjust_upd) is not None
+    new_ins_re = _extract_ps_re("smtNewInsRe")
+    new_ins = next(s for s in p_new.stmts if s.startswith("INSERT INTO cg_accept_account"))
+    batch_ins = next(s for s in p_batch.stmts if s.startswith("INSERT INTO cg_accept_account"))
+    assert re.match(new_ins_re, new_ins) is not None
+    assert re.match(new_ins_re, batch_ins) is not None
+    assert "$smtSplitCount -gt 1" in ps1
+    assert "should_amount must equal amount" in ps1
+    assert "$sql[$i + 1] -eq '*'" in ps1
+    # Verify backreferences reject mismatched fact_amount vs amount in adjust/split/promote
+    bad_adj = adjust_upd.replace("fact_amount=8,", "fact_amount=999999,")
+    assert re.match(adjust_upd_re, bad_adj) is None
+    # Verify default-remark form of smt-accept-new also matches $smtNewInsRe
+    p_new_def = erp_sql.build_smt_accept_new_plan(
+        {
+            "po_no": "2026003466",
+            "po_xh": 1,
+            "qty": 0.1 + 0.2,
+            "delivery_no": "DN-001",
+            "client_no": "20061",
+            "item_no": "IT1",
+        }
+    )
+    new_def_ins = next(s for s in p_new_def.stmts if s.startswith("INSERT INTO cg_accept_account"))
+    assert "0.30000000000000004" not in new_def_ins
+    assert re.match(new_ins_re, new_def_ins) is not None
+    # Reject control characters in SMT text fields
+    with pytest.raises(ValueError, match="control character"):
+        erp_sql.build_smt_accept_new_plan(
+            {
+                "po_no": "2026003466",
+                "po_xh": 1,
+                "qty": "1",
+                "delivery_no": "DN\x07-1",
+                "client_no": "20061",
+                "item_no": "IT1",
+            }
+        )
+
+    # Verify all 7 retired direct write verbs are removed from erp.ps1
+    for retired in (
+        "'po-new' {",
+        "'po-status' {",
+        "'stock-new' {",
+        "'po-inbound-new' {",
+        "'smt-accept-new' {",
+        "'smt-accept-batch' {",
+        "'smt-accept-to-1001' {",
+    ):
+        assert retired not in ps1
+    assert "[int]$TimeoutSec = 30" in ps1
+    assert "Read-TillQuiet $h 1500 $CapMs" in ps1
+
+    # P2 #12: build_po_inbound_new_plan rejects forbidden SQL chars in remark
+    with pytest.raises(ValueError, match="forbidden"):
+        erp_sql.build_po_inbound_new_plan(
+            po_no="2026003089",
+            warehouse="01",
+            delivery_no="2103238",
+            items=[{"po_xh": 1, "qty": 1}],
+            remark="bad;DROP TABLE x",
+        )
+    # Placeholder injection rejected in SMT text fields
+    with pytest.raises(ValueError, match="placeholder"):
+        erp_sql.build_smt_accept_new_plan(
+            {
+                "po_no": "2026003466",
+                "po_xh": 1,
+                "qty": "1",
+                "delivery_no": "DN-1",
+                "client_no": "20061",
+                "item_no": "IT1",
+                "remark": "{{SESSION_YHMC_LIT}}",
+            }
         )
