@@ -836,3 +836,43 @@ def test_wave3_smt_builders_and_policy_regex_parity() -> None:
                 "remark": "{{SESSION_YHMC_LIT}}",
             }
         )
+
+
+def test_po_confirm_stage_policy_and_retired_exit_code() -> None:
+    """Ensure po-confirm binds 010707 vs 010708 UPDATE shapes and retired commands fail closed."""
+    raw = (REPO_ROOT / "services" / "sksoft_erp" / "erp.ps1").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    body = raw[3:]
+    assert body.count(b"\n") == body.count(b"\r\n")
+    ps1 = body.decode("utf-8")
+
+    def _extract_ps_re(var_name: str) -> str:
+        m = re.search(rf"\${var_name}\s*=\s*'((?:[^']|'')*)'", ps1)
+        assert m is not None, f"missing ${var_name} in erp.ps1"
+        return m.group(1).replace("''", "'")
+
+    assert (
+        "'po-confirm'         = @{ menus = @('010707','010708'); mode = 'single'; audit = ''; ins = @(); upd = @('cg_stock_master','cg_stock_detail'); del = @() }"
+        in ps1
+    )
+    buyer_re = _extract_ps_re("poConfirmBuyerMasterRe")
+    audit_m_re = _extract_ps_re("poConfirmAuditMasterRe")
+    audit_d_re = _extract_ps_re("poConfirmAuditDetailRe")
+
+    p_buyer = erp_sql.build_po_confirm_plan({"po_nos": ["2025000010"], "stage": "buyer_confirm"})
+    p_audit = erp_sql.build_po_confirm_plan({"po_nos": ["2025000010", "2025000011"], "stage": "audit_confirm"})
+
+    buyer_upd = next(s for s in p_buyer.stmts if s.startswith("UPDATE cg_stock_master"))
+    audit_m_upd = next(s for s in p_audit.stmts if s.startswith("UPDATE cg_stock_master"))
+    audit_d_upd = next(s for s in p_audit.stmts if s.startswith("UPDATE cg_stock_detail"))
+
+    assert re.match(buyer_re, buyer_upd) is not None
+    assert re.match(buyer_re, audit_m_upd) is None
+    assert re.match(buyer_re, buyer_upd.replace("采购员确认", "已确认")) is None
+    assert re.match(audit_m_re, audit_m_upd) is not None
+    assert re.match(audit_m_re, buyer_upd) is None
+    assert re.match(audit_d_re, audit_d_upd) is not None
+    assert re.match(audit_d_re, audit_d_upd.replace("已确认", "已取消")) is None
+
+    assert "[reject] unknown or retired command:" in ps1
+    assert "@('help','-h','--help','/?') -notcontains $Command.ToLower()" in ps1

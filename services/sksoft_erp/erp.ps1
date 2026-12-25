@@ -1360,7 +1360,7 @@ switch($Command.ToLower()){
       'grant'              = @{ menus = @('010117'); mode = 'all';    audit = '010117'; ins = @('xt_yhqx'); upd = @(); del = @('xt_yhqx') }
       'revoke'             = @{ menus = @('010117'); mode = 'all';    audit = '010117'; ins = @('xt_yhqx'); upd = @(); del = @('xt_yhqx') }
       'plan-new'           = @{ menus = @('010601'); mode = 'all';    audit = '010601'; ins = @('kc_ddjh'); upd = @(); del = @() }
-      'po-confirm'         = @{ menus = @('010708'); mode = 'all';    audit = '010708'; ins = @(); upd = @('cg_stock_master','cg_stock_detail'); del = @() }
+      'po-confirm'         = @{ menus = @('010707','010708'); mode = 'single'; audit = ''; ins = @(); upd = @('cg_stock_master','cg_stock_detail'); del = @() }
       'mrp-compile'        = @{ menus = @('010604'); mode = 'all';    audit = '010604'; ins = @('@mrp_tmp','kc_mrp'); upd = @('kc_ddjh'); del = @('@mrp_tmp') }
       'cg-plan-new'        = @{ menus = @('010611','010701'); mode = 'any'; audit = ''; ins = @('cg_plan_account'); upd = @(); del = @() }
       'po-new'             = @{ menus = @('010707'); mode = 'all';    audit = '010707'; ins = @('cg_stock_master','cg_stock_detail'); upd = @('cg_stock_master'); del = @() }
@@ -1430,6 +1430,9 @@ switch($Command.ToLower()){
     $smtPromoteUpdRe = '^UPDATE cg_accept_account SET status=''可入库'', check_result=''y'', (?:should_amount=(?<qs>[0-9]+(?:\.[0-9]+)?), )?fact_amount=(?<q>[0-9]+(?:\.[0-9]+)?), refuse_amount=0, amount=\k<q>, money=[0-9]+(?:\.[0-9]+)?, check_man=''(?:[^'']|'''')+'', check_date=GETDATE\(\), check_info=''(?:[^'']|'''')*'' WHERE accept_no=''(?:[^'']|'''')+'' AND record=[0-9]+ AND item_no=''(?:[^'']|'''')+'' AND client_no=''(?:[^'']|'''')+'' AND RTRIM\(ISNULL\(status,''''\)\)=''新单''$'
     $smtSplitUpdRe = '^UPDATE cg_accept_account SET should_amount=(?<q>[0-9]+(?:\.[0-9]+)?), fact_amount=\k<q>, amount=\k<q>, money=[0-9]+(?:\.[0-9]+)? WHERE accept_no=''(?:[^'']|'''')+'' AND record=[0-9]+ AND item_no=''(?:[^'']|'''')+'' AND client_no=''(?:[^'']|'''')+'' AND RTRIM\(ISNULL\(status,''''\)\)=''可入库'' AND LOWER\(RTRIM\(ISNULL\(check_result,''''\)\)\)=''y''$'
     $smtAdjustUpdRe = '^UPDATE cg_accept_account SET fact_amount=(?<q>[0-9]+(?:\.[0-9]+)?), refuse_amount=ISNULL\(refuse_amount,0\)\+\(ISNULL\(amount,0\)-\k<q>\), amount=\k<q>, money=[0-9]+(?:\.[0-9]+)?, remark=CASE WHEN DATALENGTH\(RTRIM\(ISNULL\(remark,''''\)\)\) <= 25 THEN RTRIM\(ISNULL\(remark,''''\)\) \+ '' '' \+ ''(?:[^'']|'''')*'' ELSE RTRIM\(ISNULL\(remark,''''\)\) END WHERE accept_no=''(?:[^'']|'''')+'' AND record=[0-9]+ AND item_no=''(?:[^'']|'''')+'' AND client_no=''(?:[^'']|'''')+'' AND RTRIM\(ISNULL\(status,''''\)\)=''可入库'' AND LOWER\(RTRIM\(ISNULL\(check_result,''''\)\)\)=''y''$'
+    $poConfirmBuyerMasterRe = '^UPDATE cg_stock_master SET status=''采购员确认'' WHERE stock_no IN \(''(?:[^'']|'''')+''(?:,''(?:[^'']|'''')+'')*\) AND LTRIM\(RTRIM\(ISNULL\(status,''''\)\)\)=''新单''$'
+    $poConfirmAuditMasterRe = '^UPDATE cg_stock_master SET status=''已确认'', ok_man=\{\{SESSION_YHMC_LIT\}\}, ok_date=GETDATE\(\) WHERE stock_no IN \(''(?:[^'']|'''')+''(?:,''(?:[^'']|'''')+'')*\) AND LTRIM\(RTRIM\(ISNULL\(status,''''\)\)\)=''采购员确认''$'
+    $poConfirmAuditDetailRe = '^UPDATE cg_stock_detail SET status=''已确认'' WHERE stock_no IN \(''(?:[^'']|'''')+''(?:,''(?:[^'']|'''')+'')*\)$'
 
     for($si = 0; $si -lt $txStmts.Count; $si++){
       $stRaw = $txStmts[$si]
@@ -1528,6 +1531,28 @@ switch($Command.ToLower()){
           $tgt = $Matches[1].ToLower()
           if(-not $updTbls.ContainsKey($tgt)){
             Write-Host ('[reject] tx-plan op ' + $txOp + ' forbids UPDATE on table ' + $tgt); exit 1
+          }
+          if($txOp -eq 'po-confirm'){
+            $trimmedUpd = $stRaw.Trim()
+            if($uniqMenus[0] -eq '010707'){
+              if($tgt -ne 'cg_stock_master' -or -not [regex]::IsMatch($trimmedUpd, $poConfirmBuyerMasterRe)){
+                Write-Host '[reject] tx-plan po-confirm (010707) UPDATE shape rejected by whitelist'; exit 1
+              }
+            } elseif($uniqMenus[0] -eq '010708'){
+              if($tgt -eq 'cg_stock_master'){
+                if(-not [regex]::IsMatch($trimmedUpd, $poConfirmAuditMasterRe)){
+                  Write-Host '[reject] tx-plan po-confirm (010708) master UPDATE shape rejected by whitelist'; exit 1
+                }
+              } elseif($tgt -eq 'cg_stock_detail'){
+                if(-not [regex]::IsMatch($trimmedUpd, $poConfirmAuditDetailRe)){
+                  Write-Host '[reject] tx-plan po-confirm (010708) detail UPDATE shape rejected by whitelist'; exit 1
+                }
+              } else {
+                Write-Host ('[reject] tx-plan po-confirm (010708) forbids UPDATE on table ' + $tgt); exit 1
+              }
+            } else {
+              Write-Host ('[reject] tx-plan po-confirm unexpected menu ' + $uniqMenus[0]); exit 1
+            }
           }
           if($txOp -eq 'smt-accept-to-1001' -and $tgt -eq 'cg_accept_account'){
             $trimmedUpd = $stRaw.Trim()
@@ -1648,6 +1673,9 @@ switch($Command.ToLower()){
   }
 
   default {
+    if($Command -and (@('help','-h','--help','/?') -notcontains $Command.ToLower())){
+      Write-Host ('[reject] unknown or retired command: ' + $Command + ' (writes must use tx-plan -PlanFile ...)'); exit 1
+    }
     Write-Host @'
 SKSoft ERP CLI v5.1 (read + write; live permits; guarded transactions; native-parity writes)
   --- identity ---
