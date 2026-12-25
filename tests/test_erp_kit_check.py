@@ -631,6 +631,8 @@ def test_kit_check_dedups_qms_with_canonical_dj_no_and_30d_window(
     assert "DATEADD(day, -30," in captured["jobs"][0]["sql"]
     assert "DATEADD(day, -90," not in captured["jobs"][0]["sql"]
     assert "CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)" in captured["jobs"][0]["sql"]
+    for sql in [*seen_sqls, captured["jobs"][0]["sql"]]:
+        assert sql.count("(") == sql.count(")"), f"Unbalanced parens in SQL: {sql}"
 
     # Non-QMS DB (hangka) must report QMS lookback/dedup flags as disabled
     res_hk = erp_kit_check.handle_request(

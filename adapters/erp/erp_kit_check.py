@@ -845,7 +845,7 @@ def _query_erp_1001(
             f"WHERE m.event_no = '1001' AND RTRIM(d.item_no) IN ({_sql_in(chunk)}) "
             f"AND m.i_date >= DATEADD(day, -{ERP_POSTED_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)) "
             "AND (RTRIM(ISNULL(m.status,'')) = '审核' OR (RTRIM(ISNULL(m.status,'')) = '新单' "
-            f"AND m.i_date >= DATEADD(day, -{ERP_DRAFT_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)))))"
+            f"AND m.i_date >= DATEADD(day, -{ERP_DRAFT_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120))))"
         )
         rows, tr = _must_query(
             pipe_query,
