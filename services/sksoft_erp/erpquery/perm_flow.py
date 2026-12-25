@@ -127,33 +127,46 @@ def find_menu(term):
 
 def operator_name(bh, db="newnuvo"):
     try:
-        _, rows = _sql(db, "SELECT yhmc FROM xt_yh WHERE yhbh = " + _lit(bh))
+        _, rows = _sql(db, "SELECT yhmc FROM xt_yh WHERE LTRIM(RTRIM(yhbh)) = " + _lit(bh))
         return (rows[0][0] if rows else "").strip()
     except RuntimeError:
         return ""
 
 
 def perm_status(bh, cdbhs):
-    """→ {db: {"acct": 该库是否有这个操作员, "granted": [已开通 cdbh], "visible": [仅可见]}}"""
+    """→ {db: {"acct": 该库是否有这个操作员, "granted": [已开通 cdbh], "visible": [仅可见], "error": ""}}"""
     cdbhs = list(cdbhs)
     jobs = []
     for db in DBS:
         jobs.append({"id": f"{db}:n", "db": db, "max_rows": 1,
-                     "sql": f"SELECT COUNT(*) FROM xt_yhqx WHERE bh = {_lit(bh)}"})
-        jobs.append({"id": f"{db}:p", "db": db, "max_rows": 100,
-                     "sql": f"SELECT cdbh, qx, ks FROM xt_yhqx WHERE bh = {_lit(bh)} AND cdbh IN ("
-                            + ",".join(_lit(c) for c in cdbhs) + ")"})
+                     "sql": f"SELECT COUNT(*) FROM xt_yh WHERE LTRIM(RTRIM(yhbh)) = {_lit(bh)}"})
+        if cdbhs:
+            jobs.append({"id": f"{db}:p", "db": db, "max_rows": max(100, len(cdbhs)),
+                         "sql": f"SELECT cdbh, qx, ks FROM xt_yhqx WHERE LTRIM(RTRIM(bh)) = {_lit(bh)} AND cdbh IN ("
+                                + ",".join(_lit(c) for c in cdbhs) + ")"})
     res, _, _ = exec_jobs(jobs)
     out = {}
     for db in DBS:
-        n = (((res.get(f"{db}:n") or {}).get("rows") or [["0"]])[0] or ["0"])[0]
-        st = {"acct": n.strip() not in ("0", ""), "granted": [], "visible": []}
-        for row in (res.get(f"{db}:p") or {}).get("rows") or []:
-            cdbh, qx, ks = row[0], row[1].strip(), row[2].strip()
-            if qx == "1" and ks == "1":
-                st["granted"].append(cdbh)
-            elif ks == "1":
-                st["visible"].append(cdbh)
+        n_res = res.get(f"{db}:n") or {}
+        n_ok = bool(n_res.get("ok"))
+        n = ((n_res.get("rows") or [["0"]])[0] or ["0"])[0]
+        err = ""
+        if not n_ok:
+            err = str(n_res.get("error") or "query_failed").strip()
+        acct = n_ok and str(n).strip() not in ("0", "")
+        st = {"acct": acct, "granted": [], "visible": [], "error": err}
+        if cdbhs:
+            p_res = res.get(f"{db}:p") or {}
+            if not p_res.get("ok"):
+                p_err = str(p_res.get("error") or "perm_query_failed").strip()
+                st["error"] = f"{err}; {p_err}" if err else p_err
+            else:
+                for row in p_res.get("rows") or []:
+                    cdbh, qx, ks = str(row[0]).strip(), str(row[1]).strip(), str(row[2]).strip()
+                    if qx == "1" and ks == "1":
+                        st["granted"].append(cdbh)
+                    elif ks == "1":
+                        st["visible"].append(cdbh)
         out[db] = st
     return out
 
@@ -398,7 +411,7 @@ def _write_map_entry(target, entry=None):
 
 def _perm_count(bh):
     try:
-        _, rows = _sql("newnuvo", "SELECT COUNT(*) AS n FROM xt_yhqx WHERE bh = " + _lit(bh) + " AND qx = 1 AND ks = 1")
+        _, rows = _sql("newnuvo", "SELECT COUNT(*) AS n FROM xt_yhqx WHERE LTRIM(RTRIM(bh)) = " + _lit(bh) + " AND qx = 1 AND ks = 1")
         return int((rows[0][0] if rows else "0").strip() or 0)
     except (RuntimeError, ValueError):
         return 0
@@ -415,8 +428,11 @@ def bind(caller, target, bh, note="", force=False):
         return False, f"账号 id 格式不对：{target!r}（钉钉 userId 是一串数字，先用 whois 按姓名查）"
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,30}", bh):
         return False, f"ERP 操作员编号格式不对：{bh!r}"
-    if not perm_status(bh, [])["newnuvo"]["acct"]:
-        return False, f"ERP 里没有操作员 {bh} 的权限记录（newnuvo），请先在 ERP 里建好账号再绑定。"
+    st = perm_status(bh, [])["newnuvo"]
+    if st.get("error"):
+        return False, f"查询 ERP 操作员账号 {bh} 失败（newnuvo）：{st['error']}"
+    if not st["acct"]:
+        return False, f"ERP 里没有操作员账号 {bh}（newnuvo），请先在 ERP 里建好账号再绑定。"
     cur = _map_entries().get(target) or {}
     cur_bh = str(cur.get("bh") or "").strip()
     if cur_bh and cur_bh != "ask" and cur_bh != bh and not force:
@@ -834,8 +850,13 @@ def _resolve_menus(terms):
 def _grant_all(target, menus, note_for, commit=True, rid=None):
     """对账号存在的每个库执行 erp.ps1 grant（DRY-RUN 通过才 -Commit）。→ (成功列表, 失败列表)"""
     grants, errors = [], []
+    all_st = perm_status(target, [m["cdbh"] for m in menus])
     for db in DBS:
-        st = perm_status(target, [m["cdbh"] for m in menus])[db]
+        st = all_st[db]
+        if st.get("error"):
+            for m in menus:
+                errors.append({"db": db, "cdbh": m["cdbh"], "ok": False, "detail": f"查询账号/权限失败：{st['error']}"})
+            continue
         if not st["acct"]:
             continue
         for m in menus:
@@ -865,8 +886,10 @@ def self_grant(wecom_id, applicant, terms, reason="", commit=True):
     if isinstance(menus, str):
         return False, menus
     st = perm_status(APPROVER_BH, [m["cdbh"] for m in menus])
+    if st["newnuvo"].get("error"):
+        return False, f"查询 ERP 账号 {APPROVER_BH} 权限失败（newnuvo）：{st['newnuvo']['error']}"
     if not st["newnuvo"]["acct"]:
-        return False, f"ERP 账号 {APPROVER_BH} 在 newnuvo 没有权限记录。"
+        return False, f"ERP 里没有操作员账号 {APPROVER_BH}（newnuvo）。"
     already = [m for m in menus if m["cdbh"] in st["newnuvo"]["granted"]]
     todo = [m for m in menus if m["cdbh"] not in st["newnuvo"]["granted"]]
     if already and not todo:
@@ -911,8 +934,10 @@ def apply(wecom_id, applicant, terms, reason="", send=True, dry_run=False):
     if isinstance(menus, str):
         return False, menus
     st = perm_status(bh, [m["cdbh"] for m in menus])
+    if st["newnuvo"].get("error"):
+        return False, f"查询 ERP 账号 {bh} 权限失败（newnuvo）：{st['newnuvo']['error']}"
     if not st["newnuvo"]["acct"]:
-        return False, f"ERP 账号 {bh} 在 newnuvo 没有权限记录，请先让管理员在 ERP 里建好账号。"
+        return False, f"ERP 里没有操作员账号 {bh}（newnuvo），请先让管理员在 ERP 里建好账号。"
     already = [m for m in menus if m["cdbh"] in st["newnuvo"]["granted"]]
     if len(already) == len(menus):
         return True, "这些功能你已经有了，不用申请：" + "、".join(f"{m['name']}（{m['cdbh']}）" for m in already)
@@ -1008,6 +1033,8 @@ def listing(wecom_id):
     lines = []
     if bh:
         st = perm_status(bh, sorted({c for q in QUERIES for c in [q["cdbh"]] + q.get("cdbh_any", [])}))
+        if st["newnuvo"].get("error"):
+            return False, f"查询 ERP 账号 {bh} 权限失败（newnuvo）：{st['newnuvo']['error']}"
         have = [q for q in QUERIES if set([q["cdbh"]] + q.get("cdbh_any", [])) & set(st["newnuvo"]["granted"])]
         lack = [q for q in QUERIES if q not in have]
         lines.append(f"ERP 账号 {bh}（{operator_name(bh) or bh}）在 newnuvo 的机器人查询权限：")

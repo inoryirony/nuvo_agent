@@ -1680,3 +1680,218 @@ def test_legacy_write_adapters_two_phase_guard_security(tmp_path: Path, monkeypa
     assert exc_file.value.code == "PREVIEW_MISMATCH"
     assert not any("-Commit" in a for _, a in ps_calls)
 
+
+def _find_ps1_unparenthesized_plus_before_comma(text: str) -> list[str]:
+    """Scan PowerShell source for '@(...)' elements with top-level '+' before ','."""
+    # Strip comments and string literals (incl. here-strings & backtick escapes) while keeping newlines/offsets.
+    chars: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        # Here-strings: @' ... '@ or @" ... "@ at line boundary
+        if ch == "@" and i + 1 < n and text[i + 1] in ("'", '"') and (i + 2 < n and text[i + 2] in ("\r", "\n")):
+            q = text[i + 1]
+            i += 2
+            while i < n:
+                if text[i] in ("\r", "\n"):
+                    j = i + (2 if text[i : i + 2] == "\r\n" else 1)
+                    if j + 1 < n and text[j : j + 2] == f"{q}@":
+                        i = j + 2
+                        break
+                    chars.append("\n")
+                    i = j
+                    continue
+                i += 1
+            chars.append("''")
+            continue
+        # Block comment <# ... #>
+        if ch == "<" and i + 1 < n and text[i + 1] == "#":
+            end = text.find("#>", i + 2)
+            if end < 0:
+                break
+            chars.extend("\n" * text[i : end + 2].count("\n"))
+            i = end + 2
+            continue
+        # Single-line comment
+        if ch == "#":
+            while i < n and text[i] not in ("\r", "\n"):
+                i += 1
+            continue
+        # String literals
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            while i < n:
+                c = text[i]
+                if q == '"' and c == "`" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        chars.append("\n")
+                    i += 2
+                    continue
+                if c == q:
+                    if i + 1 < n and text[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                if c == "\n":
+                    chars.append("\n")
+                i += 1
+            chars.append("''")
+            continue
+        chars.append(ch)
+        i += 1
+    clean = "".join(chars)
+
+    offenders: list[str] = []
+    # Find every '@(' and inspect its matching top-level elements split by ','.
+    pos = 0
+    while True:
+        start = clean.find("@(", pos)
+        if start < 0:
+            break
+        depth = 1
+        j = start + 2
+        comma_positions: list[int] = []
+        while j < len(clean) and depth > 0:
+            c = clean[j]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            elif c == "," and depth == 1:
+                comma_positions.append(j)
+            j += 1
+        if depth == 0 and comma_positions:
+            # Split the array body on depth-1 commas and check each element for depth-0 '+' outside parens.
+            bounds = [start + 2, *comma_positions, j - 1]
+            for a, b in zip(bounds[:-1], bounds[1:], strict=True):
+                elem = clean[a + 1 if a in comma_positions else a : b]
+                d = 0
+                has_top_plus = False
+                for ch_idx, c in enumerate(elem):
+                    if c == "(":
+                        d += 1
+                    elif c == ")":
+                        d -= 1
+                    elif c == "+" and d == 0:
+                        # Ignore '++' / '+='
+                        nxt = elem[ch_idx + 1 : ch_idx + 2]
+                        prv = elem[ch_idx - 1 : ch_idx]
+                        if nxt not in ("+", "=") and prv != "+":
+                            has_top_plus = True
+                            break
+                if has_top_plus:
+                    lineno = clean.count("\n", 0, a) + 1
+                    snippet = " ".join(elem.split())[:80]
+                    offenders.append(f"L{lineno}: {snippet}")
+        pos = start + 2
+    return offenders
+
+
+def test_ps1_array_literals_have_no_unparenthesized_comma_after_plus() -> None:
+    """Guard against PowerShell's comma operator binding tighter than '+' inside @(...)."""
+    # Negative self-tests (single-line, multiline, leading-elem).
+    assert _find_ps1_unparenthesized_plus_before_comma("$a = @('x' + $y, 'z' + $w)")
+    assert _find_ps1_unparenthesized_plus_before_comma("$a = @(\n  'x' +\n  $y,\n  'z'\n)")
+    assert _find_ps1_unparenthesized_plus_before_comma("$a = @('x' + $y,\n  'z'\n)")
+    assert _find_ps1_unparenthesized_plus_before_comma("$a = @(\n  ('x' + $y),\n  ('z' + $w)\n)") == []
+    assert _find_ps1_unparenthesized_plus_before_comma("$a = @(\n  ('x' + $y)\n  ('z' + $w)\n)") == []
+
+    skip_dirs = {".venv", ".git", "node_modules", "__pycache__"}
+    offenders: list[str] = []
+    for ps1 in sorted(REPO_ROOT.rglob("*.ps1")):
+        if any(part in skip_dirs for part in ps1.parts):
+            continue
+        for hit in _find_ps1_unparenthesized_plus_before_comma(ps1.read_text(encoding="utf-8-sig")):
+            offenders.append(f"{ps1.relative_to(REPO_ROOT)}:{hit}")
+
+    assert offenders == [], "Unparenthesized '+' before ',' in PowerShell @(...):\n" + "\n".join(offenders)
+
+
+def test_perm_flow_perm_status_and_bind_check_xt_yh(tmp_path: Path) -> None:
+    map_path = tmp_path / "erp-wecom-map.json"
+    cfg_path = tmp_path / "agent-config.json"
+    map_path.write_text(json.dumps({"by_wecom_id": {"admin1": {"bh": "mll"}}}), encoding="utf-8")
+    cfg_path.write_text(
+        json.dumps({"admin": {"bh": "mll", "name": "Mark", "dingtalk_ids": ["admin1"]}}),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["DWS_ERP_WECOM_MAP"] = str(map_path)
+    env["DWS_AGENT_CONFIG"] = str(cfg_path)
+    script = (
+        "import json, sys, types\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'services' / 'sksoft_erp' / 'erpquery')!r})\n"
+        "sys.modules['queries_v1'] = types.SimpleNamespace(QUERIES=[], BY_KEY={})\n"
+        "sys.modules['build'] = types.SimpleNamespace(render=lambda *a, **k: '', MAX_LIMIT=100)\n"
+        "import perm_flow\n"
+        "seen = []\n"
+        "mode = {'fail_n': False, 'fail_p': False, 'exists': {'zhangqin': ('newnuvo',), 'ly': ('newnuvo',), 'jya': ('newnuvo', 'hangka')}}\n"
+        "def fake_exec(jobs):\n"
+        "    seen.append(jobs)\n"
+        "    res = {}\n"
+        "    for j in jobs:\n"
+        "        db, kind = j['id'].split(':')\n"
+        "        if kind == 'n':\n"
+        "            sql = j['sql']\n"
+        "            bh = sql.split(\"'\")[-2]\n"
+        "            exists = db in mode['exists'].get(bh, ())\n"
+        "            if mode['fail_n']:\n"
+        "                res[j['id']] = {'ok': False, 'rows': [['1']], 'error': 'pipe_timeout'}\n"
+        "            else:\n"
+        "                res[j['id']] = {'ok': True, 'rows': [['1' if exists else '0']]}\n"
+        "        else:\n"
+        "            if mode['fail_p']:\n"
+        "                res[j['id']] = {'ok': False, 'rows': [], 'error': 'perm_sql_err'}\n"
+        "            else:\n"
+        "                res[j['id']] = {'ok': True, 'rows': [['010705', '0', '1']]}\n"
+        "    return res, 'pipe', 1\n"
+        "perm_flow.exec_jobs = fake_exec\n"
+        "perm_flow.operator_name = lambda bh, db='newnuvo': {'zhangqin': '张琴', 'ly': '刘云', 'jya': '蒋宇安'}.get(bh, '')\n"
+        "perm_flow._perm_count = lambda bh: 0\n"
+        "st_zq = perm_flow.perm_status('zhangqin', [])\n"
+        "jobs_empty = list(seen[-1])\n"
+        "ok_zq, msg_zq = perm_flow.bind('admin1', '100001', 'zhangqin', '新员工')\n"
+        "ok_ly, msg_ly = perm_flow.bind('admin1', '100002', 'ly', '新员工')\n"
+        "st_jya = perm_flow.perm_status('jya', ['010705'])\n"
+        "jobs_jya = list(seen[-1])\n"
+        "ok_missing, msg_missing = perm_flow.bind('admin1', '100003', 'nobody')\n"
+        "mode['fail_n'] = True\n"
+        "st_err = perm_flow.perm_status('zhangqin', [])\n"
+        "ok_err, msg_err = perm_flow.bind('admin1', '100004', 'zhangqin')\n"
+        "ga_ok, ga_err = perm_flow._grant_all('jya', [{'cdbh': '010705', 'name': '采购计划查询'}], lambda m, d: 'n', commit=False)\n"
+        "mode['fail_n'] = False\n"
+        "mode['fail_p'] = True\n"
+        "st_perr = perm_flow.perm_status('jya', ['010705'])\n"
+        "print(json.dumps({\n"
+        "  'st_zq': st_zq, 'jobs_empty': jobs_empty, 'ok_zq': ok_zq, 'msg_zq': msg_zq,\n"
+        "  'ok_ly': ok_ly, 'msg_ly': msg_ly,\n"
+        "  'st_jya': st_jya, 'jobs_jya': jobs_jya,\n"
+        "  'ok_missing': ok_missing, 'msg_missing': msg_missing,\n"
+        "  'st_err': st_err, 'ok_err': ok_err, 'msg_err': msg_err,\n"
+        "  'ga_ok': ga_ok, 'ga_err': ga_err, 'st_perr': st_perr,\n"
+        "  'entries': perm_flow._map_entries(),\n"
+        "}, ensure_ascii=False))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    data = json.loads(proc.stdout)
+    assert data["st_zq"]["newnuvo"]["acct"] is True and data["st_zq"]["newnuvo"]["error"] == ""
+    assert data["st_zq"]["hangka"]["acct"] is False and data["st_zq"]["hangka"]["error"] == ""
+    assert all(j["id"].endswith(":n") for j in data["jobs_empty"])
+    assert all("xt_yh WHERE LTRIM(RTRIM(yhbh))" in j["sql"] for j in data["jobs_empty"])
+    assert all("IN ()" not in j["sql"] for j in data["jobs_empty"])
+    assert data["ok_zq"] is True and "newnuvo 权限 0 项" in data["msg_zq"]
+    assert data["ok_ly"] is True and "newnuvo 权限 0 项" in data["msg_ly"]
+    assert data["st_jya"]["newnuvo"]["granted"] == []
+    assert data["st_jya"]["newnuvo"]["visible"] == ["010705"]
+    assert any("xt_yhqx WHERE LTRIM(RTRIM(bh))" in j["sql"] for j in data["jobs_jya"])
+    assert data["ok_missing"] is False and "没有操作员账号" in data["msg_missing"]
+    assert data["st_err"]["newnuvo"]["acct"] is False and "pipe_timeout" in data["st_err"]["newnuvo"]["error"]
+    assert data["ok_err"] is False and "pipe_timeout" in data["msg_err"] and "查询 ERP 操作员账号" in data["msg_err"]
+    assert data["ga_ok"] == [] and len(data["ga_err"]) >= 1 and "pipe_timeout" in data["ga_err"][0]["detail"]
+    assert "perm_sql_err" in data["st_perr"]["newnuvo"]["error"]
+    assert "100001" in data["entries"] and "100002" in data["entries"]
+    assert "100003" not in data["entries"] and "100004" not in data["entries"]
+

@@ -983,10 +983,10 @@ switch($Command.ToLower()){
     if($Target -ne $Target.Trim()){ Write-Host '[reject] operator id has leading/trailing spaces (shadow-account guard)'; exit 1 }
     if($script:ProtectedOps -contains $Target){ Write-Host ('[reject] protected operator ' + $Target); exit 1 }
     $stmts = @(
-      'INSERT xt_yh(yhbh, yhmc, yhmm, cjrq) VALUES(' + (SqlLit $Target) + ', ' + (SqlLit $Name) + ', ' + (SqlLit $Pass) + ', GETDATE())',
+      ('INSERT xt_yh(yhbh, yhmc, yhmm, cjrq) VALUES(' + (SqlLit $Target) + ', ' + (SqlLit $Name) + ', ' + (SqlLit $Pass) + ', GETDATE())')
       # every native operator carries an xt_yhgx row in group 'user' (38/38) + a dept group
-      'INSERT xt_yhgx(yhbh, zbh) VALUES(' + (SqlLit $Target) + ', ''user'')',
-      'IF @@ROWCOUNT <> 1 BEGIN RAISERROR(''operator already exists'', 16, 1); ROLLBACK TRAN; RETURN END'
+      ('INSERT xt_yhgx(yhbh, zbh) VALUES(' + (SqlLit $Target) + ', ''user'')')
+      ('IF @@ROWCOUNT <> 1 BEGIN RAISERROR(''operator already exists'', 16, 1); ROLLBACK TRAN; RETURN END')
     )
     # v5.1: the verify line never echoes the password
     $verify = 'SELECT yhbh + CHAR(126) + yhmc + CHAR(126) + ''pw-set'' + CHAR(126) + CONVERT(varchar(10), cjrq, 120) FROM xt_yh WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target)
@@ -1000,8 +1000,8 @@ switch($Command.ToLower()){
     if($NewPass -and -not $env:ERP_PASS){ Write-Host '[warn] -NewPass on the command line is recorded in the PowerShell event log - prefer $env:ERP_PASS' }
     Test-ProtectedTarget $Target
     $stmts = @(
-      'UPDATE xt_yh SET yhmm=' + (SqlLit $NewPass) + ', xgrq=GETDATE() WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target),
-      'IF @@ROWCOUNT = 0 BEGIN RAISERROR(''no such operator'', 16, 1); ROLLBACK TRAN; RETURN END'
+      ('UPDATE xt_yh SET yhmm=' + (SqlLit $NewPass) + ', xgrq=GETDATE() WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target))
+      ('IF @@ROWCOUNT = 0 BEGIN RAISERROR(''no such operator'', 16, 1); ROLLBACK TRAN; RETURN END')
     )
     $verify = 'SELECT yhbh + CHAR(126) + ''pw-set'' + CHAR(126) + CONVERT(varchar(10), xgrq, 120) FROM xt_yh WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target)
     Invoke-ErpWrite $stmts $verify '010116' $Database
@@ -1012,10 +1012,10 @@ switch($Command.ToLower()){
     if(-not $Target){ Write-Host 'usage: erp.ps1 user-del <bh> [-Commit]'; exit 1 }
     Test-ProtectedTarget $Target
     $stmts = @(
-      'DELETE FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target),
-      'DELETE FROM xt_yhgx WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target),
-      'DELETE FROM xt_yh WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target),
-      'IF @@ROWCOUNT = 0 BEGIN RAISERROR(''no such operator'', 16, 1); ROLLBACK TRAN; RETURN END'
+      ('DELETE FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target))
+      ('DELETE FROM xt_yhgx WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target))
+      ('DELETE FROM xt_yh WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target))
+      ('IF @@ROWCOUNT = 0 BEGIN RAISERROR(''no such operator'', 16, 1); ROLLBACK TRAN; RETURN END')
     )
     $verify = 'SELECT CAST(COUNT(*) AS varchar) + CHAR(126) + ' + (SqlLit $Target) + ' FROM xt_yh WHERE LTRIM(RTRIM(yhbh))=' + (SqlLit $Target)
     Invoke-ErpWrite $stmts $verify '010116' $Database
@@ -1032,8 +1032,8 @@ switch($Command.ToLower()){
       else { Write-Host '[reject] bad -Cdbh (want 010707 / 0107* / ALL)'; exit 1 }
     }
     $stmts = @(
-      'DELETE FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target) + ' AND cdbh IN (SELECT cdbh FROM xt_xtcd WHERE ' + $cond + ')',
-      'INSERT xt_yhqx(bh, cdbh, lmc, qx, ks) SELECT ' + (SqlLit $Target) + ', cdbh, lmc, 1, 1 FROM xt_xtcd WHERE ' + $cond
+      ('DELETE FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target) + ' AND cdbh IN (SELECT cdbh FROM xt_xtcd WHERE ' + $cond + ')')
+      ('INSERT xt_yhqx(bh, cdbh, lmc, qx, ks) SELECT ' + (SqlLit $Target) + ', cdbh, lmc, 1, 1 FROM xt_xtcd WHERE ' + $cond)
     )
     $verify = 'SELECT CAST(COUNT(*) AS varchar) FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target) + ' AND qx=1'
     Invoke-ErpWrite $stmts $verify '010117' $Database
@@ -1050,8 +1050,8 @@ switch($Command.ToLower()){
       else { Write-Host '[reject] bad -Cdbh'; exit 1 }
     }
     $stmts = @(
-      'DELETE FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target) + ' AND cdbh IN (SELECT cdbh FROM xt_xtcd WHERE ' + $cond + ')',
-      'INSERT xt_yhqx(bh, cdbh, lmc, qx, ks) SELECT ' + (SqlLit $Target) + ', cdbh, lmc, 0, 1 FROM xt_xtcd WHERE ' + $cond
+      ('DELETE FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target) + ' AND cdbh IN (SELECT cdbh FROM xt_xtcd WHERE ' + $cond + ')')
+      ('INSERT xt_yhqx(bh, cdbh, lmc, qx, ks) SELECT ' + (SqlLit $Target) + ', cdbh, lmc, 0, 1 FROM xt_xtcd WHERE ' + $cond)
     )
     $verify = 'SELECT CAST(COUNT(*) AS varchar) + CHAR(126) + CAST(SUM(qx) AS varchar) FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $Target)
     Invoke-ErpWrite $stmts $verify '010117' $Database
@@ -1137,8 +1137,8 @@ switch($Command.ToLower()){
     $m = $map[$st]
     Test-Permit $m[0]
     $stmts = @(
-      'UPDATE cg_stock_master SET status=' + (SqlLit $m[1]) + ', ' + $m[2] + '=' + (SqlLit (Require-Session).yhmc) + ', ' + $m[3] + '=GETDATE() WHERE stock_no=' + (SqlLit $Target) + ' AND status=''新单''',
-      'IF @@ROWCOUNT = 0 BEGIN RAISERROR(''doc is not 新单 (or not found) - cannot change status'', 16, 1); ROLLBACK TRAN; RETURN END'
+      ('UPDATE cg_stock_master SET status=' + (SqlLit $m[1]) + ', ' + $m[2] + '=' + (SqlLit (Require-Session).yhmc) + ', ' + $m[3] + '=GETDATE() WHERE stock_no=' + (SqlLit $Target) + ' AND status=''新单''')
+      ('IF @@ROWCOUNT = 0 BEGIN RAISERROR(''doc is not 新单 (or not found) - cannot change status'', 16, 1); ROLLBACK TRAN; RETURN END')
     )
     $verify = 'SELECT stock_no + CHAR(126) + RTRIM(status) + CHAR(126) + RTRIM(ISNULL(ok_man, ''-'')) + CHAR(126) + RTRIM(ISNULL(over_man, ''-'')) FROM cg_stock_master WHERE stock_no=' + (SqlLit $Target)
     Invoke-ErpWrite $stmts $verify $m[0] $Database
@@ -1405,10 +1405,10 @@ switch($Command.ToLower()){
     Test-Permit '010408'
     if(-not $Item -or -not $Sub -or $Amount -le 0){ Write-Host 'usage: erp.ps1 bom-add -Item <parent> -Sub <child> -Amount <qty-per-unit> [-Commit]'; exit 1 }
     $stmts = @(
-      'IF NOT EXISTS (SELECT 1 FROM jc_itemdata WHERE item_no=' + (SqlLit $Item) + ') OR NOT EXISTS (SELECT 1 FROM jc_itemdata WHERE item_no=' + (SqlLit $Sub) + ') BEGIN RAISERROR(''parent or child item_no not in jc_itemdata'', 16, 1); ROLLBACK TRAN; RETURN END',
-      'DELETE FROM jc_bom WHERE f_item_no=' + (SqlLit $Item) + ' AND item_no=' + (SqlLit $Sub),
+      ('IF NOT EXISTS (SELECT 1 FROM jc_itemdata WHERE item_no=' + (SqlLit $Item) + ') OR NOT EXISTS (SELECT 1 FROM jc_itemdata WHERE item_no=' + (SqlLit $Sub) + ') BEGIN RAISERROR(''parent or child item_no not in jc_itemdata'', 16, 1); ROLLBACK TRAN; RETURN END')
+      ('DELETE FROM jc_bom WHERE f_item_no=' + (SqlLit $Item) + ' AND item_no=' + (SqlLit $Sub))
       # tag_cost stays NULL - all 47,691 native rows are NULL, never 'N'
-      'INSERT jc_bom(f_item_no, item_no, amount) VALUES(' + (SqlLit $Item) + ', ' + (SqlLit $Sub) + ', ' + (NumLit $Amount) + ')'
+      ('INSERT jc_bom(f_item_no, item_no, amount) VALUES(' + (SqlLit $Item) + ', ' + (SqlLit $Sub) + ', ' + (NumLit $Amount) + ')')
     )
     $verify = 'SELECT f_item_no + CHAR(126) + item_no + CHAR(126) + CAST(amount AS varchar) FROM jc_bom WHERE f_item_no=' + (SqlLit $Item) + ' AND item_no=' + (SqlLit $Sub)
     Invoke-ErpWrite $stmts $verify '010408' $Database
@@ -1419,8 +1419,8 @@ switch($Command.ToLower()){
     if(-not $Item){ Write-Host 'usage: erp.ps1 bom-del -Item <parent> [-Sub <child>] [-Commit]'; exit 1 }
     $w = 'f_item_no=' + (SqlLit $Item); if($Sub){ $w += ' AND item_no=' + (SqlLit $Sub) }
     $stmts = @(
-      'DELETE FROM jc_bom WHERE ' + $w,
-      'IF @@ROWCOUNT = 0 BEGIN RAISERROR(''no such BOM line'', 16, 1); ROLLBACK TRAN; RETURN END'
+      ('DELETE FROM jc_bom WHERE ' + $w)
+      ('IF @@ROWCOUNT = 0 BEGIN RAISERROR(''no such BOM line'', 16, 1); ROLLBACK TRAN; RETURN END')
     )
     $verify = 'SELECT CAST(COUNT(*) AS varchar) + CHAR(126) + ' + (SqlLit $Item) + ' FROM jc_bom WHERE f_item_no=' + (SqlLit $Item)
     Invoke-ErpWrite $stmts $verify '010408' $Database
