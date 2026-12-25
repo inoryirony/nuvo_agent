@@ -503,6 +503,42 @@ def erp_exec(
     return out
 
 
+def erp_exec_tx_plan(
+    plan: Any,
+    *,
+    database: str,
+    session_file: Path,
+    commit: bool = False,
+    note: str = "",
+    timeout_sec: float = 60.0,
+    exec_fn: Callable[[str, list[str]], str] | None = None,
+) -> str:
+    """Execute a pure-Python `TxPlan` via `erp.ps1 tx-plan -PlanFile <temp>`.
+
+    `note` travels inside the UTF-8 JSON plan file (never on the PowerShell CLI)
+    to avoid Windows CP936/argument-quoting issues on Chinese text or quotes.
+    """
+    from dataclasses import replace
+
+    from services.sksoft_erp.erp_sql import write_tx_plan_file
+
+    eff_plan = replace(plan, note=note.strip()) if (commit and note and note.strip() and not plan.note) else plan
+    with write_tx_plan_file(eff_plan) as plan_file:
+        cli_args = [
+            "-PlanFile",
+            str(plan_file),
+            "-Database",
+            database,
+            "-SessionFile",
+            str(session_file),
+        ]
+        if commit:
+            cli_args.append("-Commit")
+        if exec_fn is None:
+            return erp_exec("tx-plan", cli_args, timeout_sec=timeout_sec)
+        return exec_fn("tx-plan", cli_args)
+
+
 def parse_sentinel_rows(
     stdout: str,
     *,

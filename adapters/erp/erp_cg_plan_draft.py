@@ -46,9 +46,9 @@ from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
     check_cp936_bytes,
     check_safe_text,
-    encode_json_b64,
     ensure_session,
     erp_exec,
+    erp_exec_tx_plan,
     erp_query,
     erp_root,
     parse_sentinel_rows,
@@ -57,12 +57,12 @@ from adapters.erp._erp_cli import (  # noqa: E402
     validate_bool,
     validate_note,
 )
+from services.sksoft_erp.erp_sql import build_cg_plan_new_plan  # noqa: E402
 
 PREVIEW_PREFIX = "pcgp"
 DEFAULT_ALLOWED_DBS: tuple[str, ...] = ("hangka",)
 DEFAULT_DATABASE = "hangka"
 MAX_ITEMS_PER_CALL = 50
-MAX_B64_CHARS = 48000
 MAX_BYTES_ITEM_NO = 40
 MAX_BYTES_CLIENT_NO = 20
 MAX_BYTES_CGY = 10
@@ -106,7 +106,7 @@ _ITEM_ALLOWED_KEYS = frozenset(
 _INTERNAL_LEAK_RE = re.compile(
     r"(erp\.ps1|erp-bridge\.ps1|powershell|select\s+|update\s+|insert\s+|delete\s+|"
     r"cg_plan_account|cg_supply_item_info|cg_supply_info|jc_itemdata|xt_yhqx|xt_rz|"
-    r"NUVO_|cg-plan-new|SessionFile|-CgPlanJsonB64|\.json\b|\.jsonl\b|"
+    r"NUVO_|cg-plan-new|tx-plan|-PlanFile|SessionFile|-CgPlanJsonB64|\.json\b|\.jsonl\b|"
     r"[a-zA-Z]:[/\\][^\s]+|/tmp/[^\s]+|/Users/[^\s]+|\\\\[a-zA-Z0-9._-]+\\)",
     re.IGNORECASE,
 )
@@ -805,18 +805,18 @@ def _exec_cg_plan(
     note: str,
     exec_fn: Callable[[str, list[str]], str],
 ) -> list[VerifiedCgPlanRow]:
-    b64 = encode_json_b64(ps_payload, max_chars=MAX_B64_CHARS)
-    cmd_args = [
-        "-CgPlanJsonB64",
-        b64,
-        "-Database",
-        database,
-        "-SessionFile",
-        str(session_file),
-    ]
-    if commit:
-        cmd_args.extend(["-Commit", "-Note", note])
-    stdout = exec_fn("cg-plan-new", cmd_args)
+    try:
+        plan = build_cg_plan_new_plan(ps_payload, note=note if commit else "")
+        stdout = erp_exec_tx_plan(
+            plan,
+            database=database,
+            session_file=session_file,
+            commit=commit,
+            note=note if commit else "",
+            exec_fn=exec_fn,
+        )
+    except ValueError as exc:
+        raise AdapterError("INVALID_INPUT", str(exc)) from exc
     if commit and "[committed]" not in stdout:
         raise AdapterError("ERP_COMMIT_UNCONFIRMED", "正式提交未收到成功回执，请先查询核实后再重试。")
     if not commit and "[dry-run]" not in stdout:

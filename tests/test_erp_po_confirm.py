@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -263,16 +263,36 @@ class _FakeErpBackend:
         return ""
 
     def exec(self, subcmd: str, args: list[str]) -> str:
-        assert subcmd == "po-confirm"
-        b64 = args[args.index("-PoJsonB64") + 1]
+        assert subcmd == "tx-plan"
+        plan_path = Path(args[args.index("-PlanFile") + 1])
         db = args[args.index("-Database") + 1]
         commit = "-Commit" in args
-        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
-        self.exec_calls.append({"subcmd": subcmd, "args": list(args), "db": db, "commit": commit, "payload": payload})
+        plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert plan_doc["op"] == "po-confirm"
+        menu = plan_doc["menu_cdbhs"]
+        assert len(menu) == 1 and menu[0] in ("010707", "010708")
+        stage = "buyer_confirm" if menu[0] == "010707" else "audit_confirm"
+        stmts_joined = "\n".join(plan_doc["stmts"])
+        m_in = re.search(r"WHERE stock_no IN \(([^)]+)\)", stmts_joined)
+        assert m_in is not None
+        po_nos = re.findall(r"'([^']+)'", m_in.group(1))
+        m_exp = re.search(
+            r"HAVING COUNT\(\*\)=(\d+)\s+AND CAST\(ISNULL\(SUM\(COALESCE\(sum_money, money, 0\)\), 0\) AS decimal\(18,2\)\)=CAST\(([0-9.]+) AS decimal\(18,2\)\)\s+AND CAST\(ISNULL\(SUM\(ISNULL\(amount, 0\)\), 0\) AS decimal\(18,4\)\)=CAST\(([0-9.]+) AS decimal\(18,4\)\)",
+            stmts_joined,
+        )
+        payload: dict[str, Any] = {
+            "stage": stage,
+            "po_nos": po_nos,
+            "note": plan_doc.get("note", ""),
+        }
+        if m_exp:
+            payload["expected_line_count"] = int(m_exp.group(1))
+            payload["expected_total_amount"] = m_exp.group(2)
+            payload["expected_total_qty"] = m_exp.group(3)
+        self.exec_calls.append({"subcmd": subcmd, "args": list(args), "db": db, "commit": commit, "payload": payload, "plan": plan_doc})
         if self.exec_override is not None:
             return self.exec_override(db=db, commit=commit, payload=payload)
 
-        stage = payload["stage"]
         spec = mod.STAGE_SPECS[stage]
         by_no = {h["po_no"]: h for h in self.headers.get(db, [])}
         marker = "[committed]" if commit else "[dry-run]"
@@ -1067,6 +1087,7 @@ def test_tc14_erp_service_describe_routing_and_cli() -> None:
         "erp_mrp_compile",
         "erp_cg_plan_draft",
         "erp_query",
+        "erp_kit_check",
         "erp_perm",
         "erp_po",
         "erp_stock_pick",

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import json
+import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -91,24 +91,35 @@ class _FakeBackend:
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     def exec(self, subcmd: str, args: list[str]) -> str:
-        assert subcmd == "cg-plan-new"
+        assert subcmd == "tx-plan"
+        assert "-Note" not in args
+        plan_path = Path(args[args.index("-PlanFile") + 1])
+        plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert plan_doc["op"] == "cg-plan-new"
+        assert plan_doc["menu_cdbhs"] == ["010701", "010611"]
         self.exec_calls.append((subcmd, list(args)))
-        b64 = args[args.index("-CgPlanJsonB64") + 1]
-        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
         commit = "-Commit" in args
-        group_by_buyer = payload.get("group_by_buyer", True)
-        buyers: dict[str, str] = {}
+        pno_map: dict[str, str] = {}
         seq = 1
         rows = []
-        for idx, it in enumerate(payload["items"], 1):
-            gkey = it["cgy"] if group_by_buyer else "__ALL__"
-            if gkey not in buyers:
-                buyers[gkey] = f"20261223{seq:02d}"
+        idx = 0
+        for stmt in plan_doc["stmts"]:
+            m = re.search(
+                r"VALUES\((@pno_\d+), '([^']*)', (?:'([^']*)'|NULL), ([0-9.]+), ([0-9.]+), 0, [0-9.]+, [0-9.]+, [0-9.]+, [0-9.]+, [0-9.]+, 0, (?:'([^']*)'|NULL), '([^']*)'",
+                stmt,
+            )
+            if not m:
+                continue
+            idx += 1
+            pvar, item_no, client_no, price_tax, jhsl, cgy, yqdhrq = m.groups()
+            if pvar not in pno_map:
+                pno_map[pvar] = f"20261223{seq:02d}"
                 seq += 1
             rows.append(
-                f"NUVO_CGPLAN_ROW~{idx}~{buyers[gkey]}~{it['item_no']}~{it['client_no']}"
-                f"~{it['cgy']}~{it['jhsl']}~{it['price_tax']}~{it['yqdhrq']}~新计划~翁杏娟~END"
+                f"NUVO_CGPLAN_ROW~{idx}~{pno_map[pvar]}~{item_no}~{client_no or ''}"
+                f"~{cgy or ''}~{jhsl}~{price_tax}~{yqdhrq}~新计划~翁杏娟~END"
             )
+        assert rows, "No INSERT cg_plan_account statements found in tx-plan"
         marker = "[committed]" if commit else "[dry-run] rolled back"
         return "\n".join(rows + [marker]) + "\n"
 

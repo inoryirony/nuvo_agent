@@ -61,6 +61,7 @@ from adapters.erp._erp_cli import (  # noqa: E402
     check_safe_text as _check_safe_text_chars,
     encode_json_b64,
     ensure_session,
+    erp_exec_tx_plan,
     erp_root as _erp_root,
     resolve_database as resolve_database,
     resolve_erp_bh as resolve_erp_bh,
@@ -69,6 +70,7 @@ from adapters.erp._erp_cli import (  # noqa: E402
     sql_ascii_expr as _sql_ascii_expr,
     validate_note as _validate_note,  # noqa: F401
 )
+from services.sksoft_erp.erp_sql import build_plan_new_plan  # noqa: E402
 
 SERVICE_NAME = "erp_plan"
 MENU_CDBH = "010601"
@@ -720,6 +722,20 @@ def encode_plan_payload_b64(payload: dict[str, Any]) -> str:
     return encode_json_b64(payload, max_chars=MAX_B64_CHARS)
 
 
+_INTERNAL_LEAK_RE = re.compile(
+    r"(erp\.ps1|erp-bridge\.ps1|powershell|select\s+|update\s+|insert\s+|delete\s+|"
+    r"kc_ddjh|jc_itemdata|xt_yhqx|xt_yh|xt_rz|NUVO_|plan-new|tx-plan|-PlanFile|SessionFile|"
+    r"\.json\b|\.jsonl\b|[a-zA-Z]:[/\\][^\s]+|/tmp/[^\s]+|/var/[^\s]+|/Users/[^\s]+|\\\\[a-zA-Z0-9._-]+\\)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_error(exc: AdapterError, fallback: str) -> AdapterError:
+    if _INTERNAL_LEAK_RE.search(exc.message or ""):
+        return AdapterError(exc.code, fallback)
+    return exc
+
+
 def run_plan_new(
     session_file: Path,
     database: str,
@@ -728,32 +744,25 @@ def run_plan_new(
     commit: bool,
     note: str = "",
 ) -> list[VerifiedInsertedRow]:
-    erp_ps1 = _erp_root() / "erp.ps1"
-    if not erp_ps1.exists():
-        raise AdapterError("ERP_SCRIPT_MISSING", f"erp.ps1 not found at {erp_ps1}")
-
     wire_payload = dict(payload)
     if commit:
         wire_payload["note"] = note
-    b64 = encode_plan_payload_b64(wire_payload)
-    args = [
-        "plan-new",
-        "-Database",
-        database,
-        "-SessionFile",
-        str(session_file),
-        "-PlanJsonB64",
-        b64,
-    ]
-    if commit:
-        args.append("-Commit")
-    rc, out, err = run_powershell(erp_ps1, args, timeout_sec=45.0)
-    combined = "\n".join(part for part in (out.strip(), err.strip()) if part)
-    if rc != 0:
-        low_comb = combined.lower()
-        if "[denied" in low_comb or "[deny" in low_comb:
-            raise AdapterError("ERP_PERMISSION_DENIED", combined[:400])
-        raise AdapterError("ERP_WRITE_FAILED", f"erp.ps1 plan-new failed (rc={rc}): {combined[:400]}")
+    try:
+        plan = build_plan_new_plan(wire_payload, note=note if commit else "")
+        out = erp_exec_tx_plan(
+            plan,
+            database=database,
+            session_file=session_file,
+            commit=commit,
+            note=note,
+            timeout_sec=45.0,
+        )
+    except ValueError as exc:
+        raise AdapterError("INVALID_INPUT", str(exc)) from exc
+    except AdapterError as exc:
+        if exc.code == "ERP_PERMISSION_DENIED":
+            raise AdapterError("ERP_PERMISSION_DENIED", f"当前操作员在账套 {database} 中没有菜单 010601 的录入权限。") from exc
+        raise _sanitize_error(exc, f"ERP 计划录入调用失败（账套 {database}）。") from exc
 
     expected_scsl = {str(it["item_no"]).upper(): Decimal(str(it["scsl"])) for it in payload["items"]}
     return parse_plan_new_output(
@@ -762,7 +771,7 @@ def run_plan_new(
         expected_jhrq=str(payload["jhrq"]),
         expected_scsl_by_item=expected_scsl,
         committed=commit,
-        stderr=err,
+        stderr="",
     )
 
 

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import json
+import re
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -86,7 +86,7 @@ class _FakeErpBackend:
     def __init__(self, *, corrupt_verify_count: bool = False) -> None:
         self.corrupt_verify_count = corrupt_verify_count
         self.query_sessions: list[Path | None] = []
-        self.exec_calls: list[tuple[str, list[str]]] = []
+        self.exec_calls: list[tuple[str, list[str], dict[str, Any]]] = []
         self.dbs: dict[str, _FakeDb] = {
             "newnuvo": self._build_newnuvo(),
             "hangka": self._build_hangka(),
@@ -216,17 +216,34 @@ class _FakeErpBackend:
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     def exec(self, subcmd: str, cli_args: list[str]) -> str:
-        assert subcmd == "mrp-compile"
-        self.exec_calls.append((subcmd, list(cli_args)))
-        assert "-Note" not in cli_args, "note must travel inside MrpJsonB64, never as raw CLI -Note"
-        b64 = cli_args[cli_args.index("-MrpJsonB64") + 1]
+        assert subcmd == "tx-plan"
+        assert "-Note" not in cli_args, "note must travel inside PlanFile JSON, never as raw CLI -Note"
+        plan_path = Path(cli_args[cli_args.index("-PlanFile") + 1])
+        plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert plan_doc["op"] == "mrp-compile"
+        assert plan_doc["menu_cdbhs"] == ["010604"]
+        self.exec_calls.append((subcmd, list(cli_args), plan_doc))
         database = cli_args[cli_args.index("-Database") + 1]
         is_commit = "-Commit" in cli_args
-        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
+        stmts_joined = "\n".join(plan_doc["stmts"])
+        pairs = list(
+            dict.fromkeys(
+                re.findall(
+                    r"WHERE order_no='((?:''|[^'])+)' AND item_no='((?:''|[^'])+)' AND LTRIM\(RTRIM\(ISNULL\(status,''\)\)\)='已审核'",
+                    stmts_joined,
+                )
+            )
+        )
+        entries = [
+            {"order_no": o.replace("''", "'"), "item_no": i.replace("''", "'")}
+            for o, i in pairs
+        ]
+        # Verify each item includes expected_* HAVING clause in SQL
+        has_toctou = "TOCTOU baseline mismatch before commit" in stmts_joined
         db = self.dbs[database]
 
         out_lines: list[str] = []
-        for entry in payload["items"]:
+        for entry in entries:
             ord_no = entry["order_no"]
             ino = entry["item_no"]
             plan = next(p for p in db.plans if p.order_no == ord_no and p.item_no == ino)
@@ -282,7 +299,7 @@ class _FakeErpBackend:
                 frontier = nxt
 
             if is_commit:
-                assert "expected_mrp_cnt" in entry
+                assert has_toctou
                 plan.status = "已编制"
                 db.mrp_rows[(ord_no.upper(), ino.upper())] = rows
 
@@ -736,13 +753,12 @@ def test_p0_commit_verify_mismatch_warns_may_be_committed_and_baseline_sent(env_
         exec_fn=backend.exec,
         now_ts=1_700_000_000,
     )
-    _, dry_cli_args = backend.exec_calls[-1]
-    dry_payload = json.loads(base64.b64decode(dry_cli_args[dry_cli_args.index("-MrpJsonB64") + 1]).decode("utf-8"))
-    item0 = dry_payload["items"][0]
-    assert item0["expected_mrp_cnt"] == 4
-    assert item0["expected_rkbj_n_cnt"] == 1
-    assert item0["expected_client_no_cnt"] == 1
-    assert item0["expected_custom2_yes_cnt"] == 0
+    _, _, dry_plan = backend.exec_calls[-1]
+    dry_sql = "\n".join(dry_plan["stmts"])
+    assert "HAVING COUNT(*)=4 " in dry_sql
+    assert "SUM(CASE WHEN LOWER(LTRIM(RTRIM(ISNULL(rkbj,''))))='n' THEN 1 ELSE 0 END)=1 " in dry_sql
+    assert "SUM(CASE WHEN LTRIM(RTRIM(ISNULL(client_no,'')))<>'' THEN 1 ELSE 0 END)=1 " in dry_sql
+    assert "SUM(CASE WHEN LTRIM(RTRIM(ISNULL(custom2,'')))='是' THEN 1 ELSE 0 END)=0)" in dry_sql
 
     backend.corrupt_verify_count = True
     with pytest.raises(AdapterError) as exc:

@@ -41,9 +41,9 @@ from adapters.erp._erp_cli import (  # noqa: E402
     TransitionSpec,
     check_cp936_bytes,
     check_safe_text,
-    encode_json_b64,
     ensure_session,
     erp_exec,
+    erp_exec_tx_plan,
     erp_query,
     erp_root,
     parse_sentinel_rows,
@@ -51,6 +51,7 @@ from adapters.erp._erp_cli import (  # noqa: E402
     run_two_phase_transition,
     sql_ascii_expr,
 )
+from services.sksoft_erp.erp_sql import build_mrp_compile_plan  # noqa: E402
 
 MENU_CDBH = "010604"
 MAX_BATCH_SIZE = 20
@@ -80,7 +81,7 @@ _LIST_STATUS_MAP: dict[str, tuple[str, ...]] = {
 _INTERNAL_LEAK_RE = re.compile(
     r"(erp\.ps1|erp-bridge\.ps1|powershell|select\s+|update\s+|insert\s+|delete\s+|"
     r"kc_ddjh|kc_mrp|jc_bom|jc_itemdata|xt_yhqx|xt_yh|xt_xtcd|xt_rz|sc_mrp_temp|"
-    r"NUVO_|mrp-compile|SessionFile|-MrpJsonB64|\.json\b|\.jsonl\b|"
+    r"NUVO_|mrp-compile|tx-plan|-PlanFile|SessionFile|-MrpJsonB64|\.json\b|\.jsonl\b|"
     r"[a-zA-Z]:[/\\][^\s]+|/tmp/[^\s]+|/Users/[^\s]+|\\\\[a-zA-Z0-9._-]+\\)",
     re.IGNORECASE,
 )
@@ -1277,18 +1278,18 @@ def handle_mrp_compile(
         }
         if commit and note:
             payload["note"] = note
-        b64 = encode_json_b64(payload)
-        cli_args = [
-            "-MrpJsonB64",
-            b64,
-            "-Database",
-            database,
-            "-SessionFile",
-            str(session_file),
-        ]
-        if commit:
-            cli_args.append("-Commit")
-        stdout = e_fn("mrp-compile", cli_args)
+        try:
+            plan = build_mrp_compile_plan(payload, commit=commit, note=note)
+            stdout = erp_exec_tx_plan(
+                plan,
+                database=database,
+                session_file=session_file,
+                commit=commit,
+                note=note,
+                exec_fn=e_fn,
+            )
+        except ValueError as exc:
+            raise AdapterError("INVALID_INPUT", str(exc)) from exc
         verified = _parse_verified_rows(stdout, pairs, commit=commit)
         _verify_exec_matches_previews(previews, verified, commit=commit)
         return verified

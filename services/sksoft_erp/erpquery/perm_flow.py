@@ -26,7 +26,10 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
 
+import erp_sql  # noqa: E402
 from erp_query import DBS, WECOM_MAP, _pipe_call, bh_for_wecom, exec_jobs  # noqa: E402
 from queries_v1 import QUERIES  # noqa: E402
 
@@ -764,23 +767,29 @@ def ensure_session(db):
 
 
 def grant(target, cdbh, db, commit=True, note=""):
-    """以审批人会话执行 erp.ps1 grant：DRY-RUN 通过后再 -Commit。→ (ok, 说明)"""
+    """以审批人会话执行 erp.ps1 tx-plan (grant)：DRY-RUN 通过后再 -Commit。→ (ok, 说明)"""
     ok, why = ensure_session(db)
     if not ok:
         return False, why
-    args = ["grant", target, "-Cdbh", cdbh, "-Database", db, "-SessionFile", _session_file(db)]
+    try:
+        dry_plan = erp_sql.build_grant_plan(target, cdbh, note="")
+        commit_plan = erp_sql.build_grant_plan(target, cdbh, note=note) if commit else None
+    except ValueError as exc:
+        return False, f"参数校验未通过：{exc}"
     env = dict(PERM_FLOW_ENV)
     if target == APPROVER_BH:
         # 审批人给自己开通：erp.ps1 默认拒绝动受保护操作员（mll）；只在 self_grant 这条已核身的通道的子进程里解除
         env["ERP_UNPROTECT"] = "1"
-    rc, out = _ps("erp.ps1", *args, env=env)
-    if "[dry-run]" not in out:
-        return False, "erp.ps1 grant 未通过：" + _tail(out)
-    if not commit:
+    with erp_sql.write_tx_plan_file(dry_plan) as dry_file:
+        rc, out = _ps("erp.ps1", "tx-plan", "-PlanFile", str(dry_file), "-Database", db, "-SessionFile", _session_file(db), env=env)
+        if "[dry-run]" not in out:
+            return False, "erp.ps1 grant 未通过：" + _tail(out)
+    if not commit or commit_plan is None:
         return True, "dry-run ok"
-    rc, out = _ps("erp.ps1", *(args + ["-Commit", "-Note", note]), env=env)
-    if "[committed]" not in out:
-        return False, _tail(out)
+    with erp_sql.write_tx_plan_file(commit_plan) as commit_file:
+        rc, out = _ps("erp.ps1", "tx-plan", "-PlanFile", str(commit_file), "-Database", db, "-SessionFile", _session_file(db), "-Commit", env=env)
+        if "[committed]" not in out:
+            return False, _tail(out)
     return True, ""
 
 

@@ -60,6 +60,7 @@ param(
   [switch]$AllowOver,
   [switch]$AllowLocMismatch,
   [string]$PlanJsonB64 = '',
+  [string]$PlanFile = '',
   [string]$PoJsonB64 = '',
   [string]$SmtJsonB64 = '',
   [string]$MrpJsonB64 = '',
@@ -70,6 +71,8 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 # v5: was the session named by the caller? the host default session (identity auto-login = mll)
 # is query-only for write commands - see Invoke-ErpWrite
 $script:SessionExplicit = [bool]$SessionFile
+$script:TxPlanOp = ''
+$script:TxPlanPermFlowGrantAllowed = $false
 if(-not $SessionFile){ $SessionFile = Join-Path $scriptDir '.erp-session.json' }
 if(-not $LoginBlob){ $LoginBlob = Join-Path $scriptDir 'mitm2_c2s.bin' }
 # operators that user-passwd / user-del / grant / revoke refuse to touch
@@ -156,7 +159,7 @@ function Get-Session([switch]$Silent){
       # v5.2: a protected operator's session file handed out by name is the admin identity -
       # only the desktop ERP operator may do that; bot shells cannot set ERP_DESKTOP.
       # v5.3: ...or the approval flow (perm_flow.py -> ERP_PERM_FLOW=1), for the grant verb only
-      $byPermFlow = ($env:ERP_PERM_FLOW -eq '1' -and $Command -eq 'grant')
+      $byPermFlow = ($env:ERP_PERM_FLOW -eq '1' -and ($Command -eq 'grant' -or ($Command -eq 'tx-plan' -and $script:TxPlanPermFlowGrantAllowed)))
       if($script:SessionExplicit -and $s.bh -and ($script:NoNameSessionOps -contains $s.bh) -and $env:ERP_DESKTOP -ne '1' -and -not $byPermFlow){ if(-not $Silent){ Write-Host ('[reject] session file of protected operator ' + $s.bh + ' cannot be used by name outside the desktop ERP') }; return $null }
       if((Get-Date) -gt [DateTime]$s.expires){ if(-not $Silent){ Write-Host '[session expired - login again]' }; return $null }
       return $s
@@ -204,7 +207,12 @@ function Get-SqlSafeText([string]$s){
     }
     if($c -eq '-' -and $i + 1 -lt $n -and $s[$i + 1] -eq '-'){ while($i -lt $n -and $s[$i] -ne "`n"){ $i++ }; continue }
     if($c -eq '/' -and $i + 1 -lt $n -and $s[$i + 1] -eq '*'){
-      $j = $s.IndexOf('*/', $i + 2); if($j -lt 0){ $i = $n } else { $i = $j + 2 }
+      $cDepth = 1; $i += 2
+      while($i -lt $n -and $cDepth -gt 0){
+        if($s[$i] -eq '/' -and $i + 1 -lt $n -and $s[$i + 1] -eq '*'){ $cDepth++; $i += 2; continue }
+        if($s[$i] -eq '*' -and $i + 1 -lt $n -and $s[$i + 1] -eq '/'){ $cDepth--; $i += 2; continue }
+        $i++
+      }
       [void]$sb.Append(' '); continue
     }
     [void]$sb.Append($c); $i++
@@ -236,10 +244,14 @@ function Split-SqlStatementsRaw([string]$sql){
       while($i -lt $n -and $sql[$i] -ne "`n"){ [void]$cur.Append($sql[$i]); $i++ }
       continue
     }
-    if($c -eq '/' -and $i + 1 -lt $n -and $sql[$i + 1] -eq '*'){
-      $j = $sql.IndexOf('*/', $i + 2)
-      if($j -lt 0){ [void]$cur.Append($sql.Substring($i)); $i = $n }
-      else { [void]$cur.Append($sql.Substring($i, ($j + 2) - $i)); $i = $j + 2 }
+    if($c -eq '/' -and $i + 1 -lt $n -and $s[$i + 1] -eq '*'){
+      $startIdx = $i; $cDepth = 1; $i += 2
+      while($i -lt $n -and $cDepth -gt 0){
+        if($sql[$i] -eq '/' -and $i + 1 -lt $n -and $sql[$i + 1] -eq '*'){ $cDepth++; $i += 2; continue }
+        if($sql[$i] -eq '*' -and $i + 1 -lt $n -and $sql[$i + 1] -eq '/'){ $cDepth--; $i += 2; continue }
+        $i++
+      }
+      [void]$cur.Append($sql.Substring($startIdx, $i - $startIdx))
       continue
     }
     if($c -eq ';'){
@@ -729,7 +741,8 @@ function Invoke-ErpWrite([string[]]$Stmts, [string]$VerifySql, [string]$RzCdbh, 
   if($Commit){
     Write-Host '[committed]'
     try {
-      $entry = [ordered]@{ ts = (Get-Date).ToString('s'); bh = $sess.bh; db = $WriteDb; cmd = $Command; target = $Target; menu = $RzCdbh; note = $Note.Trim() } | ConvertTo-Json -Compress
+      $logCmd = $(if($script:TxPlanOp){ 'tx-plan:' + $script:TxPlanOp } else { $Command })
+      $entry = [ordered]@{ ts = (Get-Date).ToString('s'); bh = $sess.bh; db = $WriteDb; cmd = $logCmd; target = $Target; menu = $RzCdbh; note = $Note.Trim() } | ConvertTo-Json -Compress
       Add-Content -Path (Join-Path $scriptDir 'write-log.jsonl') -Value $entry -Encoding UTF8
     } catch { Write-Host '[warn] write-log.jsonl could not be appended' }
   } else { Write-Host '[dry-run] rolled back - looks good? re-run with -Commit -Note "<approved by whom: what>" to apply' }
@@ -1456,6 +1469,199 @@ switch($Command.ToLower()){
     # (user-*, grant, revoke, stock-check reads the ledger) - raw SQL never touches them
     foreach($p in $parts){ if((Get-SqlSafeText $p) -match '\bxt_(yh|yhqx|rz)\b'){ Write-Host '[reject] exec refuses identity/permission/audit tables (xt_yh, xt_yhqx, xt_rz) - use user-add/user-passwd/grant/revoke'; exit 1 } }
     Invoke-ErpWrite $parts ('SELECT CAST(@@ROWCOUNT AS varchar) + CHAR(126) + ''rows''') '010116' $Database
+  }
+
+  'tx-plan' {   # thin SQL transaction transport; SQL & validation live in erp_sql.py
+    $txRaw = ''
+    if($PlanFile){
+      if(-not (Test-Path -LiteralPath $PlanFile -PathType Leaf)){ Write-Host '[reject] -PlanFile not found or not a file'; exit 1 }
+      $txItem = Get-Item -LiteralPath $PlanFile
+      if($txItem.Length -le 0 -or $txItem.Length -gt 524288){ Write-Host '[reject] -PlanFile must be 1..524288 bytes'; exit 1 }
+      $txRaw = [System.IO.File]::ReadAllText($txItem.FullName, [System.Text.Encoding]::UTF8)
+    } else {
+      Write-Host 'usage: erp.ps1 tx-plan -PlanFile <path> [-Database <db>] -SessionFile <sf> [-Commit -Note "..."]'; exit 1
+    }
+    try { $txReq = $txRaw | ConvertFrom-Json }
+    catch { Write-Host ('[reject] invalid tx-plan JSON: ' + $_.Exception.Message); exit 1 }
+
+    $txOp = $(if($null -ne $txReq.PSObject.Properties['op'] -and $null -ne $txReq.op){ ([string]$txReq.op).Trim().ToLower() } else { '' })
+    if(-not $txOp -or $txOp -notmatch '^[a-z0-9][a-z0-9_-]{0,39}$'){ Write-Host '[reject] invalid tx-plan op'; exit 1 }
+    $script:TxPlanOp = $txOp
+
+    $txMenus = @()
+    if($null -ne $txReq.PSObject.Properties['menu_cdbhs'] -and $null -ne $txReq.menu_cdbhs){
+      foreach($mc in @($txReq.menu_cdbhs)){ $txMenus += ([string]$mc).Trim() }
+    } elseif($null -ne $txReq.PSObject.Properties['menu_cdbh'] -and $null -ne $txReq.menu_cdbh){
+      $txMenus += ([string]$txReq.menu_cdbh).Trim()
+    }
+    if($txMenus.Count -lt 1 -or $txMenus.Count -gt 10){ Write-Host '[reject] tx-plan menu_cdbhs must have 1..10 items'; exit 1 }
+    foreach($mc in $txMenus){
+      if($mc -notmatch '^\d{6}$'){ Write-Host ('[reject] invalid menu_cdbh: ' + $mc); exit 1 }
+    }
+
+    if($null -eq $txReq.PSObject.Properties['stmts'] -or $null -eq $txReq.stmts){ Write-Host '[reject] tx-plan stmts is required'; exit 1 }
+    $txStmts = @()
+    foreach($st in @($txReq.stmts)){
+      $sStr = $(if($null -ne $st){ [string]$st } else { '' })
+      if(-not $sStr.Trim()){ Write-Host '[reject] tx-plan stmts contains empty statement'; exit 1 }
+      $txStmts += $sStr
+    }
+    if($txStmts.Count -lt 1 -or $txStmts.Count -gt 1000){ Write-Host '[reject] tx-plan stmts must have 1..1000 items'; exit 1 }
+
+    $txVerify = $(if($null -ne $txReq.PSObject.Properties['verify_sql'] -and $null -ne $txReq.verify_sql){ ([string]$txReq.verify_sql).Trim() } else { '' })
+    if(-not $txVerify){ Write-Host '[reject] tx-plan verify_sql is required'; exit 1 }
+
+    $txTarget = $(if($null -ne $txReq.PSObject.Properties['target'] -and $null -ne $txReq.target){ ([string]$txReq.target).Trim() } else { '' })
+    if($txTarget.Length -gt 120){ $txTarget = $txTarget.Substring(0, 120) }
+    $Target = $txTarget
+    if(-not $Note -and $null -ne $txReq.PSObject.Properties['note'] -and $null -ne $txReq.note){
+      $Note = ([string]$txReq.note).Trim()
+    }
+
+    # --- Pre-session transport-level guardrails (cannot be bypassed by Python caller) ---
+    $hasCommentOutsideLit = {
+      param([string]$sqlText)
+      $i = 0; $n = $sqlText.Length
+      while($i -lt $n){
+        $c = $sqlText[$i]
+        if($c -eq "'"){
+          $i++
+          while($i -lt $n){
+            if($sqlText[$i] -eq "'"){
+              if($i + 1 -lt $n -and $sqlText[$i + 1] -eq "'"){ $i += 2; continue }
+              $i++; break
+            }
+            $i++
+          }
+          continue
+        }
+        if($c -eq '-' -and $i + 1 -lt $n -and $sqlText[$i + 1] -eq '-'){ return $true }
+        if($c -eq '/' -and $i + 1 -lt $n -and $sqlText[$i + 1] -eq '*'){ return $true }
+        if($c -eq '*' -and $i + 1 -lt $n -and $sqlText[$i + 1] -eq '/'){ return $true }
+        $i++
+      }
+      return $false
+    }
+
+    foreach($st in $txStmts){
+      if(& $hasCommentOutsideLit $st){ Write-Host '[reject] tx-plan forbids SQL comments outside literals'; exit 1 }
+    }
+    if(& $hasCommentOutsideLit $txVerify){ Write-Host '[reject] tx-plan verify_sql forbids SQL comments outside literals'; exit 1 }
+
+    $touchesYhqx = $false
+    $touchesRestricted = $false
+    foreach($st in $txStmts){
+      $sf = Get-SqlSafeText $st
+      if($sf -match '(?i)\bxt_yhqx\b'){ $touchesYhqx = $true }
+      if($sf -match '(?i)\b(xt_yh|xt_yhgx|yhmm|sysxlogins|syslogins)\b'){ $touchesRestricted = $true }
+    }
+    $verifySafe = Get-SqlSafeText $txVerify
+    if($verifySafe -match '(?i)\bxt_yhqx\b'){ $touchesYhqx = $true }
+    if($verifySafe -match '(?i)\b(xt_yh|xt_yhgx|yhmm|sysxlogins|syslogins)\b'){ $touchesRestricted = $true }
+    if($touchesRestricted){
+      Write-Host '[reject] tx-plan forbids referencing xt_yh/xt_yhgx/yhmm/sysxlogins/syslogins'; exit 1
+    }
+
+    $script:TxPlanPermFlowGrantAllowed = $false
+    if($touchesYhqx){
+      if($txOp -ne 'grant' -and $txOp -ne 'revoke'){ Write-Host '[reject] tx-plan touching xt_yhqx only allows op=grant/revoke'; exit 1 }
+      if($txMenus.Count -ne 1 -or $txMenus[0] -ne '010117'){ Write-Host '[reject] tx-plan touching xt_yhqx requires menu_cdbhs=["010117"] only'; exit 1 }
+      if(-not $txTarget -or $txTarget -notmatch '^[A-Za-z0-9._-]{1,20}$'){ Write-Host '[reject] tx-plan touching xt_yhqx requires valid target operator'; exit 1 }
+      Test-ProtectedTarget $txTarget
+      if($txStmts.Count -ne 2){ Write-Host '[reject] tx-plan grant/revoke requires exact 2-statement whitelist shape'; exit 1 }
+      if($txStmts[0].Contains('{{') -or $txStmts[0].Contains('}}') -or $txStmts[1].Contains('{{') -or $txStmts[1].Contains('}}') -or $txVerify.Contains('{{') -or $txVerify.Contains('}}')){
+        Write-Host '[reject] tx-plan grant/revoke forbids placeholders'; exit 1
+      }
+      $bhRe = [regex]::Escape((SqlLit $txTarget))
+      $condRe = '(1=1|cdbh=''[0-9]{2,6}''|cdbh LIKE ''[0-9]{2,6}%'')'
+      $qxWant = $(if($txOp -eq 'grant'){ '1' } else { '0' })
+      $m0 = [regex]::Match($txStmts[0].Trim(), '^DELETE FROM xt_yhqx WHERE LTRIM\(RTRIM\(bh\)\)=' + $bhRe + ' AND cdbh IN \(SELECT cdbh FROM xt_xtcd WHERE (?<cond>' + $condRe + ')\)$')
+      $m1 = [regex]::Match($txStmts[1].Trim(), '^INSERT xt_yhqx\(bh, cdbh, lmc, qx, ks\) SELECT ' + $bhRe + ', cdbh, lmc, ' + $qxWant + ', 1 FROM xt_xtcd WHERE (?<cond>' + $condRe + ')$')
+      if(-not ($m0.Success -and $m1.Success -and ($m0.Groups['cond'].Value -ceq $m1.Groups['cond'].Value))){
+        Write-Host '[reject] tx-plan grant/revoke statement shape rejected by whitelist'; exit 1
+      }
+      $vRe = $(if($txOp -eq 'grant'){
+        '^SELECT CAST\(COUNT\(\*\) AS varchar\) FROM xt_yhqx WHERE LTRIM\(RTRIM\(bh\)\)=' + $bhRe + ' AND qx=1$'
+      } else {
+        '^SELECT CAST\(COUNT\(\*\) AS varchar\) \+ CHAR\(126\) \+ CAST\(ISNULL\(SUM\(qx\), 0\) AS varchar\) FROM xt_yhqx WHERE LTRIM\(RTRIM\(bh\)\)=' + $bhRe + '$'
+      })
+      if(-not [regex]::IsMatch($txVerify.Trim(), $vRe)){
+        Write-Host '[reject] tx-plan grant/revoke verify_sql rejected by whitelist'; exit 1
+      }
+      if($txOp -eq 'grant'){
+        $script:TxPlanPermFlowGrantAllowed = $true
+      }
+    }
+
+    # --- Live session & menu permit check ---
+    $sess1 = Require-Session
+    if(-not $PSBoundParameters.ContainsKey('Database') -or -not $Database){ $Database = $sess1.db }
+    if($Database.Trim().ToLower() -ne $sess1.db.Trim().ToLower()){
+      Write-Host ('[reject] write commands are bound to the session database (' + $sess1.db + ') - run login -Database ' + $Database + ' to write there'); exit 3
+    }
+    $menuInList = (($txMenus | ForEach-Object { SqlLit $_ }) -join ',')
+    $permRows = Invoke-ErpQuery ('SELECT cdbh FROM xt_yhqx WHERE LTRIM(RTRIM(bh))=' + (SqlLit $sess1.bh) + ' AND cdbh IN (' + $menuInList + ') AND qx=1 AND ks=1 ORDER BY cdbh') $sess1.db 20
+    $hitSet = @{}
+    foreach($ln in $permRows){
+      $t = ([string]$ln).Trim()
+      if($t -match '^\d{6}$'){ $hitSet[$t] = $true }
+    }
+    $rzCdbh = ''
+    foreach($mc in $txMenus){
+      if($hitSet.ContainsKey($mc)){ $rzCdbh = $mc; break }
+    }
+    if(-not $rzCdbh){
+      Write-Host ('[denied] operator ' + $sess1.bh + ' lacks visible permit (qx=1, ks=1) for menu ' + ($txMenus -join '/') + ' (live check)'); exit 3
+    }
+
+    # --- Session placeholder substitution outside SQL literals (prevents operator spoofing & quote injection) ---
+    $script:TxTmpYhmcLit = ''
+    $script:TxTmpBhLit = ''
+    $resolvePlaceholders = {
+      param([string]$sqlText)
+      $sb = New-Object System.Text.StringBuilder
+      $i = 0; $n = $sqlText.Length
+      while($i -lt $n){
+        if($sqlText[$i] -eq "'"){
+          [void]$sb.Append("'"); $i++
+          while($i -lt $n){
+            $ch = $sqlText[$i]; [void]$sb.Append($ch); $i++
+            if($ch -eq "'"){
+              if($i -lt $n -and $sqlText[$i] -eq "'"){ [void]$sb.Append("'"); $i++; continue }
+              break
+            }
+          }
+          continue
+        }
+        if($i + 20 -le $n -and $sqlText.Substring($i, 20) -ceq '{{SESSION_YHMC_LIT}}'){
+          if(-not $script:TxTmpYhmcLit){
+            $yhmcVal = $(if($null -ne $sess1.PSObject.Properties['yhmc'] -and $null -ne $sess1.yhmc){ ([string]$sess1.yhmc).Trim() } else { '' })
+            if(-not $yhmcVal){ Write-Host ('[reject] session yhmc is empty for operator ' + $sess1.bh); exit 1 }
+            $script:TxTmpYhmcLit = SqlLit $yhmcVal
+          }
+          [void]$sb.Append($script:TxTmpYhmcLit); $i += 20; continue
+        }
+        if($i + 18 -le $n -and $sqlText.Substring($i, 18) -ceq '{{SESSION_BH_LIT}}'){
+          if(-not $script:TxTmpBhLit){
+            $bhVal = $(if($null -ne $sess1.PSObject.Properties['bh'] -and $null -ne $sess1.bh){ ([string]$sess1.bh).Trim() } else { '' })
+            if(-not $bhVal){ Write-Host '[reject] session bh is empty'; exit 1 }
+            $script:TxTmpBhLit = SqlLit $bhVal
+          }
+          [void]$sb.Append($script:TxTmpBhLit); $i += 18; continue
+        }
+        [void]$sb.Append($sqlText[$i]); $i++
+      }
+      $resolved = $sb.ToString()
+      if((Get-SqlSafeText $resolved) -match '\{\{[A-Z0-9_]+\}\}'){
+        Write-Host ('[reject] unresolved placeholder in tx-plan: ' + $Matches[0]); exit 1
+      }
+      return $resolved
+    }
+    $finalStmts = @()
+    foreach($st in $txStmts){ $finalStmts += (& $resolvePlaceholders $st) }
+    $finalVerify = (& $resolvePlaceholders $txVerify)
+
+    Invoke-ErpWrite $finalStmts $finalVerify $rzCdbh $Database
   }
 
   'plan-new' {   # 010601 计划录入 (kc_ddjh) Draft-Only batch insert

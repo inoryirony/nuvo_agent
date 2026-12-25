@@ -44,6 +44,7 @@ class DriftMapping:
 DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     # sksoft-erp
     DriftMapping("sksoft-erp", "services/sksoft_erp/erp.ps1", r"D:\work\sksoft-erp\erp.ps1"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/erp_sql.py", r"D:\work\sksoft-erp\erp_sql.py"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erp-bridge.ps1", r"D:\work\sksoft-erp\erp-bridge.ps1"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/erp_exec.ps1", r"D:\work\sksoft-erp\erpquery\erp_exec.ps1"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/erp_query.py", r"D:\work\sksoft-erp\erpquery\erp_query.py"),

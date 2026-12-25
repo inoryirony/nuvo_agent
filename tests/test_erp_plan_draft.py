@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import io
 import json
 from datetime import date
@@ -395,20 +394,27 @@ def test_p1_4_payload_size_guard_and_b64_note_wire(tmp_path: Path, monkeypatch: 
         mod.encode_plan_payload_b64({"order_no": "PO.BIG", "jhrq": "2027-01-11", "items": big_items})
     assert exc_big.value.code == "PAYLOAD_TOO_LARGE"
 
-    # Verify run_plan_new passes note inside -PlanJsonB64 and NOT via raw -Note CLI flag
+    # Verify run_plan_new passes note inside UTF-8 -PlanFile JSON and NOT via raw -Note CLI flag
+    from adapters.erp import _erp_cli as erp_cli_mod
+
     captured: list[list[str]] = []
+    captured_plans: list[dict[str, object]] = []
+    captured_paths: list[Path] = []
     (tmp_path / "erp.ps1").write_text("# stub", encoding="utf-8")
     monkeypatch.setenv("NUVO_ERP_ROOT", str(tmp_path))
 
     def _fake_ps(script: Path, args: list[str], *, timeout_sec: float = 30.0):
         captured.append(args)
+        pf = Path(args[args.index("-PlanFile") + 1])
+        captured_paths.append(pf)
+        captured_plans.append(json.loads(pf.read_text(encoding="utf-8")))
         return (
             0,
             "NUVO_PLAN_ROW~PO.P026A09009~02WB12V161AQ~M~10.00~2027-01-11~新单~蔡丽娟~END\n[committed]\n",
             "",
         )
 
-    monkeypatch.setattr(mod, "run_powershell", _fake_ps)
+    monkeypatch.setattr(erp_cli_mod, "run_powershell", _fake_ps)
     mod.run_plan_new(
         tmp_path / "erp-clj-newnuvo.json",
         "newnuvo",
@@ -416,10 +422,28 @@ def test_p1_4_payload_size_guard_and_b64_note_wire(tmp_path: Path, monkeypatch: 
         commit=True,
         note="蔡丽娟确认提交测试",
     )
+    assert captured[0][0] == "tx-plan"
     assert "-Note" not in captured[0]
-    b64_idx = captured[0].index("-PlanJsonB64") + 1
-    decoded = json.loads(base64.b64decode(captured[0][b64_idx]).decode("utf-8"))
-    assert decoded["note"] == "蔡丽娟确认提交测试"
+    assert captured_plans[0]["op"] == "plan-new"
+    assert captured_plans[0]["menu_cdbhs"] == ["010601"]
+    assert captured_plans[0]["note"] == "蔡丽娟确认提交测试"
+    assert not captured_paths[0].exists()
+
+    # Verify errors leaking tx-plan / -PlanFile / temp paths are sanitized
+    def _fail_ps(script: Path, args: list[str], *, timeout_sec: float = 30.0):
+        return (1, "", r"[reject] -PlanFile not found: C:\Users\pc\AppData\Local\Temp\nuvo_txplan_abc\tx-plan.json")
+
+    monkeypatch.setattr(erp_cli_mod, "run_powershell", _fail_ps)
+    with pytest.raises(mod.AdapterError) as exc_leak:
+        mod.run_plan_new(
+            tmp_path / "erp-clj-newnuvo.json",
+            "newnuvo",
+            {"order_no": "PO.P026A09009", "jhrq": "2027-01-11", "items": [{"item_no": "02WB12V161AQ", "scsl": "10"}]},
+            commit=False,
+        )
+    assert "tx-plan" not in exc_leak.value.message
+    assert "-PlanFile" not in exc_leak.value.message
+    assert "Temp" not in exc_leak.value.message
 
 
 def test_p2_1_account_database_and_unknown_top_level_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

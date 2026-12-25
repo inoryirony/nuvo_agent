@@ -39,9 +39,9 @@ from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
     TransitionSpec,
     check_safe_text,
-    encode_json_b64,
     ensure_session,
     erp_exec,
+    erp_exec_tx_plan,
     erp_query,
     erp_root,
     parse_sentinel_rows,
@@ -51,6 +51,7 @@ from adapters.erp._erp_cli import (  # noqa: E402
     validate_bool,
     validate_note,
 )
+from services.sksoft_erp.erp_sql import build_po_confirm_plan  # noqa: E402
 
 PREVIEW_PREFIX = "ppoc"
 PREVIEW_TTL_SEC = 300
@@ -63,7 +64,7 @@ _SQL_ERR_RE = re.compile(
     r"(?i)(\[error\]|\[reject\]|\[denied\]|Msg\s+\d+,\s*Level\s+\d+|ROLLBACK\s+TRAN|SqlException|RAISERROR)"
 )
 _INTERNAL_LEAK_RE = re.compile(
-    r"(?i)(\.ps1|\.json|powershell|NUVO_|\\\\\.\\pipe|[A-Za-z]:\\|/(?:tmp|var|opt|Users)/|"
+    r"(?i)(\.ps1|\.json|powershell|NUVO_|tx-plan|-PlanFile|\\\\\.\\pipe|[A-Za-z]:\\|/(?:tmp|var|opt|Users)/|"
     r"cg_stock_|cg_supply_|jc_itemdata|xt_yh|\bSELECT\b|\bUPDATE\b)"
 )
 _LIST_ALLOWED_ARGS = frozenset(
@@ -996,12 +997,18 @@ def handle_po_confirm(
             "expected_total_qty": f"{expected_total_qty:.4f}",
             "note": note,
         }
-        b64 = encode_json_b64(payload)
-        cli_args = ["-PoJsonB64", b64, "-Database", database, "-SessionFile", str(session_file)]
-        if commit:
-            cli_args.append("-Commit")
         try:
-            stdout = e_fn("po-confirm", cli_args)
+            plan = build_po_confirm_plan(payload, commit=commit, note=note)
+            stdout = erp_exec_tx_plan(
+                plan,
+                database=database,
+                session_file=session_file,
+                commit=commit,
+                note=note,
+                exec_fn=e_fn,
+            )
+        except ValueError as exc:
+            raise AdapterError("INVALID_INPUT", str(exc)) from exc
         except AdapterError as exc:
             if exc.code == "ERP_PERMISSION_DENIED":
                 raise AdapterError(
