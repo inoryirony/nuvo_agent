@@ -76,6 +76,11 @@ REQUIRED_STOCK_MENUS: tuple[str, ...] = ("011030", "020903")
 QMS_ELIGIBLE_DBS = frozenset({"newnuvo", "nuvo"})
 INBOUND_DEDUP_EVENT_NOS: tuple[str, ...] = ("1001", "1004", "1005", "1006", "1012")
 OTHER_INBOUND_DEDUP_EVENT_NOS: tuple[str, ...] = ("1004", "1005", "1006", "1012")
+QMS_IQC_LOOKBACK_DAYS = 30
+ERP_POSTED_LOOKBACK_DAYS = 120
+ERP_DRAFT_LOOKBACK_DAYS = 90
+_DJ_SPLIT_SUFFIX_RE = re.compile(r"^(\d+)\*?[-_/]\d{1,2}$")
+_DJ_TRAILING_MARK_RE = re.compile(r"[\*\s]+$")
 ACTIVE_PLAN_STATUSES: tuple[str, ...] = ("发料", "已排定", "已编制")
 WORKSHOP_REMARK_MARKERS: tuple[str, ...] = ("车间贴", "K车间", "k车间")
 CLOSED_PO_STATUSES: frozenset[str] = frozenset(
@@ -189,6 +194,52 @@ def _to_num(val: Decimal) -> int | float:
 
 def _norm_key(raw: Any) -> str:
     return str(raw or "").strip().upper()
+
+
+def _dj_dedup_keys(raw: Any) -> tuple[str, ...]:
+    """Expand delivery-note number variants so QMS int `送货单号` matches ERP `dj_no`.
+
+    Handles leading zeros (`0001758` <-> `1758`), split suffixes on numeric base numbers
+    with >=4 significant digits (`0001773-1`), trailing marker asterisks (`2100418*`),
+    and combined forms (`0001761*-1`, `0001761-1*`).
+    Non-numeric prefixes (`FIX-001`), multi-segment/date numbers (`A-12-3`, `2026-12-01`),
+    and 3-digit year-seq forms (`2026-001`) are kept literal to avoid false collisions.
+    All-zero placeholders (`"0"`, `"0000"`, `"0000*"`) return `()` so they fall back to
+    `kc_kczz.update_date` (note: an un-audited `1001` draft with placeholder `"0000"` cannot
+    dedup against QMS `"0000"` when `arrive_dt > update_date`).
+    Trade-off: if ERP has only `0001761-1` audited while another split `0001761-2` is still
+    unposted and QMS collapses both to `1761`, stripping `-1` conservatively treats `1761`
+    as posted rather than double-counting supply in material kitting.
+    """
+    s = _norm_key(raw)
+    if not s:
+        return ()
+    cur = _DJ_TRAILING_MARK_RE.sub("", s)
+    if not cur or (cur.isdigit() and not cur.lstrip("0")):
+        return ()
+    keys: set[str] = set()
+
+    def _add(val: str) -> None:
+        v = val.strip()
+        if not v:
+            return
+        if v.isdigit():
+            stripped = v.lstrip("0")
+            if not stripped:
+                return
+            keys.add(v)
+            keys.add(stripped)
+        else:
+            keys.add(v)
+
+    _add(s)
+    _add(cur)
+    m = _DJ_SPLIT_SUFFIX_RE.match(cur)
+    if m:
+        base_digits = m.group(1)
+        if len(base_digits.lstrip("0")) >= 4:
+            _add(base_digits)
+    return tuple(sorted(keys))
 
 
 def _parse_dt(raw: Any) -> datetime | None:
@@ -474,7 +525,7 @@ def _default_qms_query(item_nos: list[str]) -> dict[str, Any]:
             "RTRIM(ISNULL(不合格处理,'')) AS disposition "
             f"FROM [{qms_db}].dbo.检验单 "
             f"WHERE 物料编码 IN ({_sql_in(chunk)}) "
-            "AND 送货日期 >= DATEADD(day, -90, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120))) "
+            f"AND 送货日期 >= DATEADD(day, -{QMS_IQC_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)) "
             "AND (RTRIM(ISNULL(检验结果,'')) = N'合格' "
             "OR ISNULL(不合格处理,'') LIKE N'%回用%' "
             "OR ISNULL(不合格处理,'') LIKE N'%特采%' "
@@ -792,9 +843,9 @@ def _query_erp_1001(
             "LEFT JOIN cg_accept_account a ON RTRIM(ISNULL(d.plan_no,'')) = RTRIM(ISNULL(a.accept_no,'')) "
             "AND d.plan_xh = a.record "
             f"WHERE m.event_no = '1001' AND RTRIM(d.item_no) IN ({_sql_in(chunk)}) "
-            "AND m.i_date >= DATEADD(day, -120, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120))) "
+            f"AND m.i_date >= DATEADD(day, -{ERP_POSTED_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)) "
             "AND (RTRIM(ISNULL(m.status,'')) = '审核' OR (RTRIM(ISNULL(m.status,'')) = '新单' "
-            "AND m.i_date >= DATEADD(day, -90, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120)))))"
+            f"AND m.i_date >= DATEADD(day, -{ERP_DRAFT_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)))))"
         )
         rows, tr = _must_query(
             pipe_query,
@@ -810,24 +861,24 @@ def _query_erp_1001(
         for r in rows:
             item_k = _norm_key(r[0])
             status = str(r[1] or "").strip()
-            dj_k = _norm_key(r[2])
+            dj_keys = _dj_dedup_keys(r[2])
             qty = _to_dec(r[3])
             idate = str(r[4] or "").strip()
             doc_id = str(r[5] or "").strip()
             full_dj_raw = str(r[6] or "").strip() if len(r) > 6 else ""
-            full_dj_k = _norm_key(full_dj_raw)
+            full_dj_keys = _dj_dedup_keys(full_dj_raw)
             if status == "审核":
-                if dj_k:
-                    posted_dj.add((item_k, dj_k))
-                if full_dj_k:
-                    posted_dj.add((item_k, full_dj_k))
+                for k in dj_keys:
+                    posted_dj.add((item_k, k))
+                for k in full_dj_keys:
+                    posted_dj.add((item_k, k))
             elif status == "新单":
                 if qty <= 0:
                     continue
-                if dj_k:
-                    draft_dj.add((item_k, dj_k))
-                if full_dj_k:
-                    draft_dj.add((item_k, full_dj_k))
+                for k in dj_keys:
+                    draft_dj.add((item_k, k))
+                for k in full_dj_keys:
+                    draft_dj.add((item_k, k))
                 draft_qty[item_k] = draft_qty.get(item_k, Decimal("0")) + qty
                 draft_details.setdefault(item_k, []).append(
                     {
@@ -871,7 +922,7 @@ def _query_erp_other_posted_dj(
             "AND RTRIM(ISNULL(m.status,'')) = '审核' "
             "AND RTRIM(ISNULL(m.dj_no,'')) <> '' "
             f"AND RTRIM(d.item_no) IN ({_sql_in(chunk)}) "
-            "AND m.i_date >= DATEADD(day, -120, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120)))"
+            f"AND m.i_date >= DATEADD(day, -{ERP_POSTED_LOOKBACK_DAYS}, CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120))"
         )
         rows, tr = _must_query(
             pipe_query,
@@ -888,9 +939,10 @@ def _query_erp_other_posted_dj(
             if not isinstance(r, (list, tuple)) or len(r) < 2:
                 continue
             item_k = _norm_key(r[0])
-            dj_k = _norm_key(r[1])
-            if item_k and dj_k:
-                posted_dj.add((item_k, dj_k))
+            if not item_k:
+                continue
+            for k in _dj_dedup_keys(r[1]):
+                posted_dj.add((item_k, k))
     return posted_dj, any_trunc
 
 
@@ -1170,7 +1222,10 @@ def _render_markdown(
     lines.append(f"- 已成品入库排除：{'已执行' if applied_rules['exclude_finished_orders'] else '未开启'}")
     if applied_rules["unposted_iqc_qms_checked"]:
         posted_events_label = "/".join(applied_rules["unposted_iqc_posted_event_nos"]) or "无"
-        qms_desc = f"已查并按已审入库类型 {posted_events_label} 去重（ERP 已审 120d / 草稿与 QMS 90d）"
+        qms_desc = (
+            f"已查（近 {applied_rules['qms_iqc_lookback_days']}d）并按已审入库类型 {posted_events_label} "
+            f"归一化单号（去前导零/去-N与*后缀）去重（ERP 已审 {ERP_POSTED_LOOKBACK_DAYS}d / 草稿 {ERP_DRAFT_LOOKBACK_DAYS}d）"
+        )
     else:
         qms_desc = "未查（未执行 QMS 去重）"
     lines.append(
@@ -1409,7 +1464,6 @@ def handle_request(
                         continue
                     item_k = _norm_key(qr[0])
                     dj_raw = str(qr[1] or "").strip()
-                    dj_k = _norm_key(dj_raw)
                     arrive_dt = _parse_dt(qr[2])
                     qty_total = _to_dec(qr[3])
                     qty_ok = _to_dec(qr[4])
@@ -1427,10 +1481,15 @@ def handle_request(
                         continue
                     if usable <= 0:
                         continue
-                    if dj_k:
-                        if (item_k, dj_k) in posted_dj or (item_k, dj_k) in erp_draft_dj or (item_k, dj_k) in seen_qms_dj:
+                    dj_keys = _dj_dedup_keys(dj_raw)
+                    if dj_keys:
+                        if any(
+                            (item_k, k) in posted_dj or (item_k, k) in erp_draft_dj or (item_k, k) in seen_qms_dj
+                            for k in dj_keys
+                        ):
                             continue
-                        seen_qms_dj.add((item_k, dj_k))
+                        for k in dj_keys:
+                            seen_qms_dj.add((item_k, k))
                     else:
                         stk_upd = (stock_map.get(item_k) or {}).get("update_dt")
                         if stk_upd is not None and (arrive_dt is None or arrive_dt <= stk_upd):
@@ -1538,6 +1597,8 @@ def handle_request(
         "unposted_iqc_erp_checked": erp_iqc_checked,
         "unposted_iqc_posted_event_nos": list(INBOUND_DEDUP_EVENT_NOS) if qms_checked else [],
         "unposted_iqc_qms_checked": qms_checked,
+        "qms_iqc_lookback_days": QMS_IQC_LOOKBACK_DAYS if qms_checked else None,
+        "dj_no_canonical_dedup": bool(qms_checked),
         "qms_db": qms_db_used if qms_checked else None,
         "include_outsourcing": include_outsourcing,
         "outsourcing_rule": "kc_ddjh item_source='X' 且 remark 不含「车间贴/K车间」，状态属于 发料/已排定/已编制",

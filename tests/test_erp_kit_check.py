@@ -512,4 +512,134 @@ def test_kit_check_dedups_qms_against_outsourcing_and_other_inbounds(tmp_path: P
         qms_query=fake_qms,
     )
     assert res_no_iqc["applied_rules"]["unposted_iqc_posted_event_nos"] == []
+    assert res_no_iqc["applied_rules"]["qms_iqc_lookback_days"] is None
+    assert res_no_iqc["applied_rules"]["dj_no_canonical_dedup"] is False
     assert res_no_iqc["shortage_items"][0]["net_shortage"] == 46
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0001758", ("0001758", "1758")),
+        ("0001773-1", ("0001773", "0001773-1", "1773")),
+        ("2100418*", ("2100418", "2100418*")),
+        ("0001761*-1", ("0001761", "0001761*-1", "1761")),
+        ("0001761-1*", ("0001761", "0001761-1", "0001761-1*", "1761")),
+        ("f202603913", ("F202603913",)),
+        ("0", ()),
+        ("0000", ()),
+        ("0000*", ()),
+        ("", ()),
+        ("12-1", ("12-1",)),
+        ("001-1", ("001-1",)),
+        ("0012-1", ("0012-1",)),
+        ("0000-1", ("0000-1",)),
+        ("FIX-001", ("FIX-001",)),
+        ("GIFT-01", ("GIFT-01",)),
+        ("2026-001", ("2026-001",)),
+        ("2026-12-01", ("2026-12-01",)),
+        ("A-12-3", ("A-12-3",)),
+        ("0001761--1", ("0001761--1",)),
+    ],
+)
+def test_dj_dedup_keys_variants(raw: str, expected: tuple[str, ...]) -> None:
+    assert erp_kit_check._dj_dedup_keys(raw) == expected
+
+
+def test_kit_check_dedups_qms_with_canonical_dj_no_and_30d_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for BUG-20261225-124126-838e: canonical dj_no dedup + 30d QMS lookback."""
+    _setup_env(tmp_path, monkeypatch)
+    seen_sqls: list[str] = []
+    pipe = _make_pipe(
+        mrp_rows=[
+            ["PO.PO26B05005", "02TEST0001AQ", "02TEST0001AQ", "N31112002011Q", "测试铁箱", 1000, 0, "发料"],
+        ],
+        ddjh_finished=[["PO.PO26B05005", "02TEST0001AQ", 1000, 0, "发料"]],
+        stock_rows=[["N31112002011Q", 100, 100, "2026-12-20 10:00:00"]],
+        erp_1001_rows=[
+            ["N31112002011Q", "审核", "0001758", 300, "2026-10-29", "s1", ""],
+            ["N31112002011Q", "审核", "0001773-1", 50, "2026-11-05", "s2", ""],
+            ["N31112002011Q", "审核", "2100418*", 80, "2026-11-18", "s3", ""],
+            ["N31112002011Q", "审核", "0001761*-1", 40, "2026-11-20", "s4", ""],
+            ["N31112002011Q", "新单", "0001917", 200, "2026-12-24", "s5", ""],
+        ],
+        seen_sqls=seen_sqls,
+    )
+
+    def fake_qms(_items: list[str]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "db": "NUVOSQL",
+            "rows": [
+                ["N31112002011Q", "1758", "2026-12-10", 300, 300, "合格", "进仓"],
+                ["N31112002011Q", "1773", "2026-12-11", 50, 50, "合格", "进仓"],
+                ["N31112002011Q", "2100418", "2026-12-12", 80, 80, "合格", "进仓"],
+                ["N31112002011Q", "1761", "2026-12-13", 40, 40, "合格", "进仓"],
+                ["N31112002011Q", "1917", "2026-12-23", 200, 200, "合格", "进仓"],
+                ["N31112002011Q", "2001", "2026-12-24", 120, 120, "合格", "进仓"],
+                ["N31112002011Q", "0002001", "2026-12-24", 120, 120, "合格", "进仓"],
+                ["N31112002011Q", "0000", "2026-12-19", 99, 99, "合格", "进仓"],
+            ],
+        }
+
+    res = erp_kit_check.handle_request(
+        {
+            "arguments": {
+                "db": "newnuvo",
+                "orders": ["PO.PO26B05005"],
+                "include_outsourcing": False,
+            },
+            "caller": {"contact_id": "dws:yh"},
+        },
+        pipe_query=pipe,
+        qms_query=fake_qms,
+    )
+    assert res["ok"] is True
+    assert res["applied_rules"]["qms_iqc_lookback_days"] == 30
+    assert res["applied_rules"]["dj_no_canonical_dedup"] is True
+    assert "近 30d" in res["text"]
+    assert "归一化单号" in res["text"]
+    # 1001 draft (200) + single unposted QMS batch 2001 (120) = 320; 0000 skipped by stock timestamp
+    row = res["shortage_items"][0]
+    assert row["unposted_iqc"] == 320
+    assert row["net_shortage"] == 580  # 1000 - 100 - 320
+
+    # Verify _default_qms_query SQL uses 30-day lookback window
+    qms_cfg = tmp_path / "kustom-qms" / "qms-db-ro.json"
+    qms_exec = tmp_path / "kustom-qms" / "qmsquery" / "qms_exec.ps1"
+    qms_cfg.parent.mkdir(parents=True, exist_ok=True)
+    qms_exec.parent.mkdir(parents=True, exist_ok=True)
+    qms_cfg.write_text("{}", encoding="utf-8")
+    qms_exec.write_text("", encoding="utf-8")
+    monkeypatch.setenv("NUVO_QMS_ROOT", str(tmp_path / "kustom-qms"))
+    monkeypatch.setenv("NUVO_QMS_RO_DB_CONFIG", str(qms_cfg))
+    monkeypatch.setenv("NUVO_QMS_SQL_DB", "NUVOSQL")
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        job_path = Path(cmd[cmd.index("-Job") + 1])
+        captured["jobs"] = json.loads(job_path.read_text(encoding="utf-8"))
+        out_path = Path(cmd[cmd.index("-Out") + 1])
+        out_path.write_text(json.dumps({"id": "q0", "ok": True, "rows": []}), encoding="utf-8")
+        return type("P", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    q_res = erp_kit_check._default_qms_query(["N31112002011Q"])
+    assert q_res["ok"] is True
+    assert "DATEADD(day, -30," in captured["jobs"][0]["sql"]
+    assert "DATEADD(day, -90," not in captured["jobs"][0]["sql"]
+    assert "CONVERT(datetime, CONVERT(varchar(10), GETDATE(), 120), 120)" in captured["jobs"][0]["sql"]
+
+    # Non-QMS DB (hangka) must report QMS lookback/dedup flags as disabled
+    res_hk = erp_kit_check.handle_request(
+        {
+            "arguments": {"db": "hangka", "orders": ["PO.PO26B05005"], "include_outsourcing": False},
+            "caller": {"contact_id": "dws:yh"},
+        },
+        pipe_query=pipe,
+        qms_query=fake_qms,
+    )
+    assert res_hk["applied_rules"]["qms_iqc_lookback_days"] is None
+    assert res_hk["applied_rules"]["dj_no_canonical_dedup"] is False
