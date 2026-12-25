@@ -125,6 +125,7 @@ $AllowedInsertColumns = [ordered]@{
 
 # Strict allowlist of REPAIR UPDATE columns (header/identity columns strictly excluded)
 $AllowedRepairColumns = [ordered]@{
+    "段落"           = "nvarchar"
     "修理记录"       = "bit"
     "修理结果"       = "nvarchar"
     "修理员"         = "nvarchar"
@@ -419,6 +420,7 @@ function Invoke-Lookup {
         [Parameter(Mandatory = $true)][object]$Payload
     )
     $processIdVal = Get-ObjProp -Obj $Payload -Name "process_id"
+    $processIdsVal = Get-ObjProp -Obj $Payload -Name "process_ids"
     $dateFrom = [string](Get-ObjProp -Obj $Payload -Name "date_from" -Default "")
     $dateToNext = [string](Get-ObjProp -Obj $Payload -Name "date_to_next" -Default "")
     $line = [string](Get-ObjProp -Obj $Payload -Name "line" -Default "")
@@ -442,6 +444,36 @@ function Invoke-Lookup {
         if ($null -ne $processIdVal -and [int]$processIdVal -gt 0) {
             $whereClauses.Add("[过程ID] = @processId")
             Add-TypedSqlParameter -Command $cmd -ParamName "@processId" -ColumnType "int" -Value ([int]$processIdVal)
+        }
+        if ($null -ne $processIdsVal) {
+            $lookupIds = New-Object System.Collections.Generic.List[int]
+            $seenLookupIds = New-Object System.Collections.Generic.HashSet[int]
+            foreach ($rawLid in @($processIdsVal)) {
+                if ($null -eq $rawLid -or $rawLid -is [bool] -or $rawLid -is [double] -or $rawLid -is [float] -or $rawLid -is [decimal]) {
+                    Fail-Json -Code "INVALID_ARG" -Message "lookup process_ids must contain positive integers."
+                }
+                if ($rawLid -is [string] -and $rawLid -notmatch '^\d+$') {
+                    Fail-Json -Code "INVALID_ARG" -Message "lookup process_ids must contain positive integers."
+                }
+                $parsedLid = 0
+                try { $parsedLid = [int]$rawLid } catch { Fail-Json -Code "INVALID_ARG" -Message "lookup process_ids must contain positive integers." }
+                if ($parsedLid -le 0) {
+                    Fail-Json -Code "INVALID_ARG" -Message "lookup process_ids must contain positive integers."
+                }
+                if ($seenLookupIds.Add($parsedLid)) {
+                    $lookupIds.Add($parsedLid)
+                }
+            }
+            if ($lookupIds.Count -eq 0 -or $lookupIds.Count -gt 20) {
+                Fail-Json -Code "INVALID_ARG" -Message "lookup process_ids must contain 1 to 20 positive integers."
+            }
+            $idParams = New-Object System.Collections.Generic.List[string]
+            for ($li = 0; $li -lt $lookupIds.Count; $li++) {
+                $pName = "@lid${li}"
+                $idParams.Add($pName)
+                Add-TypedSqlParameter -Command $cmd -ParamName $pName -ColumnType "int" -Value $lookupIds[$li]
+            }
+            $whereClauses.Add("[过程ID] IN (" + ($idParams -join ", ") + ")")
         }
         if (-not [string]::IsNullOrWhiteSpace($dateFrom)) {
             $whereClauses.Add("[生产日期] >= @dateFrom")
@@ -720,18 +752,17 @@ function Invoke-Repair {
     )
     $doCommit = [bool](Get-ObjProp -Obj $Payload -Name "commit" -Default $false)
     $processIdVal = Get-ObjProp -Obj $Payload -Name "process_id"
+    $processIdsVal = Get-ObjProp -Obj $Payload -Name "process_ids"
     $operator = [string](Get-ObjProp -Obj $Payload -Name "operator" -Default "")
     $note = [string](Get-ObjProp -Obj $Payload -Name "note" -Default "")
     $callerObj = Get-ObjProp -Obj $Payload -Name "caller" -Default @{}
     $updatesObj = Get-ObjProp -Obj $Payload -Name "updates"
     $expectedBeforeObj = Get-ObjProp -Obj $Payload -Name "expected_before"
+    $expectedBeforeByIdObj = Get-ObjProp -Obj $Payload -Name "expected_before_by_id"
 
-    if ($null -eq $processIdVal -or [int]$processIdVal -le 0) {
-        Fail-Json -Code "INVALID_ARG" -Message "Payload must specify positive integer process_id."
-    }
-    $procId = [int]$processIdVal
-    if ($doCommit -and $null -eq $expectedBeforeObj) {
-        Fail-Json -Code "INVALID_ARG" -Message "Commit repair requires expected_before snapshot for in-transaction TOCTOU verification."
+    $isBatch = ($null -ne $processIdsVal)
+    if ($isBatch -and $null -ne $processIdVal) {
+        Fail-Json -Code "INVALID_ARG" -Message "Payload must specify either process_id or process_ids, not both."
     }
 
     $updatePairs = [ordered]@{}
@@ -746,6 +777,225 @@ function Invoke-Repair {
     }
     if ($updatePairs.Count -eq 0) {
         Fail-Json -Code "INVALID_ARG" -Message "Payload updates must contain at least one allowed repair column."
+    }
+
+    if ($isBatch) {
+        $batchIds = New-Object System.Collections.Generic.List[int]
+        $seenIds = New-Object System.Collections.Generic.HashSet[int]
+        foreach ($rawPid in @($processIdsVal)) {
+            if ($null -eq $rawPid -or $rawPid -is [bool] -or $rawPid -is [double] -or $rawPid -is [float] -or $rawPid -is [decimal]) {
+                Fail-Json -Code "INVALID_ARG" -Message "process_ids must contain positive integers."
+            }
+            if ($rawPid -is [string] -and $rawPid -notmatch '^\d+$') {
+                Fail-Json -Code "INVALID_ARG" -Message "process_ids must contain positive integers."
+            }
+            $parsedPid = 0
+            try { $parsedPid = [int]$rawPid } catch { Fail-Json -Code "INVALID_ARG" -Message "process_ids must contain positive integers." }
+            if ($parsedPid -le 0) {
+                Fail-Json -Code "INVALID_ARG" -Message "process_ids must contain positive integers."
+            }
+            if (-not $seenIds.Add($parsedPid)) {
+                Fail-Json -Code "INVALID_ARG" -Message "Duplicate process_id ${parsedPid} in process_ids."
+            }
+            $batchIds.Add($parsedPid)
+        }
+        if ($batchIds.Count -eq 0 -or $batchIds.Count -gt 20) {
+            Fail-Json -Code "INVALID_ARG" -Message "process_ids must contain 1 to 20 unique positive integers."
+        }
+        # Lock rows in deterministic ascending ID order to avoid AB-BA deadlocks across concurrent batches
+        $batchIds.Sort()
+        if ($doCommit -and $null -eq $expectedBeforeByIdObj) {
+            Fail-Json -Code "INVALID_ARG" -Message "Batch commit repair requires expected_before_by_id snapshot map."
+        }
+
+        $maxDeadlockAttempts = 4
+        $retryDelaysMs = @(200, 500, 1100)
+        for ($attempt = 1; $attempt -le $maxDeadlockAttempts; $attempt++) {
+            $conn = New-Object System.Data.SqlClient.SqlConnection($ConnStr)
+            $tx = $null
+            $committed = $false
+            $shouldRetry = $false
+            try {
+                $conn.Open()
+                $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
+
+                $beforeById = [ordered]@{}
+                $afterById = [ordered]@{}
+                $rowsOut = New-Object System.Collections.Generic.List[object]
+
+                foreach ($pidItem in $batchIds) {
+                    $pidStr = [string]$pidItem
+                    $beforeRow = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $pidItem -WithLock
+                    if ($null -eq $beforeRow) {
+                        $tx.Rollback()
+                        Fail-Json -Code "PROCESS_RECORD_NOT_FOUND" -Message "No row found in dbo.[过程失效] for 过程ID=${pidItem}." -Details @{ process_id = $pidItem }
+                    }
+                    $snapForId = $null
+                    if ($null -ne $expectedBeforeByIdObj) {
+                        $snapProp = $expectedBeforeByIdObj.PSObject.Properties[$pidStr]
+                        if ($null -ne $snapProp) { $snapForId = $snapProp.Value }
+                    }
+                    if ($doCommit -and $null -eq $snapForId) {
+                        $tx.Rollback()
+                        Fail-Json -Code "INVALID_ARG" -Message "Missing expected_before_by_id entry for 过程ID=${pidItem}."
+                    }
+                    if ($null -ne $snapForId) {
+                        $snapProps = @($snapForId.PSObject.Properties)
+                        if ($snapProps.Count -eq 0) {
+                            $tx.Rollback()
+                            Fail-Json -Code "INVALID_ARG" -Message "Empty expected_before_by_id snapshot for 过程ID=${pidItem}."
+                        }
+                        foreach ($prop in $snapProps) {
+                            $snapCol = [string]$prop.Name
+                            if (-not ($AllowedSelectColumns -contains $snapCol)) {
+                                $tx.Rollback()
+                                Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Snapshot column '${snapCol}' is not in the PowerShell SELECT allowlist."
+                            }
+                            $actualNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $beforeRow[$snapCol]
+                            $expectedNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $prop.Value
+                            if ($actualNorm -cne $expectedNorm) {
+                                $tx.Rollback()
+                                Fail-Json -Code "PREVIEW_MISMATCH" -Message "Concurrent modification detected on 过程ID=${pidItem} column '${snapCol}': please re-run dry-run preview before committing." -Details @{
+                                    process_id = $pidItem
+                                    column     = $snapCol
+                                    expected   = $expectedNorm
+                                    actual     = $actualNorm
+                                }
+                            }
+                        }
+                    }
+
+                    $setClauses = New-Object System.Collections.Generic.List[string]
+                    $cmd = $conn.CreateCommand()
+                    $cmd.Transaction = $tx
+                    $idx = 0
+                    foreach ($colName in $updatePairs.Keys) {
+                        $canonicalCol = $null
+                        foreach ($k in $AllowedRepairColumns.Keys) {
+                            if ($k -eq $colName) { $canonicalCol = $k; break }
+                        }
+                        if ($null -eq $canonicalCol) {
+                            $tx.Rollback()
+                            Fail-Json -Code "COLUMN_NOT_ALLOWED" -Message "Column '${colName}' failed repair allowlist verification."
+                        }
+                        $paramName = "@p${idx}"
+                        $setClauses.Add("[${canonicalCol}] = ${paramName}")
+                        Add-TypedSqlParameter -Command $cmd -ParamName $paramName -ColumnType $AllowedRepairColumns[$canonicalCol] -Value $updatePairs[$colName]
+                        $idx++
+                    }
+                    $cmd.CommandText = "UPDATE dbo.[过程失效] SET " + ($setClauses -join ", ") + " WHERE [过程ID] = @processId"
+                    Add-TypedSqlParameter -Command $cmd -ParamName "@processId" -ColumnType "int" -Value $pidItem
+                    $affected = $cmd.ExecuteNonQuery()
+                    if ($affected -ne 1) {
+                        $tx.Rollback()
+                        Fail-Json -Code "ROWCOUNT_MISMATCH" -Message "Expected UPDATE @@ROWCOUNT = 1 for 过程ID=${pidItem}, got ${affected}." -Details @{
+                            process_id = $pidItem
+                            rowcount   = $affected
+                        }
+                    }
+
+                    $afterRow = Read-ProcessRow -Conn $conn -Tx $tx -ProcessId $pidItem
+                    if ($null -eq $afterRow) {
+                        $tx.Rollback()
+                        Fail-Json -Code "POST_UPDATE_READ_FAILED" -Message "Row 过程ID=${pidItem} disappeared after UPDATE."
+                    }
+
+                    $beforeSubset = [ordered]@{}
+                    $afterSubset = [ordered]@{}
+                    $diffList = New-Object System.Collections.Generic.List[object]
+                    foreach ($colName in $updatePairs.Keys) {
+                        $bVal = $beforeRow[$colName]
+                        $aVal = $afterRow[$colName]
+                        $beforeSubset[$colName] = $bVal
+                        $afterSubset[$colName] = $aVal
+                        $diffList.Add(@{
+                            column = $colName
+                            before = $bVal
+                            after  = $aVal
+                        })
+                    }
+                    $beforeById[$pidStr] = $beforeSubset
+                    $afterById[$pidStr] = $afterSubset
+                    $rowsOut.Add(@{
+                        process_id = $pidItem
+                        rowcount   = $affected
+                        before     = $beforeSubset
+                        after      = $afterSubset
+                        diff       = @($diffList.ToArray())
+                    })
+                }
+
+                $auditWarning = ""
+                $auditWritten = $false
+                if ($doCommit) {
+                    $tx.Commit()
+                    $committed = $true
+                    $auditRes = Append-QmsAuditLog -AuditPath $AuditPath -Entry ([ordered]@{
+                        timestamp       = [DateTimeOffset]::UtcNow.ToString("o")
+                        action          = "qms_process_repair_batch"
+                        process_ids     = @($batchIds.ToArray())
+                        operator        = $operator
+                        caller          = $callerObj
+                        note            = $note
+                        changed_columns = @($updatePairs.Keys)
+                        before_by_id    = $beforeById
+                        after_by_id     = $afterById
+                    }) -Depth 12
+                    $auditWritten = [bool]$auditRes.written
+                    if (-not $auditWritten) {
+                        $auditWarning = "Committed batch to NUVOSQL successfully, but failed to append audit log: $($auditRes.warning)"
+                    }
+                } else {
+                    $tx.Rollback()
+                }
+
+                $outPayload = @{
+                    ok                = $true
+                    action            = "repair"
+                    mode              = if ($doCommit) { "commit" } else { "dry_run" }
+                    committed         = $doCommit
+                    audit_log_written = $auditWritten
+                    process_ids       = @($batchIds.ToArray())
+                    row_count         = $batchIds.Count
+                    rows              = @($rowsOut.ToArray())
+                    audit_log         = if ($doCommit) { $AuditPath } else { "" }
+                }
+                if ($attempt -gt 1) {
+                    $outPayload["deadlock_retries"] = ($attempt - 1)
+                }
+                if (-not [string]::IsNullOrWhiteSpace($auditWarning)) {
+                    $outPayload["audit_warning"] = $auditWarning
+                }
+                Write-FramedJson $outPayload
+                return
+            } catch {
+                $caughtErr = $_
+                $errMsg = $caughtErr.Exception.Message
+                if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
+                    try { $tx.Rollback() } catch { }
+                }
+                if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
+                    $shouldRetry = $true
+                } else {
+                    Fail-Json -Code "QMS_SQL_ERROR" -Message $errMsg -Details @{ attempts = $attempt; deadlock_retries = ($attempt - 1) }
+                }
+            } finally {
+                if ($null -ne $tx) { try { $tx.Dispose() } catch { } }
+                if ($null -ne $conn) { try { $conn.Close(); $conn.Dispose() } catch { } }
+            }
+            if ($shouldRetry) {
+                Start-Sleep -Milliseconds ($retryDelaysMs[$attempt - 1] + (Get-Random -Minimum 0 -Maximum 151))
+            }
+        }
+        return
+    }
+
+    if ($null -eq $processIdVal -or [int]$processIdVal -le 0) {
+        Fail-Json -Code "INVALID_ARG" -Message "Payload must specify positive integer process_id."
+    }
+    $procId = [int]$processIdVal
+    if ($doCommit -and $null -eq $expectedBeforeObj) {
+        Fail-Json -Code "INVALID_ARG" -Message "Commit repair requires expected_before snapshot for in-transaction TOCTOU verification."
     }
 
     $maxDeadlockAttempts = 4
@@ -768,7 +1018,12 @@ function Invoke-Repair {
             }
 
             if ($null -ne $expectedBeforeObj) {
-                foreach ($prop in $expectedBeforeObj.PSObject.Properties) {
+                $singleSnapProps = @($expectedBeforeObj.PSObject.Properties)
+                if ($singleSnapProps.Count -eq 0) {
+                    $tx.Rollback()
+                    Fail-Json -Code "INVALID_ARG" -Message "Empty expected_before snapshot for 过程ID=${procId}."
+                }
+                foreach ($prop in $singleSnapProps) {
                     $snapCol = [string]$prop.Name
                     if (-not ($AllowedSelectColumns -contains $snapCol)) {
                         $tx.Rollback()
@@ -776,7 +1031,7 @@ function Invoke-Repair {
                     }
                     $actualNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $beforeRow[$snapCol]
                     $expectedNorm = Normalize-SnapshotVal -ColumnName $snapCol -Value $prop.Value
-                    if ($actualNorm -ne $expectedNorm) {
+                    if ($actualNorm -cne $expectedNorm) {
                         $tx.Rollback()
                         Fail-Json -Code "PREVIEW_MISMATCH" -Message "Concurrent modification detected on 过程ID=${procId} column '${snapCol}': please re-run dry-run preview before committing." -Details @{
                             process_id = $procId

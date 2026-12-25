@@ -165,6 +165,7 @@ REPAIR_MUTABLE_COLUMNS: tuple[str, ...] = (
     "产品型号",
     "失效类别",
     "故障现象",
+    "段落",
     "修理记录",
     "修理结果",
     "修理员",
@@ -465,8 +466,10 @@ def describe_tools() -> dict[str, Any]:
                 "lock": "qms_process_write",
                 "dry_run_when": {"commit": False},
                 "description": (
-                    "Window 2 (过程失效录入): UPDATE repair result, QC recheck record, and responsibility "
-                    "attribution counts/rates on an existing 过程ID in NUVOSQL.dbo.[过程失效]. Enforces allowed 班组 "
+                    "Window 2 (过程失效录入): UPDATE repair result, QC recheck record, responsibility "
+                    "attribution counts/rates, or metadata such as 段落 (segment) on existing 过程ID(s) in "
+                    "NUVOSQL.dbo.[过程失效]. Supports single `process_id` or batch `process_ids` (1-20, "
+                    "metadata-only segment/remark backfill without marking 修理记录=1). Enforces allowed 班组 "
                     "scope, primary cause sum <= 交检缺陷数, 误判 pass-rate restoration, concurrent-modification "
                     "guard via before_snapshot bound in preview_token, and two-phase confirmation."
                 ),
@@ -476,11 +479,28 @@ def describe_tools() -> dict[str, Any]:
                         "process_id": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "Existing primary key 过程ID to update (required).",
+                            "description": "Existing primary key 过程ID to update (mutually exclusive with process_ids).",
+                        },
+                        "process_ids": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                            "minItems": 1,
+                            "maxItems": MAX_BATCH_ROWS,
+                            "description": (
+                                "Optional batch list of 过程IDs (1-20, mutually exclusive with process_id) for "
+                                "metadata-only updates such as backfilling segment (段落) without marking 修理记录=1."
+                            ),
+                        },
+                        "segment": {
+                            "type": "string",
+                            "description": (
+                                "段落 (optional, max 50 chars; pass '' to clear). Can be updated alone (single "
+                                "process_id or batch process_ids) without setting 修理记录=1, or alongside repair_result."
+                            ),
                         },
                         "repair_result": {
                             "type": "string",
-                            "description": "修理结果 (required, non-empty).",
+                            "description": "修理结果 (required when updating repair/recheck/cause fields; omit for segment-only backfill).",
                         },
                         "repairer": {"type": "string", "description": "修理员 (optional)."},
                         "material_model": {
@@ -514,7 +534,7 @@ def describe_tools() -> dict[str, Any]:
                             "description": "Required when commit=true; explicit confirmation note (4-200 chars).",
                         },
                     },
-                    "required": ["process_id", "repair_result"],
+                    "required": [],
                 },
             },
         ],
@@ -896,11 +916,37 @@ def build_repair_plan(
     row: dict[str, Any],
     args: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], int, int, dict[str, int], bool, list[str]]:
-    """Validate repair inputs against existing DB row and compute updates, before_snapshot, primary_sum, unallocated_defects, effective_primary, already_repaired, warnings."""
+    """Validate repair/segment inputs against existing DB row and compute updates, before_snapshot, primary_sum, unallocated_defects, effective_primary, already_repaired, warnings."""
     process_id = _safe_int(row.get("过程ID"))
     _check_line_allowed(str(row.get("班组") or ""), context=f"过程ID={process_id}")
 
-    repair_result = _validate_text("repair_result", args.get("repair_result"), required=True, max_len=500)
+    has_repair_result = "repair_result" in args and args.get("repair_result") is not None
+    repair_result = (
+        _validate_text("repair_result", args.get("repair_result"), required=True, max_len=500)
+        if has_repair_result
+        else ""
+    )
+    has_segment = "segment" in args and args.get("segment") is not None
+    segment = (
+        _validate_text("segment", args.get("segment"), required=False, max_len=50)
+        if has_segment
+        else ""
+    )
+    has_repair_only_field = any(
+        k in args and args.get(k) is not None
+        for k in ("repairer", "material_model", "recheck_date", "recheck_result", "recheck_inspector", "causes")
+    )
+    if has_repair_only_field and not has_repair_result:
+        raise AdapterError(
+            "INVALID_ARG",
+            "repair_result is required when updating repair/recheck/cause fields.",
+        )
+    if not has_repair_result and not has_segment:
+        raise AdapterError(
+            "INVALID_ARG",
+            "Must provide repair_result and/or segment.",
+        )
+
     repairer = _validate_text("repairer", args.get("repairer"), required=False, max_len=40, forbid_name_chars=True)
     material_model = _validate_text("material_model", args.get("material_model"), required=False, max_len=250)
     recheck_date = _validate_date_ymd("recheck_date", args.get("recheck_date"), required=False)
@@ -934,10 +980,11 @@ def build_repair_plan(
     already_repaired = _safe_int(row.get("修理记录"), 0) != 0
 
     warnings: list[str] = []
-    if already_repaired:
-        warnings.append(f"过程ID={process_id} 已有修理记录（修理记录=1），本次操作将覆盖/追加现有修理内容，请仔细核对 retained causes 与 diff。")
-    if row_defects == 0:
-        warnings.append(f"过程ID={process_id} 交检缺陷数为 0（全合格记录），确认是否确实需要标记 修理记录=1。")
+    if has_repair_result:
+        if already_repaired:
+            warnings.append(f"过程ID={process_id} 已有修理记录（修理记录=1），本次操作将覆盖/追加现有修理内容，请仔细核对 retained causes 与 diff。")
+        if row_defects == 0:
+            warnings.append(f"过程ID={process_id} 交检缺陷数为 0（全合格记录），确认是否确实需要标记 修理记录=1。")
 
     effective_primary: dict[str, int] = {
         col: (clean_causes[col] if col in clean_causes else _safe_int(row.get(col), 0))
@@ -984,10 +1031,12 @@ def build_repair_plan(
 
     unallocated_defects = row_defects - primary_sum
 
-    updates: dict[str, Any] = {
-        "修理记录": 1,
-        "修理结果": repair_result,
-    }
+    updates: dict[str, Any] = {}
+    if has_repair_result:
+        updates["修理记录"] = 1
+        updates["修理结果"] = repair_result
+    if has_segment:
+        updates["段落"] = segment
     if repairer:
         updates["修理员"] = repairer
     if "material_model" in args and args.get("material_model") is not None:
@@ -1265,6 +1314,22 @@ def lookup_process_rows(
     return rows
 
 
+def lookup_process_rows_batch(process_ids: list[int]) -> list[dict[str, Any]]:
+    """Fetch up to 20 rows by exact 过程IDs in a single PowerShell/SQL roundtrip."""
+    payload: dict[str, Any] = {
+        "action": "lookup",
+        "process_ids": process_ids,
+        "limit": max(1, min(MAX_BATCH_ROWS, len(process_ids))),
+    }
+    res = _invoke_ps(payload)
+    rows = res.get("rows")
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        raise AdapterError("QMS_PS_PARSE_ERROR", "Batch lookup response missing rows array.")
+    return rows
+
+
 def execute_process_create(
     *,
     rows: list[dict[str, Any]],
@@ -1311,6 +1376,32 @@ def execute_process_repair(
     }
     if expected_before is not None:
         payload["expected_before"] = expected_before
+    return _invoke_ps(payload)
+
+
+def execute_process_repair_batch(
+    *,
+    process_ids: list[int],
+    updates: dict[str, Any],
+    expected_before_by_id: dict[str, dict[str, Any]],
+    operator: str,
+    caller: dict[str, Any],
+    note: str,
+    commit: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "action": "repair",
+        "commit": commit,
+        "process_ids": process_ids,
+        "operator": operator,
+        "caller": {
+            "principal": str(caller.get("principal") or ""),
+            "contact_id": str(caller.get("contact_id") or ""),
+        },
+        "note": note,
+        "updates": updates,
+        "expected_before_by_id": expected_before_by_id,
+    }
     return _invoke_ps(payload)
 
 
@@ -1470,7 +1561,12 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             raise AdapterError("INVALID_ARG", "commit must be a boolean.")
         commit = raw_commit
 
-        process_id = _validate_int("process_id", args.get("process_id"), min_val=1)
+        has_pid = "process_id" in args and args.get("process_id") is not None and args.get("process_id") != ""
+        has_pids = "process_ids" in args and args.get("process_ids") is not None
+        if has_pid and has_pids:
+            raise AdapterError("INVALID_ARG", "Pass either process_id or process_ids, not both.")
+        if not has_pid and not has_pids:
+            raise AdapterError("INVALID_ARG", "Must specify process_id or process_ids.")
 
         note = ""
         if commit:
@@ -1483,6 +1579,152 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             # Fast-fail missing/malformed/expired/bad-signature token before DB lookup
             _parse_preview_token_parts(str(args.get("preview_token") or ""))
 
+        if has_pids:
+            raw_pids = args.get("process_ids")
+            if not isinstance(raw_pids, list) or len(raw_pids) == 0:
+                raise AdapterError("INVALID_ARG", "process_ids must be a non-empty array of positive integers.")
+            if len(raw_pids) > MAX_BATCH_ROWS:
+                raise AdapterError(
+                    "BATCH_LIMIT_EXCEEDED",
+                    f"Batch repair supports at most {MAX_BATCH_ROWS} rows per transaction, got {len(raw_pids)}.",
+                    details={"max_rows": MAX_BATCH_ROWS, "requested_rows": len(raw_pids)},
+                )
+            process_ids: list[int] = []
+            seen_pids: set[int] = set()
+            for idx, item in enumerate(raw_pids, start=1):
+                pid = _validate_int(f"process_ids[{idx}]", item, min_val=1)
+                if pid not in seen_pids:
+                    seen_pids.add(pid)
+                    process_ids.append(pid)
+
+            for repair_only_key in (
+                "repair_result",
+                "repairer",
+                "material_model",
+                "recheck_date",
+                "recheck_result",
+                "recheck_inspector",
+                "causes",
+            ):
+                if repair_only_key in args and args.get(repair_only_key) is not None:
+                    raise AdapterError(
+                        "INVALID_ARG",
+                        "Batch process_ids mode only supports metadata updates (segment and optional remark); "
+                        f"cannot combine with {repair_only_key!r}.",
+                    )
+            if not ("segment" in args and args.get("segment") is not None):
+                raise AdapterError(
+                    "INVALID_ARG",
+                    "Batch process_ids mode requires segment.",
+                )
+
+            rows_preview: list[dict[str, Any]] = []
+            before_snapshots: dict[str, dict[str, Any]] = {}
+            common_updates: dict[str, Any] = {}
+            fetched_rows = lookup_process_rows_batch(process_ids)
+            rows_by_pid = {
+                _safe_int(r.get("过程ID")): r for r in fetched_rows if _safe_int(r.get("过程ID")) > 0
+            }
+            for pid in process_ids:
+                target_row = rows_by_pid.get(pid)
+                if target_row is None:
+                    raise AdapterError(
+                        "PROCESS_RECORD_NOT_FOUND",
+                        f"No record found in NUVOSQL.dbo.[过程失效] for 过程ID={pid}.",
+                        details={"process_id": pid},
+                    )
+                row_updates, row_snap, _, _, _, _, _ = build_repair_plan(target_row, args)
+                if not common_updates:
+                    common_updates = row_updates
+                before_snapshots[str(pid)] = row_snap
+                row_diff = [
+                    {
+                        "column": col,
+                        "before": (
+                            (target_row.get(col) or "")
+                            if col == "段落"
+                            else (row_snap.get(col) if col in row_snap else target_row.get(col))
+                        ),
+                        "after": val,
+                    }
+                    for col, val in row_updates.items()
+                ]
+                rows_preview.append(
+                    {
+                        "process_id": pid,
+                        "line": target_row.get("班组"),
+                        "model": target_row.get("产品型号"),
+                        "before_segment": target_row.get("段落") or "",
+                        "after_segment": row_updates.get("段落", target_row.get("段落") or ""),
+                        "diff": row_diff,
+                    }
+                )
+
+            batch_token_payload = {
+                "process_ids": process_ids,
+                "updates": common_updates,
+                "before_snapshots": before_snapshots,
+            }
+            if not commit:
+                preview_token, exp_ts = mint_preview_token(
+                    action="repair",
+                    caller=caller,
+                    operator=operator,
+                    payload=batch_token_payload,
+                )
+                return {
+                    "ok": True,
+                    "action": "repair",
+                    "mode": "dry_run",
+                    "operator": operator,
+                    "process_ids": process_ids,
+                    "row_count": len(process_ids),
+                    "updates": common_updates,
+                    "rows_preview": rows_preview,
+                    "preview_token": preview_token,
+                    "preview_expires_at": exp_ts,
+                    "status_hint": (
+                        f"批量预演通过（共 {len(process_ids)} 条，未写库，未改动 修理记录，"
+                        "before_snapshots 已绑定至 preview_token）。请向用户展示变更明细，私聊确认后凭 preview_token + note 提交。"
+                    ),
+                }
+
+            verify_and_consume_preview_token(
+                str(args.get("preview_token") or ""),
+                action="repair",
+                caller=caller,
+                operator=operator,
+                payload=batch_token_payload,
+            )
+            exec_res = execute_process_repair_batch(
+                process_ids=process_ids,
+                updates=common_updates,
+                expected_before_by_id=before_snapshots,
+                operator=operator,
+                caller=caller,
+                note=note,
+                commit=True,
+            )
+            batch_result: dict[str, Any] = {
+                "ok": True,
+                "action": "repair",
+                "mode": "commit",
+                "operator": operator,
+                "process_ids": process_ids,
+                "row_count": len(process_ids),
+                "updates": common_updates,
+                "rows": exec_res.get("rows", rows_preview),
+                "audit_log": exec_res.get("audit_log", ""),
+                "status_hint": (
+                    f"已批量落库（SERIALIZABLE 单事务更新 {len(process_ids)} 条，未改动 修理记录，"
+                    "已写入 process-write-audit.jsonl 审计日志）。"
+                ),
+            }
+            if exec_res.get("audit_warning"):
+                batch_result["audit_warning"] = str(exec_res["audit_warning"])
+            return batch_result
+
+        process_id = _validate_int("process_id", args.get("process_id"), min_val=1)
         found = lookup_process_rows(process_id=process_id, limit=2)
         target_row = next((r for r in found if _safe_int(r.get("过程ID")) == process_id), None)
         if target_row is None:
@@ -1501,6 +1743,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             already_repaired,
             warnings,
         ) = build_repair_plan(target_row, args)
+        marks_repaired = "修理记录" in updates
         token_payload = {
             "process_id": process_id,
             "updates": updates,
@@ -1541,7 +1784,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 "diff": diff,
                 "preview_token": preview_token,
                 "preview_expires_at": exp_ts,
-                "status_hint": "预演通过（未写库，before_snapshot 已绑定至 preview_token）。请向用户展示变更明细，私聊确认后凭 preview_token + note 提交。",
+                "status_hint": (
+                    "预演通过（未写库，before_snapshot 已绑定至 preview_token）。请向用户展示变更明细，私聊确认后凭 preview_token + note 提交。"
+                    if marks_repaired
+                    else "预演通过（未写库，未改动 修理记录，before_snapshot 已绑定至 preview_token）。请向用户展示变更明细，私聊确认后凭 preview_token + note 提交。"
+                ),
             }
             if warnings:
                 dry_repair["warnings"] = warnings
@@ -1578,7 +1825,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "after": exec_res.get("after", {}),
             "diff": exec_res.get("diff", diff),
             "audit_log": exec_res.get("audit_log", ""),
-            "status_hint": "已正式落库（SERIALIZABLE 事务更新完成，修理记录=1，已写入 process-write-audit.jsonl 审计日志）。",
+            "status_hint": (
+                "已正式落库（SERIALIZABLE 事务更新完成，修理记录=1，已写入 process-write-audit.jsonl 审计日志）。"
+                if marks_repaired
+                else "已正式落库（SERIALIZABLE 事务更新完成，未改动 修理记录，已写入 process-write-audit.jsonl 审计日志）。"
+            ),
         }
         if exec_res.get("audit_warning"):
             result["audit_warning"] = str(exec_res["audit_warning"])

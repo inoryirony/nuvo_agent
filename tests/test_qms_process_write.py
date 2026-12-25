@@ -1156,3 +1156,224 @@ def test_repair_clear_material_model_with_empty_string(monkeypatch: pytest.Monke
     assert "物料型号" in exec_calls[0]["updates"]
     assert exec_calls[0]["updates"]["物料型号"] is None
     assert commit_res["after"]["物料型号"] is None
+
+
+def test_repair_single_segment_only_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    existing_row = _sample_db_row(过程ID=1001, 班组="二工段装配一", 段落="", 修理记录=0, 交检缺陷数=0)
+    monkeypatch.setattr(qpw, "lookup_process_rows", lambda **kwargs: [dict(existing_row)])
+    exec_calls: list[dict] = []
+
+    def fake_exec(**kwargs: object) -> dict:
+        exec_calls.append(dict(kwargs))
+        return {
+            "ok": True,
+            "before": {"段落": ""},
+            "after": {"段落": kwargs["updates"]["段落"]},
+            "diff": [{"column": "段落", "before": "", "after": kwargs["updates"]["段落"]}],
+            "audit_log": "audit.jsonl",
+        }
+
+    monkeypatch.setattr(qpw, "execute_process_repair", fake_exec)
+
+    # 1) Segment-only update does NOT mark 修理记录=1 and omits irrelevant repair warnings
+    dry = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_id": 1001, "segment": "12.2"},
+        }
+    )
+    assert dry["ok"] is True
+    assert dry["updates"] == {"段落": "12.2"}
+    assert "修理记录" not in dry["updates"]
+    assert "warnings" not in dry
+    assert dry["before_snapshot"]["段落"] is None
+    assert "未改动 修理记录" in dry["status_hint"]
+
+    commit_res = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {
+                "process_id": 1001,
+                "segment": "12.2",
+                "commit": True,
+                "preview_token": dry["preview_token"],
+                "note": "王晓连确认补填段落12.2",
+            },
+        }
+    )
+    assert commit_res["ok"] is True
+    assert len(exec_calls) == 1
+    assert exec_calls[0]["updates"] == {"段落": "12.2"}
+    assert "修理记录" not in exec_calls[0]["updates"]
+    assert "未改动 修理记录" in commit_res["status_hint"]
+
+    # 2) Passing repair-only fields without repair_result -> INVALID_ARG
+    for bad_args in (
+        {"process_id": 1001, "repairer": "张三"},
+        {"process_id": 1001, "causes": {"原材料": 1}},
+        {"process_id": 1001, "segment": "12.2", "repairer": "张三"},
+        {"process_id": 1001, "segment": "12.2", "material_model": ""},
+    ):
+        with pytest.raises(qpw.AdapterError) as exc_info:
+            qpw.handle_request({"action": "repair", "caller": CALLER_ZW, "arguments": bad_args})
+        assert exc_info.value.code == "INVALID_ARG"
+
+    # 3) Missing both repair_result and segment -> INVALID_ARG
+    with pytest.raises(qpw.AdapterError) as exc_info:
+        qpw.handle_request({"action": "repair", "caller": CALLER_ZW, "arguments": {"process_id": 1001}})
+    assert exc_info.value.code == "INVALID_ARG"
+
+    # 4) Missing both process_id and process_ids -> INVALID_ARG
+    with pytest.raises(qpw.AdapterError) as exc_info:
+        qpw.handle_request({"action": "repair", "caller": CALLER_ZW, "arguments": {"segment": "12.2"}})
+    assert exc_info.value.code == "INVALID_ARG"
+
+    # 5) PS1 repair allowlist contains 段落
+    ps_src = (Path(qpw.__file__).resolve().parent / "qms_process_exec.ps1").read_text(encoding="utf-8")
+    assert '"段落"' in ps_src.split("$AllowedRepairColumns", 1)[1].split("}", 1)[0]
+
+
+def test_repair_batch_segment_backfill_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows_by_id = {
+        116086: _sample_db_row(过程ID=116086, 班组="二工段装配一", 段落="", 修理记录=0),
+        116087: _sample_db_row(过程ID=116087, 班组="二工段装配二", 段落="", 修理记录=0),
+    }
+
+    lookup_calls: list[list[int]] = []
+
+    def fake_lookup_batch(process_ids: list[int]) -> list[dict]:
+        lookup_calls.append(list(process_ids))
+        return [dict(rows_by_id[pid]) for pid in process_ids if pid in rows_by_id]
+
+    monkeypatch.setattr(qpw, "lookup_process_rows_batch", fake_lookup_batch)
+    batch_calls: list[dict] = []
+
+    def fake_batch_exec(**kwargs: object) -> dict:
+        batch_calls.append(dict(kwargs))
+        return {
+            "ok": True,
+            "process_ids": kwargs["process_ids"],
+            "row_count": len(kwargs["process_ids"]),
+            "rows": [
+                {"process_id": pid, "before": {"段落": ""}, "after": {"段落": "12.2"}}
+                for pid in kwargs["process_ids"]
+            ],
+            "audit_log": "audit.jsonl",
+        }
+
+    monkeypatch.setattr(qpw, "execute_process_repair_batch", fake_batch_exec)
+
+    # Dry-run batch (dedup preserves order, single batched lookup call)
+    dry = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_ids": [116086, 116087, 116086], "segment": "12.2"},
+        }
+    )
+    assert dry["ok"] is True
+    assert dry["mode"] == "dry_run"
+    assert dry["process_ids"] == [116086, 116087]
+    assert dry["row_count"] == 2
+    assert len(lookup_calls) == 1
+    assert lookup_calls[0] == [116086, 116087]
+    assert dry["updates"] == {"段落": "12.2"}
+    assert "修理记录" not in dry["updates"]
+    assert dry["rows_preview"][0]["before_segment"] == ""
+    assert dry["rows_preview"][0]["after_segment"] == "12.2"
+    assert dry["preview_token"].startswith("pproc.")
+
+    # Tampered before_snapshot must fail closed with PREVIEW_MISMATCH
+    rows_by_id[116087]["段落"] = "11.9"
+    with pytest.raises(qpw.AdapterError) as exc_mismatch:
+        qpw.handle_request(
+            {
+                "action": "repair",
+                "caller": CALLER_ZW,
+                "arguments": {
+                    "process_ids": [116086, 116087],
+                    "segment": "12.2",
+                    "commit": True,
+                    "preview_token": dry["preview_token"],
+                    "note": "王晓连确认批量补填段落12.2",
+                },
+            }
+        )
+    assert exc_mismatch.value.code == "PREVIEW_MISMATCH"
+    assert batch_calls == []
+
+    # Restore and re-run dry-run + commit
+    rows_by_id[116087]["段落"] = ""
+    dry2 = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {"process_ids": [116086, 116087], "segment": "12.2"},
+        }
+    )
+    commit_res = qpw.handle_request(
+        {
+            "action": "repair",
+            "caller": CALLER_ZW,
+            "arguments": {
+                "process_ids": [116086, 116087],
+                "segment": "12.2",
+                "commit": True,
+                "preview_token": dry2["preview_token"],
+                "note": "王晓连确认批量补填段落12.2",
+            },
+        }
+    )
+    assert commit_res["ok"] is True
+    assert commit_res["mode"] == "commit"
+    assert commit_res["row_count"] == 2
+    assert len(batch_calls) == 1
+    assert batch_calls[0]["updates"] == {"段落": "12.2"}
+    assert set(batch_calls[0]["expected_before_by_id"].keys()) == {"116086", "116087"}
+
+    # Missing record fails closed
+    with pytest.raises(qpw.AdapterError) as exc_missing:
+        qpw.handle_request(
+            {
+                "action": "repair",
+                "caller": CALLER_ZW,
+                "arguments": {"process_ids": [116086, 999999], "segment": "12.2"},
+            }
+        )
+    assert exc_missing.value.code == "PROCESS_RECORD_NOT_FOUND"
+
+    # Disallowed line fails closed
+    rows_by_id[116087]["班组"] = "一工段"
+    with pytest.raises(qpw.AdapterError) as exc_line:
+        qpw.handle_request(
+            {
+                "action": "repair",
+                "caller": CALLER_ZW,
+                "arguments": {"process_ids": [116086, 116087], "segment": "12.2"},
+            }
+        )
+    assert exc_line.value.code == "LINE_NOT_ALLOWED"
+    rows_by_id[116087]["班组"] = "二工段装配二"
+
+    # Mixing process_ids with repair_result or process_id fails closed
+    with pytest.raises(qpw.AdapterError) as exc_mix1:
+        qpw.handle_request(
+            {
+                "action": "repair",
+                "caller": CALLER_ZW,
+                "arguments": {"process_ids": [116086], "segment": "12.2", "repair_result": "ok"},
+            }
+        )
+    assert exc_mix1.value.code == "INVALID_ARG"
+
+    with pytest.raises(qpw.AdapterError) as exc_mix2:
+        qpw.handle_request(
+            {
+                "action": "repair",
+                "caller": CALLER_ZW,
+                "arguments": {"process_id": 116086, "process_ids": [116086], "segment": "12.2"},
+            }
+        )
+    assert exc_mix2.value.code == "INVALID_ARG"
