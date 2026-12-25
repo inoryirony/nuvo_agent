@@ -60,6 +60,10 @@ def eq(col, v):
     return ["%s = %s" % (col, esc(v))] if v else []
 
 
+def _clean_crlf(col):
+    return "LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(%s, N''), CHAR(13), N''), CHAR(10), N'')))" % col
+
+
 def _ym(s):
     """'2026-11' / '202611' / '2026年11月' / '11月'(当年) → (2026, 11)"""
     p = re.findall(r"\d+", str(s))
@@ -444,19 +448,22 @@ def _routine_tests(a):
 
 # ---------------------------------------------------------------- 主库：供应商 / 物料 / 文件 / 仪器
 def _supplier(a):
-    w = (like(["供应商编号", "供应商名称", "材料", "分管", "主要产品"], a.kw) + like(["供应商名称", "供应商编号"], a.supplier)
+    code_c = _clean_crlf("供应商编号")
+    name_c = _clean_crlf("供应商名称")
+    w = (like([code_c, name_c, "材料", "分管", "主要产品"], a.kw) + like([name_c, code_c], a.supplier)
          + like(["分类等级"], a.type))
-    return ("SELECT %sid, 供应商编号, 供应商名称, 材料, 分管, 分类等级, 入选时间, 主要产品, 厂家属性, 停用 FROM %s供应商表%s "
-            "ORDER BY 停用, 供应商名称" % (top(a), NUVO, join(w)))
+    return ("SELECT %sid, %s AS 供应商编号, %s AS 供应商名称, 材料, 分管, 分类等级, 入选时间, 主要产品, 厂家属性, 停用 FROM %s供应商表%s "
+            "ORDER BY 停用, %s" % (top(a), code_c, name_c, NUVO, join(w), name_c))
 
 
 def _item(a):
-    w = (like(["物料编码", "物料名称", "型号规格", "供应商名称", "机型", "图号"], a.kw) + like(["供应商名称"], a.supplier)
+    name_c = _clean_crlf("供应商名称")
+    w = (like(["物料编码", "物料名称", "型号规格", name_c, "机型", "图号"], a.kw) + like([name_c], a.supplier)
          + like(["物料名称", "型号规格", "机型"], a.model) + like(["分类", "类别名称"], a.type) + like(["状态"], a.status))
     if a.item:
         w.append("物料编码 LIKE %s" % esc(a.item + "%"))
-    return ("SELECT %s物料编码, 物料名称, 型号规格, 供应商名称, 分类, 类别名称, 计量单位, 图号, 机型, 状态, 停用 "
-            "FROM %s商品表%s ORDER BY 物料编码" % (top(a), NUVO, join(w)))
+    return ("SELECT %s物料编码, 物料名称, 型号规格, %s AS 供应商名称, 分类, 类别名称, 计量单位, 图号, 机型, 状态, 停用 "
+            "FROM %s商品表%s ORDER BY 物料编码" % (top(a), name_c, NUVO, join(w)))
 
 
 def _item_iqc(a):

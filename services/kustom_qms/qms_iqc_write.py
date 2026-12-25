@@ -862,6 +862,126 @@ def cmd_lookup(args: argparse.Namespace) -> int:
         )
         rows = run_qms_readonly_sql(item_sql)
         if not rows:
+            if getattr(args, "allow_sku_fallback", False) and len(qms_names) == 1:
+                sup_cond = f"{_norm_sql_code_expr('供应商编号')} = N'{sql_escape(qms_code)}'{name_cond}{jp_cond}"
+                dis_sql = (
+                    "SELECT TOP 1 供应商ID AS item_id "
+                    "FROM NUVOSQL.dbo.商品表 "
+                    f"WHERE ISNULL(停用, 0) <> 0 AND 物料编码 = N'{sql_escape(sku)}' "
+                    f"AND ({sup_cond})"
+                )
+                if run_qms_readonly_sql(dis_sql):
+                    print(json.dumps({
+                        "ok": True,
+                        "resolution_status": "item_disabled",
+                        "erp_supplier_code": erp_sup_code,
+                        "qms_supplier_code": qms_code,
+                        "qms_supplier_names": qms_names,
+                        "map_used": map_used,
+                        "query_sku": sku,
+                        "query_qty": qty,
+                        "count": 0,
+                        "items": [],
+                    }, ensure_ascii=False, indent=2))
+                    return 0
+
+                fb_sql = (
+                    "SELECT TOP 21 供应商ID AS item_id, RTRIM(ISNULL(物料编码,N'')) AS sku, "
+                    "RTRIM(ISNULL(物料名称,N'')) AS item_name, RTRIM(ISNULL(型号规格,N'')) AS spec, "
+                    f"{_norm_sql_code_expr('供应商编号')} AS supplier_code, "
+                    f"{_norm_sql_name_expr('供应商名称')} AS supplier, RTRIM(ISNULL(分类,N'')) AS category, "
+                    "CAST(停用 AS int) AS disabled "
+                    f"FROM NUVOSQL.dbo.商品表 WHERE 停用 = 0 AND 物料编码 = N'{sql_escape(sku)}' "
+                    "ORDER BY 供应商ID DESC"
+                )
+                fb_rows = run_qms_readonly_sql(fb_sql)
+                if fb_rows:
+                    if len(fb_rows) > 20:
+                        print(json.dumps({
+                            "ok": True,
+                            "resolution_status": "ambiguous_item_record",
+                            "truncated": True,
+                            "erp_supplier_code": erp_sup_code,
+                            "qms_supplier_code": qms_code,
+                            "qms_supplier_names": qms_names,
+                            "map_used": map_used,
+                            "query_sku": sku,
+                            "query_qty": qty,
+                            "count": 0,
+                            "items": [],
+                        }, ensure_ascii=False, indent=2))
+                        return 0
+                    tech_ok, cat_ok = _probe_template_shares()
+                    fb_enriched = []
+                    cat_unreachable = False
+                    if tech_ok:
+                        for r in fb_rows:
+                            entry = dict(r)
+                            kind, path, tpl = find_template(r.get("sku", ""), r.get("category", ""))
+                            if kind and path:
+                                entry["template_found"] = True
+                                entry["template_source"] = kind
+                                entry["template_name"] = path.name
+                                entry["template_summary"] = inspect_template_summary(tpl, qty)
+                            else:
+                                if not cat_ok:
+                                    cat_unreachable = True
+                                entry["template_found"] = False
+                                entry["template_source"] = None
+                                entry["template_name"] = None
+                                entry["template_summary"] = None
+                            fb_enriched.append(entry)
+                    fb_with_tpl = [e for e in fb_enriched if e.get("template_found") is True]
+                    tpl_keys = {(e.get("template_source"), e.get("template_name")) for e in fb_with_tpl}
+                    extra_fb: dict[str, Any] = {}
+                    if not tech_ok or cat_unreachable:
+                        fb_status = "share_unreachable"
+                        fb_items = fb_enriched
+                    elif not fb_with_tpl:
+                        fb_status = "missing_template"
+                        fb_items = fb_enriched
+                    elif len(fb_with_tpl) != len(fb_enriched) or len(tpl_keys) != 1:
+                        fb_status = "ambiguous_item_record"
+                        fb_items = fb_enriched
+                    else:
+                        only_source, _only_name = next(iter(tpl_keys))
+                        name_specs = {
+                            (_norm_supplier_text(e.get("item_name")), _norm_supplier_text(e.get("spec")))
+                            for e in fb_with_tpl
+                        }
+                        if only_source == "category" and len(name_specs) != 1:
+                            fb_status = "ambiguous_item_record"
+                            fb_items = fb_with_tpl
+                        else:
+                            chosen = dict(fb_with_tpl[0])
+                            chosen["original_item_supplier"] = _norm_supplier_text(chosen.get("supplier"))
+                            chosen["original_item_supplier_code"] = _norm_supplier_text(chosen.get("supplier_code"))
+                            chosen["supplier"] = qms_names[0]
+                            chosen["supplier_code"] = qms_code
+                            chosen["supplier_source"] = "erp_supplier_cross_sku"
+                            fb_status = "resolved_sku_fallback"
+                            fb_items = [chosen]
+                            extra_fb = {
+                                "supplier_fallback_used": True,
+                                "resolved_qms_supplier": qms_names[0],
+                            }
+                    payload_fb: dict[str, Any] = {
+                        "ok": True,
+                        "resolution_status": fb_status,
+                        "erp_supplier_code": erp_sup_code,
+                        "qms_supplier_code": qms_code,
+                        "qms_supplier_names": qms_names,
+                        "map_used": map_used,
+                        "shares_reachable": {"tech": tech_ok, "category": cat_ok},
+                        "query_sku": sku,
+                        "query_qty": qty,
+                        "count": len(fb_items),
+                        "items": fb_items,
+                    }
+                    payload_fb.update(extra_fb)
+                    print(json.dumps(payload_fb, ensure_ascii=False, indent=2))
+                    return 0
+
             print(json.dumps({
                 "ok": True,
                 "resolution_status": "missing_item_record",
@@ -1068,9 +1188,58 @@ def cmd_create(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": f"物料 {item.get('sku')} (供应商ID={args.item_id}) 已停用，禁止录入"}, ensure_ascii=False))
         return 1
     supplier_arg = _norm_supplier_text(getattr(args, "supplier", ""))
+    allow_supplier_override = bool(getattr(args, "allow_supplier_override", False))
     supplier_override = ""
     item["supplier"] = _norm_supplier_text(item.get("supplier"))
-    if item["supplier"]:
+    if allow_supplier_override:
+        if not supplier_arg:
+            print(json.dumps({
+                "ok": False,
+                "error": "启用 --allow-supplier-override 时必须提供非空 --supplier 精确供应商名称",
+            }, ensure_ascii=False))
+            return 1
+        if len(supplier_arg) > 50:
+            print(json.dumps({
+                "ok": False,
+                "error": "传入 supplier 超过检验单.供应商名最大长度 50",
+            }, ensure_ascii=False))
+            return 1
+        exact_ov_sql = (
+            f"SELECT DISTINCT {_norm_sql_name_expr('供应商名称')} AS name, "
+            f"{_norm_sql_code_expr('供应商编号')} AS code, "
+            "CAST(ISNULL(停用, 0) AS int) AS disabled "
+            f"FROM NUVOSQL.dbo.供应商表 "
+            f"WHERE {_norm_sql_name_expr('供应商名称')} = N'{sql_escape(supplier_arg)}'"
+        )
+        ov_rows = run_qms_readonly_sql(exact_ov_sql)
+        if not ov_rows:
+            print(json.dumps({
+                "ok": False,
+                "error": f"未在供应商表中找到精确匹配「{supplier_arg}」的供应商（--allow-supplier-override 禁止模糊匹配）",
+            }, ensure_ascii=False))
+            return 1
+        active_ov = [r for r in ov_rows if int(r.get("disabled") or 0) == 0]
+        if not active_ov:
+            print(json.dumps({
+                "ok": False,
+                "error": f"供应商「{supplier_arg}」已停用，拒绝覆写",
+            }, ensure_ascii=False))
+            return 1
+        ov_names = list(
+            dict.fromkeys(_norm_supplier_text(r.get("name")) for r in active_ov if _norm_supplier_text(r.get("name")))
+        )
+        ov_codes = list(
+            dict.fromkeys(_norm_supplier_text(r.get("code")) for r in active_ov if _norm_supplier_text(r.get("code")))
+        )
+        if len(ov_names) != 1 or len(ov_codes) > 1:
+            print(json.dumps({
+                "ok": False,
+                "error": f"供应商表中存在多条不同编码或名称的精确匹配「{supplier_arg}」记录，拒绝覆写",
+            }, ensure_ascii=False))
+            return 1
+        item["supplier"] = ov_names[0]
+        supplier_override = ov_names[0]
+    elif item["supplier"]:
         if not _supplier_matches_existing(
             supplier_arg,
             item["supplier"],
@@ -1228,6 +1397,7 @@ def cmd_create(args: argparse.Namespace) -> int:
         "level": level,
         "allow_dup": bool(args.allow_dup),
         "supplier_override": supplier_override,
+        "allow_supplier_override": allow_supplier_override,
         "txt_lines": lines_147,
     }
 
@@ -1398,6 +1568,7 @@ def main() -> int:
     p_lk.add_argument("--supplier", default="")
     p_lk.add_argument("--supplier-code", default="", help="ERP supplier code for strict primary-key lookup")
     p_lk.add_argument("--supplier-code-map", default="", help="Path to ERP->QMS supplier code mapping JSON")
+    p_lk.add_argument("--allow-sku-fallback", action="store_true", help="Allow cross-supplier SKU template fallback when ERP supplier code resolves uniquely (internal SMT PDA use)")
     p_lk.add_argument("--qty", type=int, default=100)
 
     p_cr = sub.add_parser("create", help="DRY-RUN or COMMIT unaudited QMS IQC draft (审核=0)")
@@ -1417,6 +1588,7 @@ def main() -> int:
     p_cr.add_argument("--remark", default="", help="检验单底部备注栏文字（版本号/厂家生产周期等，写入第 136 行）")
     p_cr.add_argument("--allow-dup", action="store_true")
     p_cr.add_argument("--supplier", default="", help="商品表供应商为空时可选：按供应商表唯一解析的供应商名称/简称/编号")
+    p_cr.add_argument("--allow-supplier-override", action="store_true", help="内部受控开关（仅限 SMT PDA 跨供应商模板复用）：允许以供应商表精确唯一名称覆写商品表原供应商名")
     p_cr.add_argument("--txt-dir", default="")
     p_cr.add_argument("--commit", action="store_true")
     p_cr.add_argument("--note", default="")

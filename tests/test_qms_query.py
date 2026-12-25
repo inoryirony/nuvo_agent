@@ -335,3 +335,23 @@ def test_sys002_perm_parity_and_smb_probe(monkeypatch):
     bridge_ps1 = (QMSQUERY_DIR.parent / "qms-bridge.ps1").read_text(encoding="utf-8-sig")
     assert "permrows -eq 0" in bridge_ps1
     assert "ConvertTo-Json -Compress" in bridge_ps1
+
+
+def test_supplier_and_item_sql_strip_crlf():
+    args = argparse.Namespace(
+        kw="测试",
+        supplier="立创",
+        item="N1SQ",
+        type=None,
+        model=None,
+        status=None,
+        limit=20,
+    )
+    sup_sql = Q._supplier(args)
+    item_sql = Q._item(args)
+    for sql, col in ((sup_sql, "供应商编号"), (sup_sql, "供应商名称"), (item_sql, "供应商名称")):
+        clean_expr = f"LTRIM(RTRIM(REPLACE(REPLACE(ISNULL({col}, N''), CHAR(13), N''), CHAR(10), N'')))"
+        assert f"{clean_expr} AS {col}" in sql
+        assert f"{clean_expr} LIKE" in sql
+    assert "CHAR(13)" in sup_sql.split("ORDER BY", 1)[1]
+    assert "CHAR(10)" in sup_sql.split("ORDER BY", 1)[1]

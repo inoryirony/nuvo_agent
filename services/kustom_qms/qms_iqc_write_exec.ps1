@@ -84,6 +84,7 @@ $inspectorNum = [int]$req.inspector_num
 $level        = if ([string]::IsNullOrWhiteSpace([string]$req.level)) { '普通' } else { [string]$req.level }
 $allowDup     = [bool]$req.allow_dup
 $supplierOverride = if ($null -ne $req.supplier_override) { (([string]$req.supplier_override).Replace("`r", '').Replace("`n", '')).Trim() } else { '' }
+$allowSupplierOverride = ($req.allow_supplier_override -is [bool]) -and $req.allow_supplier_override
 $txtLines     = @($req.txt_lines)
 
 if ($itemId -le 0) { throw 'invalid item_id' }
@@ -176,6 +177,7 @@ try {
   $rItem.Close()
   if ($disabled) { throw "item_id=$itemId ($sku) is disabled (停用=1) in 商品表" }
   if ([string]::IsNullOrWhiteSpace($sku)) { throw "item_id=$itemId has empty 物料编码" }
+  $origSupplier = $supplier
   $supplierSource = 'item_master'
   if ([string]::IsNullOrWhiteSpace($supplier) -and -not [string]::IsNullOrWhiteSpace($jp)) {
     $cmdJp = $conn.CreateCommand()
@@ -196,7 +198,47 @@ try {
       $supplierSource = 'item_jp'
     }
   }
-  if (-not [string]::IsNullOrWhiteSpace($supplier)) {
+  if ($allowSupplierOverride) {
+    if ([string]::IsNullOrWhiteSpace($supplierOverride)) {
+      throw "allow_supplier_override requires non-empty supplier_override"
+    }
+    if ($supplierOverride.Length -gt 50) {
+      throw "supplier_override exceeds max length 50"
+    }
+    $cmdOvCross = $conn.CreateCommand()
+    $cmdOvCross.Transaction = $tx
+    $cmdOvCross.CommandText = "SELECT DISTINCT LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_name, LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商编号,N''),CHAR(13),N''),CHAR(10),N''))) AS sup_code, CAST(ISNULL(停用, 0) AS int) AS disabled FROM NUVOSQL.dbo.供应商表 WHERE LTRIM(RTRIM(REPLACE(REPLACE(ISNULL(供应商名称,N''),CHAR(13),N''),CHAR(10),N''))) = @supOv"
+    Add-Param $cmdOvCross '@supOv' ([System.Data.SqlDbType]::NVarChar) $supplierOverride 50
+    $rOvCross = $cmdOvCross.ExecuteReader()
+    $ovCrossTotal = 0
+    $ovCrossNames = New-Object System.Collections.Generic.List[string]
+    $ovCrossCodes = New-Object System.Collections.Generic.List[string]
+    while ($rOvCross.Read()) {
+      $ovCrossTotal++
+      if ([int]$rOvCross['disabled'] -ne 0) { continue }
+      $nm = (([string]$rOvCross['sup_name']).Replace("`r", '').Replace("`n", '')).Trim()
+      if (-not [string]::IsNullOrWhiteSpace($nm) -and -not $ovCrossNames.Contains($nm)) {
+        [void]$ovCrossNames.Add($nm)
+      }
+      $cd = (([string]$rOvCross['sup_code']).Replace("`r", '').Replace("`n", '')).Trim()
+      if (-not [string]::IsNullOrWhiteSpace($cd) -and -not $ovCrossCodes.Contains($cd)) {
+        [void]$ovCrossCodes.Add($cd)
+      }
+    }
+    $rOvCross.Close()
+    if ($ovCrossTotal -eq 0) {
+      throw "supplier_override ($supplierOverride) not found in NUVOSQL.dbo.供应商表"
+    }
+    if ($ovCrossNames.Count -eq 0) {
+      throw "supplier_override ($supplierOverride) is disabled in NUVOSQL.dbo.供应商表"
+    }
+    if ($ovCrossNames.Count -gt 1 -or $ovCrossCodes.Count -gt 1) {
+      throw "supplier_override ($supplierOverride) ambiguous in NUVOSQL.dbo.供应商表"
+    }
+    $supplier = $ovCrossNames[0]
+    $supplierSource = 'supplier_override_cross_sku'
+    $txtLines[6] = $supplier
+  } elseif (-not [string]::IsNullOrWhiteSpace($supplier)) {
     if (-not [string]::IsNullOrWhiteSpace($supplierOverride) -and $supplierOverride -ne $supplier) {
       throw "supplier_override ($supplierOverride) conflicts with 商品表 supplier ($supplier)"
     }
@@ -414,6 +456,8 @@ SELECT CAST(SCOPE_IDENTITY() AS int);
         result = $result
         inspector = $inspector
         txt_path = $txtPath
+        supplier = $supplier50
+        original_item_supplier = $origSupplier
         supplier_source = $supplierSource
         txt_bytes = $txtBytes.Length
         note = $Note

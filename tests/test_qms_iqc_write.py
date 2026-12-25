@@ -914,6 +914,336 @@ class QmsIqcWriteTest(unittest.TestCase):
             self.assertIn(needle, ps1_text)
         self.assertEqual(ps1_text.count("supplier_source = $supplierSource"), 2)
 
+    def test_lookup_allow_sku_fallback_and_create_allow_supplier_override(self) -> None:
+        # 1. Default (no --allow-sku-fallback) still returns missing_item_record
+        def fake_missing_no_fb(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "AND (" in sql:
+                return []
+            raise AssertionError(f"Unexpected fallback SQL without flag: {sql}")
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_missing_no_fb),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map=""))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["resolution_status"], "missing_item_record")
+
+        # 2. --allow-sku-fallback succeeds when all matched rows share the exact same template
+        def fake_fb_ok(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "AND (" in sql:
+                return []
+            return [
+                {"item_id": 60040, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "", "supplier_code": "", "supplier": "深圳市博信源科技有限公司\r\n", "category": "磁珠", "disabled": 0},
+                {"item_id": 58443, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "", "supplier_code": "", "supplier": "深圳兴中扬电子科技有限公司", "category": "磁珠", "disabled": 0},
+            ]
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_fb_ok),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+            mock.patch.object(q, "_probe_template_shares", return_value=(True, True)),
+            mock.patch.object(q, "find_template", return_value=("tech", Path("N1SQ1005601AQ.txt"), ["x"] * 10)),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "resolved_sku_fallback")
+            self.assertTrue(out["supplier_fallback_used"])
+            self.assertEqual(out["resolved_qms_supplier"], "深圳市立创电子商务有限公司")
+            self.assertEqual(out["count"], 1)
+            self.assertEqual(out["items"][0]["item_id"], 60040)
+            self.assertEqual(out["items"][0]["supplier"], "深圳市立创电子商务有限公司")
+            self.assertEqual(out["items"][0]["supplier_code"], "22613")
+            self.assertEqual(out["items"][0]["original_item_supplier"], "深圳市博信源科技有限公司")
+            self.assertEqual(out["items"][0]["original_item_supplier_code"], "")
+            self.assertEqual(out["items"][0]["supplier_source"], "erp_supplier_cross_sku")
+
+        # 2b. Disabled (SKU, supplier) row blocks fallback (item_disabled)
+        def fake_disabled_pair(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "ISNULL(停用, 0) <> 0" in sql:
+                return [{"item_id": 61234}]
+            if "AND (" in sql:
+                return []
+            raise AssertionError(f"Should not run fallback SQL after item_disabled: {sql}")
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_disabled_pair),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["resolution_status"], "item_disabled")
+
+        # 2c. >20 active rows triggers truncated fail-closed (ambiguous_item_record)
+        def fake_fb_truncated(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "ISNULL(停用, 0) <> 0" in sql or "AND (" in sql:
+                return []
+            self.assertIn("TOP 21", sql)
+            return [{"item_id": i, "sku": "N1SQ1005601AQ", "item_name": "磁珠", "spec": "", "supplier_code": "", "supplier": f"S{i}", "category": "磁珠", "disabled": 0} for i in range(21)]
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_fb_truncated),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["resolution_status"], "ambiguous_item_record")
+            self.assertTrue(out.get("truncated"))
+
+        # 2d. Mixed template_found=True/False fails closed; category template with different item_name/spec fails closed
+        def fake_mixed_tpl(sku: str, cat: str) -> tuple[str | None, Path | None, list[str]]:
+            return ("cat", Path("磁珠.txt"), ["x"] * 10) if cat == "磁珠" else (None, None, [])
+
+        def fake_fb_mixed(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "ISNULL(停用, 0) <> 0" in sql or "AND (" in sql:
+                return []
+            return [
+                {"item_id": 60040, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "A", "supplier_code": "", "supplier": "甲", "category": "磁珠", "disabled": 0},
+                {"item_id": 58443, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "A", "supplier_code": "", "supplier": "乙", "category": "", "disabled": 0},
+            ]
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_fb_mixed),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+            mock.patch.object(q, "_probe_template_shares", return_value=(True, True)),
+            mock.patch.object(q, "find_template", side_effect=fake_mixed_tpl),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["resolution_status"], "ambiguous_item_record")
+
+        # 3. --allow-sku-fallback fails closed (ambiguous_item_record) when templates differ or category specs differ
+        def fake_diff_tpl(sku: str, cat: str) -> tuple[str, Path, list[str]]:
+            return ("cat", Path(f"{cat}.txt"), ["x"] * 10)
+
+        def fake_fb_diff(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "ISNULL(停用, 0) <> 0" in sql or "AND (" in sql:
+                return []
+            return [
+                {"item_id": 60040, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "", "supplier_code": "", "supplier": "甲厂", "category": "分类A", "disabled": 0},
+                {"item_id": 58443, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "", "supplier_code": "", "supplier": "乙厂", "category": "分类B", "disabled": 0},
+            ]
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_fb_diff),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+            mock.patch.object(q, "_probe_template_shares", return_value=(True, True)),
+            mock.patch.object(q, "find_template", side_effect=fake_diff_tpl),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["resolution_status"], "ambiguous_item_record")
+
+        def fake_fb_diff_spec(sql: str) -> list[dict[str, object]]:
+            if "SELECT id," in sql and "FROM NUVOSQL.dbo.供应商表" in sql:
+                return [{"id": 2499, "code": "22613", "name": "深圳市立创电子商务有限公司", "jp": "szslcdzswyxgs"}]
+            if "SELECT DISTINCT" in sql:
+                return [{"name": "深圳市立创电子商务有限公司"}]
+            if "ISNULL(停用, 0) <> 0" in sql or "AND (" in sql:
+                return []
+            return [
+                {"item_id": 60040, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "0603", "supplier_code": "", "supplier": "甲", "category": "磁珠", "disabled": 0},
+                {"item_id": 58443, "sku": "N1SQ1005601AQ", "item_name": "贴片磁珠", "spec": "0805", "supplier_code": "", "supplier": "乙", "category": "磁珠", "disabled": 0},
+            ]
+
+        with (
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_fb_diff_spec),
+            mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+            mock.patch.object(q, "_probe_template_shares", return_value=(True, True)),
+            mock.patch.object(q, "find_template", return_value=("category", Path("磁珠.txt"), ["x"] * 10)),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["resolution_status"], "ambiguous_item_record")
+
+        # 4. --allow-sku-fallback reports share_unreachable when tech share down OR cat share needed & down
+        for shares in ((False, False), (False, True), (True, False)):
+            with (
+                mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_fb_ok),
+                mock.patch.object(q, "_load_supplier_code_map", return_value={}),
+                mock.patch.object(q, "_probe_template_shares", return_value=shares),
+                mock.patch.object(q, "find_template", return_value=(None, None, [])),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = q.cmd_lookup(argparse.Namespace(sku="N1SQ1005601AQ", qty=100, supplier_code="22613", supplier_code_map="", allow_sku_fallback=True))
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue())["resolution_status"], "share_unreachable", f"shares={shares}")
+
+        # 5. cmd_create --allow-supplier-override: exact match succeeds, fuzzy/missing/empty/over50/disabled/dup-code fail
+        pilots = {"u1": {"qms_name": "汪燕玲", "inspector_num": 3}}
+        existing_item = [
+            {
+                "item_id": 60040,
+                "sku": "N1SQ1005601AQ",
+                "item_name": "贴片磁珠",
+                "spec": "spec",
+                "supplier_code": "22586",
+                "supplier": "深圳市博信源科技有限公司",
+                "category": "磁珠",
+                "jp": "szsbxykjyxgs",
+                "disabled": 0,
+            }
+        ]
+
+        def make_create_args(supplier: str, allow_override: bool) -> argparse.Namespace:
+            return argparse.Namespace(
+                inspector_ding_id="u1",
+                delivery_no="2600018",
+                qty=100,
+                result="合格",
+                rohs="不测",
+                defect_qty=0,
+                defect_desc="",
+                ship_date="2026-12-25",
+                po_no="2026003456",
+                level="普通",
+                commit=False,
+                note="",
+                item_id=60040,
+                item_notes_json="",
+                sample_qty=None,
+                remark="",
+                allow_dup=False,
+                supplier=supplier,
+                allow_supplier_override=allow_override,
+                txt_dir="",
+            )
+
+        captured: dict[str, object] = {}
+
+        def fake_ps1(cmd: list[str], **kwargs: object) -> object:
+            in_idx = cmd.index("-InputJson") + 1
+            out_idx = cmd.index("-OutJson") + 1
+            captured.clear()
+            captured.update(json.loads(Path(cmd[in_idx]).read_text(encoding="utf-8")))
+            Path(cmd[out_idx]).write_text(json.dumps({"ok": True, "mode": "dry-run", "supplier_source": "supplier_override_cross_sku"}), encoding="utf-8")
+            return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+        def fake_ov_exact(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(existing_item[0])]
+            self.assertNotIn("LIKE", sql)
+            if "N'深圳市立创电子商务有限公司'" in sql:
+                return [{"name": "深圳市立创电子商务有限公司\r\n", "code": "22613", "disabled": 0}]
+            if "N'已停用厂商'" in sql:
+                return [{"name": "已停用厂商", "code": "99999", "disabled": 1}]
+            if "N'重名异码厂商'" in sql:
+                return [
+                    {"name": "重名异码厂商", "code": "10001", "disabled": 0},
+                    {"name": "重名异码厂商", "code": "10002", "disabled": 0},
+                ]
+            return []
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_ov_exact),
+            mock.patch.object(q, "find_template", return_value=("tech", Path("N1SQ1005601AQ.txt"), ["x"] * 10)),
+            mock.patch.object(q, "inspect_template_summary", return_value={"ok": True}),
+            mock.patch.object(q, "render_147_txt_lines", return_value=(["x"] * 155, 8)),
+            mock.patch.object(q.subprocess, "run", side_effect=fake_ps1),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = q.cmd_create(make_create_args("深圳市立创电子商务有限公司", True))
+            self.assertEqual(rc, 0)
+            self.assertTrue(captured["allow_supplier_override"])
+            self.assertEqual(captured["supplier_override"], "深圳市立创电子商务有限公司")
+
+            for bad_sup, expected in (
+                ("立创电子", "禁止模糊匹配"),
+                ("", "非空 --supplier"),
+                ("甲" * 51, "最大长度 50"),
+                ("已停用厂商", "已停用"),
+                ("重名异码厂商", "不同编码或名称"),
+            ):
+                b = io.StringIO()
+                with redirect_stdout(b):
+                    rc_bad = q.cmd_create(make_create_args(bad_sup, True))
+                self.assertEqual(rc_bad, 1, f"{bad_sup!r} should fail")
+                self.assertIn(expected, b.getvalue())
+
+        # Without --allow-supplier-override, conflicting supplier is still blocked
+        def fake_no_ov_conflict(sql: str) -> list[dict[str, object]]:
+            if "FROM NUVOSQL.dbo.商品表" in sql:
+                return [dict(existing_item[0])]
+            return [{"name": "深圳市立创电子商务有限公司"}]
+
+        with (
+            mock.patch.object(q, "load_pilot_inspectors", return_value=pilots),
+            mock.patch.object(q, "run_qms_readonly_sql", side_effect=fake_no_ov_conflict),
+        ):
+            buf4 = io.StringIO()
+            with redirect_stdout(buf4):
+                rc4 = q.cmd_create(make_create_args("深圳市立创电子商务有限公司", False))
+            self.assertEqual(rc4, 1)
+            self.assertIn("不一致", buf4.getvalue())
+
+        # 6. PS1 contract for allow_supplier_override, strict bool, length 50, txt sync, audit fields & UTF-8 BOM + pure CRLF
+        ps1_path = Path(__file__).resolve().parents[1] / "services" / "kustom_qms" / "qms_iqc_write_exec.ps1"
+        raw_ps1 = ps1_path.read_bytes()
+        self.assertTrue(raw_ps1.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(raw_ps1.replace(b"\r\n", b"").count(b"\n"), 0)
+        ps1_text = raw_ps1.decode("utf-8-sig")
+        for needle in (
+            "-is [bool]",
+            "exceeds max length 50",
+            "$txtLines[6] = $supplier",
+            "original_item_supplier = $origSupplier",
+            "'supplier_override_cross_sku'",
+            "allow_supplier_override requires non-empty supplier_override",
+        ):
+            self.assertIn(needle, ps1_text)
+        self.assertNotIn("LIKE", ps1_text.split("if ($allowSupplierOverride)", 1)[1].split("} elseif", 1)[0])
+
+        # 7. Adapter schema MUST NOT expose allow_supplier_override to AI agent
+        adapter_text = (Path(__file__).resolve().parents[1] / "adapters" / "qms" / "qms_iqc_adapter.py").read_text(encoding="utf-8")
+        self.assertNotIn("allow_supplier_override", adapter_text)
+        self.assertNotIn("allow-supplier-override", adapter_text)
+
 
 if __name__ == "__main__":
     unittest.main()

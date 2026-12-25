@@ -2354,13 +2354,20 @@ class SmtPdaApp:
         try:
             lk_cmd = [py_exe, qms_script, "lookup", "--sku", sku, "--qty", str(int_qty)]
             if sup_code:
-                lk_cmd.extend(["--supplier-code", sup_code])
+                lk_cmd.extend(["--supplier-code", sup_code, "--allow-sku-fallback"])
             elif supplier_name:
                 lk_cmd.extend(["--supplier", str(supplier_name).strip()])
             lk = subprocess.run(lk_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=False)
             if lk.returncode != 0:
                 return {"synced": False, "status": "failed", "reason": f"lookup_failed_rc_{lk.returncode}", "message": f"QMS 查询异常 (rc={lk.returncode})"}
             lk_data = json.loads(lk.stdout or "{}")
+            if lk_data.get("ok") is not True:
+                return {
+                    "synced": False,
+                    "status": "failed",
+                    "reason": "lookup_rejected",
+                    "message": str(lk_data.get("error") or "QMS 查询未通过校验"),
+                }
             res_status = str(lk_data.get("resolution_status") or "").strip()
             if res_status == "missing_supplier_code":
                 return {
@@ -2402,6 +2409,14 @@ class SmtPdaApp:
                     "reason": "no_template",
                     "message": f"物料 {sku} 在 QMS 中无对应检验模板（且分类为空或无分类模板），请先在质量客户端维护模板",
                 }
+            if res_status == "item_disabled":
+                return {
+                    "synced": False,
+                    "status": "failed",
+                    "reason": "item_disabled",
+                    "erp_supplier_code": sup_code,
+                    "message": f"QMS 商品档案已停用：{sku}（供应商编码 {sup_code}），已拒绝自动写入",
+                }
             if res_status == "ambiguous_item_record":
                 return {
                     "synced": False,
@@ -2409,6 +2424,34 @@ class SmtPdaApp:
                     "reason": "multiple_templates",
                     "message": f"物料 {sku}（编码 {sup_code}）命中多条 QMS 商品档案，为防写错已拒绝自动写入",
                 }
+            if sup_code and res_status not in ("ok", "resolved_sku_fallback"):
+                return {
+                    "synced": False,
+                    "status": "failed",
+                    "reason": res_status or "invalid_lookup_status",
+                    "erp_supplier_code": sup_code,
+                    "message": f"QMS 查询返回未允许状态：{res_status or '空'}，已拒绝自动写入",
+                }
+            fallback_used = res_status == "resolved_sku_fallback"
+            resolved_sup = ""
+            if fallback_used:
+                resolved_sup = str(lk_data.get("resolved_qms_supplier") or "").replace("\r", "").replace("\n", "").strip()
+                if not resolved_sup:
+                    return {
+                        "synced": False,
+                        "status": "failed",
+                        "reason": "missing_item_record",
+                        "erp_supplier_code": sup_code,
+                        "message": f"QMS 商品表未建档案：{sku}（供应商编码 {sup_code}，且未返回规范供应商名）",
+                    }
+                raw_items = lk_data.get("items") or []
+                if len(raw_items) != 1:
+                    return {
+                        "synced": False,
+                        "status": "failed",
+                        "reason": "multiple_templates",
+                        "message": f"物料 {sku} 跨供应商回退未返回唯一候选档案，已拒绝自动写入",
+                    }
 
             candidates = [
                 it for it in (lk_data.get("items") or [])
@@ -2428,8 +2471,16 @@ class SmtPdaApp:
                     "message": msg,
                     "candidate_count": len(candidates),
                 }
+            if fallback_used and str(candidates[0].get("sku") or "").strip().lower() != sku.lower():
+                return {
+                    "synced": False,
+                    "status": "failed",
+                    "reason": "multiple_templates",
+                    "message": f"物料 {sku} 跨供应商回退返回 SKU 不一致（{candidates[0].get('sku') or '空'}），已拒绝自动写入",
+                }
             item_id = int(candidates[0]["item_id"])
             res_cn = "合格" if result == "pass" else "不合格"
+            eff_note = f"{audit_note} · 跨供应商模板复用({resolved_sup})" if (fallback_used and resolved_sup) else audit_note
             cr_cmd = [
                 py_exe, qms_script, "create",
                 "--inspector-ding-id", ding_uid,
@@ -2440,28 +2491,33 @@ class SmtPdaApp:
                 "--result", res_cn,
                 "--defect-desc", str(note or "").strip() if result != "pass" else "",
                 "--commit",
-                "--note", audit_note,
+                "--note", eff_note,
             ]
+            if fallback_used and resolved_sup:
+                cr_cmd.extend([f"--supplier={resolved_sup}", "--allow-supplier-override"])
             cr = subprocess.run(cr_cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
             if cr.returncode != 0:
                 err_txt = (cr.stderr or cr.stdout)[:240]
                 return {"synced": False, "status": "failed", "reason": f"create_failed_rc_{cr.returncode}", "message": f"QMS 草稿写入失败：{err_txt}", "stderr": err_txt}
             cr_data = json.loads(cr.stdout or "{}")
             ok_flag = bool(cr_data.get("ok"))
-            return {
+            base_msg = f"已生成 QMS 未审核草稿 {cr_data.get('record_key') or cr_data.get('seq_no') or item_id}"
+            if ok_flag and fallback_used and resolved_sup:
+                base_msg = f"{base_msg}（跨供应商模板复用，供应商已写 {resolved_sup}）"
+            ret: dict[str, Any] = {
                 "synced": ok_flag,
                 "status": "synced" if ok_flag else "failed",
                 "reason": "" if ok_flag else str(cr_data.get("error") or "create_rejected"),
-                "message": (
-                    f"已生成 QMS 未审核草稿 {cr_data.get('record_key') or cr_data.get('seq_no') or item_id}"
-                    if ok_flag
-                    else str(cr_data.get("error") or "QMS 拒绝写入")
-                ),
+                "message": base_msg if ok_flag else str(cr_data.get("error") or "QMS 拒绝写入"),
                 "item_id": item_id,
                 "result": res_cn,
                 "qms_delivery_no": qms_delivery_no,
+                "supplier_fallback_used": fallback_used,
                 "qms_response": cr_data,
             }
+            if fallback_used and resolved_sup:
+                ret["qms_supplier"] = resolved_sup
+            return ret
         except Exception as exc:
             return {"synced": False, "status": "failed", "reason": f"sync_exception: {exc}", "message": f"QMS 同步异常：{exc}"}
 

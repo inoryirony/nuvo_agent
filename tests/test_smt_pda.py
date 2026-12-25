@@ -1621,10 +1621,78 @@ def test_sync_iqc_to_qms_primary_key_and_fail_closed_messages(tmp_path: Path) ->
             assert "261222001_N11" in res["message"]
             lk_cmd = mock_run.call_args_list[0][0][0]
             assert "--supplier-code" in lk_cmd and "22373" in lk_cmd
+            assert "--allow-sku-fallback" in lk_cmd
             assert "--supplier" not in lk_cmd
             cr_cmd = mock_run.call_args_list[1][0][0]
+            assert "--allow-supplier-override" not in cr_cmd
             assert cr_cmd[cr_cmd.index("--delivery-no") + 1] == "2026000101"
             assert "原送货单:DN-PK · ERP:2026000101#1" in cr_cmd[cr_cmd.index("--note") + 1]
+
+        # Cross-supplier SKU fallback forwards exact --supplier= and --allow-supplier-override
+        lk_fb = MagicMock(
+            returncode=0,
+            stdout=json.dumps({
+                "ok": True,
+                "resolution_status": "resolved_sku_fallback",
+                "resolved_qms_supplier": "深圳市立创电子商务有限公司",
+                "supplier_fallback_used": True,
+                "items": [{"item_id": 60040, "sku": "N1SQ1005601AQ", "disabled": False, "template_found": True}],
+            }),
+            stderr="",
+        )
+        cr_fb = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"ok": True, "record_key": "261225001_N1SQ", "supplier_source": "supplier_override_cross_sku"}),
+            stderr="",
+        )
+        with patch("subprocess.run", side_effect=[lk_fb, cr_fb]) as mock_fb:
+            res_fb = app.sync_iqc_to_qms(
+                inspector_id="wyl",
+                item_no="N1SQ1005601AQ",
+                supplier_name="深圳市立创电子商务有限公司*",
+                client_no="22613",
+                delivery_no="2600018",
+                po_no="2026003456",
+                qty=100,
+                result="pass",
+                note="",
+                accept_no="2026005566",
+                record=1,
+            )
+            assert res_fb["synced"] is True
+            assert res_fb["supplier_fallback_used"] is True
+            assert res_fb["qms_supplier"] == "深圳市立创电子商务有限公司"
+            assert "跨供应商模板复用" in res_fb["message"]
+            fb_cr_cmd = mock_fb.call_args_list[1][0][0]
+            assert "--allow-supplier-override" in fb_cr_cmd
+            assert "--supplier=深圳市立创电子商务有限公司" in fb_cr_cmd
+            assert "跨供应商模板复用" in fb_cr_cmd[fb_cr_cmd.index("--note") + 1]
+
+        # Fail-closed on ok=False, unknown status, item_disabled, empty/whitespace supplier, and mismatched SKU
+        for bad_payload, exp_reason in (
+            ({"ok": False, "resolution_status": "ok", "items": [{"item_id": 60040, "sku": "N1SQ1005601AQ", "disabled": False, "template_found": True}]}, "lookup_rejected"),
+            ({"ok": True, "resolution_status": "unexpected_state", "items": [{"item_id": 60040, "sku": "N1SQ1005601AQ", "disabled": False, "template_found": True}]}, "unexpected_state"),
+            ({"ok": True, "resolution_status": "item_disabled", "items": []}, "item_disabled"),
+            ({"ok": True, "resolution_status": "resolved_sku_fallback", "resolved_qms_supplier": "  ", "items": [{"item_id": 60040, "sku": "N1SQ1005601AQ", "disabled": False, "template_found": True}]}, "missing_item_record"),
+            ({"ok": True, "resolution_status": "resolved_sku_fallback", "resolved_qms_supplier": "深圳市立创电子商务有限公司", "items": [{"item_id": 60040, "sku": "OTHER_SKU", "disabled": False, "template_found": True}]}, "multiple_templates"),
+            ({"ok": True, "resolution_status": "resolved_sku_fallback", "resolved_qms_supplier": "深圳市立创电子商务有限公司", "items": [{"item_id": 60040, "sku": "N1SQ1005601AQ", "disabled": False, "template_found": True}, {"item_id": 60041, "sku": "N1SQ1005601AQ", "disabled": False, "template_found": True}]}, "multiple_templates"),
+        ):
+            fake_bad = MagicMock(returncode=0, stdout=json.dumps(bad_payload), stderr="")
+            with patch("subprocess.run", return_value=fake_bad) as mock_bad:
+                r_bad = app.sync_iqc_to_qms(
+                    inspector_id="wyl",
+                    item_no="N1SQ1005601AQ",
+                    supplier_name="立创",
+                    client_no="22613",
+                    delivery_no="2600018",
+                    po_no="PO",
+                    qty=100,
+                    result="pass",
+                    note="",
+                    accept_no="2026005566",
+                )
+                assert r_bad["synced"] is False and r_bad["reason"] == exp_reason
+                assert mock_bad.call_count == 1
 
         # Fail-closed status mapping
         for status, exp_reason in (
