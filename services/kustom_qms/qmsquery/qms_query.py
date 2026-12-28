@@ -153,6 +153,109 @@ def dicts(cols, rows):
 
 
 # ---------------------------------------------------------------- 身份与权限
+def _permissions_path():
+    if "NUVO_PERMISSIONS_FILE" in os.environ:
+        return (os.environ.get("NUVO_PERMISSIONS_FILE") or "").strip()
+    default_path = os.path.join(os.path.dirname(resolve_qms_root()), "erp-pilot", "permissions.json")
+    return default_path if os.path.isfile(default_path) else ""
+
+
+def _perm_id_candidates(raw_id):
+    s = str(raw_id or "").strip()
+    if not s:
+        return set()
+    if s.startswith("dws:"):
+        bare = s[4:].strip()
+    elif s.startswith("wecom:"):
+        bare = s[6:].strip()
+    else:
+        bare = s
+    if not bare:
+        return set()
+    if bare.startswith("wob_"):
+        return {bare, f"wecom:{bare}", f"dws:{bare}"}
+    return {bare, f"dws:{bare}"}
+
+
+def _lookup_qms_from_permissions(wecom_id, db):
+    """Resolve QMS account from permissions.json SSOT.
+
+    Returns `(account_name, folder_label)` when bound, or `None` only when the user is
+    not enrolled in permissions.json (caller may fall back to qms-wecom-map.json).
+    Once a dict identity matches, missing `accounts.qms` raises Deny (no legacy fallback).
+    String `accounts.qms` maps to `{"nuvo": s}` only, matching qms-wecom-map.json semantics.
+    """
+    perm_path = _permissions_path()
+    if not perm_path or not os.path.isfile(perm_path):
+        return None
+    try:
+        with open(perm_path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as err:
+        raise Deny(f"permissions.json 不可读：{err}") from err
+    identities = data.get("identities") if isinstance(data, dict) else None
+    if not isinstance(identities, dict):
+        raise Deny("permissions.json 缺少有效的 identities 对象。")
+    cands = _perm_id_candidates(wecom_id)
+    if not cands:
+        raise Deny("缺少联系人身份（服务未注入 contact_id）。")
+    hits = []
+    for pname, pval in identities.items():
+        if isinstance(pval, list):
+            ids = pval
+        elif isinstance(pval, dict):
+            ids = pval.get("ids")
+        else:
+            continue
+        if isinstance(ids, list) and any(isinstance(i, str) and i.strip() in cands for i in ids):
+            hits.append((str(pname), pval))
+    if not hits:
+        return None
+    if len(hits) > 1:
+        names = ",".join(sorted(name for name, _ in hits))
+        raise Deny(f"permissions.json 中 {wecom_id} 绑定了多个身份（{names}），拒绝解析以免串号。")
+    if not isinstance(hits[0][1], dict):
+        # Legacy list-only alias entry (e.g. WeCom wob_ pointer): no accounts dict in SSOT.
+        return None
+    accts = hits[0][1].get("accounts")
+    if accts is None:
+        raise Deny("你还没有开通质量系统查询。请告诉我你的质量系统登录账号，我核对后给你开通。")
+    if not isinstance(accts, dict):
+        raise Deny(f"permissions.json 中 {wecom_id} 的 accounts 格式无效。")
+    if "qms" not in accts or accts["qms"] is None:
+        raise Deny("你还没有开通质量系统查询。请告诉我你的质量系统登录账号，我核对后给你开通。")
+    raw_qms = accts["qms"]
+    target_db = str(db).strip().lower()
+    if isinstance(raw_qms, str):
+        name = raw_qms.strip()
+        if not name:
+            raise Deny("你还没有开通质量系统查询。请告诉我你的质量系统登录账号，我核对后给你开通。")
+        if name.lower() == "ask":
+            raise Deny("你的质量系统查询已经登记，还在等管理员确认，确认后就能用了。")
+        if target_db != "nuvo":
+            raise Deny("你的账号还没有关联到这部分数据，我去请管理员补上。")
+        return name, name
+    if isinstance(raw_qms, dict):
+        if not raw_qms:
+            raise Deny("你还没有开通质量系统查询。请告诉我你的质量系统登录账号，我核对后给你开通。")
+        norm = {}
+        for k, v in raw_qms.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise Deny(f"permissions.json 中 {wecom_id} 的 accounts.qms 含非字符串值。")
+            dk, dv = k.strip().lower(), v.strip()
+            if not dk or not dv:
+                raise Deny(f"permissions.json 中 {wecom_id} 的 accounts.qms 含空键或空值。")
+            norm[dk] = dv
+        name = norm.get(target_db)
+        if not name:
+            raise Deny("你的账号还没有关联到这部分数据，我去请管理员补上。")
+        if name.lower() == "ask":
+            raise Deny("你的质量系统查询已经登记，还在等管理员确认，确认后就能用了。")
+        folder_label = norm.get("nuvo") or name
+        return name, folder_label
+    raise Deny(f"permissions.json 中 {wecom_id} 的 accounts.qms 格式无效。")
+
+
 def load_map():
     try:
         with open(MAP_FILE, encoding="utf-8-sig") as f:
@@ -204,6 +307,9 @@ def resolve_identity(a, db):
     if a.account:
         return a.account.strip(), "account", a.account.strip()
     if a.wecom_id:
+        perm_hit = _lookup_qms_from_permissions(a.wecom_id, db)
+        if perm_hit is not None:
+            return perm_hit[0], "wecom", perm_hit[1]
         ent = (load_map().get("by_wecom_id") or {}).get(a.wecom_id)
         if not ent:
             raise Deny("你还没有开通质量系统查询。请告诉我你的质量系统登录账号，我核对后给你开通。")

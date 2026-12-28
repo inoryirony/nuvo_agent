@@ -82,6 +82,7 @@ _ALLOWED_ENV_KEYS: tuple[str, ...] = (
     "COMPUTERNAME",
     "HOSTNAME",
     "NUVO_QMS_ROOT",
+    "NUVO_PERMISSIONS_FILE",
     "DWS_QMS_WECOM_MAP",
     "QMS_WECOM_MAP",
     "NUVO_ADMIN_CONTACT",

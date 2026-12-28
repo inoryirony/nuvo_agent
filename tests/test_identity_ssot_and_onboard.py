@@ -1,0 +1,626 @@
+"""Tests for permissions.json SSOT lookup/dual-write, sync_identity_maps.py, and check_onboard.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_mod(name: str, rel_path: str) -> Any:
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def erp_query_mod() -> Any:
+    mod_dir = str(REPO_ROOT / "services" / "sksoft_erp" / "erpquery")
+    if mod_dir not in sys.path:
+        sys.path.insert(0, mod_dir)
+    saved_q = sys.modules.get("queries_v1")
+    saved_b = sys.modules.get("build")
+    sys.modules["queries_v1"] = types.SimpleNamespace(QUERIES=[], BY_KEY={})
+    sys.modules["build"] = types.SimpleNamespace(render=lambda *a, **k: "", MAX_LIMIT=100)
+    try:
+        mod = _load_mod("_ssot_erp_query", "services/sksoft_erp/erpquery/erp_query.py")
+        sys.modules["erp_query"] = mod
+        yield mod
+    finally:
+        if saved_q is None:
+            sys.modules.pop("queries_v1", None)
+        else:
+            sys.modules["queries_v1"] = saved_q
+        if saved_b is None:
+            sys.modules.pop("build", None)
+        else:
+            sys.modules["build"] = saved_b
+
+
+@pytest.fixture(scope="module")
+def qms_query_mod() -> Any:
+    mod_dir = str(REPO_ROOT / "services" / "kustom_qms" / "qmsquery")
+    if mod_dir not in sys.path:
+        sys.path.insert(0, mod_dir)
+    return _load_mod("_ssot_qms_query", "services/kustom_qms/qmsquery/qms_query.py")
+
+
+@pytest.fixture(scope="module")
+def perm_flow_mod(erp_query_mod: Any) -> Any:
+    _ = erp_query_mod
+    mod_dir = str(REPO_ROOT / "services" / "sksoft_erp" / "erpquery")
+    if mod_dir not in sys.path:
+        sys.path.insert(0, mod_dir)
+    return _load_mod("_ssot_perm_flow", "services/sksoft_erp/erpquery/perm_flow.py")
+
+
+@pytest.fixture(scope="module")
+def sync_mod() -> Any:
+    return _load_mod("sync_identity_maps", "scripts/ops/sync_identity_maps.py")
+
+
+@pytest.fixture(scope="module")
+def onboard_mod() -> Any:
+    ops_dir = str(REPO_ROOT / "scripts" / "ops")
+    if ops_dir not in sys.path:
+        sys.path.insert(0, ops_dir)
+    return _load_mod("_ssot_check_onboard", "scripts/ops/check_onboard.py")
+
+
+def _write_json(path: Path, data: dict[str, Any], *, bom: bool = False) -> None:
+    enc = "utf-8-sig" if bom else "utf-8"
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding=enc)
+
+
+def test_erp_query_prefers_permissions_ssot_and_handles_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, erp_query_mod: Any
+) -> None:
+    perm_file = tmp_path / "permissions.json"
+    map_file = tmp_path / "erp-wecom-map.json"
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "LEGACY_LIST": ["dws:999"],
+                "USER_SINGLE": {"ids": ["dws:1001"], "roles": ["erp_reader"], "accounts": {"erp": "u1"}},
+                "USER_MULTI": {
+                    "ids": ["dws:1002"],
+                    "roles": ["erp_reader"],
+                    "accounts": {"erp": {"newnuvo": "zly", "hangka": "CKZW"}},
+                },
+                "USER_FALLBACK": {"ids": ["dws:1003"], "roles": ["erp_reader"], "accounts": {}},
+                "DUP_A": {"ids": ["dws:1004"], "roles": ["erp_reader"], "accounts": {"erp": "a"}},
+                "DUP_B": {"ids": ["dws:1004"], "roles": ["erp_reader"], "accounts": {"erp": "b"}},
+            }
+        },
+    )
+    _write_json(
+        map_file,
+        {
+            "by_wecom_id": {
+                "1001": {"bh": "stale_map_bh"},
+                "1003": {"bh": "fb_bh"},
+            }
+        },
+    )
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(map_file))
+
+    assert erp_query_mod.bh_map_for_wecom("1001") == ("u1", {}, "")
+    assert erp_query_mod.bh_map_for_wecom("dws:1001") == ("u1", {}, "")
+    assert erp_query_mod.bh_map_for_wecom("1002") == ("zly", {"newnuvo": "zly", "hangka": "CKZW"}, "")
+    # Matched dict identity without accounts.erp MUST fail closed (no legacy fallback).
+    fb_bh, _, fb_reason = erp_query_mod.bh_map_for_wecom("1003")
+    assert fb_bh is None and "尚未绑定" in fb_reason
+    bh, _, reason = erp_query_mod.bh_map_for_wecom("1004")
+    assert bh is None and "多个身份" in reason
+
+    # Explicit empty NUVO_PERMISSIONS_FILE disables SSOT for isolated unit tests.
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", "")
+    assert erp_query_mod._permissions_path() == ""
+    assert erp_query_mod.bh_map_for_wecom("1001") == ("stale_map_bh", {}, "")
+
+
+def test_erp_query_rejects_partial_ask_missing_newnuvo_and_list_dup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, erp_query_mod: Any
+) -> None:
+    perm_file = tmp_path / "permissions.json"
+    map_file = tmp_path / "erp-wecom-map.json"
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "PARTIAL_ASK": {"ids": ["dws:11"], "accounts": {"erp": {"newnuvo": "ask", "hangka": "CKZW"}}},
+                "NO_MAIN": {"ids": ["dws:12"], "accounts": {"erp": {"hangka": "CKZW"}}},
+                "BAD_TYPE": {"ids": ["dws:13"], "accounts": {"erp": {"newnuvo": None, "hangka": "CKZW"}}},
+                "LEGACY_WOB": ["wecom:wob_abc", "dws:wob_abc"],
+                "DUP_DICT": {"ids": ["dws:wob_abc"], "accounts": {"erp": "x"}},
+                "LIST_ONLY": ["wecom:wob_only"],
+            }
+        },
+    )
+    _write_json(map_file, {"by_wecom_id": {"wob_only": {"bh": "legacy_bh"}}})
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(map_file))
+
+    bh, _, reason = erp_query_mod.bh_map_for_wecom("11")
+    assert bh is None and "待管理员审批" in reason
+    bh, _, reason = erp_query_mod.bh_map_for_wecom("12")
+    assert bh is None and "newnuvo" in reason
+    bh, _, reason = erp_query_mod.bh_map_for_wecom("13")
+    assert bh is None and "非字符串" in reason
+    bh, _, reason = erp_query_mod.bh_map_for_wecom("wecom:wob_abc")
+    assert bh is None and "多个身份" in reason
+    # Single legacy list alias still resolves via legacy wob_ map.
+    assert erp_query_mod.bh_map_for_wecom("wob_only") == ("legacy_bh", {}, "")
+
+
+def test_qms_query_prefers_permissions_ssot_and_denies_missing_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qms_query_mod: Any
+) -> None:
+    perm_file = tmp_path / "permissions.json"
+    map_file = tmp_path / "qms-wecom-map.json"
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "LEGACY_LIST": ["dws:999"],
+                "SINGLE": {"ids": ["dws:2001"], "roles": ["qms_reader"], "accounts": {"qms": "s1"}},
+                "MULTI": {
+                    "ids": ["dws:2002"],
+                    "roles": ["qms_reader"],
+                    "accounts": {"qms": {"nuvo": "yaohu", "kustom": "yh"}},
+                },
+                "NUVO_ONLY": {
+                    "ids": ["dws:2003"],
+                    "roles": ["qms_reader"],
+                    "accounts": {"qms": {"nuvo": "onlyn"}},
+                },
+                "DUP_1": {"ids": ["dws:2004"], "roles": ["qms_reader"], "accounts": {"qms": "x"}},
+                "DUP_2": {"ids": ["dws:2004"], "roles": ["qms_reader"], "accounts": {"qms": "y"}},
+                "UNBOUND_DICT": {"ids": ["dws:2006"], "roles": ["qms_reader"], "accounts": {}},
+            }
+        },
+    )
+    _write_json(
+        map_file,
+        {
+            "by_wecom_id": {
+                "2001": {"name": "stale", "accounts": {"nuvo": "stale"}},
+                "2005": {"name": "fbq", "accounts": {"nuvo": "fbq"}},
+                "2006": {"name": "revoked", "accounts": {"nuvo": "revoked"}},
+            }
+        },
+    )
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("DWS_QMS_WECOM_MAP", str(map_file))
+    monkeypatch.setattr(qms_query_mod, "MAP_FILE", str(map_file))
+
+    class _Args:
+        def __init__(self, wecom_id: str) -> None:
+            self.wecom_id = wecom_id
+            self.account = ""
+
+    assert qms_query_mod.resolve_identity(_Args("2001"), "nuvo") == ("s1", "wecom", "s1")
+    assert qms_query_mod.resolve_identity(_Args("dws:2001"), "nuvo") == ("s1", "wecom", "s1")
+    # String accounts.qms maps to nuvo ONLY (denies kustom).
+    with pytest.raises(qms_query_mod.Deny):
+        qms_query_mod.resolve_identity(_Args("2001"), "kustom")
+    assert qms_query_mod.resolve_identity(_Args("2002"), "kustom") == ("yh", "wecom", "yaohu")
+    with pytest.raises(qms_query_mod.Deny):
+        qms_query_mod.resolve_identity(_Args("2003"), "kustom")
+    with pytest.raises(qms_query_mod.Deny, match="多个身份"):
+        qms_query_mod.resolve_identity(_Args("2004"), "nuvo")
+    # Unknown identity falls back to legacy map; matched dict identity without qms fails closed.
+    assert qms_query_mod.resolve_identity(_Args("2005"), "nuvo") == ("fbq", "wecom", "fbq")
+    with pytest.raises(qms_query_mod.Deny):
+        qms_query_mod.resolve_identity(_Args("2006"), "nuvo")
+
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", "")
+    assert qms_query_mod._permissions_path() == ""
+
+
+def test_perm_flow_bind_and_unbind_sync_permissions_ssot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, perm_flow_mod: Any
+) -> None:
+    perm_file = tmp_path / "permissions.json"
+    map_file = tmp_path / "erp-wecom-map.json"
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "MALL": {"ids": ["dws:999001"], "roles": ["erp_reader"], "accounts": {"erp": "mll"}},
+                "ZLY": {
+                    "ids": ["dws:100001"],
+                    "roles": ["qms_reader"],
+                    "accounts": {"erp": {"newnuvo": "old_zly", "hangka": "CKZW"}, "qms": "zly"},
+                },
+                "SSOT_ONLY": {
+                    "ids": ["dws:300003"],
+                    "roles": ["erp_reader"],
+                    "accounts": {"erp": "ssot_bh"},
+                },
+            }
+        },
+    )
+    _write_json(
+        map_file,
+        {
+            "by_wecom_id": {
+                "999001": {"bh": "mll"},
+                "100001": {"bh": "old_zly", "bh_by_db": {"hangka": "CKZW"}},
+            }
+        },
+        bom=True,
+    )
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(map_file))
+    monkeypatch.setattr(perm_flow_mod, "WECOM_MAP", str(map_file))
+    monkeypatch.setattr(perm_flow_mod, "bh_for_wecom", lambda c: ("mll", "") if c == "999001" else (None, "no"))
+    monkeypatch.setattr(perm_flow_mod, "_is_admin", lambda c, b: c == "999001")
+    monkeypatch.setattr(perm_flow_mod, "perm_status", lambda bh, cdbhs: {"newnuvo": {"acct": True, "perms": 2}})
+    monkeypatch.setattr(perm_flow_mod, "_perm_count", lambda bh: 2)
+    monkeypatch.setattr(perm_flow_mod, "operator_name", lambda bh: bh)
+
+    # Existing multi-DB identity: force rebind updates newnuvo while preserving hangka override in BOTH files.
+    ok, msg = perm_flow_mod.bind("999001", "100001", "zly2", force=True, note="test")
+    assert ok is True, msg
+    after = json.loads(perm_file.read_text(encoding="utf-8"))
+    assert after["identities"]["ZLY"]["accounts"]["erp"] == {"hangka": "CKZW", "newnuvo": "zly2"}
+    assert after["identities"]["ZLY"]["accounts"]["qms"] == "zly"
+    assert "erp_reader" in after["identities"]["ZLY"]["roles"]
+    map_after = json.loads(map_file.read_text(encoding="utf-8-sig"))
+    assert map_after["by_wecom_id"]["100001"]["bh"] == "zly2"
+    assert map_after["by_wecom_id"]["100001"]["bh_by_db"] == {"hangka": "CKZW"}
+
+    # New user: creates DWS_<uid> with erp_reader.
+    ok, msg = perm_flow_mod.bind("999001", "200002", "newu", note="new")
+    assert ok is True, msg
+    after = json.loads(perm_file.read_text(encoding="utf-8"))
+    assert after["identities"]["DWS_200002"] == {
+        "ids": ["dws:200002"],
+        "roles": ["erp_reader"],
+        "accounts": {"erp": "newu"},
+    }
+
+    # Unbind removes only accounts.erp, leaving qms and roles intact.
+    ok, msg = perm_flow_mod.unbind("999001", "100001")
+    assert ok is True, msg
+    after = json.loads(perm_file.read_text(encoding="utf-8"))
+    assert "erp" not in after["identities"]["ZLY"]["accounts"]
+    assert after["identities"]["ZLY"]["accounts"]["qms"] == "zly"
+    assert "100001" not in json.loads(map_file.read_text(encoding="utf-8-sig"))["by_wecom_id"]
+
+    # SSOT-only unbind succeeds even when legacy map lacks entry.
+    ok, msg = perm_flow_mod.unbind("999001", "300003")
+    assert ok is True, msg
+    after = json.loads(perm_file.read_text(encoding="utf-8"))
+    assert "erp" not in after["identities"]["SSOT_ONLY"]["accounts"]
+
+    # Invalid target format rejected by unbind.
+    ok, msg = perm_flow_mod.unbind("999001", "bad id!")
+    assert ok is False and "格式" in msg
+
+
+def test_sync_identity_maps_import_conflict_sync_and_idempotency(tmp_path: Path, sync_mod: Any) -> None:
+    perm_file = tmp_path / "permissions.json"
+    erp_file = tmp_path / "erp-wecom-map.json"
+    qms_file = tmp_path / "qms-wecom-map.json"
+
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "YAOHU": {"ids": ["dws:10"], "roles": ["erp_reader", "qms_reader"], "accounts": {"erp": "yh", "qms": "yaohu"}},
+                "ZLY": {"ids": ["dws:20"], "roles": ["erp_reader"], "accounts": {"erp": {"newnuvo": "zly", "hangka": "CKZW"}, "qms": "zly"}},
+                "CLJ": {"ids": ["dws:30"], "roles": ["erp_reader"], "accounts": {"erp": {"newnuvo": "clj", "hangka": "clj"}}},
+            }
+        },
+    )
+    _write_json(
+        erp_file,
+        {
+            "_doc": "erp",
+            "by_wecom_id": {
+                "wob_legacy": {"bh": "oldw"},
+                "10": {"bh": "yh", "note": "keep-me"},
+                "20": {"bh": "zly", "bh_by_db": {"hangka": "CKZW"}},
+                "30": {"bh": "clj"},
+                "40": {"bh": "orphan_bh", "approved_by": "mll"},
+            },
+        },
+        bom=True,
+    )
+    _write_json(
+        qms_file,
+        {
+            "_doc": "qms",
+            "by_wecom_id": {
+                "wob_qms": {"name": "oldq", "accounts": {"nuvo": "oldq"}},
+                "10": {"name": "yaohu", "yhxm": "姚虎", "accounts": {"nuvo": "yaohu", "kustom": "yh"}},
+            },
+        },
+        bom=True,
+    )
+
+    # Check detects orphan ERP 40, QMS YAOHU missing kustom, QMS ZLY missing from map.
+    assert sync_mod.main(["--check", "--permissions", str(perm_file), "--erp-map", str(erp_file), "--qms-map", str(qms_file)]) == 1
+
+    # Import fills orphan 40 and upgrades YAOHU qms string -> dict.
+    assert (
+        sync_mod.main(
+            [
+                "--import-from-maps",
+                "--permissions",
+                str(perm_file),
+                "--erp-map",
+                str(erp_file),
+                "--qms-map",
+                str(qms_file),
+                "--backup-tag",
+                "t1",
+            ]
+        )
+        == 0
+    )
+    assert (tmp_path / "permissions.json.bak-t1").is_file()
+    p_after = json.loads(perm_file.read_text(encoding="utf-8"))
+    assert p_after["identities"]["DWS_40"]["accounts"]["erp"] == "orphan_bh"
+    assert p_after["identities"]["YAOHU"]["accounts"]["qms"] == {"kustom": "yh", "nuvo": "yaohu"}
+
+    # Sync updates maps, preserves wob_*, preserves metadata, adds ZLY to QMS map, preserves BOM.
+    assert (
+        sync_mod.main(
+            [
+                "--sync",
+                "--permissions",
+                str(perm_file),
+                "--erp-map",
+                str(erp_file),
+                "--qms-map",
+                str(qms_file),
+                "--backup-tag",
+                "t1",
+            ]
+        )
+        == 0
+    )
+    assert erp_file.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert qms_file.read_bytes().startswith(b"\xef\xbb\xbf")
+    erp_after = json.loads(erp_file.read_text(encoding="utf-8-sig"))
+    qms_after = json.loads(qms_file.read_text(encoding="utf-8-sig"))
+    assert erp_after["by_wecom_id"]["wob_legacy"] == {"bh": "oldw"}
+    assert erp_after["by_wecom_id"]["10"]["note"] == "keep-me"
+    assert qms_after["by_wecom_id"]["wob_qms"]["name"] == "oldq"
+    assert qms_after["by_wecom_id"]["10"]["yhxm"] == "姚虎"
+    assert qms_after["by_wecom_id"]["20"]["accounts"] == {"nuvo": "zly"}
+
+    # Re-check is now 0 drift and clean.
+    assert sync_mod.main(["--check", "--permissions", str(perm_file), "--erp-map", str(erp_file), "--qms-map", str(qms_file)]) == 0
+
+    # Remove DWS_40 from permissions.json -> --sync deletes stale non-wob_ entry from erp map.
+    del p_after["identities"]["DWS_40"]
+    _write_json(perm_file, p_after)
+    assert sync_mod.main(["--sync", "--permissions", str(perm_file), "--erp-map", str(erp_file), "--qms-map", str(qms_file)]) == 0
+    assert "40" not in json.loads(erp_file.read_text(encoding="utf-8-sig"))["by_wecom_id"]
+
+    # Conflict refusal in --import-from-maps.
+    erp_bad = json.loads(erp_file.read_text(encoding="utf-8-sig"))
+    erp_bad["by_wecom_id"]["10"]["bh"] = "different_bh"
+    _write_json(erp_file, erp_bad, bom=True)
+    assert (
+        sync_mod.main(["--import-from-maps", "--permissions", str(perm_file), "--erp-map", str(erp_file), "--qms-map", str(qms_file)])
+        == 1
+    )
+
+
+def test_check_onboard_offline_checks_and_strict_mode(tmp_path: Path, onboard_mod: Any) -> None:
+    pilot = tmp_path / "pilot"
+    pilot.mkdir()
+    erp_map = tmp_path / "erp-wecom-map.json"
+    qms_map = tmp_path / "qms-wecom-map.json"
+    _write_json(
+        pilot / "permissions.json",
+        {
+            "identities": {
+                "MALL": {"ids": ["dws:1"], "roles": ["erp_reader", "coremail_reader"], "accounts": {"erp": "mll", "coremail": "mark"}},
+                "MATZ": {"ids": ["dws:2"], "roles": ["erp_reader"], "accounts": {"erp": "mll"}},
+            }
+        },
+    )
+    _write_json(erp_map, {"by_wecom_id": {"1": {"bh": "mll"}, "2": {"bh": "mll"}}})
+    _write_json(qms_map, {"by_wecom_id": {}})
+    _write_json(pilot / "mailboxes.json", {"defaults": {"imap_host": "127.0.0.1", "imap_port": 143}, "accounts": {}})
+    _write_json(
+        pilot / "coremail-mailboxes.json",
+        {
+            "defaults": {"imap_host": "c1.icoremail.net", "imap_port": 993},
+            "accounts": {"mark": {"password": "dpapi:secrets/coremail-mark.dpapi", "allow_send": False}},
+        },
+    )
+    _write_json(
+        pilot / "printer-routing.json",
+        {"default_printer": "p1", "printers": {"p1": {"allowed_contact_ids": ["dws:1"]}}, "pending_shared_printers": {}},
+    )
+
+    rep = onboard_mod.run_preflight(pilot_dir=pilot, erp_map=erp_map, qms_map=qms_map, strict=False)
+    assert rep["ok"] is True
+    assert rep["summary"]["errors"] == 0
+    assert any("pending_dpapi_enrollment" in f["message"] for f in rep["findings"] if f["severity"] == "WARN")
+    assert any(f["check"] == "cross_person_account_collision" and f["severity"] == "INFO" for f in rep["findings"])
+
+    # Strict fails on warning.
+    assert onboard_mod.run_preflight(pilot_dir=pilot, erp_map=erp_map, qms_map=qms_map, strict=True)["ok"] is False
+
+    # Broken printer ref + missing QMS account + duplicate ID produce ERROR/WARN accurately.
+    _write_json(
+        pilot / "permissions.json",
+        {
+            "identities": {
+                "A": {"ids": ["dws:1"], "roles": ["qms_reader"], "accounts": {}},
+                "B": {"ids": ["dws:1"], "roles": ["erp_reader"], "accounts": {"erp": "x"}},
+            }
+        },
+    )
+    _write_json(pilot / "printer-routing.json", {"default_printer": "missing_p", "printers": {}})
+    bad = onboard_mod.run_preflight(pilot_dir=pilot, erp_map=erp_map, qms_map=qms_map)
+    assert bad["ok"] is False
+    checks = {f["check"] for f in bad["findings"] if f["severity"] == "ERROR"}
+    assert {"identity_duplicate_ids", "ssot_map_drift", "printer_routing_sanity"} <= checks
+    assert any(f["check"] == "role_without_backend_account" and f["severity"] == "WARN" for f in bad["findings"])
+
+
+def test_adapter_env_whitelists_pass_nuvo_permissions_file() -> None:
+    erp_q = _load_mod("_chk_adp_erp_q", "adapters/erp/erp_query.py")
+    erp_p = _load_mod("_chk_adp_erp_p", "adapters/erp/erp_perm.py")
+    qms_q = _load_mod("_chk_adp_qms_q", "adapters/qms/qms_query_adapter.py")
+    assert "NUVO_PERMISSIONS_FILE" in erp_q._QUERY_ENV_KEYS
+    assert "NUVO_PERMISSIONS_FILE" in erp_p._PERM_ENV_KEYS
+    assert "NUVO_PERMISSIONS_FILE" in qms_q._ALLOWED_ENV_KEYS
+
+
+def test_sync_identity_maps_strict_guards_and_clears_stale_flags(tmp_path: Path, sync_mod: Any) -> None:
+    perm_file = tmp_path / "permissions.json"
+    erp_file = tmp_path / "erp-wecom-map.json"
+    qms_file = tmp_path / "qms-wecom-map.json"
+
+    # --sync clears stale pending/disabled/yxq='ask'/dbs and is immediately idempotent.
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "U1": {"ids": ["dws:100"], "roles": ["erp_reader", "qms_reader"], "accounts": {"erp": "u1", "qms": "q1"}},
+            }
+        },
+    )
+    _write_json(erp_file, {"by_wecom_id": {"100": {"bh": "old", "pending": True, "disabled": True, "dbs": ["hangka"]}}})
+    _write_json(qms_file, {"by_wecom_id": {"100": {"name": "q1", "pending": True, "disabled": True, "yxq": "ask", "accounts": {"nuvo": "q1"}}}})
+    assert sync_mod.main(["--sync", "--permissions", str(perm_file), "--erp-map", str(erp_file), "--qms-map", str(qms_file)]) == 0
+    e_ent = json.loads(erp_file.read_text(encoding="utf-8-sig"))["by_wecom_id"]["100"]
+    q_ent = json.loads(qms_file.read_text(encoding="utf-8-sig"))["by_wecom_id"]["100"]
+    assert "pending" not in e_ent and "disabled" not in e_ent and "dbs" not in e_ent and e_ent["bh"] == "u1"
+    assert "pending" not in q_ent and "disabled" not in q_ent and "yxq" not in q_ent
+    assert sync_mod.main(["--check", "--permissions", str(perm_file), "--erp-map", str(erp_file), "--qms-map", str(qms_file)]) == 0
+
+    # Strict parser rejects partial ask, missing newnuvo, legacy dbs, unknown qms db key, and duplicate map keys.
+    assert sync_mod.parse_erp_strict({"newnuvo": "ask", "hangka": "CKZW"})[1].startswith("partial_ask")
+    assert sync_mod.parse_erp_strict({"hangka": "CKZW"})[1] == "missing_newnuvo"
+    assert sync_mod.parse_erp_strict({"bh": "zly", "dbs": ["hangka"]})[1] == "legacy_dbs_field_unsupported"
+    assert sync_mod.parse_qms_strict({"name": "foo", "note": "bar"})[1].startswith("unknown_qms_db")
+
+    _write_json(erp_file, {"by_wecom_id": {"100": {"bh": "u1"}, "dws:100": {"bh": "u1"}}})
+    drift = sync_mod.compute_map_drift(
+        json.loads(perm_file.read_text(encoding="utf-8")),
+        json.loads(erp_file.read_text(encoding="utf-8")),
+        json.loads(qms_file.read_text(encoding="utf-8")),
+    )
+    assert drift["ok"] is False and any(e["error"] == "duplicate_map_keys" for e in drift["schema_errors"])
+
+    # List entry collision detected in compute_map_drift.
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "LIST_OLD": ["dws:100"],
+                "U1": {"ids": ["dws:100"], "roles": ["erp_reader"], "accounts": {"erp": "u1"}},
+            }
+        },
+    )
+    _write_json(erp_file, {"by_wecom_id": {"100": {"bh": "u1"}}})
+    dup_rep = sync_mod.compute_map_drift(
+        json.loads(perm_file.read_text(encoding="utf-8")),
+        json.loads(erp_file.read_text(encoding="utf-8")),
+        json.loads(qms_file.read_text(encoding="utf-8")),
+    )
+    assert dup_rep["ok"] is False and dup_rep["duplicate_ids"] == [{"uid": "100", "identities": ["LIST_OLD", "U1"]}]
+
+
+def test_perm_flow_rollback_on_map_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, perm_flow_mod: Any
+) -> None:
+    perm_file = tmp_path / "permissions.json"
+    map_file = tmp_path / "erp-wecom-map.json"
+    _write_json(perm_file, {"identities": {"MALL": {"ids": ["dws:999001"], "roles": ["erp_reader"], "accounts": {"erp": "mll"}}}})
+    _write_json(map_file, {"by_wecom_id": {"999001": {"bh": "mll"}}})
+    before = perm_file.read_bytes()
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(map_file))
+    monkeypatch.setattr(perm_flow_mod, "WECOM_MAP", str(map_file))
+    monkeypatch.setattr(perm_flow_mod, "bh_for_wecom", lambda c: ("mll", ""))
+    monkeypatch.setattr(perm_flow_mod, "_is_admin", lambda c, b: True)
+    monkeypatch.setattr(perm_flow_mod, "perm_status", lambda bh, cdbhs: {"newnuvo": {"acct": True, "perms": 1}})
+    monkeypatch.setattr(perm_flow_mod, "_perm_count", lambda bh: 1)
+
+    def _boom(*a: Any, **k: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(perm_flow_mod, "_write_map_entry", _boom)
+    ok, msg = perm_flow_mod.bind("999001", "555666", "newbh")
+    assert ok is False and "已回滚" in msg
+    assert perm_file.read_bytes() == before
+
+
+def test_check_onboard_scrubs_secrets_and_handles_malformed_and_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, onboard_mod: Any
+) -> None:
+    pilot = tmp_path / "pilot"
+    pilot.mkdir()
+    erp_map = tmp_path / "erp-wecom-map.json"
+    qms_map = tmp_path / "qms-wecom-map.json"
+    _write_json(
+        pilot / "permissions.json",
+        {
+            "identities": {
+                "BAD_TYPES": {"ids": ["dws:1"], "roles": "not-a-list", "accounts": ["not-a-dict"]},
+                "MAIL_USER": {"ids": ["dws:2"], "roles": ["coremail_reader"], "accounts": {"coremail": "u"}},
+            }
+        },
+    )
+    _write_json(erp_map, {"by_wecom_id": {}})
+    _write_json(qms_map, {"by_wecom_id": {}})
+    _write_json(
+        pilot / "coremail-mailboxes.json",
+        {
+            "defaults": {"imap_host": "c1.icoremail.net", "imap_port": 993, "allow_send": "true"},
+            "accounts": {"u": {"password": "dpapi: secrets/u.dpapi "}},
+        },
+    )
+    (pilot / "secrets").mkdir()
+    (pilot / "secrets" / "u.dpapi").write_bytes(b"fake")
+    _write_json(pilot / "printer-routing.json", {"printers": {}})
+
+    rep = onboard_mod.run_preflight(pilot_dir=pilot, erp_map=erp_map, qms_map=qms_map)
+    assert rep["ok"] is False
+    assert any("roles must be a list" in f["message"] for f in rep["findings"])
+    assert any("accounts must be a dict" in f["message"] for f in rep["findings"])
+    assert any("allow_send=true" in f["message"] for f in rep["findings"])
+    assert not any("pending_dpapi_enrollment" in f["message"] for f in rep["findings"])
+
+    # Secret scrubbing check in _scrub_secret.
+    assert "S3cr3t!" not in onboard_mod._scrub_secret("AUTH failed password=S3cr3t! bye", ["S3cr3t!"])
+    assert "***" in onboard_mod._scrub_secret("AUTH failed password=S3cr3t! bye", ["S3cr3t!"])
+
+    # Timeout handling in _probe_printers_live on simulated win32.
+    import subprocess as _sp
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def _timeout(*a: Any, **k: Any) -> Any:
+        raise _sp.TimeoutExpired(cmd=a[0], timeout=10)
+
+    monkeypatch.setattr(onboard_mod.subprocess, "run", _timeout)
+    findings: list[dict[str, Any]] = []
+    onboard_mod._probe_printers_live({"printers": {r"\\CLJPRINT\HP": {}}}, findings)
+    assert any(f["check"] == "probe_printers" and f["severity"] == "WARN" for f in findings)
+    assert any(f["check"] == "probe_printer_smb" and f["severity"] == "WARN" for f in findings)

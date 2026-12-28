@@ -87,6 +87,7 @@ def _feature_enabled(name: str) -> bool:
 
 
 _PERM_ENV_KEYS: tuple[str, ...] = (
+    "NUVO_PERMISSIONS_FILE",
     "DWS_ERP_WECOM_MAP",
     "DWS_AGENT_CONFIG",
     "DWS_SERVICE_CONFIG",

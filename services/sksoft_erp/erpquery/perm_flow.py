@@ -12,12 +12,14 @@ r"""ERP 菜单权限的申请 / 审批（规则写死版）
 本脚本不拼任何写 SQL，也不把工号/SQL 交给模型。
 """
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -30,12 +32,226 @@ if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
 import erp_sql  # noqa: E402
-from erp_query import DBS, WECOM_MAP, _pipe_call, bh_for_wecom, exec_jobs  # noqa: E402
+from erp_query import (  # noqa: E402
+    DBS,
+    WECOM_MAP,
+    _pipe_call,
+    bh_for_wecom,
+    bh_map_for_wecom,
+    exec_jobs,
+)
 from queries_v1 import QUERIES  # noqa: E402
 
 
 def _wecom_map_path():
     return (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip() or WECOM_MAP
+
+
+def _permissions_file_path():
+    if "NUVO_PERMISSIONS_FILE" in os.environ:
+        return (os.environ.get("NUVO_PERMISSIONS_FILE") or "").strip()
+    default_path = os.path.join(_PILOT_ROOT, "permissions.json")
+    return default_path if os.path.isfile(default_path) else ""
+
+
+def _perm_id_candidates(raw_id):
+    s = str(raw_id or "").strip()
+    if not s:
+        return set(), False
+    if s.startswith("dws:"):
+        bare = s[4:].strip()
+    elif s.startswith("wecom:"):
+        bare = s[6:].strip()
+    else:
+        bare = s
+    if not bare:
+        return set(), False
+    is_wecom = bare.startswith("wob_") or s.startswith("wecom:")
+    if bare.startswith("wob_"):
+        return {bare, f"wecom:{bare}", f"dws:{bare}"}, True
+    return {bare, f"dws:{bare}"}, is_wecom
+
+
+def _normalize_target_id(raw_id):
+    s = str(raw_id or "").strip()
+    if s.startswith("dws:"):
+        return s[4:].strip()
+    if s.startswith("wecom:"):
+        return s[6:].strip()
+    return s
+
+
+@contextlib.contextmanager
+def _perm_file_lock(path):
+    lock_path = path + ".lock"
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            if fh.tell() == 0 and os.fstat(fh.fileno()).st_size == 0:
+                fh.write(" ")
+                fh.flush()
+            deadline = time.monotonic() + 15.0
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待锁超时：{lock_path}") from None
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_bytes(path, raw_bytes):
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _atomic_write_json(path, data, *, has_bom=False, use_crlf=False):
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if use_crlf:
+        text = text.replace("\n", "\r\n")
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    _atomic_write_bytes(path, text.encode(encoding))
+
+
+def _sync_permissions_erp_binding(target, bh=None, *, force=False):
+    """Sync ERP binding to permissions.json SSOT before updating legacy erp-wecom-map.json.
+
+    `bh=None` removes only `accounts["erp"]` without deleting the identity or other roles/accounts.
+    Returns `(ok, error_message, meta)` where `meta` carries `bh_by_db`, `prev_bh`, and rollback bytes.
+    """
+    perm_path = _permissions_file_path()
+    if not perm_path or not os.path.isfile(perm_path):
+        return True, "", {"changed": False, "prev_bytes": None, "perm_path": "", "bh_by_db": {}, "prev_bh": ""}
+    cands, is_wecom = _perm_id_candidates(target)
+    bare = _normalize_target_id(target)
+    try:
+        with _perm_file_lock(perm_path):
+            with open(perm_path, "rb") as fb:
+                raw_bytes = fb.read()
+            has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+            use_crlf = b"\r\n" in raw_bytes
+            data = json.loads(raw_bytes.decode("utf-8-sig"))
+            if not isinstance(data, dict) or not isinstance(data.get("identities"), dict):
+                return False, "permissions.json 缺少有效的 identities 对象，拒绝写入。", {}
+            identities = data["identities"]
+            hits = []
+            for pname, pval in identities.items():
+                if isinstance(pval, list):
+                    ids = pval
+                elif isinstance(pval, dict):
+                    ids = pval.get("ids")
+                else:
+                    continue
+                if isinstance(ids, list) and any(isinstance(i, str) and i.strip() in cands for i in ids):
+                    hits.append((str(pname), pval))
+            if len(hits) > 1:
+                names = ",".join(sorted(name for name, _ in hits))
+                return False, f"permissions.json 中 {target} 同时绑定了多个身份（{names}），拒绝修改以免串号。", {}
+            if hits and not isinstance(hits[0][1], dict):
+                return False, f"permissions.json 中 {target} 命中历史列表身份 {hits[0][0]}，拒绝自动写入以免冲突。", {}
+
+            if bh is None:
+                if not hits:
+                    return True, "", {"changed": False, "prev_bytes": None, "perm_path": perm_path, "bh_by_db": {}, "prev_bh": ""}
+                accts = hits[0][1].get("accounts")
+                if not isinstance(accts, dict) or "erp" not in accts:
+                    return True, "", {"changed": False, "prev_bytes": None, "perm_path": perm_path, "bh_by_db": {}, "prev_bh": ""}
+                old_erp = accts.pop("erp", None)
+                prev_bh = old_erp.strip() if isinstance(old_erp, str) else (str(old_erp.get("newnuvo") or "") if isinstance(old_erp, dict) else "")
+                _atomic_write_json(perm_path, data, has_bom=has_bom, use_crlf=use_crlf)
+                return True, "", {"changed": True, "prev_bytes": raw_bytes, "perm_path": perm_path, "bh_by_db": {}, "prev_bh": prev_bh}
+
+            bh_by_db = {}
+            prev_bh = ""
+            if hits:
+                entry = hits[0][1]
+                accts = entry.setdefault("accounts", {})
+                if not isinstance(accts, dict):
+                    return False, f"permissions.json identities[{hits[0][0]}].accounts 格式异常，拒绝写入。", {}
+                cur_erp = accts.get("erp")
+                if isinstance(cur_erp, str):
+                    prev_bh = cur_erp.strip()
+                    if not force and prev_bh and prev_bh.lower() != "ask" and prev_bh.lower() != bh.lower():
+                        return False, f"permissions.json 中该账号已绑定到 {prev_bh}；要改绑请加 force=true 并在 note 写原因。", {}
+                    accts["erp"] = bh
+                elif isinstance(cur_erp, dict):
+                    if not force:
+                        active = {
+                            str(k).strip().lower(): str(v).strip()
+                            for k, v in cur_erp.items()
+                            if isinstance(k, str) and isinstance(v, str) and v.strip() and v.strip().lower() != "ask"
+                        }
+                        diff = {k: v for k, v in active.items() if v.lower() != bh.lower()}
+                        if diff:
+                            shown = active.get("newnuvo") or ", ".join(f"{k}={v}" for k, v in sorted(active.items()))
+                            return False, f"permissions.json 中该账号已绑定到 {shown}；要改绑请加 force=true 并在 note 写原因。", {}
+                    updated = {}
+                    for k, v in cur_erp.items():
+                        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                            updated[k.strip().lower()] = v.strip()
+                    prev_bh = updated.get("newnuvo", "")
+                    updated["newnuvo"] = bh
+                    accts["erp"] = dict(sorted(updated.items()))
+                    bh_by_db = {k: v for k, v in accts["erp"].items() if k != "newnuvo" and v.lower() != bh.lower()}
+                else:
+                    accts["erp"] = bh
+                if not is_wecom:
+                    roles = entry.setdefault("roles", [])
+                    if isinstance(roles, list) and "erp_reader" not in roles:
+                        roles.append("erp_reader")
+            else:
+                if is_wecom:
+                    return True, "", {"changed": False, "prev_bytes": None, "perm_path": perm_path, "bh_by_db": {}, "prev_bh": ""}
+                pkey = f"DWS_{bare}"
+                if pkey in identities:
+                    return False, f"permissions.json 中键名 {pkey} 已存在但未包含 {bare}，拒绝覆盖。", {}
+                identities[pkey] = {
+                    "ids": [f"dws:{bare}"],
+                    "roles": ["erp_reader"],
+                    "accounts": {"erp": bh},
+                }
+            _atomic_write_json(perm_path, data, has_bom=has_bom, use_crlf=use_crlf)
+            return True, "", {"changed": True, "prev_bytes": raw_bytes, "perm_path": perm_path, "bh_by_db": bh_by_db, "prev_bh": prev_bh}
+    except (OSError, ValueError, TimeoutError) as e:
+        return False, f"更新 permissions.json 失败：{e}", {}
+
+
+def _rollback_permissions_bytes(meta):
+    if not meta or not meta.get("changed") or not meta.get("perm_path") or meta.get("prev_bytes") is None:
+        return True, ""
+    perm_path = meta["perm_path"]
+    try:
+        with _perm_file_lock(perm_path):
+            _atomic_write_bytes(perm_path, meta["prev_bytes"])
+        return True, ""
+    except (OSError, TimeoutError) as e:
+        return False, str(e)
 
 
 def _agent_config_path():
@@ -396,20 +612,21 @@ def _map_entries():
 
 
 def _write_map_entry(target, entry=None):
-    """只改 by_wecom_id[target] 一项，其它内容原样保留；写回带 BOM 的 UTF-8（读方都按 utf-8-sig 读）。"""
+    """只改 by_wecom_id[target] 一项，其它内容原样保留；加锁 + 临时文件原子替换并保留 BOM/行尾。"""
     map_path = _wecom_map_path()
-    with open(map_path, encoding="utf-8-sig") as f:
-        data = json.load(f)
-    entries = data.setdefault("by_wecom_id", {})
-    if entry is None:
-        entries.pop(target, None)
-    else:
-        entries[target] = entry
-    tmp = map_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8-sig") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, map_path)
+    with _perm_file_lock(map_path):
+        with open(map_path, "rb") as fb:
+            raw_bytes = fb.read()
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        use_crlf = b"\r\n" in raw_bytes
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+        entries = data.setdefault("by_wecom_id", {})
+        if entry is None:
+            entries.pop(target, None)
+            entries.pop(f"dws:{target}", None)
+        else:
+            entries[target] = entry
+        _atomic_write_json(map_path, data, has_bom=has_bom, use_crlf=use_crlf)
 
 
 def _perm_count(bh):
@@ -426,7 +643,7 @@ def bind(caller, target, bh, note="", force=False):
     cbh, why = bh_for_wecom(caller)
     if not _is_admin(caller, None if why else cbh):
         return False, f"只有{APPROVER_NAME}可以绑定 ERP 账号；请联系他。"
-    target, bh = (target or "").strip(), (bh or "").strip()
+    target, bh = _normalize_target_id(target), (bh or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", target):
         return False, f"账号 id 格式不对：{target!r}（钉钉 userId 是一串数字，先用 whois 按姓名查）"
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,30}", bh):
@@ -438,13 +655,27 @@ def bind(caller, target, bh, note="", force=False):
         return False, f"ERP 里没有操作员账号 {bh}（newnuvo），请先在 ERP 里建好账号再绑定。"
     cur = _map_entries().get(target) or {}
     cur_bh = str(cur.get("bh") or "").strip()
-    if cur_bh and cur_bh != "ask" and cur_bh != bh and not force:
+    if cur_bh and cur_bh.lower() != "ask" and cur_bh.lower() != bh.lower() and not force:
         return False, f"该账号已绑定到 {cur_bh}；要改绑请加 force=true 并在 note 写原因。"
     perms = _perm_count(bh)
     stamp = dt.date.today().isoformat()
+    ok_perm, err_perm, meta = _sync_permissions_erp_binding(target, bh, force=force)
+    if not ok_perm:
+        return False, err_perm
     tag = "[机器人绑定 " + stamp + " by " + (cbh or APPROVER_BH) + f", perms={perms}" + ("，高危账号" if perms >= HIGH_PERM else "") + "]"
     entry = {"bh": bh, "approved_by": cbh or APPROVER_BH, "note": " ".join(x for x in [(note or "").strip(), tag] if x)}
-    _write_map_entry(target, entry)
+    bh_by_db = dict(meta.get("bh_by_db") or {})
+    if not bh_by_db and isinstance(cur.get("bh_by_db"), dict) and not meta.get("changed"):
+        bh_by_db = {str(k).strip().lower(): str(v).strip() for k, v in cur["bh_by_db"].items() if isinstance(k, str) and isinstance(v, str) and v.strip().lower() != bh.lower()}
+    if bh_by_db:
+        entry["bh_by_db"] = dict(sorted(bh_by_db.items()))
+    try:
+        _write_map_entry(target, entry)
+    except (OSError, ValueError, TimeoutError) as e:
+        rb_ok, rb_err = _rollback_permissions_bytes(meta)
+        if rb_ok:
+            return False, f"写入 erp-wecom-map.json 失败（已回滚 permissions.json）：{e}"
+        return False, f"permissions.json 已更新，但写入 erp-wecom-map.json 失败且回滚失败（{rb_err}）；请运行 sync_identity_maps.py --sync 对账：{e}"
     return True, (f"已绑定：{target} → ERP 操作员 {bh}（{operator_name(bh) or bh}，newnuvo 权限 {perms} 项）。"
                   f"他在 ERP 里能做什么，按 ERP 自身给该账号的权限；现在可以直接用 ERP 查询了。")
 
@@ -453,12 +684,26 @@ def unbind(caller, target):
     cbh, why = bh_for_wecom(caller)
     if not _is_admin(caller, None if why else cbh):
         return False, f"只有{APPROVER_NAME}可以解除绑定。"
-    target = (target or "").strip()
+    target = _normalize_target_id(target)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", target):
+        return False, f"账号 id 格式不对：{target!r}"
     cur = _map_entries().get(target)
-    if not cur:
-        return False, f"{target} 没有绑定记录。"
-    _write_map_entry(target, None)
-    return True, f"已解除 {target} 的 ERP 绑定（原操作员 {cur.get('bh')}）。"
+    ssot_bh, _, ssot_why = bh_map_for_wecom(target)
+    if not cur and not ssot_bh:
+        return False, f"{target} 没有绑定记录。" + (f"（{ssot_why}）" if ssot_why and "尚未绑定" not in ssot_why else "")
+    ok_perm, err_perm, meta = _sync_permissions_erp_binding(target, None)
+    if not ok_perm:
+        return False, err_perm
+    if cur is not None:
+        try:
+            _write_map_entry(target, None)
+        except (OSError, ValueError, TimeoutError) as e:
+            rb_ok, rb_err = _rollback_permissions_bytes(meta)
+            if rb_ok:
+                return False, f"更新 erp-wecom-map.json 失败（已回滚 permissions.json）：{e}"
+            return False, f"permissions.json 已解绑，但更新 erp-wecom-map.json 失败且回滚失败（{rb_err}）；请运行 sync_identity_maps.py --sync 对账：{e}"
+    old_bh = (cur.get("bh") if isinstance(cur, dict) else None) or meta.get("prev_bh") or ssot_bh or "?"
+    return True, f"已解除 {target} 的 ERP 绑定（原操作员 {old_bh}）。"
 
 
 _DT_DIR_CACHE_PATH = os.path.join(HERE, ".dt_directory_cache.json")
@@ -1106,13 +1351,12 @@ def main(argv=None):
             ok, text = unbind(o.wecom_id, o.target)
         elif o.action == "whois":
             hits = dt_whois(o.name)
-            entries = _map_entries()
             lines = []
             for n, i, d in hits:
-                ent = entries.get(i) or {}
-                bound = str(ent.get("bh") or "").strip()
-                state = (f"已绑定 ERP 操作员 {bound}（{operator_name(bound) or bound}）" if bound and bound != "ask"
-                         else "ERP 绑定待审批" if bound else "未绑定 ERP")
+                bound, _, bwhy = bh_map_for_wecom(i)
+                state = (f"已绑定 ERP 操作员 {bound}（{operator_name(bound) or bound}）" if bound
+                         else "ERP 绑定待审批" if (bwhy and "待管理员审批" in bwhy)
+                         else "未绑定 ERP")
                 lines.append(f"- {n}  userId={i}  部门：{d}  {state}")
             ok, text = (True, f"通讯录里找到 {len(hits)} 个「{o.name}」：\n" + "\n".join(lines)) if hits \
                 else (False, f"钉钉通讯录里没有找到「{o.name}」（支持姓名或邮箱前缀精确匹配）。")

@@ -327,6 +327,7 @@ def _validate_bool(name: str, raw: Any, *, default: bool = False) -> bool:
 
 
 _QUERY_ENV_KEYS: tuple[str, ...] = (
+    "NUVO_PERMISSIONS_FILE",
     "DWS_ERP_WECOM_MAP",
     "DWS_AGENT_CONFIG",
     "DWS_ERP_PIPE_PATH",

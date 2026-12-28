@@ -39,6 +39,10 @@ _PILOT_ENV_KEYS = (
     "NUVO_OA_APPROVAL_ADMIN_UIDS",
     "NUVO_ACCESS_STATE_DIR",
     "NUVO_PERMISSIONS_FILE",
+    "NUVO_ERP_WECOM_MAP",
+    "NUVO_QMS_WECOM_MAP",
+    "DWS_ERP_WECOM_MAP",
+    "DWS_QMS_WECOM_MAP",
     "NUVO_PRINTER_ROUTING_CONFIG",
     "NUVO_ICKEY_WECOM_MAP",
     "NUVO_CHAT_GROUPS_CONFIG",
@@ -110,6 +114,8 @@ def run_sync(
             lan_shares_file=paths.lan_shares_file,
             workspaces_file=paths.workspaces_file,
             qms_iqc_pilot_file=paths.qms_iqc_pilot_file,
+            erp_map_file=paths.erp_map_file,
+            qms_map_file=paths.qms_map_file,
         )
         eff_deps = svc.AccessDeps(
             paths=eff_paths,

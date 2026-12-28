@@ -185,6 +185,7 @@ def _perm_sql_jobs(pj):
 
 
 _DEFAULT_WECOM_MAP = os.path.join(os.path.dirname(HERE), "erp-wecom-map.json")
+_DEFAULT_PERMISSIONS_FILE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "erp-pilot", "permissions.json")
 _DEFAULT_AGENT_CONFIG = os.path.join(os.path.dirname(HERE), "prompt", "erp-agent-config.json")
 WECOM_MAP = (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip() or _DEFAULT_WECOM_MAP
 
@@ -193,14 +194,114 @@ def _wecom_map_path():
     return (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip() or WECOM_MAP
 
 
+def _permissions_path():
+    if "NUVO_PERMISSIONS_FILE" in os.environ:
+        return (os.environ.get("NUVO_PERMISSIONS_FILE") or "").strip()
+    return _DEFAULT_PERMISSIONS_FILE if os.path.isfile(_DEFAULT_PERMISSIONS_FILE) else ""
+
+
+def _perm_id_candidates(raw_id):
+    s = str(raw_id or "").strip()
+    if not s:
+        return set()
+    if s.startswith("dws:"):
+        bare = s[4:].strip()
+    elif s.startswith("wecom:"):
+        bare = s[6:].strip()
+    else:
+        bare = s
+    if not bare:
+        return set()
+    if bare.startswith("wob_"):
+        return {bare, f"wecom:{bare}", f"dws:{bare}"}
+    return {bare, f"dws:{bare}"}
+
+
+def _lookup_erp_from_permissions(wecom_id):
+    """Resolve ERP operator binding from permissions.json SSOT.
+
+    Returns `(default_bh, bh_by_db, reason)` where `reason is None` means not enrolled in
+    permissions.json (caller may fall back to erp-wecom-map.json).
+    Once a dict identity matches in permissions.json, missing `accounts.erp` fails closed
+    (no fallback to legacy map, preventing revoked bindings from resurrecting).
+    """
+    perm_path = _permissions_path()
+    if not perm_path or not os.path.isfile(perm_path):
+        return None, {}, None
+    try:
+        with open(perm_path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, {}, f"permissions.json 不可读：{e}"
+    identities = data.get("identities") if isinstance(data, dict) else None
+    if not isinstance(identities, dict):
+        return None, {}, "permissions.json 缺少有效的 identities 对象"
+    cands = _perm_id_candidates(wecom_id)
+    if not cands:
+        return None, {}, "缺少联系人身份（服务未注入 contact_id）"
+    hits = []
+    for pname, pval in identities.items():
+        if isinstance(pval, list):
+            ids = pval
+        elif isinstance(pval, dict):
+            ids = pval.get("ids")
+        else:
+            continue
+        if isinstance(ids, list) and any(isinstance(i, str) and i.strip() in cands for i in ids):
+            hits.append((str(pname), pval))
+    if not hits:
+        return None, {}, None
+    if len(hits) > 1:
+        names = ",".join(sorted(name for name, _ in hits))
+        return None, {}, f"permissions.json 中 {wecom_id} 绑定了多个身份（{names}），拒绝解析以免串号"
+    if not isinstance(hits[0][1], dict):
+        # Legacy list-only alias entry (e.g. WeCom wob_ pointer): no accounts dict in SSOT.
+        return None, {}, None
+    accts = hits[0][1].get("accounts")
+    if accts is None:
+        return None, {}, "该用户尚未绑定 ERP 账号（需先经管理员核实绑定）"
+    if not isinstance(accts, dict):
+        return None, {}, f"permissions.json 中 {wecom_id} 的 accounts 格式无效"
+    if "erp" not in accts or accts["erp"] is None:
+        return None, {}, "该用户尚未绑定 ERP 账号（需先经管理员核实绑定）"
+    raw_erp = accts["erp"]
+    if isinstance(raw_erp, str):
+        bh = raw_erp.strip()
+        if not bh:
+            return None, {}, "该用户尚未绑定 ERP 账号（需先经管理员核实绑定）"
+        if bh.lower() == "ask":
+            return None, {}, "该用户的 ERP 绑定待管理员审批（bh=ask）"
+        return bh, {}, ""
+    if isinstance(raw_erp, dict):
+        if not raw_erp:
+            return None, {}, "该用户尚未绑定 ERP 账号（需先经管理员核实绑定）"
+        bh_by_db = {}
+        for k, v in raw_erp.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                return None, {}, f"permissions.json 中 {wecom_id} 的 accounts.erp 含非字符串值"
+            dk, dv = k.strip().lower(), v.strip()
+            if not dk or not dv:
+                return None, {}, f"permissions.json 中 {wecom_id} 的 accounts.erp 含空键或空值"
+            if dv.lower() == "ask":
+                return None, {}, f"该用户的 ERP 绑定待管理员审批（{dk}=ask）"
+            bh_by_db[dk] = dv
+        if "newnuvo" not in bh_by_db:
+            return None, {}, "permissions.json 中 accounts.erp 缺少主账套 newnuvo 绑定"
+        return bh_by_db["newnuvo"], bh_by_db, ""
+    return None, {}, f"permissions.json 中 {wecom_id} 的 accounts.erp 格式无效"
+
+
 def _agent_config_path():
     return (os.environ.get("DWS_AGENT_CONFIG") or "").strip() or _DEFAULT_AGENT_CONFIG
 
 
 def bh_map_for_wecom(wecom_id):
-    """Resolve a WeCom/DingTalk user id to `(default_bh, bh_by_db, reason)` from erp-wecom-map.json."""
+    """Resolve a WeCom/DingTalk user id to `(default_bh, bh_by_db, reason)` (permissions.json SSOT, map fallback)."""
     if not wecom_id:
         return None, {}, "缺少联系人身份（服务未注入 contact_id）"
+    p_bh, p_by_db, p_reason = _lookup_erp_from_permissions(wecom_id)
+    if p_reason is not None:
+        return p_bh, p_by_db, p_reason
     try:
         with open(_wecom_map_path(), encoding="utf-8-sig") as f:
             ent = json.load(f).get("by_wecom_id", {}).get(wecom_id)
