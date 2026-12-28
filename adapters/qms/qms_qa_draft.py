@@ -251,6 +251,21 @@ class AdapterError(Exception):
 
 
 @dataclass(frozen=True)
+class QaItemOverride:
+    kind: str  # 'slot' | 'match'
+    key: str
+    text: str | None = None
+    maj_defects: int | None = None
+    min_defects: int | None = None
+    note: str | None = None
+
+    def to_digest_item(self) -> list[Any]:
+        if self.maj_defects is None and self.min_defects is None and self.note is None:
+            return [self.kind, self.key, "" if self.text is None else self.text]
+        return [self.kind, self.key, self.text, self.maj_defects, self.min_defects, self.note]
+
+
+@dataclass(frozen=True)
 class QaDraftSpec:
     qa_no: str  # Empty string means auto-allocate in SQL Serializable tx
     order_no: str
@@ -287,7 +302,7 @@ class QaDraftSpec:
     is_recheck: bool
     template_record: str
     source_file: str
-    item_overrides: tuple[tuple[str, str, str], ...]  # (kind: 'slot'|'match', key, text)
+    item_overrides: tuple[QaItemOverride, ...]
     allow_dup: bool
     inspector: str
 
@@ -431,7 +446,8 @@ def describe_tools() -> dict[str, Any]:
                             "type": "array",
                             "description": (
                                 "Optional targeted overrides to individual inspection items (e.g. updating "
-                                "firmware/packaging version lines without re-uploading a whole Excel)."
+                                "firmware/packaging version lines without re-uploading a whole Excel, or "
+                                "recording per-item defect counts and '缺陷说明' notes on this draft)."
                             ),
                             "items": {
                                 "type": "object",
@@ -448,10 +464,25 @@ def describe_tools() -> dict[str, Any]:
                                     },
                                     "text": {
                                         "type": "string",
-                                        "description": "Replacement inspection item text (empty string clears slot).",
+                                        "description": "Optional replacement inspection item text (empty string clears slot).",
+                                    },
+                                    "maj_defects": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 9999,
+                                        "description": "Optional per-item major defect count written to slot line 2.",
+                                    },
+                                    "min_defects": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 9999,
+                                        "description": "Optional per-item minor defect count written to slot line 3 (4-line slots only; forbidden on #7/#21/#34).",
+                                    },
+                                    "note": {
+                                        "type": "string",
+                                        "description": "Optional per-item '缺陷说明' text written to slot line 4 (or line 3 on 3-line slots #7/#21/#34); single-line GB18030, '' clears note.",
                                     },
                                 },
-                                "required": ["text"],
                             },
                         },
                         "allow_dup": {"type": "boolean", "default": False},
@@ -633,15 +664,20 @@ def describe_tools() -> dict[str, Any]:
                         },
                         "item_overrides": {
                             "type": "array",
-                            "description": "Optional targeted overrides to individual inspection items (slots 1..35).",
+                            "description": (
+                                "Optional targeted overrides to individual inspection items (slots 1..35), "
+                                "including optional per-item maj_defects, min_defects, and '缺陷说明' note."
+                            ),
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "slot": {"type": "integer", "minimum": 1, "maximum": 35},
-                                    "match": {"type": "string"},
-                                    "text": {"type": "string"},
+                                    "slot": {"type": "integer", "minimum": 1, "maximum": 35, "description": "1-based inspection slot index."},
+                                    "match": {"type": "string", "description": "Unique substring matching an existing inspection item."},
+                                    "text": {"type": "string", "description": "Optional replacement text ('' clears the slot; omit when only updating defect counts/note)."},
+                                    "maj_defects": {"type": "integer", "minimum": 0, "maximum": 9999, "description": "Optional per-item major defect count (row 2 of slot)."},
+                                    "min_defects": {"type": "integer", "minimum": 0, "maximum": 9999, "description": "Optional per-item minor defect count (row 3 of 4-line slots; unavailable on 3-line slots #7/#21/#34)."},
+                                    "note": {"type": "string", "description": "Optional per-item defect note ('缺陷说明' column, row 4 of 4-line slots or row 3 of 3-line slots #7/#21/#34; single-line GB18030; '' clears note)."},
                                 },
-                                "required": ["text"],
                             },
                         },
                         "commit": {
@@ -1319,17 +1355,34 @@ def _sanitize_item_text(raw: Any, *, allow_empty: bool = False) -> str:
     return val
 
 
-def _parse_item_overrides(raw: Any) -> tuple[tuple[str, str, str], ...]:
+_ALLOWED_OVERRIDE_KEYS: frozenset[str] = frozenset({"slot", "match", "text", "maj_defects", "min_defects", "note"})
+_DEFECT_OVERRIDE_KEYS: tuple[str, ...] = ("maj_defects", "min_defects", "note")
+
+
+def _parse_item_overrides(raw: Any, *, allow_defects: bool = False) -> tuple[QaItemOverride, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list):
         raise AdapterError("INVALID_ARG", "item_overrides must be a list of objects")
     if len(raw) > 35:
         raise AdapterError("INVALID_ARG", "item_overrides cannot exceed 35 entries")
-    parsed: list[tuple[str, str, str]] = []
+    parsed: list[QaItemOverride] = []
     for idx, entry in enumerate(raw):
         if not isinstance(entry, dict):
             raise AdapterError("INVALID_ARG", f"item_overrides[{idx}] must be an object")
+        allowed_keys = _ALLOWED_OVERRIDE_KEYS if allow_defects else {"slot", "match", "text"}
+        unknown_keys = sorted(str(k) for k in entry if k not in allowed_keys)
+        if unknown_keys:
+            allowed_desc = ", ".join(sorted(allowed_keys))
+            hint = (
+                " (defect counts/notes belong on inspection drafts, not template import)"
+                if not allow_defects and any(k in _DEFECT_OVERRIDE_KEYS for k in unknown_keys)
+                else ""
+            )
+            raise AdapterError(
+                "INVALID_ARG",
+                f"item_overrides[{idx}] has unknown field(s): {', '.join(unknown_keys)} (allowed: {allowed_desc}){hint}.",
+            )
         has_slot = entry.get("slot") is not None
         raw_match = entry.get("match")
         if raw_match is not None and not isinstance(raw_match, str):
@@ -1340,17 +1393,56 @@ def _parse_item_overrides(raw: Any) -> tuple[tuple[str, str, str], ...]:
                 "INVALID_ARG",
                 f"item_overrides[{idx}] must specify exactly one of 'slot' (1..35) or 'match'.",
             )
-        if "text" not in entry or entry["text"] is None:
+        if "text" in entry and entry["text"] is not None:
+            if not isinstance(entry["text"], str):
+                raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].text must be a string.")
+            new_text: str | None = _sanitize_item_text(entry["text"], allow_empty=True)
+        elif "text" in entry and entry["text"] is None:
+            raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].text must be a string (use '' to clear slot).")
+        else:
+            new_text = None
+
+        maj_val: int | None = None
+        min_val: int | None = None
+        note_val: str | None = None
+        if allow_defects:
+            if "maj_defects" in entry:
+                if entry["maj_defects"] is None:
+                    raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].maj_defects must be an integer (0..9999).")
+                maj_val = _validate_positive_int(
+                    f"item_overrides[{idx}].maj_defects", entry["maj_defects"], min_val=0, max_val=9999
+                )
+            if "min_defects" in entry:
+                if entry["min_defects"] is None:
+                    raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].min_defects must be an integer (0..9999).")
+                min_val = _validate_positive_int(
+                    f"item_overrides[{idx}].min_defects", entry["min_defects"], min_val=0, max_val=9999
+                )
+            if "note" in entry:
+                if not isinstance(entry["note"], str):
+                    raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].note must be a string (use '' to clear note).")
+                note_val = _sanitize_item_text(entry["note"], allow_empty=True)
+
+        if new_text is None and maj_val is None and min_val is None and note_val is None:
+            if allow_defects:
+                raise AdapterError(
+                    "INVALID_ARG",
+                    f"item_overrides[{idx}] must specify at least one of 'text', 'maj_defects', 'min_defects', or 'note'.",
+                )
             raise AdapterError("INVALID_ARG", f"item_overrides[{idx}] requires 'text' (use '' to clear slot).")
-        if not isinstance(entry["text"], str):
-            raise AdapterError("INVALID_ARG", f"item_overrides[{idx}].text must be a string.")
-        new_text = _sanitize_item_text(entry["text"], allow_empty=True)
+
+        if new_text == "" and (maj_val is not None or min_val is not None or note_val is not None):
+            raise AdapterError(
+                "INVALID_ARG",
+                f"item_overrides[{idx}] cannot set defect counts or note when clearing slot text ('').",
+            )
+
         if has_slot:
             slot_no = _validate_positive_int(f"item_overrides[{idx}].slot", entry["slot"], min_val=1, max_val=35)
-            parsed.append(("slot", str(slot_no), new_text))
+            parsed.append(QaItemOverride("slot", str(slot_no), new_text, maj_val, min_val, note_val))
         else:
             match_key = _sanitize_item_text(raw_match, allow_empty=False)
-            parsed.append(("match", match_key, new_text))
+            parsed.append(QaItemOverride("match", match_key, new_text, maj_val, min_val, note_val))
     return tuple(parsed)
 
 
@@ -1367,17 +1459,44 @@ def extract_slots_summary(lines: list[str]) -> list[dict[str, Any]]:
             continue
         maj_val = str(middle[rel + 1] or "").strip()
         min_val = str(middle[rel + 2] or "").strip() if stride == 4 else ""
-        out.append({"slot": slot_no, "text": text, "maj": maj_val, "min": min_val})
+        note_val = str(middle[rel + stride - 1] or "").strip()
+        out.append({"slot": slot_no, "text": text, "maj": maj_val, "min": min_val, "note": note_val})
     return out
+
+
+def _slot_defect_mismatch_warnings(lines: list[str], header_maj: int, header_min: int) -> list[str]:
+    """Compare sum of numeric per-item maj/min defect counts against header totals (non-blocking)."""
+    if len(lines) < 157:
+        return []
+    maj_sum = 0
+    min_sum = 0
+    for _, start_idx, stride in QA_TXT_SLOTS:
+        maj_raw = str(lines[start_idx + 1] or "").strip()
+        if maj_raw.isascii() and maj_raw.isdigit():
+            maj_sum += int(maj_raw)
+        if stride == 4:
+            min_raw = str(lines[start_idx + 2] or "").strip()
+            if min_raw.isascii() and min_raw.isdigit():
+                min_sum += int(min_raw)
+    warnings: list[str] = []
+    if maj_sum != header_maj:
+        warnings.append(
+            f"逐项重缺陷合计（{maj_sum}）与表头重缺陷总数（{header_maj}）不一致，请确认是否漏填或需分批修改。"
+        )
+    if min_sum != header_min:
+        warnings.append(
+            f"逐项轻缺陷合计（{min_sum}）与表头轻缺陷总数（{header_min}）不一致，请确认是否漏填或需分批修改。"
+        )
+    return warnings
 
 
 def apply_item_overrides(
     template_lines: list[str],
-    overrides: tuple[tuple[str, str, str], ...],
+    overrides: tuple[QaItemOverride, ...],
     *,
     preserve_defect_notes: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """Apply targeted slot/substring overrides to a standard 162/165-line template."""
+    """Apply targeted slot/substring overrides (text and optional defect counts/notes) to a 162/165-line template."""
     if not overrides:
         return list(template_lines), []
     middle = extract_template_middle_lines(template_lines)
@@ -1390,43 +1509,105 @@ def apply_item_overrides(
     if len(new_lines) < 162:
         new_lines.extend(["0", "0", "0", "∕", ""][: 162 - len(new_lines)])
     changes: list[dict[str, Any]] = []
-    for kind, key, new_text in overrides:
-        if kind == "slot":
-            target_slot = int(key)
+    seen_slots: set[int] = set()
+    for ov in overrides:
+        if ov.kind == "slot":
+            target_slot = int(ov.key)
             _, start_idx, stride = QA_TXT_SLOTS[target_slot - 1]
         else:
             hits: list[tuple[int, int, int]] = []
             for slot_no, start_idx, stride in QA_TXT_SLOTS:
-                if key in new_lines[start_idx]:
+                if ov.key in new_lines[start_idx]:
                     hits.append((slot_no, start_idx, stride))
             if not hits:
                 raise AdapterError(
                     "OVERRIDE_MATCH_NOT_FOUND",
-                    f"No inspection item matched substring {key!r}.",
+                    f"No inspection item matched substring {ov.key!r}.",
                 )
             if len(hits) > 1:
                 raise AdapterError(
                     "OVERRIDE_MATCH_AMBIGUOUS",
-                    f"Substring {key!r} matched {len(hits)} inspection items (slots {[h[0] for h in hits]}); "
+                    f"Substring {ov.key!r} matched {len(hits)} inspection items (slots {[h[0] for h in hits]}); "
                     "use a more specific substring or explicit slot number.",
                     details={"matched_slots": [h[0] for h in hits]},
                 )
             target_slot, start_idx, stride = hits[0]
+
+        if target_slot in seen_slots:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"item_overrides targets slot {target_slot} more than once; merge edits for the same slot into a single entry.",
+            )
+        seen_slots.add(target_slot)
+
         old_text = new_lines[start_idx]
-        if old_text == new_text:
-            continue
-        new_lines[start_idx] = new_text
-        if not new_text:
-            for offset in range(1, stride):
-                new_lines[start_idx + offset] = ""
-        else:
-            if not new_lines[start_idx + 1]:
-                new_lines[start_idx + 1] = "0"
-            if stride == 4 and not new_lines[start_idx + 2]:
-                new_lines[start_idx + 2] = "0"
-            if not preserve_defect_notes:
-                new_lines[start_idx + stride - 1] = ""
-        changes.append({"slot": target_slot, "before": old_text, "after": new_text})
+        old_maj = new_lines[start_idx + 1]
+        old_min = new_lines[start_idx + 2] if stride == 4 else ""
+        old_note = new_lines[start_idx + stride - 1]
+
+        effective_text = old_text if ov.text is None else ov.text
+        has_defect_edit = ov.maj_defects is not None or ov.min_defects is not None or ov.note is not None
+        if not effective_text and has_defect_edit:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"Slot {target_slot} is empty; provide non-empty 'text' before recording defects/notes.",
+            )
+        if ov.min_defects is not None and stride != 4:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"Slot {target_slot} has no minor-defect (min) column (3-line layout); use maj_defects or note only.",
+            )
+
+        diff: dict[str, Any] = {"slot": target_slot, "text": effective_text}
+        if ov.text is not None and ov.text != old_text:
+            new_lines[start_idx] = ov.text
+            diff["before"] = old_text
+            diff["after"] = ov.text
+            if not ov.text:
+                for offset in range(1, stride):
+                    new_lines[start_idx + offset] = ""
+            else:
+                if not new_lines[start_idx + 1]:
+                    new_lines[start_idx + 1] = "0"
+                if stride == 4 and not new_lines[start_idx + 2]:
+                    new_lines[start_idx + 2] = "0"
+                if not preserve_defect_notes and ov.note is None:
+                    new_lines[start_idx + stride - 1] = ""
+
+        if effective_text:
+            if ov.maj_defects is not None:
+                if _normalize_flag_cell(new_lines[start_idx + 1]) == "—":
+                    if ov.maj_defects > 0:
+                        raise AdapterError(
+                            "INVALID_ARG",
+                            f"Slot {target_slot} maj column is marked N/A ('—') and cannot record defect count {ov.maj_defects}.",
+                        )
+                else:
+                    new_maj_s = str(ov.maj_defects)
+                    if new_maj_s != old_maj:
+                        new_lines[start_idx + 1] = new_maj_s
+                        diff["maj_before"] = old_maj
+                        diff["maj_after"] = new_maj_s
+            if ov.min_defects is not None and stride == 4:
+                if _normalize_flag_cell(new_lines[start_idx + 2]) == "—":
+                    if ov.min_defects > 0:
+                        raise AdapterError(
+                            "INVALID_ARG",
+                            f"Slot {target_slot} min column is marked N/A ('—') and cannot record defect count {ov.min_defects}.",
+                        )
+                else:
+                    new_min_s = str(ov.min_defects)
+                    if new_min_s != old_min:
+                        new_lines[start_idx + 2] = new_min_s
+                        diff["min_before"] = old_min
+                        diff["min_after"] = new_min_s
+            if ov.note is not None and ov.note != old_note:
+                new_lines[start_idx + stride - 1] = ov.note
+                diff["note_before"] = old_note
+                diff["note_after"] = ov.note
+
+        if len(diff) > 2:
+            changes.append(diff)
     return new_lines, changes
 
 
@@ -2322,7 +2503,7 @@ def render_updated_draft_txt_lines(
     qa_no: str,
     merged: dict[str, Any],
     inspector: str,
-    item_overrides: tuple[tuple[str, str, str], ...] = (),
+    item_overrides: tuple[QaItemOverride, ...] = (),
     _validate: bool = True,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Update header (0..19), footer (157..161), and optional slot overrides while preserving untouched items & workshop lines."""
@@ -2542,7 +2723,7 @@ def parse_draft_spec(
             "INVALID_ARG",
             "Specify either template_record or source_file, not both.",
         )
-    item_overrides = _parse_item_overrides(args.get("item_overrides"))
+    item_overrides = _parse_item_overrides(args.get("item_overrides"), allow_defects=True)
 
     explicit_result = bool(str(args.get("result") or "").strip())
     within_aql = _is_within_aql_bounds(
@@ -2706,7 +2887,7 @@ def _preview_payload_digest(
             "is_recheck": spec.is_recheck,
             "template_record": spec.template_record,
             "source_file": spec.source_file,
-            "item_overrides": [list(x) for x in spec.item_overrides],
+            "item_overrides": [x.to_digest_item() for x in spec.item_overrides],
             "content_sha256": content_sha256,
             "allow_dup": spec.allow_dup,
         }
@@ -3494,7 +3675,7 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
             details={"forbidden_fields": forbidden_keys, "allowed_fields": sorted(ALLOWED_UPDATE_FIELDS)},
         )
 
-    item_overrides = _parse_item_overrides(args.get("item_overrides"))
+    item_overrides = _parse_item_overrides(args.get("item_overrides"), allow_defects=True)
     if not updates and not item_overrides:
         raise AdapterError(
             "INVALID_ARG",
@@ -3911,6 +4092,19 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
         tok, exp_ts = _mint_generic_token("pqau", digest)
         res["preview_token"] = tok
         res["preview_expires_at"] = exp_ts
+    if (
+        "maj_defects" in field_diffs
+        or "min_defects" in field_diffs
+        or any(
+            ov.maj_defects is not None or ov.min_defects is not None or ov.note is not None
+            for ov in item_overrides
+        )
+    ):
+        defect_warnings = _slot_defect_mismatch_warnings(
+            updated_lines, int(after_fields["maj_defects"]), int(after_fields["min_defects"])
+        )
+        if defect_warnings:
+            res["warnings"] = defect_warnings
     return res
 
 
@@ -3971,8 +4165,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
         spec_initial = parse_draft_spec(args, inspector, _skip_aql_validation=True)
         tpl_name, tpl_path, raw_tpl_lines, tpl_origin = _resolve_template_for_spec(spec_initial)
-        tpl_lines, override_changes = apply_item_overrides(raw_tpl_lines, spec_initial.item_overrides)
-        tpl_aql = extract_template_aql(tpl_lines)
+        tpl_aql = extract_template_aql(raw_tpl_lines)
         spec = parse_draft_spec(args, inspector, template_aql=tpl_aql, strict_aql=True)
 
         def _aql_src(arg_key: str, tpl_val: str | None) -> str:
@@ -3987,7 +4180,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "min": _aql_src("aql_min", tpl_aql[2]),
         }
 
-        txt_lines = render_qa_txt_lines(spec, tpl_lines, _validate=False)
+        txt_lines = render_qa_txt_lines(spec, raw_tpl_lines, _validate=False)
+        txt_lines, override_changes = apply_item_overrides(
+            txt_lines, spec.item_overrides, preserve_defect_notes=True
+        )
         # Validate positional round-trip + GB18030 encoding up front in a single pass before touching SQL Server
         txt_bytes_preview = encode_qa_txt_bytes(
             txt_lines,
@@ -4119,6 +4315,15 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             )
             result["preview_token"] = preview_token
             result["preview_expires_at"] = exp_ts
+        if any(
+            ov.maj_defects is not None or ov.min_defects is not None or ov.note is not None
+            for ov in spec.item_overrides
+        ):
+            defect_warnings = _slot_defect_mismatch_warnings(
+                txt_lines, spec.maj_defects, spec.min_defects
+            )
+            if defect_warnings:
+                result["warnings"] = defect_warnings
         return result
 
     raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}")

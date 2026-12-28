@@ -2363,3 +2363,500 @@ def test_qa_draft_aql4_official_priority_month_sync_and_timeout(
         strict_aql=True,
     )
     assert spec_strict.aql_min == "4.0"
+
+
+def test_item_overrides_per_item_defects_and_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BUG-20261228-133513-a2fe: draft & update_draft write per-item maj/min/note ('缺陷说明')."""
+    txt_dir = tmp_path / "qa-records"
+    txt_dir.mkdir()
+    tpl_dir = tmp_path / "qa-templates"
+    tpl_dir.mkdir()
+    monkeypatch.setenv("NUVO_QMS_QA_TXT_DIR", str(txt_dir))
+    monkeypatch.setenv("NUVO_QMS_QA_TEMPLATE_DIR", str(tpl_dir))
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-defect-override-secret")
+    monkeypatch.setenv("NUVO_QMS_QA_PREVIEW_STORE", str(tmp_path / "used.json"))
+
+    # Standard 35-slot template with slot 2 = 木箱包装, slot 7 = 3-line slot, slot 15 = min N/A, slot 16 = maj+min N/A
+    base_lines, _ = mod.build_template_lines_from_items(
+        [
+            {"slot": 1, "text": "1、外观检查", "maj_na": False, "min_na": False},
+            {"slot": 2, "text": "2、木箱包装：检查木箱完整无破损", "maj_na": False, "min_na": False},
+            {"slot": 7, "text": "7、铭牌标签", "maj_na": False, "min_na": False},
+            {"slot": 15, "text": "15、▲抗电强度", "maj_na": False, "min_na": True},
+            {"slot": 16, "text": "16、▲接地电阻", "maj_na": True, "min_na": True},
+        ],
+        inspector="庄海燕",
+    )
+    base_lines[1] = "B50C (0FF)"
+    base_lines[10:13] = ["0", "1.0", "4.0"]
+    tpl_file = tpl_dir / "B50C-test.txt"
+    tpl_file.write_bytes(mod.encode_qa_txt_bytes(base_lines))
+    (tpl_dir / "B50C-test.meta.json").write_text(
+        json.dumps({"template_name": "B50C-test", "model_spec": "B50C (0FF)", "item_no": "02KB50C001AQ"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    caller_zhy = {"principal": "ZHY", "contact_id": "dws:076151525524150210", "accounts": {"qms": "zhy"}}
+    captured: list[dict[str, Any]] = []
+
+    def _fake_exec(mode: str, payload: dict[str, Any], *, commit: bool = False, note: str = "") -> dict[str, Any]:
+        captured.append({"mode": mode, "payload": payload, "commit": commit, "note": note})
+        if mode == "lookup":
+            return {
+                "ok": True,
+                "rows": [
+                    {
+                        "序号": 999,
+                        "检验编号": "QA26120126",
+                        "订单号": "PO002913892-MA",
+                        "整机名称": "B50C(120V)",
+                        "型号规格": "B50C (0FF)",
+                        "物料编码": "02KB50C001AQ",
+                        "周期码": "∕",
+                        "销往国": "美国",
+                        "工作电压": "120V",
+                        "检验日期": "2026-12-28",
+                        "订单数": 100,
+                        "送检数": 20,
+                        "抽样数": 13,
+                        "抽样数轻": "13",
+                        "合格数": 9,
+                        "不合格数": 4,
+                        "检验结果": "不合格",
+                        "不合格原因": "外观不良木箱不良",
+                        "备注": "∕",
+                        "检验员": "庄海燕",
+                        "检验记录": "QA26120126-B50C (0FF)",
+                        "月份": 2612,
+                        "cr": "0",
+                        "maj": "1.0",
+                        "min": "4.0",
+                        "致命缺陷": "0",
+                        "重缺陷": "0",
+                        "轻缺陷": "1",
+                        "CR不合格": 0,
+                        "Maj不合格": 0,
+                        "Min不合格": 4,
+                        "审核": False,
+                        "已入库": False,
+                        "抽检": True,
+                        "全检": False,
+                        "电性能": True,
+                        "附件": True,
+                        "包装": True,
+                        "批退返工": False,
+                        "批退复检": False,
+                        "整机批退批": 1,
+                        "附件批退批": 0,
+                        "包装批退批": 0,
+                    }
+                ],
+            }
+        return {
+            "ok": True,
+            "qa_no": payload.get("qa_no") or "QA26120127",
+            "seq_no": 127,
+            "record_name": payload.get("record_name") or "QA26120127-B50C (0FF)",
+            "txt_bytes": 1234,
+        }
+
+    monkeypatch.setattr(mod, "invoke_qms_exec", _fake_exec)
+
+    # 1. draft: defect count & note survive _reset_middle_item_results, header match = no warnings
+    draft_res = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller_zhy,
+            "arguments": {
+                "order_no": "PO002913892-MA",
+                "product_name": "B50C(120V)",
+                "model_spec": "B50C (0FF)",
+                "item_no": "02KB50C001AQ",
+                "inspect_date": "2026-12-28",
+                "order_qty": 100,
+                "inspected_qty": 20,
+                "sample_qty": 13,
+                "defect_qty": 4,
+                "min_defects": 4,
+                "result": "不合格",
+                "defect_reason": "外观不良木箱不良",
+                "item_overrides": [{"match": "木箱", "min_defects": 4, "note": "木箱不良"}],
+                "commit": False,
+            },
+        }
+    )
+    assert draft_res["ok"] is True
+    assert "warnings" not in draft_res
+    slot2_idx = [s[1] for s in mod.QA_TXT_SLOTS if s[0] == 2][0]
+    sent_draft_lines = captured[-1]["payload"]["txt_lines"]
+    assert sent_draft_lines[slot2_idx : slot2_idx + 4] == [
+        "2、木箱包装：检查木箱完整无破损",
+        "0",
+        "4",
+        "木箱不良",
+    ]
+    assert draft_res["summary"]["override_changes"] == [
+        {
+            "slot": 2,
+            "text": "2、木箱包装：检查木箱完整无破损",
+            "min_before": "0",
+            "min_after": "4",
+            "note_before": "",
+            "note_after": "木箱不良",
+        }
+    ]
+    # Tampering min_defects invalidates preview_token
+    draft_tok = draft_res["preview_token"]
+    with pytest.raises(mod.AdapterError) as exc_tamper:
+        mod.handle_request(
+            {
+                "action": "draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "order_no": "PO002913892-MA",
+                    "product_name": "B50C(120V)",
+                    "model_spec": "B50C (0FF)",
+                    "item_no": "02KB50C001AQ",
+                    "inspect_date": "2026-12-28",
+                    "order_qty": 100,
+                    "inspected_qty": 20,
+                    "sample_qty": 13,
+                    "defect_qty": 4,
+                    "min_defects": 4,
+                    "result": "不合格",
+                    "defect_reason": "外观不良木箱不良",
+                    "item_overrides": [{"match": "木箱", "min_defects": 3, "note": "木箱不良"}],
+                    "commit": True,
+                    "preview_token": draft_tok,
+                    "note": "确认提交",
+                },
+            }
+        )
+    assert exc_tamper.value.code == "PREVIEW_MISMATCH"
+
+    # 2. draft with mismatched slot sum vs header produces non-blocking warnings
+    draft_warn = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller_zhy,
+            "arguments": {
+                "order_no": "PO002913892-MA",
+                "product_name": "B50C(120V)",
+                "model_spec": "B50C (0FF)",
+                "item_no": "02KB50C001AQ",
+                "inspect_date": "2026-12-28",
+                "order_qty": 100,
+                "inspected_qty": 20,
+                "sample_qty": 13,
+                "defect_qty": 4,
+                "min_defects": 4,
+                "result": "不合格",
+                "item_overrides": [{"slot": 2, "min_defects": 2, "note": "木箱破损2个"}],
+                "commit": False,
+            },
+        }
+    )
+    assert draft_warn["ok"] is True
+    assert draft_warn.get("warnings")
+
+    # 3. update_draft: defect-only override keeps text, and repeating same values triggers NO_CHANGES
+    rec_lines = list(base_lines)
+    rec_lines[0] = "QA26120126"
+    rec_lines[157:162] = ["0", "0", "4", "∕", "庄海燕"]
+    (txt_dir / "QA26120126-B50C (0FF).txt").write_bytes(mod.encode_qa_txt_bytes(rec_lines))
+
+    upd_dry = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_zhy,
+            "arguments": {
+                "qa_no": "QA26120126",
+                "item_overrides": [{"match": "木箱", "min_defects": 4, "note": "木箱不良"}],
+                "commit": False,
+            },
+        }
+    )
+    assert upd_dry["ok"] is True
+    assert upd_dry["changes"] == {}
+    assert upd_dry["override_changes"] == [
+        {
+            "slot": 2,
+            "text": "2、木箱包装：检查木箱完整无破损",
+            "min_before": "0",
+            "min_after": "4",
+            "note_before": "",
+            "note_after": "木箱不良",
+        }
+    ]
+    assert captured[-1]["payload"]["txt_lines"][slot2_idx : slot2_idx + 4] == [
+        "2、木箱包装：检查木箱完整无破损",
+        "0",
+        "4",
+        "木箱不良",
+    ]
+    # Write updated txt to simulate post-commit state, then repeat same override -> NO_CHANGES
+    (txt_dir / "QA26120126-B50C (0FF).txt").write_bytes(
+        mod.encode_qa_txt_bytes(captured[-1]["payload"]["txt_lines"])
+    )
+    with pytest.raises(mod.AdapterError) as exc_nc:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "item_overrides": [{"match": "木箱", "min_defects": 4, "note": "木箱不良"}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_nc.value.code == "NO_CHANGES"
+
+    # 4. Negative guards
+    # 4a. 3-line slot (#7) rejects min_defects
+    with pytest.raises(mod.AdapterError) as exc_3line:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "item_overrides": [{"slot": 7, "min_defects": 1}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_3line.value.code == "INVALID_ARG"
+
+    # 4b. N/A ('—') cell rejects defect count > 0, preserves '—' for 0
+    with pytest.raises(mod.AdapterError) as exc_na_min:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "item_overrides": [{"slot": 15, "min_defects": 1}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_na_min.value.code == "INVALID_ARG"
+    with pytest.raises(mod.AdapterError) as exc_na_maj:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "item_overrides": [{"slot": 16, "maj_defects": 1}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_na_maj.value.code == "INVALID_ARG"
+
+    # 4c. Empty slot rejects defects/note without text
+    with pytest.raises(mod.AdapterError) as exc_empty_slot:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "item_overrides": [{"slot": 3, "note": "不应写入空槽位"}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_empty_slot.value.code == "INVALID_ARG"
+
+    # 4d. Clearing slot text with defect counts or note rejected
+    with pytest.raises(mod.AdapterError) as exc_clear:
+        mod._parse_item_overrides([{"slot": 2, "text": "", "note": "bad"}], allow_defects=True)
+    assert exc_clear.value.code == "INVALID_ARG"
+
+    # 4e. Unknown key rejected
+    with pytest.raises(mod.AdapterError) as exc_unk:
+        mod._parse_item_overrides([{"slot": 2, "foo": 1}], allow_defects=True)
+    assert exc_unk.value.code == "INVALID_ARG"
+
+    # 4f. import_template rejects defect fields
+    with pytest.raises(mod.AdapterError) as exc_tpl:
+        mod._parse_item_overrides([{"slot": 2, "min_defects": 1, "note": "bad"}], allow_defects=False)
+    assert exc_tpl.value.code == "INVALID_ARG"
+
+    # 4g. note rejects line breaks and bool ints rejected
+    with pytest.raises(mod.AdapterError) as exc_nl:
+        mod._parse_item_overrides([{"slot": 2, "note": "line1\nline2"}], allow_defects=True)
+    assert exc_nl.value.code == "INVALID_ARG"
+    with pytest.raises(mod.AdapterError) as exc_bool:
+        mod._parse_item_overrides([{"slot": 2, "min_defects": True}], allow_defects=True)
+    assert exc_bool.value.code == "INVALID_ARG"
+
+    # 4h. P1-1: import_template rejects None defect keys; allow_defects=True rejects explicit None
+    with pytest.raises(mod.AdapterError) as exc_tpl_null:
+        mod._parse_item_overrides([{"slot": 2, "text": "2、外观", "min_defects": None}], allow_defects=False)
+    assert exc_tpl_null.value.code == "INVALID_ARG"
+    with pytest.raises(mod.AdapterError) as exc_null_maj:
+        mod._parse_item_overrides([{"slot": 2, "note": "ok", "maj_defects": None}], allow_defects=True)
+    assert exc_null_maj.value.code == "INVALID_ARG"
+    with pytest.raises(mod.AdapterError) as exc_null_note:
+        mod._parse_item_overrides([{"slot": 2, "min_defects": 1, "note": None}], allow_defects=True)
+    assert exc_null_note.value.code == "INVALID_ARG"
+    with pytest.raises(mod.AdapterError) as exc_tpl_e2e:
+        mod.handle_request(
+            {
+                "action": "import_template",
+                "caller": caller_zhy,
+                "arguments": {
+                    "template_name": "B50C-bad",
+                    "base_template": "B50C-test",
+                    "item_overrides": [{"slot": 2, "text": "2、木箱", "min_defects": 1}],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_tpl_e2e.value.code == "INVALID_ARG"
+
+    # 4i. P2-3: clearing text with zero/empty defect fields gives clearing error, not empty-slot error
+    with pytest.raises(mod.AdapterError) as exc_clear_zero:
+        mod._parse_item_overrides([{"slot": 2, "text": "", "maj_defects": 0, "note": ""}], allow_defects=True)
+    assert exc_clear_zero.value.code == "INVALID_ARG"
+    assert "clearing slot text" in exc_clear_zero.value.message
+
+    # 4j. P2-4: duplicate slot across slot + match rejected
+    with pytest.raises(mod.AdapterError) as exc_dup:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "item_overrides": [
+                        {"slot": 2, "min_defects": 4},
+                        {"match": "木箱", "note": "重复命中"},
+                    ],
+                    "commit": False,
+                },
+            }
+        )
+    assert exc_dup.value.code == "INVALID_ARG"
+    assert "more than once" in exc_dup.value.message
+
+    # 5. P2-7: N/A cell preserves '—' when passed 0; maj_defects + 3-line slot #7 note + clear non-empty note ""
+    slot7_idx = [s[1] for s in mod.QA_TXT_SLOTS if s[0] == 7][0]
+    slot8_idx = [s[1] for s in mod.QA_TXT_SLOTS if s[0] == 8][0]
+    slot15_idx = [s[1] for s in mod.QA_TXT_SLOTS if s[0] == 15][0]
+    slot16_idx = [s[1] for s in mod.QA_TXT_SLOTS if s[0] == 16][0]
+    with_note_lines = list(rec_lines)
+    with_note_lines[slot2_idx + 3] = "木箱不良"
+    na_lines, na_changes = mod.apply_item_overrides(
+        with_note_lines,
+        mod._parse_item_overrides(
+            [
+                {"slot": 15, "min_defects": 0},
+                {"slot": 16, "maj_defects": 0},
+                {"slot": 7, "maj_defects": 2, "note": "铭牌模糊"},
+                {"slot": 2, "note": ""},
+            ],
+            allow_defects=True,
+        ),
+        preserve_defect_notes=True,
+    )
+    assert na_lines[slot15_idx + 2] == "—"
+    assert na_lines[slot16_idx + 1] == "—"
+    assert na_lines[slot7_idx : slot7_idx + 3] == ["7、铭牌标签", "2", "铭牌模糊"]
+    assert na_lines[slot8_idx] == rec_lines[slot8_idx]
+    assert na_lines[slot2_idx + 3] == ""
+    assert any(c.get("slot") == 2 and c.get("note_before") == "木箱不良" and c.get("note_after") == "" for c in na_changes)
+
+    # 6. P1-2: draft note-only override still warns when header min_defects=4 vs slot sum=0
+    draft_note_only = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller_zhy,
+            "arguments": {
+                "order_no": "PO002913892-MA",
+                "product_name": "B50C(120V)",
+                "model_spec": "B50C (0FF)",
+                "item_no": "02KB50C001AQ",
+                "inspect_date": "2026-12-28",
+                "order_qty": 100,
+                "inspected_qty": 20,
+                "sample_qty": 13,
+                "defect_qty": 4,
+                "min_defects": 4,
+                "result": "不合格",
+                "item_overrides": [{"match": "木箱", "note": "木箱不良"}],
+                "commit": False,
+            },
+        }
+    )
+    assert draft_note_only["ok"] is True
+    assert draft_note_only.get("warnings")
+
+    # 7. P1-2 + P2-7: update_draft header change warns, and preview_token tampering rejects commit
+    upd_hdr_warn = mod.handle_request(
+        {
+            "action": "update_draft",
+            "caller": caller_zhy,
+            "arguments": {
+                "qa_no": "QA26120126",
+                "updates": {"min_defects": 5},
+                "commit": False,
+            },
+        }
+    )
+    assert upd_hdr_warn["ok"] is True
+    assert upd_hdr_warn.get("warnings")
+    with pytest.raises(mod.AdapterError) as exc_upd_tamper:
+        mod.handle_request(
+            {
+                "action": "update_draft",
+                "caller": caller_zhy,
+                "arguments": {
+                    "qa_no": "QA26120126",
+                    "updates": {"min_defects": 6},
+                    "commit": True,
+                    "preview_token": upd_hdr_warn["preview_token"],
+                    "note": "确认修改",
+                },
+            }
+        )
+    assert exc_upd_tamper.value.code == "PREVIEW_MISMATCH"
+
+    # 8. P2-6 & P2-7: dirty historical template is reset by draft when only text is overridden; non-ASCII digit ignored
+    dirty_tpl = list(base_lines)
+    dirty_tpl[slot2_idx + 1 : slot2_idx + 4] = ["3", "²", "旧单遗留备注"]
+    (tpl_dir / "B50C-test.txt").write_bytes(mod.encode_qa_txt_bytes(dirty_tpl))
+    draft_clean = mod.handle_request(
+        {
+            "action": "draft",
+            "caller": caller_zhy,
+            "arguments": {
+                "order_no": "PO002913892-MA",
+                "product_name": "B50C(120V)",
+                "model_spec": "B50C (0FF)",
+                "item_no": "02KB50C001AQ",
+                "inspect_date": "2026-12-28",
+                "order_qty": 100,
+                "inspected_qty": 20,
+                "sample_qty": 13,
+                "defect_qty": 0,
+                "result": "合格",
+                "item_overrides": [{"slot": 2, "text": "2、木箱包装（新版）"}],
+                "commit": False,
+            },
+        }
+    )
+    assert draft_clean["ok"] is True
+    assert captured[-1]["payload"]["txt_lines"][slot2_idx : slot2_idx + 4] == [
+        "2、木箱包装（新版）",
+        "0",
+        "0",
+        "",
+    ]
+    assert mod._slot_defect_mismatch_warnings(dirty_tpl, 0, 0) == [
+        "逐项重缺陷合计（3）与表头重缺陷总数（0）不一致，请确认是否漏填或需分批修改。"
+    ]
