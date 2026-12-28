@@ -155,7 +155,7 @@ def _check_identities_and_collisions(perm_data: dict[str, Any], findings: list[d
         else:
             accts = raw_accts if isinstance(raw_accts, dict) else {}
 
-        ep, ep_err = sim.parse_erp_strict(accts.get("erp"))
+        ep, ep_err = sim.parse_erp_strict(accts.get("erp"), require_dict=True)
         if ep_err:
             _add(
                 findings,
@@ -745,7 +745,7 @@ def run_preflight(
                 findings,
                 "ERROR",
                 "ssot_map_drift",
-                f"SSOT drift detected: erp={drift['counts']['erp_drifts']} qms={drift['counts']['qms_drifts']} dup={drift['counts']['duplicate_ids']}",
+                f"SSOT drift detected: erp={drift['counts']['erp_drifts']} qms={drift['counts']['qms_drifts']} dup={drift['counts']['duplicate_ids']} schema={drift['counts']['schema_errors']}",
                 **drift,
             )
 

@@ -126,14 +126,18 @@ def extract_channel_uids(ids: Any) -> list[str]:
     return out
 
 
-def parse_erp_strict(raw: Any) -> tuple[tuple[str, dict[str, str]] | None, str]:
+def parse_erp_strict(raw: Any, *, require_dict: bool = False) -> tuple[tuple[str, dict[str, str]] | None, str]:
     """Strictly normalize ERP binding to `(default_bh, overrides_by_db)` with error string."""
     if raw is None:
         return None, ""
     if isinstance(raw, str):
         bh = raw.strip()
-        if not bh or bh.lower() == "ask":
-            return None, ""
+        if not bh:
+            return (None, "empty_erp_account") if require_dict else (None, "")
+        if bh.lower() == "ask":
+            return (None, "pending_ask_erp_account") if require_dict else (None, "")
+        if require_dict:
+            return None, "bare_string_erp_account"
         return (bh, {}), ""
     if isinstance(raw, dict):
         # Supports both permissions.json dict {"newnuvo": "zly", "hangka": "CKZW"}
@@ -201,12 +205,12 @@ def erp_key(val: tuple[str, dict[str, str]]) -> tuple[str, tuple[tuple[str, str]
     return bh.lower(), tuple((k.lower(), v.lower()) for k, v in sorted(overrides.items()))
 
 
-def canonical_erp_for_perm(val: tuple[str, dict[str, str]]) -> str | dict[str, str]:
+def canonical_erp_for_perm(val: tuple[str, dict[str, str]]) -> dict[str, str]:
     bh, overrides = val
-    if not overrides:
-        return bh
     out = {"newnuvo": bh}
-    out.update(overrides)
+    for k, v in overrides.items():
+        if k.strip().lower() != "newnuvo":
+            out[k] = v
     return dict(sorted(out.items()))
 
 
@@ -318,15 +322,19 @@ def compute_map_drift(
     schema_errors: list[dict[str, Any]] = []
     perm_erp: dict[str, tuple[str, dict[str, str]]] = {}
     perm_qms: dict[str, dict[str, str]] = {}
+    perm_erp_schema_err_uids: set[str] = set()
+    seen_idents: set[str] = set()
     for uid, (pname, pval) in uid_to_ident.items():
+        seen_idents.add(pname)
         raw_accts = pval.get("accounts")
         if raw_accts is not None and not isinstance(raw_accts, dict):
             schema_errors.append({"source": "permissions", "identity": pname, "uid": uid, "error": "invalid_accounts"})
             continue
         accts = raw_accts if isinstance(raw_accts, dict) else {}
-        ep, ep_err = parse_erp_strict(accts.get("erp"))
+        ep, ep_err = parse_erp_strict(accts.get("erp"), require_dict=True)
         if ep_err:
             schema_errors.append({"source": "permissions", "system": "erp", "identity": pname, "uid": uid, "error": ep_err})
+            perm_erp_schema_err_uids.add(uid)
         elif ep is not None:
             perm_erp[uid] = ep
         qp, qp_err = parse_qms_strict(accts.get("qms"))
@@ -334,6 +342,21 @@ def compute_map_drift(
             schema_errors.append({"source": "permissions", "system": "qms", "identity": pname, "uid": uid, "error": qp_err})
         elif qp is not None:
             perm_qms[uid] = qp
+    # Also validate dict identities without non-wecom UIDs (e.g. ids: [] or wecom:wob_*).
+    for pname, pval in sorted(identities.items()):
+        if pname in seen_idents or not isinstance(pval, dict):
+            continue
+        raw_accts = pval.get("accounts")
+        if raw_accts is not None and not isinstance(raw_accts, dict):
+            schema_errors.append({"source": "permissions", "identity": str(pname), "uid": "", "error": "invalid_accounts"})
+            continue
+        accts = raw_accts if isinstance(raw_accts, dict) else {}
+        _, ep_err = parse_erp_strict(accts.get("erp"), require_dict=True)
+        if ep_err:
+            schema_errors.append({"source": "permissions", "system": "erp", "identity": str(pname), "uid": "", "error": ep_err})
+        _, qp_err = parse_qms_strict(accts.get("qms"))
+        if qp_err:
+            schema_errors.append({"source": "permissions", "system": "qms", "identity": str(pname), "uid": "", "error": qp_err})
 
     erp_keys, erp_dup_keys = _collect_non_wob_map_keys(erp_by_id)
     for d in erp_dup_keys:
@@ -364,7 +387,8 @@ def compute_map_drift(
         if p_val is not None and m_val is None:
             erp_drifts.append({"kind": "in_perm_only", "uid": uid, "perm": canonical_erp_for_perm(p_val), "map": None})
         elif p_val is None and m_val is not None:
-            erp_drifts.append({"kind": "in_map_only", "uid": uid, "perm": None, "map": canonical_erp_for_perm(m_val)})
+            if uid not in perm_erp_schema_err_uids:
+                erp_drifts.append({"kind": "in_map_only", "uid": uid, "perm": None, "map": canonical_erp_for_perm(m_val)})
         elif p_val is not None and m_val is not None and erp_key(p_val) != erp_key(m_val):
             erp_drifts.append(
                 {
@@ -442,13 +466,19 @@ def _import_from_maps_in_memory(
 
     erp_by_id = erp_map_data.get("by_wecom_id") if isinstance(erp_map_data.get("by_wecom_id"), dict) else {}
     erp_keys, erp_dup_keys = _collect_non_wob_map_keys(erp_by_id)
+    conflicted_identities: set[str] = set()
     for d in erp_dup_keys:
         conflicts.append({"system": "erp", "reason": "duplicate_map_keys", **d})
+        dup_uid = d.get("uid")
+        if dup_uid in uid_to_ident:
+            conflicted_identities.add(uid_to_ident[dup_uid][0])
     for uid, orig_k in sorted(erp_keys.items()):
         v = erp_by_id.get(orig_k)
         em, em_err = parse_erp_strict(v)
         if em_err:
             conflicts.append({"system": "erp", "uid": uid, "key": orig_k, "reason": em_err})
+            if uid in uid_to_ident:
+                conflicted_identities.add(uid_to_ident[uid][0])
             continue
         if em is None:
             continue
@@ -459,10 +489,17 @@ def _import_from_maps_in_memory(
         accts = entry.setdefault("accounts", {})
         if not isinstance(accts, dict):
             conflicts.append({"system": "erp", "uid": uid, "identity": pname, "reason": "invalid_accounts"})
+            conflicted_identities.add(pname)
             continue
-        cur, cur_err = parse_erp_strict(accts.get("erp"))
+        raw_cur = accts.get("erp")
+        if isinstance(raw_cur, str) and raw_cur.strip().lower() == "ask":
+            conflicts.append({"system": "erp", "uid": uid, "identity": pname, "reason": "pending_ask_erp_account", "perm": raw_cur, "map": canonical_erp_for_perm(em)})
+            conflicted_identities.add(pname)
+            continue
+        cur, cur_err = parse_erp_strict(raw_cur)
         if cur_err:
             conflicts.append({"system": "erp", "uid": uid, "identity": pname, "reason": cur_err})
+            conflicted_identities.add(pname)
             continue
         if cur is None:
             accts["erp"] = canonical_erp_for_perm(em)
@@ -471,14 +508,46 @@ def _import_from_maps_in_memory(
                 roles.append("erp_reader")
             changes.append({"action": "set_erp", "identity": pname, "uid": uid, "value": accts["erp"]})
         elif erp_key(cur) != erp_key(em):
+            conflicted_identities.add(pname)
             conflicts.append(
                 {
                     "system": "erp",
                     "uid": uid,
                     "identity": pname,
-                    "perm": canonical_erp_for_perm(cur),
+                    "perm": raw_cur if isinstance(raw_cur, str) else canonical_erp_for_perm(cur),
                     "map": canonical_erp_for_perm(em),
                 }
+            )
+
+    # Upgrade all remaining valid bare-string accounts.erp entries (incl. ids: [] / wecom:wob_*) to per-db dicts,
+    # skipping conflicted identities and never mutating in-memory when conflicts exist.
+    ident_to_uid: dict[str, str] = {}
+    for u, (pn, _) in sorted(uid_to_ident.items()):
+        ident_to_uid.setdefault(pn, u)
+    pending_erp_upgrades: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for pname, entry in sorted(identities.items()):
+        if pname in conflicted_identities or not isinstance(entry, dict):
+            continue
+        accts = entry.get("accounts")
+        if not isinstance(accts, dict):
+            continue
+        raw_erp = accts.get("erp")
+        if isinstance(raw_erp, str):
+            bh = raw_erp.strip()
+            if not bh or bh.lower() == "ask":
+                continue
+            upgraded = canonical_erp_for_perm((bh, {}))
+            pending_erp_upgrades.append(
+                (
+                    accts,
+                    {
+                        "action": "upgrade_erp_to_dict",
+                        "identity": str(pname),
+                        "uid": ident_to_uid.get(str(pname), ""),
+                        "before": raw_erp,
+                        "after": upgraded,
+                    },
+                )
             )
 
     qms_by_id = qms_map_data.get("by_wecom_id") if isinstance(qms_map_data.get("by_wecom_id"), dict) else {}
@@ -523,6 +592,11 @@ def _import_from_maps_in_memory(
             else:
                 conflicts.append({"system": "qms", "uid": uid, "identity": pname, "perm": cur, "map": qm})
 
+    if not conflicts:
+        for accts, change in pending_erp_upgrades:
+            accts["erp"] = change["after"]
+            changes.append(change)
+
     return {"ok": not conflicts, "changes": changes, "conflicts": conflicts}
 
 
@@ -556,13 +630,15 @@ def _sync_maps_in_memory(
     schema_errors: list[dict[str, Any]] = []
     desired_erp: dict[str, tuple[str, dict[str, str]]] = {}
     desired_qms: dict[str, dict[str, str]] = {}
+    seen_idents: set[str] = set()
     for uid, (pname, pval) in sorted(uid_to_ident.items()):
+        seen_idents.add(pname)
         raw_accts = pval.get("accounts")
         if raw_accts is not None and not isinstance(raw_accts, dict):
             schema_errors.append({"source": "permissions", "identity": pname, "uid": uid, "error": "invalid_accounts"})
             continue
         accts = raw_accts if isinstance(raw_accts, dict) else {}
-        ep, ep_err = parse_erp_strict(accts.get("erp"))
+        ep, ep_err = parse_erp_strict(accts.get("erp"), require_dict=True)
         if ep_err:
             schema_errors.append({"source": "permissions", "system": "erp", "identity": pname, "uid": uid, "error": ep_err})
         elif ep is not None:
@@ -572,6 +648,20 @@ def _sync_maps_in_memory(
             schema_errors.append({"source": "permissions", "system": "qms", "identity": pname, "uid": uid, "error": qp_err})
         elif qp is not None:
             desired_qms[uid] = qp
+    for pname, pval in sorted(identities.items()):
+        if pname in seen_idents or not isinstance(pval, dict):
+            continue
+        raw_accts = pval.get("accounts")
+        if raw_accts is not None and not isinstance(raw_accts, dict):
+            schema_errors.append({"source": "permissions", "identity": str(pname), "uid": "", "error": "invalid_accounts"})
+            continue
+        accts = raw_accts if isinstance(raw_accts, dict) else {}
+        _, ep_err = parse_erp_strict(accts.get("erp"), require_dict=True)
+        if ep_err:
+            schema_errors.append({"source": "permissions", "system": "erp", "identity": str(pname), "uid": "", "error": ep_err})
+        _, qp_err = parse_qms_strict(accts.get("qms"))
+        if qp_err:
+            schema_errors.append({"source": "permissions", "system": "qms", "identity": str(pname), "uid": "", "error": qp_err})
     if schema_errors:
         return {"ok": False, "error": "schema_errors", "schema_errors": schema_errors}
 

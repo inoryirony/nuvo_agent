@@ -199,7 +199,7 @@ def _sync_permissions_erp_binding(target, bh=None, *, force=False):
                     prev_bh = cur_erp.strip()
                     if not force and prev_bh and prev_bh.lower() != "ask" and prev_bh.lower() != bh.lower():
                         return False, f"permissions.json 中该账号已绑定到 {prev_bh}；要改绑请加 force=true 并在 note 写原因。", {}
-                    accts["erp"] = bh
+                    accts["erp"] = {"newnuvo": bh}
                 elif isinstance(cur_erp, dict):
                     if not force:
                         active = {
@@ -219,8 +219,10 @@ def _sync_permissions_erp_binding(target, bh=None, *, force=False):
                     updated["newnuvo"] = bh
                     accts["erp"] = dict(sorted(updated.items()))
                     bh_by_db = {k: v for k, v in accts["erp"].items() if k != "newnuvo" and v.lower() != bh.lower()}
+                elif cur_erp is None:
+                    accts["erp"] = {"newnuvo": bh}
                 else:
-                    accts["erp"] = bh
+                    return False, f"permissions.json identities[{hits[0][0]}].accounts.erp 格式异常（{type(cur_erp).__name__}），拒绝覆盖。", {}
                 if not is_wecom:
                     roles = entry.setdefault("roles", [])
                     if isinstance(roles, list) and "erp_reader" not in roles:
@@ -234,7 +236,7 @@ def _sync_permissions_erp_binding(target, bh=None, *, force=False):
                 identities[pkey] = {
                     "ids": [f"dws:{bare}"],
                     "roles": ["erp_reader"],
-                    "accounts": {"erp": bh},
+                    "accounts": {"erp": {"newnuvo": bh}},
                 }
             _atomic_write_json(perm_path, data, has_bom=has_bom, use_crlf=use_crlf)
             return True, "", {"changed": True, "prev_bytes": raw_bytes, "perm_path": perm_path, "bh_by_db": bh_by_db, "prev_bh": prev_bh}
