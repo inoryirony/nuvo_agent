@@ -41,3 +41,39 @@ def test_permissions_example_gateway_token_ttl_within_safe_bounds() -> None:
     ttl = int((raw.get("gateway") or {}).get("token_ttl_sec", 0))
     # Covers long multi-step turns (>5m) while bounding stateless HMAC replay/revocation exposure
     assert 900 <= ttl <= 1800, f"unexpected gateway.token_ttl_sec: {ttl}"
+
+
+def test_dingtalk_office_locks_match_pulsar_descriptor() -> None:
+    office_mod = importlib.import_module("workflows.aide.channels.dws.office")
+    described = office_mod.describe_office_tools()
+    tools = described["tools"]
+    assert len(tools) == 11
+
+    expected_by_lock: dict[str, set[str]] = {}
+    for spec in tools:
+        lock = str(spec["lock"])
+        expected_by_lock.setdefault(lock, set()).add(f"mcp__dingtalk_office__{spec['name']}")
+
+    perms = json.loads((REPO_ROOT / "config" / "permissions.example.json").read_text(encoding="utf-8"))
+    locks = perms["locks"]
+    for lock_name, expected_tools in expected_by_lock.items():
+        assert lock_name in locks, f"missing lock {lock_name} in permissions.example.json"
+        lock_cfg = locks[lock_name]
+        assert set(lock_cfg["tools"]) == expected_tools
+        assert lock_cfg["allow_groups"] == []
+        assert lock_cfg["allow_synthetic"] is False
+        if lock_name == "dingtalk_self":
+            assert "*" in lock_cfg["allow"] or "owner" in lock_cfg["allow"]
+        else:
+            assert lock_cfg["allow"] == ["owner"]
+
+    gw = json.loads((REPO_ROOT / "config" / "tool-gateway.example.json").read_text(encoding="utf-8"))
+    svc = gw["services"]["dingtalk_office"]
+    assert svc["kind"] == "exec"
+    assert svc["discover"] is True
+    assert svc["lock"] == "dingtalk_self"
+    assert "workflows.aide.channels.dws.office" in svc["command"]
+    assert svc["cwd"] == "../../pulsar"
+    for key in ("DWS_CLIENT_ID", "DWS_CLIENT_SECRET", "DINGTALK_BOT_CLIENT_ID", "DINGTALK_BOT_CLIENT_SECRET"):
+        assert svc["env"].get(key) == f"env:{key}"
+

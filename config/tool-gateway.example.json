@@ -317,6 +317,21 @@
       },
       "timeout_sec": 150.0
     },
+    "dingtalk_office": {
+      "comment": "Read-only DingTalk enterprise app OpenAPI office tools (11 tools across 6 per-tool locks; no dws QR login). Use absolute path D:/work/pulsar on production host.",
+      "kind": "exec",
+      "lock": "dingtalk_self",
+      "command": ["python", "-X", "utf8", "-m", "workflows.aide.channels.dws.office"],
+      "cwd": "../../pulsar",
+      "discover": true,
+      "env": {
+        "DINGTALK_CLIENT_ID": "env:DWS_CLIENT_ID",
+        "DINGTALK_CLIENT_SECRET": "env:DWS_CLIENT_SECRET",
+        "DINGTALK_BOT_CLIENT_ID": "env:DINGTALK_BOT_CLIENT_ID",
+        "DINGTALK_BOT_CLIENT_SECRET": "env:DINGTALK_BOT_CLIENT_SECRET"
+      },
+      "timeout_sec": 60.0
+    },
     "mail": {
       "comment": "Per-caller isolated LAN IMAP/SMTP mail gateway (DM-only; binds each caller to their own mailbox via permissions.json accounts.mail + DPAPI secrets in mailboxes.json).",
       "kind": "mail",

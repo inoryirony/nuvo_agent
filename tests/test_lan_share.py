@@ -769,7 +769,7 @@ class LanShareSecurityTest(unittest.TestCase):
                     lock_entered = True
                     return super().__enter__()
 
-            with mock.patch.object(sync_depts, "_get_oapi_token", return_value="tok"):
+            with mock.patch.object(sync_depts, "_build_office_client", return_value=object()):
                 with mock.patch.object(sync_depts, "fetch_dept_users", return_value={100: {"u_new": "NewDept"}}):
                     with mock.patch.object(sync_depts, "_ConfigFileLock", _SpyLock):
                         res = sync_depts.sync_shares(cfg_path, env_path, dry_run=False)

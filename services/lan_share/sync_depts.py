@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-import urllib.request
 from pathlib import Path
+from typing import Any
 
 try:
     from services.lan_share.lan_share import (
@@ -31,40 +32,97 @@ except ImportError:  # Direct script execution: `python services/lan_share/sync_
 DEFAULT_SHARES = Path(r"D:\work\lan-share\lan-shares.json")
 DEFAULT_ENV = Path(r"D:\work\erp-pilot\pilot-env.json")
 
+_CLIENT_ID_KEYS = (
+    "DINGTALK_OFFICE_CLIENT_ID",
+    "DINGTALK_BOT_CLIENT_ID",
+    "DINGTALK_APP_KEY",
+    "DINGTALK_CLIENT_ID",
+    "DWS_CLIENT_ID",
+)
+_CLIENT_SECRET_KEYS = (
+    "DINGTALK_OFFICE_CLIENT_SECRET",
+    "DINGTALK_BOT_CLIENT_SECRET",
+    "DINGTALK_APP_SECRET",
+    "DINGTALK_CLIENT_SECRET",
+    "DWS_CLIENT_SECRET",
+)
 
-def _get_oapi_token(env_path: Path) -> str:
+
+def _find_pulsar_dir() -> Path | None:
+    env_root = os.environ.get("PULSAR_ROOT", "").strip()
+    candidates: list[Path] = []
+    if env_root:
+        candidates.append(Path(env_root))
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidates.append(parent / "pulsar")
+    for cand in candidates:
+        if (cand / "workflows" / "aide" / "channels" / "dws" / "office_client.py").is_file():
+            return cand
+    return None
+
+
+def _load_office_client_types() -> tuple[type[Any], type[Any]]:
+    try:
+        from workflows.aide.channels.dws.office_client import (
+            DingTalkOfficeClient,
+            DingTalkOfficeConfig,
+        )
+    except ImportError as exc:
+        pulsar_dir = _find_pulsar_dir()
+        if pulsar_dir is not None and str(pulsar_dir) not in sys.path:
+            sys.path.insert(0, str(pulsar_dir))
+            try:
+                from workflows.aide.channels.dws.office_client import (
+                    DingTalkOfficeClient,
+                    DingTalkOfficeConfig,
+                )
+            except ImportError as exc2:
+                raise RuntimeError(
+                    "Unable to import workflows.aide.channels.dws.office_client; "
+                    f"set PYTHONPATH to include pulsar ({pulsar_dir})."
+                ) from exc2
+        else:
+            raise RuntimeError(
+                "Unable to import workflows.aide.channels.dws.office_client; "
+                "set PYTHONPATH or PULSAR_ROOT to include the pulsar repository."
+            ) from exc
+    return DingTalkOfficeClient, DingTalkOfficeConfig
+
+
+def _pick_env_key(env: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        val = str(env.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _build_office_client(env_path: Path) -> Any:
     env = json.loads(env_path.read_text(encoding="utf-8-sig"))
-    app_key = env.get("DINGTALK_APP_KEY") or env.get("DINGTALK_CLIENT_ID") or env.get("DWS_CLIENT_ID")
-    app_sec = env.get("DINGTALK_APP_SECRET") or env.get("DINGTALK_CLIENT_SECRET") or env.get("DWS_CLIENT_SECRET")
+    app_key = _pick_env_key(env, _CLIENT_ID_KEYS)
+    app_sec = _pick_env_key(env, _CLIENT_SECRET_KEYS)
     if not app_key or not app_sec:
         raise RuntimeError("Missing DingTalk appKey/appSecret in pilot-env.json")
-    url = f"https://oapi.dingtalk.com/gettoken?appkey={app_key}&appsecret={app_sec}"
-    resp = json.loads(urllib.request.urlopen(url, timeout=15).read())
-    if resp.get("errcode") != 0:
-        raise RuntimeError(f"gettoken failed: {resp}")
-    return resp["access_token"]
+    client_cls, config_cls = _load_office_client_types()
+    return client_cls(config_cls(client_id=app_key, client_secret=app_sec))
 
 
-def _post_oapi(token: str, path: str, body: dict) -> dict:
-    req = urllib.request.Request(
-        f"https://oapi.dingtalk.com/{path}?access_token={token}",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    resp = json.loads(urllib.request.urlopen(req, timeout=15).read())
-    if resp.get("errcode") != 0:
-        raise RuntimeError(f"{path} failed: {resp}")
-    return resp
-
-
-def fetch_dept_users(token: str, dept_ids: set[int]) -> dict[int, dict[str, str]]:
+def fetch_dept_users(client: Any, dept_ids: set[int]) -> dict[int, dict[str, str]]:
     out: dict[int, dict[str, str]] = {}
     for did in sorted(dept_ids):
         users: dict[str, str] = {}
         cursor = 0
         while True:
-            r = _post_oapi(token, "topapi/user/listsimple", {"dept_id": did, "cursor": cursor, "size": 100})
-            res = r.get("result") or {}
+            resp = client.request_oapi(
+                "POST",
+                "/topapi/user/listsimple",
+                payload={"dept_id": did, "cursor": cursor, "size": 100},
+            )
+            if not resp.ok:
+                detail = resp.error or resp.error_code or "unknown error"
+                raise RuntimeError(f"topapi/user/listsimple failed for dept {did}: {detail}")
+            res = resp.data.get("result") or {}
             for u in res.get("list") or []:
                 uid = str(u.get("userid") or "").strip()
                 name = str(u.get("name") or "").strip()
@@ -116,7 +174,13 @@ def _apply_dept_sync(cfg: dict, dept_map: dict[int, dict[str, str]]) -> dict:
     return summary
 
 
-def sync_shares(shares_path: Path, env_path: Path, dry_run: bool = False) -> dict:
+def sync_shares(
+    shares_path: Path,
+    env_path: Path,
+    dry_run: bool = False,
+    *,
+    client: Any | None = None,
+) -> dict:
     cfg_snap = json.loads(shares_path.read_text(encoding="utf-8-sig"))
     shares_snap = cfg_snap.get("shares") or {}
     all_dept_ids: set[int] = set()
@@ -129,8 +193,8 @@ def sync_shares(shares_path: Path, env_path: Path, dry_run: bool = False) -> dic
     if not all_dept_ids:
         return {"ok": True, "updated": 0, "note": "no allow_depts configured"}
 
-    token = _get_oapi_token(env_path)
-    dept_map = fetch_dept_users(token, all_dept_ids)
+    office_client = client if client is not None else _build_office_client(env_path)
+    dept_map = fetch_dept_users(office_client, all_dept_ids)
 
     if dry_run:
         summary = _apply_dept_sync(cfg_snap, dept_map)

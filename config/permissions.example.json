@@ -325,6 +325,77 @@
       "allow_groups": [],
       "allow_synthetic": false
     },
+    "dingtalk_self": {
+      "description": "Read-only DingTalk enterprise app OpenAPI self-service tools (no dws QR login): health check, caller's own todos/calendar/attendance/approvals (strictly DM-only and caller-bound), and announcements.",
+      "tools": [
+        "mcp__dingtalk_office__health_check",
+        "mcp__dingtalk_office__my_todo",
+        "mcp__dingtalk_office__my_calendar",
+        "mcp__dingtalk_office__my_attendance",
+        "mcp__dingtalk_office__my_approvals",
+        "mcp__dingtalk_office__announcements"
+      ],
+      "allow": [
+        "*"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "dingtalk_contact": {
+      "description": "Read-only DingTalk directory and contact queries via enterprise app OpenAPI. Defaults to owner only; non-DM calls auto-mask PII (pii_masked: true).",
+      "tools": [
+        "mcp__dingtalk_office__contact_query"
+      ],
+      "allow": [
+        "owner"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "dingtalk_oa_read": {
+      "description": "Read-only DingTalk OA workflow templates and process instances via enterprise app OpenAPI (distinct from oa_voucher). Defaults to owner only and DM-only.",
+      "tools": [
+        "mcp__dingtalk_office__oa_query"
+      ],
+      "allow": [
+        "owner"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "dingtalk_report_read": {
+      "description": "Read-only DingTalk daily/weekly report templates and submitted reports via enterprise app OpenAPI. Defaults to owner only and DM-only.",
+      "tools": [
+        "mcp__dingtalk_office__report_query"
+      ],
+      "allow": [
+        "owner"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "dingtalk_hr_read": {
+      "description": "Read-only DingTalk HR and attendance management queries via enterprise app OpenAPI. Defaults to owner only and tool enforces DM-only.",
+      "tools": [
+        "mcp__dingtalk_office__hr_query"
+      ],
+      "allow": [
+        "owner"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "dingtalk_wiki_read": {
+      "description": "Read-only DingTalk wiki workspace and node directory browsing via enterprise app OpenAPI (body read/write/download stays on dws_workspace). Defaults to owner only and DM-only.",
+      "tools": [
+        "mcp__dingtalk_office__wiki_browse"
+      ],
+      "allow": [
+        "owner"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
     "mail": {
       "description": "Per-caller isolated LAN IMAP/SMTP mailbox access (DM-only; each caller can only read/send via their own bound @samko.net account; no admin approval required — confirm with sender in DM before sending)",
       "tools": [
