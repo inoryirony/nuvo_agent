@@ -418,3 +418,65 @@ def test_no_file_replace_with_bare_null_in_powershell():
             if "File]::Replace(" in line and "$null" in line:
                 offenders.append(f"{path.relative_to(repo_root)}:{idx}: {line.strip()}")
     assert not offenders, f"Found bare $null in File::Replace: {offenders}"
+
+
+def test_start_pulsar_stack_manages_smt_pda_8860():
+    """start-pulsar-stack.ps1 stays single-BOM+CRLF and manages detached SMT-PDA 8860 self-heal."""
+    import re
+
+    stack_raw = (OPS_DIR / "start-pulsar-stack.ps1").read_bytes()
+    assert stack_raw.startswith(b"\xef\xbb\xbf")
+    assert not stack_raw[3:].startswith(b"\xef\xbb\xbf"), "duplicate UTF-8 BOM"
+    assert b"\n" not in stack_raw.replace(b"\r\n", b"")
+    assert b"\r" not in stack_raw.replace(b"\r\n", b"")
+    stack_txt = stack_raw[3:].decode("utf-8")
+
+    # Section 8 markers, production defaults, and launch contract
+    assert "# 8) SMT-PDA HTTP server" in stack_txt
+    sec8 = stack_txt.split("# 8) SMT-PDA HTTP server", 1)[1]
+    assert r"C:\Users\pc\AppData\Local\Programs\Python\Python312\python.exe" in sec8
+    assert r"D:\work\nuvo_agent\services\erp_platform\tools\smt-pda\server.py" in sec8
+    assert r"D:\work\sksoft-erp\sessions\erp-wly-newnuvo.json" in sec8
+    assert r"D:\work\erp-state" in sec8
+    for tok in (
+        "NUVO_SMT_PDA_PYTHON",
+        "NUVO_SMT_PDA_SERVER",
+        "NUVO_SMT_PDA_SESSION_FILE",
+        "NUVO_ERP_STATE_DIR",
+        "ERP_STATE_DIR",
+        "SMT_STATE_DB",
+        "GetFullPath",
+        "Get-NetTCPConnection -State Listen -LocalPort 8860",
+        "'0.0.0.0', '::'",
+        "smt-pda*server.py*",
+        "'-u', '-X', 'utf8'",
+        "'--host', '0.0.0.0', '--port', '8860', '--commit', '--session-file'",
+        "-WorkingDirectory",
+        "-WindowStyle Hidden -PassThru",
+        "HasExited",
+        ".prev",
+        "-RedirectStandardOutput",
+        "-RedirectStandardError",
+        "http://127.0.0.1:8860/api/health",
+        "-TimeoutMs 12000 -RequireJsonOk",
+        "-ne 'commit'",
+        "erp_ping.ok -ne $true",
+        "qms_shares_ok -ne $true",
+        "-Encoding UTF8",
+        "Add-Failure 'smt-pda-8860'",
+    ):
+        assert tok in sec8, f"missing token in section 8: {tok!r}"
+    # No misleading Busy swallow for multi-threaded ThreadingHTTPServer
+    assert "smt-pda busy" not in sec8.lower()
+
+    # Status summary format placeholders must match -f argument count
+    m = re.search(r'Write-Log \("status ([^"]+)" -f ([^)\r\n]+)\)', stack_txt)
+    assert m is not None, "status summary Write-Log missing"
+    fmt, args_str = m.group(1), m.group(2)
+    placeholders = [int(x) for x in re.findall(r"\{(\d+)\}", fmt)]
+    args = [a.strip() for a in args_str.split(",") if a.strip()]
+    assert placeholders == list(range(len(args))), f"placeholder mismatch: {placeholders} vs {args}"
+    assert "smt-pda=" in fmt
+    assert "failures=" in fmt
+    assert "$smtStatus" in args
+    assert args[-1] == "$failures.Count"

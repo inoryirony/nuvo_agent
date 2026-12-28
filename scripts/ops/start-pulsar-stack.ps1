@@ -1,4 +1,4 @@
-﻿# Idempotent cutover stack starter: DingTalk robot Stream receiver -> Pulsar serve -> erp-exec -> Engram -> Tool Gateway -> Meeting Assistant.
+﻿# Idempotent cutover stack starter: DingTalk robot Stream receiver -> Pulsar serve -> erp-exec -> Engram -> Tool Gateway -> Meeting Assistant -> Track A Browser -> SMT-PDA.
 # Run at logon and every 5 minutes by the Pulsar-Cutover-Stack scheduled task.
 # WeCom (aibot-recv.mjs + wecom_pulsar_bridge.py) was retired on 2026-12-05; any leftover
 # WeCom processes are stopped so they cannot keep consuming the old channel.
@@ -132,7 +132,7 @@ function Test-HttpHealth([string[]]$Urls, [int]$TimeoutMs = 4000, [switch]$Requi
                 }
             }
             if ($code -ge 200 -and $code -lt 300) {
-                return @{ Ok = $true; Url = $url; StatusCode = $code; Error = '' }
+                return @{ Ok = $true; Url = $url; StatusCode = $code; Error = ''; Body = $body }
             }
             $lastErr = "$url returned HTTP $code"
         } catch [System.Net.WebException] {
@@ -456,7 +456,150 @@ try {
         Write-Log "track-a-browser skipped (missing $browserPy or $browserDaemon)"
     }
 
-    Write-Log ("status robot-receiver={0} pulsar={1} erp-exec={2} engram={3} tool-gateway={4} meeting-web={5} meeting-tunnel={6} track-a-browser={7} failures={8}" -f $robotOk, $pulsarHealth.Ok, $erpPipe.Ok, $engramHealth.Ok, $gwHealth.Ok, $meetingHealth.Ok, $meetingFunnelOk, $browserStatus, $failures.Count)
+    # 8) SMT-PDA HTTP server (0.0.0.0:8860, Interactive Session 1 for ERP pipe & QMS SMB shares)
+    $smtPy = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_SMT_PDA_PYTHON)) { $env:NUVO_SMT_PDA_PYTHON.Trim() } else { 'C:\Users\pc\AppData\Local\Programs\Python\Python312\python.exe' }
+    $smtSrvRaw = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_SMT_PDA_SERVER)) { $env:NUVO_SMT_PDA_SERVER.Trim() } else { 'D:\work\nuvo_agent\services\erp_platform\tools\smt-pda\server.py' }
+    $smtSessRaw = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_SMT_PDA_SESSION_FILE)) { $env:NUVO_SMT_PDA_SESSION_FILE.Trim() } else { 'D:\work\sksoft-erp\sessions\erp-wly-newnuvo.json' }
+    $smtStateDirOverride = (-not [string]::IsNullOrWhiteSpace($env:NUVO_ERP_STATE_DIR))
+    $smtStateDirRaw = if ($smtStateDirOverride) { $env:NUVO_ERP_STATE_DIR.Trim() } else { 'D:\work\erp-state' }
+    $smtSrv = [System.IO.Path]::GetFullPath($smtSrvRaw)
+    $smtSess = [System.IO.Path]::GetFullPath($smtSessRaw)
+    $smtStateDir = [System.IO.Path]::GetFullPath($smtStateDirRaw)
+    $smtOutLog = Join-Path $smtStateDir 'smt-pda.out.log'
+    $smtErrLog = Join-Path $smtStateDir 'smt-pda.err.log'
+    $smtStatus = 'skipped'
+    if (Test-Path -LiteralPath $smtSrv -PathType Leaf) {
+        $smtListeners = @(Get-NetTCPConnection -State Listen -LocalPort 8860 -ErrorAction SilentlyContinue)
+        $smtListener = $smtListeners | Select-Object -First 1
+        $smtDepError = $null
+        if (-not $smtListener) {
+            if (-not (Test-Path -LiteralPath $smtPy -PathType Leaf)) {
+                $smtDepError = "python missing: $smtPy"
+            } elseif (-not (Test-Path -LiteralPath $smtSess -PathType Leaf)) {
+                $smtDepError = "session file missing: $smtSess"
+            } else {
+                $prevSmtPyUtf8 = $env:PYTHONUTF8
+                $prevSmtPyEnc = $env:PYTHONIOENCODING
+                $prevSmtStateDir = $env:ERP_STATE_DIR
+                $prevSmtStateDb = $env:SMT_STATE_DB
+                try {
+                    if (-not (Test-Path -LiteralPath $smtStateDir)) {
+                        New-Item -ItemType Directory -Path $smtStateDir -Force | Out-Null
+                    }
+                    # Preserve last stderr crash trace before Start-Process truncates redirected log; rotate oversized stdout.
+                    if (Test-Path -LiteralPath $smtErrLog -PathType Leaf) {
+                        $errItem = Get-Item -LiteralPath $smtErrLog -ErrorAction SilentlyContinue
+                        if ($errItem -and $errItem.Length -gt 0) {
+                            try {
+                                Move-Item -LiteralPath $smtErrLog -Destination ($smtErrLog + '.prev') -Force -ErrorAction Stop
+                            } catch {
+                                Write-Alert -component 'smt-pda-8860' -level 'warn' -detail ('could not rotate smt-pda.err.log: ' + $_.Exception.Message)
+                            }
+                        }
+                    }
+                    if (Test-Path -LiteralPath $smtOutLog -PathType Leaf) {
+                        $outItem = Get-Item -LiteralPath $smtOutLog -ErrorAction SilentlyContinue
+                        if ($outItem -and $outItem.Length -gt 10485760) {
+                            try {
+                                Move-Item -LiteralPath $smtOutLog -Destination ($smtOutLog + '.prev') -Force -ErrorAction Stop
+                            } catch {
+                                Write-Alert -component 'smt-pda-8860' -level 'warn' -detail ('could not rotate smt-pda.out.log: ' + $_.Exception.Message)
+                            }
+                        }
+                    }
+                    $env:PYTHONUTF8 = '1'
+                    $env:PYTHONIOENCODING = 'utf-8'
+                    if ($smtStateDirOverride) {
+                        $env:ERP_STATE_DIR = $smtStateDir
+                        $env:SMT_STATE_DB = Join-Path $smtStateDir 'smt.sqlite3'
+                    }
+                    $srvArg = if ($smtSrv -match '\s') { '"{0}"' -f $smtSrv } else { $smtSrv }
+                    $sessArg = if ($smtSess -match '\s') { '"{0}"' -f $smtSess } else { $smtSess }
+                    $smtWorkDir = Split-Path -Path $smtSrv -Parent
+                    $smtProc = Start-Process -FilePath $smtPy `
+                        -ArgumentList @('-u', '-X', 'utf8', $srvArg, '--host', '0.0.0.0', '--port', '8860', '--commit', '--session-file', $sessArg) `
+                        -WorkingDirectory $smtWorkDir `
+                        -WindowStyle Hidden -PassThru `
+                        -RedirectStandardOutput $smtOutLog `
+                        -RedirectStandardError $smtErrLog
+                    Write-Log ("smt-pda started pid={0}" -f $smtProc.Id)
+                    for ($i = 0; $i -lt 10; $i++) {
+                        Start-Sleep -Seconds 1
+                        $smtListeners = @(Get-NetTCPConnection -State Listen -LocalPort 8860 -ErrorAction SilentlyContinue)
+                        $smtListener = $smtListeners | Select-Object -First 1
+                        if ($smtListener -or $smtProc.HasExited) { break }
+                    }
+                    if ((-not $smtListener) -and $smtProc.HasExited) {
+                        Write-Log ("smt-pda exited early exitCode={0}" -f $smtProc.ExitCode)
+                    }
+                } catch {
+                    $smtDepError = 'start failed: ' + $_.Exception.Message
+                } finally {
+                    $env:PYTHONUTF8 = $prevSmtPyUtf8
+                    $env:PYTHONIOENCODING = $prevSmtPyEnc
+                    $env:ERP_STATE_DIR = $prevSmtStateDir
+                    $env:SMT_STATE_DB = $prevSmtStateDb
+                }
+            }
+        }
+        if ($smtDepError) {
+            $smtStatus = 'False'
+            Add-Failure 'smt-pda-8860' $smtDepError
+        } else {
+            $smtHealth = @{ Ok = $false; Error = 'port 8860 not listening' }
+            $smtOwnerOk = $true
+            $smtOwnerErr = ''
+            if ($smtListener) {
+                $boundAny = @($smtListeners | Where-Object { $_.LocalAddress -in @('0.0.0.0', '::') })
+                if ($boundAny.Count -eq 0) {
+                    $smtOwnerOk = $false
+                    $addrs = ($smtListeners | ForEach-Object { $_.LocalAddress } | Select-Object -Unique) -join ','
+                    $smtOwnerErr = "port 8860 bound to non-LAN address ($addrs)"
+                } else {
+                    $smtListener = $boundAny | Select-Object -First 1
+                    $ownerProc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $smtListener.OwningProcess) -ErrorAction SilentlyContinue
+                    if ($ownerProc -and ($ownerProc.CommandLine -notlike '*smt-pda*server.py*')) {
+                        $smtOwnerOk = $false
+                        $smtOwnerErr = "port 8860 owned by unexpected pid=$($smtListener.OwningProcess) cmd=$($ownerProc.CommandLine)"
+                    }
+                }
+                if ($smtOwnerOk) {
+                    # Timeout 12s covers cold-start serial QMS SMB share probes (2x3s) plus erp-exec ping.
+                    $smtHealth = Test-HttpHealth -Urls @('http://127.0.0.1:8860/api/health') -TimeoutMs 12000 -RequireJsonOk
+                    if ($smtHealth.Ok) {
+                        try {
+                            $smtBody = $smtHealth.Body | ConvertFrom-Json
+                            if ([string]$smtBody.mode -ne 'commit') {
+                                $smtHealth = @{ Ok = $false; Error = ("unexpected mode={0}" -f $smtBody.mode) }
+                            } elseif ($smtBody.erp_ping.ok -ne $true) {
+                                $smtHealth = @{ Ok = $false; Error = ("erp_ping.ok!=true ({0})" -f (ConvertTo-Json -InputObject $smtBody.erp_ping -Compress)) }
+                            } elseif ($smtBody.qms_shares_ok -ne $true) {
+                                Write-Alert -component 'smt-pda-8860' -level 'warn' -detail 'qms_shares_ok is false (ERP still healthy)'
+                            }
+                        } catch {
+                            $smtHealth = @{ Ok = $false; Error = ('invalid /api/health json: ' + $_.Exception.Message) }
+                        }
+                    }
+                }
+            }
+            if ($smtOwnerOk -and $smtHealth.Ok) {
+                $smtStatus = 'True'
+                Write-Log "smt-pda healthy pid=$($smtListener.OwningProcess) status=$($smtHealth.StatusCode) mode=commit erp_ping=ok"
+            } else {
+                $smtErrTail = ''
+                if (Test-Path -LiteralPath $smtErrLog -PathType Leaf) {
+                    try { $smtErrTail = ' errTail=' + ((Get-Content -LiteralPath $smtErrLog -Tail 5 -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' | ') } catch { }
+                }
+                $smtDetail = if (-not $smtOwnerOk) { $smtOwnerErr } else { $smtHealth.Error }
+                $smtStatus = 'False'
+                Add-Failure 'smt-pda-8860' ($smtDetail + $smtErrTail)
+            }
+        }
+    } else {
+        Write-Alert -component 'smt-pda-8860' -level 'warn' -detail "skipped: missing $smtSrv"
+    }
+
+    Write-Log ("status robot-receiver={0} pulsar={1} erp-exec={2} engram={3} tool-gateway={4} meeting-web={5} meeting-tunnel={6} track-a-browser={7} smt-pda={8} failures={9}" -f $robotOk, $pulsarHealth.Ok, $erpPipe.Ok, $engramHealth.Ok, $gwHealth.Ok, $meetingHealth.Ok, $meetingFunnelOk, $browserStatus, $smtStatus, $failures.Count)
     if ($failures.Count -gt 0) {
         Write-Alert -component 'stack-summary' -level 'error' -detail ($failures -join '; ')
         exit 1
