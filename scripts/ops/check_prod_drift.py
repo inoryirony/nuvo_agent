@@ -75,7 +75,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("erp-pilot", "scripts/ops/start_dws_robot_receiver.py", r"D:\work\erp-pilot\scripts\start_dws_robot_receiver.py"),
     DriftMapping("erp-pilot", "scripts/ops/start_tool_gateway.py", r"D:\work\erp-pilot\scripts\start_tool_gateway.py"),
     DriftMapping("erp-pilot", "scripts/ops/engram_dream_helper.py", r"D:\work\erp-pilot\scripts\engram_dream_helper.py"),
-    # kept Pi runtime extensions (9 files incl. lan_share_guard.ts; 11 legacy business .ts migrated to 8891 Python adapters)
+    # kept Pi runtime extensions + Track A daemon (10 files incl. lan_share_guard.ts & track_a_daemon.py; 11 legacy business .ts migrated to 8891 Python adapters)
     DriftMapping("extensions", "extensions/agent_features.ts", r"D:\work\erp-pilot\agent-home\extensions\agent_features.ts"),
     DriftMapping("extensions", "extensions/audio_transcribe_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\audio_transcribe_tool.ts"),
     DriftMapping("extensions", "extensions/browser_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\browser_tool.ts"),
@@ -84,6 +84,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("extensions", "extensions/engram_memory_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\engram_memory_tool.ts"),
     DriftMapping("extensions", "extensions/lan_share_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\lan_share_guard.ts"),
     DriftMapping("extensions", "extensions/shell_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\shell_guard.ts"),
+    DriftMapping("extensions", "extensions/track_a_daemon.py", r"D:\work\erp-pilot\browser\track_a_daemon.py"),
     DriftMapping("extensions", "extensions/web_search_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\web_search_tool.ts"),
     # active host DWS prompts (15 files)
     DriftMapping("prompts-dws", "prompts/host/dws/00-shared.md", r"D:\work\erp-pilot\prompts\dws\00-shared.md"),

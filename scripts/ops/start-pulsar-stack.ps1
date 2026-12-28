@@ -396,7 +396,67 @@ try {
         Add-Failure 'meeting-assistant-8826' $mDetail
     }
 
-    Write-Log ("status robot-receiver={0} pulsar={1} erp-exec={2} engram={3} tool-gateway={4} meeting-web={5} meeting-tunnel={6} failures={7}" -f $robotOk, $pulsarHealth.Ok, $erpPipe.Ok, $engramHealth.Ok, $gwHealth.Ok, $meetingHealth.Ok, $meetingFunnelOk, $failures.Count)
+    # 7) Track A persistent browser daemon (127.0.0.1:18924, Interactive Session 1 outside worker Job Objects)
+    $browserDir = Join-Path $root 'browser'
+    $browserPy = Join-Path $browserDir '.venv\Scripts\python.exe'
+    $browserDaemon = Join-Path $browserDir 'track_a_daemon.py'
+    $browserStatus = 'skipped'
+    if ((Test-Path -LiteralPath $browserPy) -and (Test-Path -LiteralPath $browserDaemon)) {
+        $browserListener = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $browserListener) {
+            $prevBrowserDir = $env:NUVO_BROWSER_DIR
+            $prevSecretsDir = $env:NUVO_SECRETS_DIR
+            $prevPyUtf8 = $env:PYTHONUTF8
+            try {
+                $env:NUVO_BROWSER_DIR = $browserDir
+                $env:NUVO_SECRETS_DIR = Join-Path $root 'secrets'
+                $env:PYTHONUTF8 = '1'
+                $daemonArg = if ($browserDaemon -match '\s') { '"{0}"' -f $browserDaemon } else { $browserDaemon }
+                Start-Process -FilePath $browserPy `
+                    -ArgumentList @('-u', '-X', 'utf8', $daemonArg) `
+                    -WorkingDirectory $browserDir `
+                    -WindowStyle Hidden `
+                    -RedirectStandardOutput (Join-Path $browserDir 'track_a_daemon.out.log') `
+                    -RedirectStandardError (Join-Path $browserDir 'track_a_daemon.err.log') | Out-Null
+                Write-Log 'track-a-browser started'
+                for ($i = 0; $i -lt 10; $i++) {
+                    Start-Sleep -Seconds 1
+                    $browserListener = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($browserListener) { break }
+                }
+            } catch {
+                Add-Failure 'track-a-browser-18924' ('start failed: ' + $_.Exception.Message)
+            } finally {
+                $env:NUVO_BROWSER_DIR = $prevBrowserDir
+                $env:NUVO_SECRETS_DIR = $prevSecretsDir
+                $env:PYTHONUTF8 = $prevPyUtf8
+            }
+        }
+        $browserHealth = @{ Ok = $false; Error = 'port 18924 not listening' }
+        if ($browserListener) {
+            $browserHealth = Test-HttpHealth -Urls @('http://127.0.0.1:18924/health') -TimeoutMs 6000 -RequireJsonOk
+        }
+        if ($browserHealth.Ok) {
+            $browserStatus = 'True'
+            Write-Log "track-a-browser healthy pid=$($browserListener.OwningProcess) status=$($browserHealth.StatusCode)"
+        } elseif ($browserListener -and ([string]$browserHealth.Error -match 'timed out|timeout|超时')) {
+            # Single-threaded Playwright daemon may be busy on a long /open, /script, or SMS wait while listener PID is alive
+            $browserStatus = 'Busy'
+            Write-Log "track-a-browser busy pid=$($browserListener.OwningProcess) detail=$($browserHealth.Error)"
+        } else {
+            $errLog = Join-Path $browserDir 'track_a_daemon.err.log'
+            $errTail = ''
+            if (Test-Path -LiteralPath $errLog -PathType Leaf) {
+                try { $errTail = ' errTail=' + ((Get-Content -LiteralPath $errLog -Tail 5 -ErrorAction SilentlyContinue) -join ' | ') } catch { }
+            }
+            $browserStatus = 'False'
+            Add-Failure 'track-a-browser-18924' ($browserHealth.Error + $errTail)
+        }
+    } else {
+        Write-Log "track-a-browser skipped (missing $browserPy or $browserDaemon)"
+    }
+
+    Write-Log ("status robot-receiver={0} pulsar={1} erp-exec={2} engram={3} tool-gateway={4} meeting-web={5} meeting-tunnel={6} track-a-browser={7} failures={8}" -f $robotOk, $pulsarHealth.Ok, $erpPipe.Ok, $engramHealth.Ok, $gwHealth.Ok, $meetingHealth.Ok, $meetingFunnelOk, $browserStatus, $failures.Count)
     if ($failures.Count -gt 0) {
         Write-Alert -component 'stack-summary' -level 'error' -detail ($failures -join '; ')
         exit 1

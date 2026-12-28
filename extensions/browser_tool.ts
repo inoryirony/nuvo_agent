@@ -52,23 +52,40 @@ async function isDaemonAlive(): Promise<boolean> {
 const REQUIRED_EVAL_ARGS = 2;
 let evalArgsSupport = -1; // -1 未探测，0 不支持，2 支持
 
-async function ensureEvalArgsSupport(): Promise<void> {
-	if (evalArgsSupport === REQUIRED_EVAL_ARGS) return;
+const REQUIRED_WEB_SECRETS = 1;
+let webSecretsSupport = -1;
+
+async function ensureDaemonCapabilities(): Promise<Record<string, unknown>> {
 	await ensureDaemon();
 	try {
 		const res = await fetch(`${BASE_URL}/health`, { signal: AbortSignal.timeout(3000) });
 		const health = (await res.json()) as Record<string, unknown>;
-		const cap = Number(health.eval_args ?? 0);
-		evalArgsSupport = cap;
-		if (cap < REQUIRED_EVAL_ARGS) {
-			throw new Error(
-				`Track A 守护进程过旧（eval_args=${cap}），无法透传 args。请重启守护进程以加载新版 ${DAEMON_SCRIPT}（taskkill /F /PID <pid> 后会自动重拉）。`,
-			);
-		}
+		evalArgsSupport = Number(health.eval_args ?? 0);
+		webSecretsSupport = Number(health.web_secrets_supported ?? 0);
+		return health;
 	} catch (e) {
 		const msg = e instanceof Error ? e.message : String(e);
-		if (msg.includes("守护进程过旧")) throw e;
 		throw new Error("无法读取 Track A /health: " + msg);
+	}
+}
+
+async function ensureEvalArgsSupport(): Promise<void> {
+	if (evalArgsSupport === REQUIRED_EVAL_ARGS) return;
+	await ensureDaemonCapabilities();
+	if (evalArgsSupport < REQUIRED_EVAL_ARGS) {
+		throw new Error(
+			`Track A 守护进程过旧（eval_args=${evalArgsSupport}），无法透传 args。请重启守护进程以加载新版 ${DAEMON_SCRIPT}（taskkill /F /PID <pid> 后会自动重拉）。`,
+		);
+	}
+}
+
+async function ensureWebSecretsSupport(): Promise<void> {
+	if (webSecretsSupport >= REQUIRED_WEB_SECRETS) return;
+	await ensureDaemonCapabilities();
+	if (webSecretsSupport < REQUIRED_WEB_SECRETS) {
+		throw new Error(
+			`Track A 守护进程过旧（web_secrets_supported=${webSecretsSupport}），不支持 list_secrets/fill_secret。请重启守护进程以加载新版 ${DAEMON_SCRIPT}。`,
+		);
 	}
 }
 
@@ -294,7 +311,8 @@ export default function nuvoTrackABrowserExtension(pi: MinimalExtensionAPI): voi
 		name: "browser_open",
 		label: "轨道A：打开持久化浏览器页面",
 		description:
-			"轨道 A（80% 常规网页与登录后价格表）：启动或复用持久化有头 Patchright 浏览器（固定本地 user_data_dir，保留人工登录后的 Cookie 与会话），打开目标 URL 并返回简化交互 DOM（@eN）与页面截图。" +
+			"轨道 A（80% 常规网页与登录后价格表）：启动或复用常驻于宿主机 Session 1 的持久化有头 Patchright 浏览器（127.0.0.1:18924 跨轮保活不关窗，固定本地 user_data_dir 保留 Cookie 与会话），打开目标 URL 并返回简化交互 DOM（@eN）与页面截图。" +
+			"遇登录页先用 browser_act(action='list_secrets') 检查本机是否已录入 DPAPI 网站凭证；已录入则用 browser_act(action='fill_secret', ...) 按 origin 校验安全回填（严禁向用户索要明文密码）。" +
 			"若目标页出现图形验证码或短信验证码，直接用 browser_captcha 自己识别并填写，不要停下来等人工登录：" +
 			"image 取图后自己看图识别，fill 写回，识别失败就 click 换一张重试，短信码用 action='sms' 轮询页面读出，然后照常继续取数。" +
 			"登录成功后 Cookie 持久保留在同一 profile，后续直接复用。" +
@@ -354,8 +372,10 @@ export default function nuvoTrackABrowserExtension(pi: MinimalExtensionAPI): voi
 		name: "browser_act",
 		label: "轨道A：执行网页交互动作",
 		description:
-			"在轨道 A 有头浏览器中执行单步动作：click / dblclick / hover / fill / type / press / select / scroll / wait / back / reload / new_tab / switch_tab / close_tab。" +
-			"优先使用最近一次 snapshot 返回的 @eN 引用定位元素；执行后自动返回最新简化 DOM、截图以及新截获的 API 响应与下载文件。",
+			"在轨道 A 有头浏览器中执行单步动作：click / dblclick / hover / fill / type / press / select / scroll / wait / back / reload / new_tab / switch_tab / close_tab / eval / list_secrets / fill_secret。" +
+			"优先使用最近一次 snapshot 返回的 @eN 引用定位元素；list_secrets 仅返回本机 DPAPI 网站凭证元数据（不含密码，不附带 DOM/截图）；" +
+			"fill_secret 在页面顶层 frame 对 origin（协议+域名+端口）与运行时 input.type 原子校验后直接填入用户名或密码（避免密码意外进模型上下文；注意页面本身仍受不可信文本边界约束）。" +
+			"普通交互动作执行后自动返回最新简化 DOM、截图以及新截获的 API 响应与下载文件。",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -379,6 +399,8 @@ export default function nuvoTrackABrowserExtension(pi: MinimalExtensionAPI): voi
 						"switch_tab",
 						"close_tab",
 						"eval",
+						"list_secrets",
+						"fill_secret",
 					],
 					description: "动作类型",
 				},
@@ -387,6 +409,16 @@ export default function nuvoTrackABrowserExtension(pi: MinimalExtensionAPI): voi
 				text: { type: "string", description: "可选按可见文本匹配元素" },
 				value: { type: "string", description: "fill/type 输入内容、select 选项文本、或 new_tab 的 URL" },
 				key: { type: "string", description: "press 按键名，如 'Enter'、'Escape'、'Control+a'" },
+				secret_name: { type: "string", description: "action='fill_secret' 时的凭证短名（如 'arena'，仅 [a-z0-9_-]）" },
+				secret_field: {
+					type: "string",
+					enum: ["password", "username"],
+					description: "action='fill_secret' 时填充字段，默认 'password'（仅允许写入对应 DOM 输入框类型）",
+				},
+				auto_submit: { type: "boolean", description: "action='fill_secret' 填充后是否自动提交（password 默认 true，username 默认 false）" },
+				submit_ref: { type: "string", description: "action='fill_secret' 可选提交按钮引用（如 '@e8'）" },
+				submit_selector: { type: "string", description: "action='fill_secret' 可选提交按钮 CSS 选择器" },
+				submit_text: { type: "string", description: "action='fill_secret' 可选提交按钮可见文本" },
 				delta_y: { type: "integer", description: "scroll 纵向滚动像素（正数向下，负数向上），默认 600" },
 				wait_ms: { type: "integer", description: "动作后等待毫秒数，默认 800" },
 				tab_index: { type: "integer", description: "可选标签页序号" },
@@ -395,7 +427,35 @@ export default function nuvoTrackABrowserExtension(pi: MinimalExtensionAPI): voi
 		},
 		async execute(_toolCallId: string, params: Record<string, unknown>): Promise<ToolResult> {
 			try {
+				if (params.action === "list_secrets" || params.action === "fill_secret") {
+					await ensureWebSecretsSupport();
+				}
 				const data = await daemonPost("/act", params);
+				if (params.action === "list_secrets") {
+					if (!Array.isArray(data.secrets)) {
+						throw new Error("invalid /act list_secrets response: missing secrets array");
+					}
+					const items = data.secrets as Array<Record<string, unknown>>;
+					const lines =
+						items.length === 0
+							? ["本机暂无已录入的 DPAPI 网站凭证。如需自动重登，请在 AI 主机桌面运行 D:\\work\\erp-pilot\\scripts\\enroll-web-cred.cmd。"]
+							: [
+									`【本机已录入 DPAPI 网站凭证：${items.length} 条（不含明文密码）】`,
+									...items.map((s) => {
+										const origin = String(s.origin || "");
+										const allowed = Array.isArray(s.allowed_origins)
+											? s.allowed_origins.map((x) => String(x || "")).filter((x) => x && x !== origin)
+											: [];
+										const extra = allowed.length > 0 ? ` | allowed=${allowed.join(",")}` : "";
+										const updated = s.updated_at ? ` | updated=${String(s.updated_at)}` : "";
+										return `- ${String(s.name || "")} | origin=${origin}${extra} | user=${String(s.username_hint || "")} | dpapi=${s.has_dpapi ? "ok" : "missing"}${updated}`;
+									}),
+								];
+					return { content: [{ type: "text", text: lines.join("\n") }], details: { count: items.length, ok: true } };
+				}
+				if (params.action === "fill_secret") {
+					return formatSnapshotResult(data, "【安全凭证填充完成】");
+				}
 				return formatSnapshotResult(data, `【动作完成: ${String(params.action)}】`);
 			} catch (e) {
 				return errResult(e instanceof Error ? e.message : String(e));
