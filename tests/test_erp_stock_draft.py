@@ -1585,3 +1585,167 @@ def test_check_stock_skips_ensure_session_while_writes_keep_guardrail(
             mod.handle_request({"action": write_action, "caller": mll_caller, "arguments": extra_args})
         assert exc.value.code == "ERP_SESSION_ERROR"
         assert "protected operator mll" in exc.value.message
+
+
+def test_stock_draft_2013_client_no_forwarded_and_tamper_protected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "ensure_session", lambda bh, db: tmp_path / f"{bh}.json")
+    monkeypatch.setattr(mod, "query_recent_docs", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        mod,
+        "query_stock",
+        lambda sf, db, wh, items: {
+            "N712WALPED2AQ": mod.StockSnapshot("N712WALPED2AQ", Decimal("234"), Decimal("0")),
+        },
+    )
+    captured: list[dict[str, Any]] = []
+
+    def _fake_write(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return {"account_no": "f202605999" if kwargs["commit"] else "", "raw_output": "OK f202605999"}
+
+    monkeypatch.setattr(mod, "run_stock_new", _fake_write)
+
+    spec_props = mod.describe_tools()["tools"][2]["inputSchema"]["properties"]
+    assert "client_no" in spec_props
+
+    base_args = {
+        "database": "newnuvo",
+        "event_no": "2013",
+        "warehouse": "01",
+        "client_no": "20093",
+        "items": [{"item_no": "N712WALPED2AQ", "qty": 108, "plan_xh": "973229"}],
+    }
+    dry = mod.handle_request(
+        {"action": "stock_draft", "caller": _caller_turn(CALLER, "turn-1"), "arguments": {**base_args, "commit": False}},
+        now_ts=1_700_000_000,
+    )
+    assert dry["ok"] is True
+    assert dry["client_no"] == "20093"
+    assert dry["dept_no"] == ""
+    assert captured[-1]["client_no"] == "20093"
+    assert captured[-1]["dept_no"] == ""
+
+    token = dry["preview_token"]
+    with pytest.raises(mod.AdapterError) as exc_tamper:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": _caller_turn(CALLER, "turn-2"),
+                "arguments": {
+                    **base_args,
+                    "client_no": "00300",
+                    "commit": True,
+                    "preview_token": token,
+                    "note": "tamper test",
+                },
+            },
+            now_ts=1_700_000_010,
+        )
+    assert exc_tamper.value.code == "PREVIEW_MISMATCH"
+
+    with pytest.raises(mod.AdapterError) as exc_drop:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": _caller_turn(CALLER, "turn-2"),
+                "arguments": {
+                    **{k: v for k, v in base_args.items() if k != "client_no"},
+                    "commit": True,
+                    "preview_token": token,
+                    "note": "drop client_no test",
+                },
+            },
+            now_ts=1_700_000_010,
+        )
+    assert exc_drop.value.code == "PREVIEW_MISMATCH"
+
+    committed = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": _caller_turn(CALLER, "turn-2"),
+            "arguments": {
+                **base_args,
+                "commit": True,
+                "preview_token": token,
+                "note": "王晓连确认 K车间 20093",
+            },
+        },
+        now_ts=1_700_000_010,
+    )
+    assert committed["ok"] is True
+    assert committed["mode"] == "commit"
+    assert committed["client_no"] == "20093"
+    assert captured[-1]["client_no"] == "20093"
+
+    # Reverse tamper: dry-run without client_no cannot commit with client_no; empty/whitespace matches
+    no_client_args = {k: v for k, v in base_args.items() if k != "client_no"}
+    dry_empty = mod.handle_request(
+        {"action": "stock_draft", "caller": _caller_turn(CALLER, "turn-3"), "arguments": {**no_client_args, "commit": False}},
+        now_ts=1_700_000_020,
+    )
+    with pytest.raises(mod.AdapterError) as exc_add:
+        mod.handle_request(
+            {
+                "action": "stock_draft",
+                "caller": _caller_turn(CALLER, "turn-4"),
+                "arguments": {**base_args, "commit": True, "preview_token": dry_empty["preview_token"], "note": "add client_no"},
+            },
+            now_ts=1_700_000_030,
+        )
+    assert exc_add.value.code == "PREVIEW_MISMATCH"
+    commit_ws = mod.handle_request(
+        {
+            "action": "stock_draft",
+            "caller": _caller_turn(CALLER, "turn-4"),
+            "arguments": {**no_client_args, "client_no": "   ", "commit": True, "preview_token": dry_empty["preview_token"], "note": "blank equiv"},
+        },
+        now_ts=1_700_000_030,
+    )
+    assert commit_ws["ok"] is True and commit_ws["client_no"] == ""
+
+    # Invalid client_no types/values rejected
+    for bad in (20093, True, ["20093"], "-bad", "20093;DROP", "A" * 21):
+        with pytest.raises(mod.AdapterError) as exc_bad:
+            mod.handle_request(
+                {"action": "stock_draft", "caller": _caller_turn(CALLER, "turn-5"), "arguments": {**no_client_args, "client_no": bad, "commit": False}},
+                now_ts=1_700_000_040,
+            )
+        assert exc_bad.value.code == "INVALID_ARG", f"expected INVALID_ARG for {bad!r}"
+
+
+def test_run_stock_new_forwards_client_no_into_tx_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_env(monkeypatch, tmp_path)
+    erp_dir = tmp_path / "sksoft-erp"
+    erp_dir.mkdir(exist_ok=True)
+    (erp_dir / "erp.ps1").write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setenv("NUVO_ERP_ROOT", str(erp_dir))
+    seen_sql: list[str] = []
+
+    def _fake_ps(_ps1: Path, ps_args: list[str]) -> tuple[int, str, str]:
+        plan_path = Path(ps_args[ps_args.index("-PlanFile") + 1])
+        payload = json.loads(plan_path.read_text(encoding="utf-8"))
+        seen_sql.extend(payload["stmts"])
+        return 0, "[dry-run] rolled back\n", ""
+
+    monkeypatch.setattr(mod, "run_powershell", _fake_ps)
+    mod.run_stock_new(
+        event_no="2013",
+        session_file=tmp_path / "wxl.json",
+        database="newnuvo",
+        warehouse="01",
+        dept_no="",
+        client_no="20093",
+        items_arg="N712WALPED2AQ:108:973229",
+        dj_no="",
+        by_man="",
+        commit=False,
+        note="",
+    )
+    joined = "\n".join(seen_sql)
+    assert "cg_supply_info WHERE client_no='20093'" in joined
+    assert ", client_no)" in joined

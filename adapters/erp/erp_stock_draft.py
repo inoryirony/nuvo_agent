@@ -98,6 +98,7 @@ MAX_BYTES_NOTE = 200
 # never allow '..' or shell/SQL/ConvertFrom-Items delimiter characters.
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 _SAFE_SHORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$")
+_SAFE_CLIENT_NO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$")
 _FORBIDDEN_TEXT_CHARS = frozenset({"'", '"', "`", "$", "\\", ";", ",", ":", "~"})
 _SENTINEL_PREFIX = "NUVO_STK~"
 _SENTINEL_SUFFIX = "END"
@@ -342,7 +343,7 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
             "account exists for today or yesterday (dj_no: last 30 days) - void the old doc first, "
             "never duplicate drafts, "
             "enforces ERP xt_yhqx menu permissions, and requires two-phase preview_token "
-            "confirmation bound to event_no, po_no, allow_shortage, and order payload. "
+            "confirmation bound to event_no, warehouse, dept_no, client_no, po_no, allow_shortage, and order payload. "
             "When stock is insufficient, the employee must ask the business approver "
             "(业务审批负责人) for release (business approval, not an ERP menu permission)."
         ),
@@ -366,6 +367,15 @@ def _stock_draft_tool_spec() -> dict[str, Any]:
                 "dept_no": {
                     "type": "string",
                     "description": "Department code (optional).",
+                },
+                "client_no": {
+                    "type": "string",
+                    "description": (
+                        "Outsourcing unit / supplier code in cg_supply_info (optional). "
+                        "For 2013 outsourcing issue, 1013 outsourcing return, and 2009 purchase return, "
+                        "the ERP UI labels this field '发生部门/外协单位' — pass client_no and leave dept_no empty "
+                        "(e.g. '20093' for K车间, '00300' for 浙江纳睿科技有限公司)."
+                    ),
                 },
                 "dj_no": {
                     "type": "string",
@@ -438,6 +448,19 @@ def _validate_optional_short_code(name: str, raw: Any) -> str:
         return ""
     if ".." in val or not _SAFE_SHORT_RE.match(val):
         raise AdapterError("INVALID_ARG", f"Invalid {name}: {val!r}")
+    return val
+
+
+def _validate_optional_client_no(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise AdapterError("INVALID_ARG", f"Invalid client_no: {raw!r}")
+    val = raw.strip()
+    if not val:
+        return ""
+    if not _SAFE_CLIENT_NO_RE.match(val):
+        raise AdapterError("INVALID_ARG", f"Invalid client_no: {val!r}")
     return val
 
 
@@ -581,12 +604,13 @@ def _preview_payload_dict(
     dept_no: str,
     dj_no: str,
     by_man: str,
+    client_no: str = "",
     po_no: str = "",
     allow_shortage: bool = False,
     shortage_sig: list[list[str]] | None = None,
     items_arg: str,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "principal": str(caller.get("principal") or ""),
         "contact_id": str(caller.get("contact_id") or ""),
         "database": database,
@@ -601,6 +625,9 @@ def _preview_payload_dict(
         "shortage_sig": shortage_sig if allow_shortage and shortage_sig else [],
         "items_arg": items_arg,
     }
+    if client_no:
+        payload["client_no"] = client_no
+    return payload
 
 
 def _preview_payload_digest(
@@ -613,6 +640,7 @@ def _preview_payload_digest(
     dept_no: str,
     dj_no: str,
     by_man: str,
+    client_no: str = "",
     po_no: str = "",
     allow_shortage: bool = False,
     shortage_sig: list[list[str]] | None = None,
@@ -628,6 +656,7 @@ def _preview_payload_digest(
             dept_no=dept_no,
             dj_no=dj_no,
             by_man=by_man,
+            client_no=client_no,
             po_no=po_no,
             allow_shortage=allow_shortage,
             shortage_sig=shortage_sig,
@@ -646,6 +675,7 @@ def mint_preview_token(
     dept_no: str,
     dj_no: str,
     by_man: str,
+    client_no: str = "",
     po_no: str = "",
     allow_shortage: bool = False,
     shortage_sig: list[list[str]] | None = None,
@@ -662,6 +692,7 @@ def mint_preview_token(
         dept_no=dept_no,
         dj_no=dj_no,
         by_man=by_man,
+        client_no=client_no,
         po_no=po_no,
         allow_shortage=allow_shortage,
         shortage_sig=shortage_sig,
@@ -705,6 +736,7 @@ def verify_and_consume_preview_token(
     dept_no: str,
     dj_no: str,
     by_man: str,
+    client_no: str = "",
     po_no: str = "",
     allow_shortage: bool = False,
     shortage_sig: list[list[str]] | None = None,
@@ -721,6 +753,7 @@ def verify_and_consume_preview_token(
         dept_no=dept_no,
         dj_no=dj_no,
         by_man=by_man,
+        client_no=client_no,
         po_no=po_no,
         allow_shortage=allow_shortage,
         shortage_sig=shortage_sig,
@@ -1003,6 +1036,7 @@ def run_stock_new(
     items_arg: str,
     dj_no: str,
     by_man: str,
+    client_no: str = "",
     po_no: str = "",
     commit: bool,
     note: str,
@@ -1024,6 +1058,7 @@ def run_stock_new(
             warehouse=warehouse,
             items=parsed_items,
             dept_no=dept_no,
+            client_no=client_no,
             dj_no=dj_no,
             by_man=by_man,
             po_no=po_no,
@@ -1094,6 +1129,7 @@ def _handle_stock_draft(
     event_no_raw: Any,
     warehouse: str,
     dept_no: str,
+    client_no: str = "",
     token_prefix: str,
     ensure_session_fn: Callable[[str, str], Path],
     query_stock_fn: Callable[[Path, str, str, list[str]], dict[str, StockSnapshot]],
@@ -1154,6 +1190,7 @@ def _handle_stock_draft(
                 dept_no=dept_no,
                 dj_no=dj_no,
                 by_man=by_man,
+                client_no=client_no,
                 po_no=po_no,
                 allow_shortage=False,
                 shortage_sig=[],
@@ -1279,6 +1316,7 @@ def _handle_stock_draft(
         dept_no=dept_no,
         dj_no=dj_no,
         by_man=by_man,
+        client_no=client_no,
         po_no=po_no,
         allow_shortage=allow_shortage,
         shortage_sig=shortage_sig,
@@ -1301,6 +1339,7 @@ def _handle_stock_draft(
                 warehouse=warehouse,
                 items=parse_stock_items_arg(items_arg),
                 dept_no=dept_no,
+                client_no=client_no,
                 dj_no=dj_no,
                 by_man=by_man,
                 po_no=po_no,
@@ -1317,6 +1356,7 @@ def _handle_stock_draft(
         database=database,
         warehouse=warehouse,
         dept_no=dept_no,
+        client_no=client_no,
         items_arg=items_arg,
         dj_no=dj_no,
         by_man=by_man,
@@ -1360,6 +1400,7 @@ def _handle_stock_draft(
         "database": database,
         "warehouse": warehouse,
         "dept_no": dept_no,
+        "client_no": client_no,
         "dj_no": dj_no,
         "po_no": po_no,
         "operator": bh,
@@ -1469,6 +1510,7 @@ def handle_request(
             raise AdapterError("INVALID_ARG", "warehouse is required for stock_draft")
         warehouse = _validate_short_code("warehouse", raw_wh, "")
         dept_no = _validate_optional_short_code("dept_no", args.get("dept_no"))
+        client_no = _validate_optional_client_no(args.get("client_no"))
         return _handle_stock_draft(
             action=action,
             args=args,
@@ -1478,6 +1520,7 @@ def handle_request(
             event_no_raw=args.get("event_no"),
             warehouse=warehouse,
             dept_no=dept_no,
+            client_no=client_no,
             token_prefix="pstock",
             ensure_session_fn=ensure_fn,
             query_stock_fn=query_fn,

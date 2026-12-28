@@ -1364,6 +1364,7 @@ def build_stock_new_plan(
     warehouse: str,
     items: list[dict[str, Any]],
     dept_no: str = "",
+    client_no: str = "",
     dj_no: str = "",
     by_man: str = "",
     po_no: str = "",
@@ -1390,6 +1391,11 @@ def build_stock_new_plan(
         validate_no_forbidden_chars("dept_no", dept)
         validate_cp936_field("dept_no", dept, 16)
 
+    client = str(client_no or "").strip()
+    if client:
+        validate_no_forbidden_chars("client_no", client)
+        validate_cp936_field("client_no", client, 20)
+
     bm = str(by_man or "").strip()
     if bm:
         validate_no_forbidden_chars("by_man", bm)
@@ -1399,6 +1405,9 @@ def build_stock_new_plan(
     if po:
         validate_no_forbidden_chars("po_no", po)
         validate_cp936_field("po_no", po, 20)
+
+    if ev == "1001" and po and client:
+        raise ValueError("cannot specify both client_no and po_no for event_no 1001")
 
     def_loc = str(default_location or "").strip()
     if def_loc:
@@ -1419,6 +1428,9 @@ def build_stock_new_plan(
     if dj:
         hdr_cols += ", dj_no"
         sel_vals += f", {sql_lit(dj)}"
+    if client:
+        hdr_cols += ", client_no"
+        sel_vals += f", {sql_lit(client)}"
     if dept:
         hdr_cols += ", dept_no"
         sel_vals += f", {sql_lit(dept)}"
@@ -1520,6 +1532,12 @@ def build_stock_new_plan(
             "ROLLBACK TRAN; RETURN END",
         ]
     )
+    if client:
+        stmts.append(
+            f"IF NOT EXISTS (SELECT 1 FROM cg_supply_info WHERE client_no={sql_lit(client)}) "
+            "BEGIN RAISERROR('unknown client_no (check cg_supply_info)', 16, 1); "
+            "ROLLBACK TRAN; RETURN END"
+        )
     if dept:
         stmts.append(
             f"IF NOT EXISTS (SELECT 1 FROM rs_dept WHERE dept_no={sql_lit(dept)}) "

@@ -1419,9 +1419,10 @@ switch($Command.ToLower()){
     $stockHeaderCount = 0
     $stockEventNo = ''
     $stockHasPoClientSync = $false
+    $stockHeaderHasClientNo = $false
     $smtHeaderCount = 0
     $smtSplitCount = 0
-    $stockHdrRe = '^INSERT kc_account_master\(id, event_no, sf_flag, is_tzd, warehouse, kd_man, h_date, i_date, status(?<c1>, dj_no)?(?<c2>, dept_no)?(?<c3>, by_man)?\) SELECT @id, e\.event_no, ''(?<sf>[sf])'', ''n'', ''(?:[^'']|'''')+'', \{\{SESSION_YHMC_LIT\}\}, CONVERT\(datetime, CONVERT\(varchar\(10\), GETDATE\(\), 120\), 120\), GETDATE\(\), ''新单''(?<opts>(?:, ''(?:[^'']|'''')*'')*) FROM kc_event_type e WHERE e\.event_no=''(?<ev>[0-9]{4})''$'
+    $stockHdrRe = '^INSERT kc_account_master\(id, event_no, sf_flag, is_tzd, warehouse, kd_man, h_date, i_date, status(?<c1>, dj_no)?(?<c2>, client_no)?(?<c3>, dept_no)?(?<c4>, by_man)?\) SELECT @id, e\.event_no, ''(?<sf>[sf])'', ''n'', ''(?:[^'']|'''')+'', \{\{SESSION_YHMC_LIT\}\}, CONVERT\(datetime, CONVERT\(varchar\(10\), GETDATE\(\), 120\), 120\), GETDATE\(\), ''新单''(?<opts>(?:, ''(?:[^'']|'''')*'')*) FROM kc_event_type e WHERE e\.event_no=''(?<ev>[0-9]{4})''$'
     $stockMrpSyncRe = '^UPDATE d SET d\.order_no = m\.order_no, d\.custom2 = m\.m_item_no, d\.custom4 = m\.f_item_no FROM kc_account_detail d JOIN kc_mrp m ON RTRIM\(CAST\(m\.id AS varchar\(20\)\)\) = RTRIM\(CAST\(d\.plan_xh AS varchar\(20\)\)\) WHERE d\.id=@id AND ISNULL\(RTRIM\(CAST\(d\.plan_xh AS varchar\(20\)\)\), ''''\) <> ''''$'
     $stockPoClientSyncRe = '^UPDATE m SET m\.client_no = p\.client_no FROM kc_account_master m JOIN cg_stock_master p ON p\.stock_no=''(?:[^'']|'''')+'' WHERE m\.id=@id$'
     $smtNewInsRe = '^INSERT INTO cg_accept_account \(accept_no, record, client_no, stock_no, stock_xh, accept_date, item_no, unit, price, money_code, should_amount, fact_amount, refuse_amount, amount, money, check_info, check_man, check_date, check_result, store_no, store_man, stock_man, invoice_bz, status, remark, custom2\) SELECT @accept_no, [0-9]+, m\.client_no, m\.stock_no, d\.record, ''[0-9]{4}-[0-9]{2}-[0-9]{2}'', d\.item_no, COALESCE\(NULLIF\(RTRIM\(ISNULL\(d\.unit,''''\)\),''''\), RTRIM\(ISNULL\(i\.unit,''''\)\), ''(?:[^'']|'''')*''\), COALESCE\(NULLIF\(d\.price_tax,0\), NULLIF\(d\.price,0\), 0\), COALESCE\(NULLIF\(RTRIM\(ISNULL\(m\.money_code,''''\)\),''''\), ''(?:[^'']|'''')*''\), (?<q>[0-9]+(?:\.[0-9]+)?), \k<q>, 0, \k<q>, ROUND\(COALESCE\(NULLIF\(d\.price_tax,0\), NULLIF\(d\.price,0\), 0\) \* \k<q>, 2\), '''', '''', NULL, ''n'', ''(?:[^'']|'''')+'', '''', COALESCE\(NULLIF\(RTRIM\(ISNULL\(m\.stock_man,''''\)\),''''\), ''(?:[^'']|'''')*''\), ''n'', ''新单'', (?:''(?:[^'']|'''')*''|''(?:PDA扫码收货|PDA批量收货):'' \+ \{\{SESSION_BH_LIT\}\}), ''(?:[^'']|'''')*'' FROM cg_stock_master m WITH \(UPDLOCK, HOLDLOCK\) JOIN cg_stock_detail d WITH \(UPDLOCK, HOLDLOCK\) ON m\.stock_no = d\.stock_no JOIN jc_itemdata i ON d\.item_no = i\.item_no WHERE m\.stock_no=''(?:[^'']|'''')+'' AND d\.record=[0-9]+ AND m\.client_no=''(?:[^'']|'''')+'' AND d\.item_no=''(?:[^'']|'''')+'' AND RTRIM\(ISNULL\(m\.status,''''\)\)=''已确认'' AND RTRIM\(ISNULL\(d\.status,''''\)\) NOT IN \(''已完成'',''已取消'',''中止'',''关闭''\)$'
@@ -1468,8 +1469,9 @@ switch($Command.ToLower()){
             }
             $optColCnt = 0
             if($hm.Groups['c1'].Success){ $optColCnt++ }
-            if($hm.Groups['c2'].Success){ $optColCnt++ }
+            if($hm.Groups['c2'].Success){ $optColCnt++; $stockHeaderHasClientNo = $true }
             if($hm.Groups['c3'].Success){ $optColCnt++ }
+            if($hm.Groups['c4'].Success){ $optColCnt++ }
             $optValCnt = ([regex]::Matches($hm.Groups['opts'].Value, ', ''(?:[^'']|'''')*''')).Count
             if($optColCnt -ne $optValCnt){
               Write-Host '[reject] tx-plan stock-new header optional column/value count mismatch'; exit 1
@@ -1576,6 +1578,9 @@ switch($Command.ToLower()){
       }
       if($stockHasPoClientSync -and $stockEventNo -ne '1001'){
         Write-Host '[reject] tx-plan stock-new client_no PO sync only allowed for event 1001'; exit 1
+      }
+      if($stockHasPoClientSync -and $stockHeaderHasClientNo){
+        Write-Host '[reject] tx-plan stock-new forbids specifying both header client_no and PO client_no sync'; exit 1
       }
     }
     if($txOp -eq 'smt-accept-to-1001' -and $smtHeaderCount -ne 1){

@@ -552,14 +552,95 @@ def test_wave2_review_regressions_sanitizer_and_policy() -> None:
         items=[{"item_no": "IT1", "qty": "5", "plan_xh": "123"}],
     )
     hdr = next(s for s in p1001.stmts if s.startswith("INSERT kc_account_master("))
-    hdr_re = (
-        r"^INSERT kc_account_master\(id, event_no, sf_flag, is_tzd, warehouse, kd_man, h_date, i_date, status"
-        r"(?P<c1>, dj_no)?(?P<c2>, dept_no)?(?P<c3>, by_man)?\) SELECT @id, e\.event_no, '(?P<sf>[sf])', 'n', "
-        r"'(?:[^']|'')+', \{\{SESSION_YHMC_LIT\}\}, CONVERT\(datetime, CONVERT\(varchar\(10\), GETDATE\(\), 120\), 120\), "
-        r"GETDATE\(\), '新单'(?P<opts>(?:, '(?:[^']|'')*')*) FROM kc_event_type e WHERE e\.event_no='(?P<ev>\d{4})'$"
-    )
+    m_re = re.search(r"^\s*\$stockHdrRe = '(.+)'\s*$", ps1, re.MULTILINE)
+    assert m_re is not None
+    hdr_re = m_re.group(1).replace("''", "'").replace("(?<", "(?P<")
     m_hdr = re.match(hdr_re, hdr)
     assert m_hdr is not None and m_hdr.group("ev") == "1001" and m_hdr.group("sf") == "s"
+
+    # 2013 outsourcing issue with client_no='20093' (K车间) and empty dept_no
+    p2013 = erp_sql.build_stock_new_plan(
+        event_no="2013",
+        warehouse="01",
+        client_no="20093",
+        dj_no="DJ2013",
+        by_man="王晓连",
+        items=[{"item_no": "N712WALPED2AQ", "qty": "108", "plan_xh": "973229"}],
+    )
+    _assert_plan_invariants(p2013)
+    assert p2013.menu_cdbhs == ("011011",)
+    hdr_2013 = next(s for s in p2013.stmts if s.startswith("INSERT kc_account_master("))
+    m_2013 = re.match(hdr_re, hdr_2013)
+    assert m_2013 is not None and m_2013.group("ev") == "2013" and m_2013.group("sf") == "f"
+    assert m_2013.group("c2") == ", client_no" and m_2013.group("c3") is None
+    joined_2013 = "\n".join(p2013.stmts)
+    assert "IF NOT EXISTS (SELECT 1 FROM cg_supply_info WHERE client_no='20093')" in joined_2013
+    assert "FROM rs_dept" not in joined_2013
+
+    with pytest.raises(ValueError, match="cannot specify both client_no and po_no"):
+        erp_sql.build_stock_new_plan(
+            event_no="1001",
+            warehouse="01",
+            client_no="20093",
+            po_no="2026003089",
+            items=[{"item_no": "IT1", "qty": "1"}],
+        )
+    with pytest.raises(ValueError):
+        erp_sql.build_stock_new_plan(
+            event_no="2013",
+            warehouse="01",
+            client_no="20093;DROP",
+            items=[{"item_no": "IT1", "qty": "1"}],
+        )
+    with pytest.raises(ValueError):
+        erp_sql.build_stock_new_plan(
+            event_no="2013",
+            warehouse="01",
+            client_no="A" * 21,
+            items=[{"item_no": "IT1", "qty": "1"}],
+        )
+    with pytest.raises(ValueError):
+        erp_sql.build_stock_new_plan(
+            event_no="2013",
+            warehouse="01",
+            client_no="供" * 11,
+            items=[{"item_no": "IT1", "qty": "1"}],
+        )
+
+    # All 16 optional-column combinations match erp.ps1 $stockHdrRe with balanced counts
+    for mask in range(16):
+        plan_m = erp_sql.build_stock_new_plan(
+            event_no="2013",
+            warehouse="01",
+            dj_no="DJ1" if mask & 1 else "",
+            client_no="20093" if mask & 2 else "",
+            dept_no="010501" if mask & 4 else "",
+            by_man="王晓连" if mask & 8 else "",
+            items=[{"item_no": "IT1", "qty": "1"}],
+        )
+        hdr_m = next(s for s in plan_m.stmts if s.startswith("INSERT kc_account_master("))
+        mm = re.match(hdr_re, hdr_m)
+        assert mm is not None, f"mask={mask}: {hdr_m}"
+        col_cnt = sum(1 for k in ("c1", "c2", "c3", "c4") if mm.group(k))
+        val_cnt = len(re.findall(r", '(?:[^']|'')*'", mm.group("opts")))
+        assert col_cnt == val_cnt == bin(mask).count("1")
+
+    # 2009 allows client_no + po_no; 1001 with client_no alone skips PO client_no sync
+    p2009 = erp_sql.build_stock_new_plan(
+        event_no="2009",
+        warehouse="01",
+        client_no="00300",
+        po_no="2026003089",
+        items=[{"item_no": "IT1", "qty": "1"}],
+    )
+    assert "UPDATE m SET m.client_no = p.client_no" not in "\n".join(p2009.stmts)
+    p1001_c = erp_sql.build_stock_new_plan(
+        event_no="1001",
+        warehouse="01",
+        client_no="00300",
+        items=[{"item_no": "IT1", "qty": "1"}],
+    )
+    assert "UPDATE m SET m.client_no = p.client_no" not in "\n".join(p1001_c.stmts)
     upd_mrp = next(s for s in p1001.stmts if s.startswith("UPDATE d SET"))
     upd_po = next(s for s in p1001.stmts if s.startswith("UPDATE m SET"))
     assert re.match(
