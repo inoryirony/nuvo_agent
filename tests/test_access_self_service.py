@@ -46,6 +46,8 @@ class _FakeEnv:
             lan_shares_file=tmp_path / "lan-shares.json",
             workspaces_file=tmp_path / "workspaces.json",
             qms_iqc_pilot_file=tmp_path / "qms-iqc-pilot.json",
+            erp_map_file=tmp_path / "erp-wecom-map.json",
+            qms_map_file=tmp_path / "qms-wecom-map.json",
         )
         self.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.created_oa: list[dict[str, Any]] = []
@@ -297,6 +299,144 @@ def test_green_role_preserves_existing_permissions_and_upgrades_legacy(tmp_path:
     with pytest.raises(AdapterError) as exc_r:
         svc.handle_self_grant({"kind": "role", "target": "desktop_control"}, _dm(), deps=deps)
     assert exc_r.value.code == "REDLINE_FORBIDDEN"
+
+
+def test_green_role_checks_backend_account_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _FakeEnv(tmp_path)
+    deps = env.make_deps()
+
+    # Missing map files gracefully fall back to account_bound=None (no unconditional immediate-effect claim).
+    cat_missing = svc.handle_catalog({}, _dm(), deps=deps)
+    roles_missing = {r["target"]: r for r in cat_missing["green_self_grant"]["roles"]}
+    assert roles_missing["erp_reader"]["account_bound"] is True  # EMP1 has permissions.json accounts.erp.newnuvo
+    assert roles_missing["qms_reader"]["account_bound"] is None
+    assert "account_binding_note" not in roles_missing["qms_reader"]
+    r_missing = svc.handle_self_grant({"kind": "role", "target": "qms_reader"}, _dm(), deps=deps)
+    assert r_missing["account_bound"] is None
+    assert "requires_account_binding" not in r_missing
+    assert "未能校验后端账号绑定表" in r_missing["message"]
+    assert "下一条消息即刻生效" not in r_missing["message"]
+
+    # Populate ERP & QMS maps covering backend precedence, ask/pending/disabled, single-DB, and corrupt cases.
+    _write_json(
+        env.paths.erp_map_file,
+        {
+            "by_wecom_id": {
+                "erp_ok": {"bh": "u1"},
+                "dws:erp_prefixed": {"bh": "u_pref"},
+                "erp_prefixed": {"bh": "ask"},  # dws: key wins over bare key
+                "dws:erp_win_block": None,  # first hit stops even when non-dict
+                "erp_win_block": {"bh": "should_not_reach"},
+                "erp_by_db_only": {"bh_by_db": {"hangka": "CKZW"}},
+                "erp_ask": {"bh": "ask"},
+                "erp_ask_upper": {"bh": "ASK"},
+                "erp_empty_db": {"bh_by_db": {"hangka": "  "}},
+                "erp_pending": {"bh": "u2", "pending": True},
+                "erp_disabled": {"bh": "u3", "disabled": True},
+            }
+        },
+    )
+    _write_json(
+        env.paths.qms_map_file,
+        {
+            "by_wecom_id": {
+                "qms_dict": {"accounts": {"nuvo": "zhy", "kustom": "zhy"}},
+                "qms_single": {"accounts": {"nuvo": "jya"}},
+                "dws:qms_prefixed_only": {"accounts": {"nuvo": "bad"}},  # QMS only accepts bare uid
+                "qms_other_db": {"accounts": {"other_db": "foo"}},
+                "qms_non_str": {"accounts": {"nuvo": 123}},
+                "qms_empty_dict": {"accounts": {"nuvo": "  "}, "name": "stale"},
+                "qms_str": {"accounts": "mq"},
+                "qms_legacy": {"name": "wyl"},
+                "qms_ask": {"yxq": "ask", "accounts": {"nuvo": "tmp"}},
+                "qms_pending": {"pending": True, "name": "tmp"},
+                "qms_disabled": {"disabled": True, "name": "tmp"},
+                "qms_empty_obj": {},
+            }
+        },
+    )
+
+    # Unbound user: catalog marks account_bound=False with note; self_grant warns & forbids false bug report.
+    unbound_uid = "022124466126944299"
+    cat_u = svc.handle_catalog({}, _dm(unbound_uid, "闫嘉奕", "DWS_YJY"), deps=deps)
+    roles_u = {r["target"]: r for r in cat_u["green_self_grant"]["roles"]}
+    for role_name, sys_label in (("qms_reader", "QMS"), ("erp_reader", "ERP")):
+        assert roles_u[role_name]["account_bound"] is False
+        assert sys_label in roles_u[role_name]["account_binding_note"]
+        r_new = svc.handle_self_grant({"kind": "role", "target": role_name}, _dm(unbound_uid, "闫嘉奕", "DWS_YJY"), deps=deps)
+        assert r_new["changed"] is True
+        assert r_new["account_bound"] is False
+        assert r_new["requires_account_binding"] is True
+        assert "下一条消息即刻生效" not in r_new["message"]
+        assert "不是权限同步故障" in r_new["message"] and "请勿上报故障单" in r_new["message"]
+        assert "马总" not in r_new["message"] and sys_label in r_new["message"]
+        r_again = svc.handle_self_grant({"kind": "role", "target": role_name}, _dm(unbound_uid, "闫嘉奕", "DWS_YJY"), deps=deps)
+        assert r_again["changed"] is False and r_again["already_granted"] is True
+        assert r_again["account_bound"] is False and r_again["requires_account_binding"] is True
+        assert "你已拥有网关侧" in r_again["message"] and "请勿上报故障单" in r_again["message"]
+
+    # EMP1 has no erp-wecom-map entry, but has permissions.json accounts.erp.newnuvo -> bound=True.
+    r_emp1 = svc.handle_self_grant({"kind": "role", "target": "erp_reader"}, _dm(), deps=deps)
+    assert r_emp1["account_bound"] is True and r_emp1["requires_account_binding"] is False
+    assert "下一条消息即刻生效" in r_emp1["message"]
+
+    # ERP bound vs unbound/precedence cases.
+    for uid in ("erp_ok", "erp_prefixed"):
+        r_b = svc.handle_self_grant({"kind": "role", "target": "erp_reader"}, _dm(uid, uid, uid), deps=deps)
+        assert r_b["account_bound"] is True and r_b["requires_account_binding"] is False
+        assert "下一条消息即刻生效" in r_b["message"]
+    for uid in ("erp_win_block", "erp_by_db_only", "erp_ask", "erp_ask_upper", "erp_empty_db", "erp_pending", "erp_disabled"):
+        r_bad = svc.handle_self_grant({"kind": "role", "target": "erp_reader"}, _dm(uid, uid, uid), deps=deps)
+        assert r_bad["account_bound"] is False and r_bad["requires_account_binding"] is True, uid
+
+    # QMS bound (full / single-db / str / legacy) vs unbound cases.
+    for uid in ("qms_dict", "qms_str"):
+        r_b = svc.handle_self_grant({"kind": "role", "target": "qms_reader"}, _dm(uid, uid, uid), deps=deps)
+        assert r_b["account_bound"] is True and r_b["requires_account_binding"] is False
+        assert "下一条消息即刻生效" in r_b["message"]
+    r_single = svc.handle_self_grant({"kind": "role", "target": "qms_reader"}, _dm("qms_single", "单库", "QS"), deps=deps)
+    assert r_single["account_bound"] is True and r_single["bound_dbs"] == ["nuvo"]
+    assert "仅关联 QMS nuvo 库" in r_single["message"]
+    r_leg = svc.handle_self_grant({"kind": "role", "target": "qms_reader"}, _dm("qms_legacy", "旧", "QL"), deps=deps)
+    assert r_leg["account_bound"] is True and r_leg["bound_dbs"] == ["kustom"]
+    assert "仅关联 QMS kustom 库" in r_leg["message"]
+    for uid in (
+        "qms_prefixed_only",
+        "qms_other_db",
+        "qms_non_str",
+        "qms_empty_dict",
+        "qms_ask",
+        "qms_pending",
+        "qms_disabled",
+        "qms_empty_obj",
+    ):
+        r_bad = svc.handle_self_grant({"kind": "role", "target": "qms_reader"}, _dm(uid, uid, uid), deps=deps)
+        assert r_bad["account_bound"] is False and r_bad["requires_account_binding"] is True, uid
+
+    # Corrupt map file: handle_catalog must not crash, handle_self_grant must still write audit and warn.
+    env.paths.qms_map_file.write_text("{broken json", encoding="utf-8")
+    cat_corrupt = svc.handle_catalog({}, _dm("corrupt_u", "C", "CU"), deps=deps)
+    qms_role_c = next(r for r in cat_corrupt["green_self_grant"]["roles"] if r["target"] == "qms_reader")
+    assert qms_role_c["account_bound"] is None and "暂无法读取" in qms_role_c["account_binding_note"]
+    r_corrupt = svc.handle_self_grant({"kind": "role", "target": "qms_reader"}, _dm("corrupt_u", "C", "CU"), deps=deps)
+    assert r_corrupt["ok"] is True and r_corrupt["changed"] is True and r_corrupt["account_bound"] is None
+    assert "binding_check_error" in r_corrupt and "暂无法读取" in r_corrupt["message"]
+    audit_lines = svc.audit_log_path(env.paths.state_dir).read_text(encoding="utf-8").splitlines()
+    assert any('"corrupt_u"' in line for line in audit_lines)
+
+    # resolve_paths respects QMS_WECOM_MAP, NUVO_QMS_ROOT, NUVO_ERP_ROOT, and ignores blank env vars.
+    monkeypatch.setenv("NUVO_QMS_WECOM_MAP", "   ")
+    monkeypatch.setenv("DWS_QMS_WECOM_MAP", "")
+    monkeypatch.setenv("QMS_WECOM_MAP", "/tmp/qms-override.json")
+    monkeypatch.setenv("NUVO_ERP_WECOM_MAP", "  ")
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", "")
+    monkeypatch.setenv("NUVO_ERP_ROOT", "/tmp/erp-root")
+    rp = svc.resolve_paths()
+    assert rp.qms_map_file == Path("/tmp/qms-override.json")
+    assert rp.erp_map_file == Path("/tmp/erp-root/erp-wecom-map.json")
+    monkeypatch.delenv("QMS_WECOM_MAP")
+    monkeypatch.setenv("NUVO_QMS_ROOT", "/tmp/qms-root")
+    assert svc.resolve_paths().qms_map_file == Path("/tmp/qms-root/qms-wecom-map.json")
 
 
 def test_yellow_validations_redline_green_redirect_already_and_idempotency(tmp_path: Path) -> None:

@@ -74,10 +74,17 @@ DEFAULT_CHAT_GROUPS_CONFIG = r"D:\work\erp-pilot\chat-groups.json"
 DEFAULT_LAN_SHARES_CONFIG = r"D:\work\lan-share\lan-shares.json"
 DEFAULT_WORKSPACES_CONFIG = r"D:\work\lan-share\workspaces.json"
 DEFAULT_QMS_IQC_PILOT_FILE = r"D:\work\kustom-qms\qms-iqc-pilot.json"
+DEFAULT_ERP_WECOM_MAP = r"D:\work\sksoft-erp\erp-wecom-map.json"
+DEFAULT_QMS_WECOM_MAP = r"D:\work\kustom-qms\qms-wecom-map.json"
 
 GREEN_ROLES: dict[str, str] = {
     "erp_reader": "ERP 只读库存与待确认采购单查询（仍按本人 ERP 账号鉴权）",
-    "qms_reader": "QMS 质量检验单、跟踪表与过程检验只读查询",
+    "qms_reader": "QMS 质量检验单、跟踪表与过程检验只读查询（仍需绑定本人 QMS 操作员账号）",
+}
+
+_BACKEND_ROLE_LABELS: dict[str, str] = {
+    "erp_reader": "ERP",
+    "qms_reader": "QMS",
 }
 
 YELLOW_ROLES: dict[str, str] = {
@@ -138,6 +145,8 @@ class AccessConfigPaths:
     lan_shares_file: Path
     workspaces_file: Path
     qms_iqc_pilot_file: Path
+    erp_map_file: Path = Path(DEFAULT_ERP_WECOM_MAP)
+    qms_map_file: Path = Path(DEFAULT_QMS_WECOM_MAP)
 
 
 @dataclass
@@ -159,29 +168,147 @@ def _env_path(key: str, default: str) -> Path:
     return Path(val) if val else Path(default)
 
 
+def _first_env_path(keys: tuple[str, ...], default: Path) -> Path:
+    for key in keys:
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return Path(val)
+    return default
+
+
 def resolve_paths(deps: AccessDeps | None = None) -> AccessConfigPaths:
     if deps is not None and deps.paths is not None:
         return deps.paths
-    printer_env = (
-        os.environ.get("PULSAR_PRINTER_ROUTING_CONFIG")
-        or os.environ.get("NUVO_PRINTER_ROUTING_CONFIG")
-        or os.environ.get("NUVO_PRINTER_ROUTE_CONFIG")
-        or DEFAULT_PRINTER_ROUTING_CONFIG
-    ).strip()
-    ickey_env = (
-        os.environ.get("NUVO_ICKEY_WECOM_MAP")
-        or os.environ.get("DWS_ICKEY_WECOM_MAP")
-        or DEFAULT_ICKEY_WECOM_MAP
-    ).strip()
+    printer_file = _first_env_path(
+        ("PULSAR_PRINTER_ROUTING_CONFIG", "NUVO_PRINTER_ROUTING_CONFIG", "NUVO_PRINTER_ROUTE_CONFIG"),
+        Path(DEFAULT_PRINTER_ROUTING_CONFIG),
+    )
+    ickey_file = _first_env_path(
+        ("NUVO_ICKEY_WECOM_MAP", "DWS_ICKEY_WECOM_MAP"),
+        Path(DEFAULT_ICKEY_WECOM_MAP),
+    )
+    erp_root = (os.environ.get("NUVO_ERP_ROOT") or "").strip()
+    erp_default = Path(erp_root) / "erp-wecom-map.json" if erp_root else Path(DEFAULT_ERP_WECOM_MAP)
+    erp_map_file = _first_env_path(("NUVO_ERP_WECOM_MAP", "DWS_ERP_WECOM_MAP"), erp_default)
+    qms_root = (os.environ.get("NUVO_QMS_ROOT") or "").strip()
+    qms_default = Path(qms_root) / "qms-wecom-map.json" if qms_root else Path(DEFAULT_QMS_WECOM_MAP)
+    qms_map_file = _first_env_path(("NUVO_QMS_WECOM_MAP", "DWS_QMS_WECOM_MAP", "QMS_WECOM_MAP"), qms_default)
     return AccessConfigPaths(
         state_dir=_env_path("NUVO_ACCESS_STATE_DIR", DEFAULT_STATE_DIR),
         permissions_file=_env_path("NUVO_PERMISSIONS_FILE", DEFAULT_PERMISSIONS_FILE),
-        printer_routing_file=Path(printer_env),
-        ickey_map_file=Path(ickey_env),
+        printer_routing_file=printer_file,
+        ickey_map_file=ickey_file,
         chat_groups_file=_env_path("NUVO_CHAT_GROUPS_CONFIG", DEFAULT_CHAT_GROUPS_CONFIG),
         lan_shares_file=_env_path("NUVO_LAN_SHARES_CONFIG", DEFAULT_LAN_SHARES_CONFIG),
         workspaces_file=_env_path("NUVO_WORKSPACES_CONFIG", DEFAULT_WORKSPACES_CONFIG),
         qms_iqc_pilot_file=_env_path("NUVO_QMS_IQC_PILOT_FILE", DEFAULT_QMS_IQC_PILOT_FILE),
+        erp_map_file=erp_map_file,
+        qms_map_file=qms_map_file,
+    )
+
+
+def _extract_perm_erp_accounts(perms: dict[str, Any] | None, pkey: str) -> Any:
+    if not isinstance(perms, dict) or not pkey:
+        return None
+    identities = perms.get("identities")
+    if not isinstance(identities, dict):
+        return None
+    entry = identities.get(pkey)
+    if not isinstance(entry, dict):
+        return None
+    accounts = entry.get("accounts")
+    if not isinstance(accounts, dict):
+        return None
+    return accounts.get("erp")
+
+
+def _has_valid_perm_erp_account(erp_acc: Any) -> bool:
+    if isinstance(erp_acc, str):
+        s = erp_acc.strip()
+        return bool(s) and s.lower() != "ask"
+    if isinstance(erp_acc, dict):
+        for val in erp_acc.values():
+            if isinstance(val, str):
+                s = val.strip()
+                if s and s.lower() != "ask":
+                    return True
+    return False
+
+
+def _check_backend_account_binding(
+    role: str,
+    uid: str,
+    paths: AccessConfigPaths,
+    *,
+    perm_erp_accounts: Any = None,
+) -> dict[str, Any]:
+    """Read-only check whether `uid` has an active backend operator binding for `erp_reader`/`qms_reader`.
+
+    Aligns key precedence and validity rules with `adapters/erp/erp_query.py` and
+    `services/kustom_qms/qmsquery/qms_query.py`, while conservatively treating
+    `pending`/`disabled` entries as unbound.
+    """
+    if role == "erp_reader":
+        map_path = paths.erp_map_file
+    elif role == "qms_reader":
+        map_path = paths.qms_map_file
+    else:
+        return {"checked": False, "bound": None}
+
+    try:
+        cfg = _read_json_optional(map_path)
+    except AdapterError as exc:
+        return {"checked": False, "bound": None, "error": str(exc)}
+
+    by_id = cfg.get("by_wecom_id") if isinstance(cfg, dict) else None
+
+    if role == "erp_reader":
+        found_in_map = False
+        ent: Any = None
+        if isinstance(by_id, dict):
+            # Align with adapters/erp/erp_query.py: `dws:{uid}` takes precedence over bare `{uid}`, stop on first key hit.
+            for key in (f"dws:{uid}", uid):
+                if key in by_id:
+                    found_in_map = True
+                    ent = by_id[key]
+                    break
+        if not found_in_map:
+            if _has_valid_perm_erp_account(perm_erp_accounts):
+                return {"checked": True, "bound": True}
+            if not isinstance(by_id, dict):
+                return {"checked": False, "bound": None}
+            return {"checked": True, "bound": False}
+        if not isinstance(ent, dict) or ent.get("pending") or ent.get("disabled"):
+            return {"checked": True, "bound": False}
+        raw_bh = ent.get("bh")
+        if isinstance(raw_bh, str) and raw_bh.strip() and raw_bh.strip().lower() != "ask":
+            return {"checked": True, "bound": True}
+        return {"checked": True, "bound": False}
+
+    # role == "qms_reader"
+    if not isinstance(by_id, dict):
+        return {"checked": False, "bound": None}
+    # Align with adapters/qms/qms_query_adapter.py & qms_query.py: QMS looks up bare `{uid}` only.
+    ent = by_id.get(uid)
+    if not isinstance(ent, dict) or ent.get("pending") or ent.get("disabled") or ent.get("yxq") == "ask":
+        return {"checked": True, "bound": False}
+    acc = ent.get("accounts")
+    if isinstance(acc, dict):
+        bound_dbs = [db for db in ("nuvo", "kustom") if isinstance(acc.get(db), str) and acc[db].strip()]
+        return {"checked": True, "bound": bool(bound_dbs), "bound_dbs": bound_dbs}
+    if isinstance(acc, str):
+        return {"checked": True, "bound": bool(acc.strip())}
+    raw_name = ent.get("name")
+    legacy_ok = isinstance(raw_name, str) and bool(raw_name.strip())
+    return {"checked": True, "bound": legacy_ok, "bound_dbs": ["kustom"] if legacy_ok else []}
+
+
+def _unbound_role_message(role: str, *, changed: bool) -> str:
+    sys_label = _BACKEND_ROLE_LABELS.get(role, role)
+    prefix = f"已为你开通网关侧「{role}」角色" if changed else f"你已拥有网关侧「{role}」角色"
+    return (
+        f"{prefix}，但你尚未绑定本人 {sys_label} 操作员账号，暂时不能直接查询。"
+        f"这不是权限同步故障，请勿上报故障单；请向管理员提供本人在 {sys_label} 的登录账号，核实绑定后再查。"
     )
 
 
@@ -1028,6 +1155,30 @@ def handle_catalog(
         )
 
     iqc_entry = (iqc_cfg.get("pilot_inspectors") or {}).get(uid) if isinstance(iqc_cfg.get("pilot_inspectors"), dict) else None
+    perm_erp_accounts = _extract_perm_erp_accounts(perms, pkey)
+    green_role_items: list[dict[str, Any]] = []
+    for k, v in GREEN_ROLES.items():
+        b = _check_backend_account_binding(k, uid, paths, perm_erp_accounts=perm_erp_accounts)
+        role_item: dict[str, Any] = {
+            "target": k,
+            "description": v,
+            "already_granted": k in my_roles,
+            "account_bound": b["bound"],
+        }
+        bound_dbs = b.get("bound_dbs")
+        if isinstance(bound_dbs, list):
+            role_item["bound_dbs"] = bound_dbs
+            if len(bound_dbs) == 1:
+                role_item["account_binding_note"] = f"当前仅关联 QMS {bound_dbs[0]} 库。"
+        if b.get("error"):
+            role_item["account_binding_note"] = "后端账号绑定表暂无法读取，请待管理员核查。"
+        elif b["checked"] and not b["bound"]:
+            sys_label = _BACKEND_ROLE_LABELS.get(k, k)
+            role_item["account_binding_note"] = (
+                f"尚需绑定本人 {sys_label} 操作员账号，仅开通网关角色无法查询（非权限同步故障）。"
+            )
+        green_role_items.append(role_item)
+
     return {
         "ok": True,
         "me": {
@@ -1043,7 +1194,7 @@ def handle_catalog(
             "qms_iqc_pilot": iqc_entry if isinstance(iqc_entry, dict) else None,
         },
         "green_self_grant": {
-            "roles": [{"target": k, "description": v, "already_granted": k in my_roles} for k, v in GREEN_ROLES.items()],
+            "roles": green_role_items,
             "printers": green_printers,
             "ickey": {"target": "ickey", "status": ickey_status},
         },
@@ -1106,6 +1257,7 @@ def handle_self_grant(
     eff_name = display_name or ws_name or uid
     now_s = _now_iso(deps)
 
+    extra_out: dict[str, Any] = {}
     if kind == "printer_default":
         res = apply_printer_default(paths.printer_routing_file, uid, target)
         eff_target = str(res["printer"])
@@ -1138,11 +1290,48 @@ def handle_self_grant(
             )
         res = apply_role_grant(paths.permissions_file, uid, target)
         eff_target = target
-        msg = (
-            f"已为你即时开通「{target}」权限（{GREEN_ROLES[target]}），下一条消息即刻生效。"
-            if res["changed"]
-            else f"你已拥有「{target}」权限，无需重复开通。"
+        try:
+            perms_now = _read_json_optional(paths.permissions_file)
+        except AdapterError:
+            perms_now = None
+        pkey_now, _ = _find_identity_for_uid(perms_now or {}, uid)
+        binding = _check_backend_account_binding(
+            target,
+            uid,
+            paths,
+            perm_erp_accounts=_extract_perm_erp_accounts(perms_now, pkey_now),
         )
+        sys_label = _BACKEND_ROLE_LABELS.get(target, target)
+        if binding.get("error"):
+            extra_out = {"account_bound": None, "binding_check_error": binding["error"]}
+            prefix = f"已为你开通网关侧「{target}」角色" if res["changed"] else f"你已拥有网关侧「{target}」角色"
+            msg = f"{prefix}，但后端绑定表暂无法读取（待管理员核查），确认已绑定本人 {sys_label} 操作员账号后方可查询。"
+        elif binding["checked"] and not binding["bound"]:
+            extra_out = {"account_bound": False, "requires_account_binding": True}
+            msg = _unbound_role_message(target, changed=bool(res["changed"]))
+        else:
+            bound_val = True if binding["checked"] else None
+            extra_out = {"account_bound": bound_val}
+            if binding["checked"]:
+                extra_out["requires_account_binding"] = False
+            bound_dbs = binding.get("bound_dbs")
+            if isinstance(bound_dbs, list):
+                extra_out["bound_dbs"] = bound_dbs
+            if res["changed"]:
+                base_msg = f"已为你即时开通「{target}」权限（{GREEN_ROLES[target]}）"
+                if bound_val is None:
+                    msg = f"{base_msg}（未能校验后端账号绑定表，如未绑定本人 {sys_label} 操作员账号，还需先完成绑定）。"
+                elif isinstance(bound_dbs, list) and len(bound_dbs) == 1:
+                    msg = f"{base_msg}，当前仅关联 QMS {bound_dbs[0]} 库，下一条消息对已绑库生效。"
+                else:
+                    msg = f"{base_msg}，下一条消息即刻生效。"
+            else:
+                if bound_val is None:
+                    msg = f"你已拥有「{target}」权限（未能校验后端账号绑定表，如未绑定本人 {sys_label} 操作员账号，还需先完成绑定）。"
+                elif isinstance(bound_dbs, list) and len(bound_dbs) == 1:
+                    msg = f"你已拥有「{target}」权限，无需重复开通（当前仅关联 QMS {bound_dbs[0]} 库）。"
+                else:
+                    msg = f"你已拥有「{target}」权限，无需重复开通。"
 
     if res.get("changed"):
         _append_audit(
@@ -1158,7 +1347,7 @@ def handle_self_grant(
                 "result": res,
             },
         )
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "tier": "green",
         "kind": kind,
@@ -1168,6 +1357,8 @@ def handle_self_grant(
         "detail": res,
         "message": msg,
     }
+    out.update(extra_out)
+    return out
 
 
 # ---------------------------------------------------------------------------
