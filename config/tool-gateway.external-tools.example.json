@@ -14,7 +14,7 @@
       "timeout_sec": 120
     },
     "part_search": {
-      "comment": "Pure-stdlib multi-distributor electronic component search & BOM cross-check (part_provider_status, part_search, part_compare_bom). Pass only the distributor credentials you have via env:/file:/dpapi: secret refs. Optional: DIGIKEY_SANDBOX, DIGIKEY_LOCALE_CURRENCY, DIGIKEY_LOCALE_SITE, DIGIKEY_LOCALE_LANGUAGE, DIGIKEY_API_BASE, MOUSER_API_BASE, LCSC_API_BASE, LCSC_CURRENCY, LCSC_PUBLIC_ENDPOINT.",
+      "comment": "Pure-stdlib multi-distributor electronic component search & BOM cross-check (part_provider_status, part_search, part_compare_bom). Pass only the distributor credentials you have via env:/file:/dpapi: secret refs. Optional: DIGIKEY_SANDBOX, DIGIKEY_LOCALE_CURRENCY, DIGIKEY_LOCALE_SITE, DIGIKEY_LOCALE_LANGUAGE, DIGIKEY_API_BASE, MOUSER_API_BASE, LCSC_API_BASE, LCSC_CURRENCY, LCSC_PUBLIC_ENDPOINT, JLC_API_BASE.",
       "kind": "exec",
       "lock": "part_search",
       "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/hardware/part_search.py"],
@@ -26,6 +26,9 @@
         "DIGIKEY_CLIENT_SECRET": "env:DIGIKEY_CLIENT_SECRET",
         "LCSC_API_KEY": "env:LCSC_API_KEY",
         "LCSC_API_SECRET": "env:LCSC_API_SECRET",
+        "JLC_APP_ID": "env:JLC_APP_ID",
+        "JLC_ACCESS_KEY": "env:JLC_ACCESS_KEY",
+        "JLC_SECRET_KEY": "env:JLC_SECRET_KEY",
         "PULSAR_PART_TIMEOUT_SEC": "15"
       },
       "timeout_sec": 60

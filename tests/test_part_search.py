@@ -59,6 +59,10 @@ def _run_module_cli(
             "LCSC_API_BASE",
             "LCSC_PUBLIC_ENDPOINT",
             "LCSC_CURRENCY",
+            "JLC_APP_ID",
+            "JLC_ACCESS_KEY",
+            "JLC_SECRET_KEY",
+            "JLC_API_BASE",
             "PULSAR_PART_TIMEOUT_SEC",
         )
     }
@@ -1260,4 +1264,406 @@ def test_part_search_compat_bool_and_no_redirect_guard() -> None:
     unconf = ps.handle_part_search({"query": "LM358", "providers": ["mouser"]}, env={})
     assert unconf["ok"] is True
     assert unconf["provider_status"]["mouser"]["status"] == "unconfigured"
+
+
+# ---------------------------------------------------------------------------
+# JLC Open Platform (JOP) domestic LCSC mode tests
+# ---------------------------------------------------------------------------
+
+
+def test_lcsc_jop_status_and_partial_or_invalid_config() -> None:
+    full_env = {
+        "JLC_APP_ID": "100000000000000001",
+        "JLC_ACCESS_KEY": "ak-dummy-123456",
+        "JLC_SECRET_KEY": "sk-dummy-abcdef",
+    }
+    st = ps.handle_provider_status(env=full_env)
+    assert st["ok"] is True
+    assert st["configured_providers"] == ["lcsc"]
+    assert st["providers"]["lcsc"]["mode"] == "jop_api"
+    assert st["providers"]["lcsc"]["env_vars"] == ["JLC_APP_ID", "JLC_ACCESS_KEY", "JLC_SECRET_KEY"]
+    assert st["providers"]["lcsc"]["missing_env_vars"] == []
+    dumped = json.dumps(st, ensure_ascii=False)
+    for secret_val in ("100000000000000001", "ak-dummy-123456", "sk-dummy-abcdef"):
+        assert secret_val not in dumped
+
+    partial_env = {"JLC_APP_ID": "100000000000000001", "JLC_ACCESS_KEY": "ak-only"}
+    st_partial = ps.handle_provider_status(env=partial_env)
+    assert st_partial["configured_providers"] == []
+    assert st_partial["providers"]["lcsc"]["mode"] == "unconfigured"
+    assert st_partial["providers"]["lcsc"]["env_vars"] == [
+        "JLC_APP_ID",
+        "JLC_ACCESS_KEY",
+        "JLC_SECRET_KEY",
+    ]
+    assert st_partial["providers"]["lcsc"]["missing_env_vars"] == ["JLC_SECRET_KEY"]
+    assert "JLC_SECRET_KEY" in st_partial["providers"]["lcsc"]["config_error"]
+    assert "ak-only" not in json.dumps(st_partial)
+    assert "100000000000000001" not in json.dumps(st_partial)
+
+    # P1-1 regression: handle_part_search and handle_compare_bom preserve JOP diagnostic text
+    part_partial = ps.handle_part_search({"query": "LM358", "providers": ["lcsc"]}, env=partial_env)
+    assert part_partial["ok"] is False
+    assert part_partial["code"] == "ALL_PROVIDERS_FAILED"
+    assert "incomplete JLC JOP credentials; missing: JLC_SECRET_KEY" in part_partial["error"]
+    assert "incomplete JLC JOP credentials; missing: JLC_SECRET_KEY" in part_partial["provider_status"]["lcsc"]["config_error"]
+
+    bom_partial = ps.handle_compare_bom(
+        {"items": [{"ref": "U1", "query": "LM358", "qty": 10}], "providers": ["lcsc"]},
+        env=partial_env,
+    )
+    assert bom_partial["ok"] is False
+    assert "incomplete JLC JOP credentials; missing: JLC_SECRET_KEY" in bom_partial["warnings"][0]
+
+    for bad_id in ('bad"id', "bad,id", "bad id", "bad\\id", "bad=id", "bad\tid", "中文id"):
+        st_hdr = ps.handle_provider_status(
+            env={"JLC_APP_ID": bad_id, "JLC_ACCESS_KEY": "ak-dummy", "JLC_SECRET_KEY": "sk-dummy"}
+        )
+        assert st_hdr["configured_providers"] == []
+        assert "forbidden header characters" in st_hdr["providers"]["lcsc"]["config_error"]
+
+    # Coexistence: complete JLC_* takes priority over LCSC_API_KEY/SECRET
+    st_coexist = ps.handle_provider_status(
+        env={**full_env, "LCSC_API_KEY": "legacy-k", "LCSC_API_SECRET": "legacy-s"}
+    )
+    assert st_coexist["providers"]["lcsc"]["mode"] == "jop_api"
+
+    for bad_base in ("http://open-api.jlc.com", "https://localhost:8443", "https://127.0.0.1"):
+        called = False
+
+        def _boom(*_a: Any, **_kw: Any) -> ps.HttpResponse:
+            nonlocal called
+            called = True
+            raise AssertionError("transport must not be called for unsafe JLC_API_BASE")
+
+        res = ps.handle_part_search(
+            {"query": "LM358", "providers": ["lcsc"]},
+            env={**full_env, "JLC_API_BASE": bad_base},
+            transport=_boom,
+        )
+        assert called is False
+        assert res["ok"] is False
+        assert res["code"] == "ALL_PROVIDERS_FAILED"
+        assert res["all_providers_failed"] is True
+        assert res["provider_status"]["lcsc"]["status"] == "error"
+        assert "config_error" in res["provider_status"]["lcsc"]
+
+
+def test_lcsc_jop_search_signing_and_payload_parsing() -> None:
+    import base64
+    import hashlib
+    import hmac
+    import re as _re
+
+    env = {
+        "JLC_APP_ID": "100000000000000001",
+        "JLC_ACCESS_KEY": "ak-test-0011223344",
+        "JLC_SECRET_KEY": "sk-test-supersecret-998877",
+        "LCSC_CURRENCY": "USD",  # P1-3: JOP must still label prices as CNY
+    }
+    seen: dict[str, Any] = {}
+
+    def _transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> ps.HttpResponse:
+        seen.update({"method": method, "url": url, "headers": headers, "body": body, "timeout": timeout})
+        return _make_json_response(
+            {
+                "code": 200,
+                "message": None,
+                "data": [
+                    {
+                        "productId": 8427,
+                        "productCode": "C7950",
+                        "productModel": "LM358DR2G",
+                        "productName": "单电源双运算放大器",
+                        "brandName": "onsemi(安森美)",
+                        "standard": "SOIC-8",
+                        "description": "双运算放大器 LM Series",
+                        "gdStockNum": 1304170,
+                        "jsStockNum": "500",
+                        "priceList": [
+                            {"startStep": 10, "originPrice": 0.3129, "discountedPrice": 0.28},
+                            {"startStep": 100, "originPrice": 0.2429, "discountedPrice": 0},
+                            {"startStep": None, "qty": 1000, "originPrice": 0.19},
+                        ],
+                    },
+                    {
+                        "productId": "²³",
+                        "productCode": "C88888",
+                        "productModel": "LM358UNICODE",
+                        "gdStockNum": -10,
+                        "jsStockNum": "1,200",
+                        "priceList": [{"startStep": 1, "originPrice": 1.25}],
+                    },
+                    {
+                        "productId": "８４２７",
+                        "productCode": "C88889",
+                        "productModel": "LM358FULLWIDTH",
+                        "gdStockNum": True,
+                        "jsStockNum": 20,
+                        "priceList": [{"startStep": 1, "originPrice": 2.0}],
+                    },
+                    {
+                        "productId": 99999,
+                        "productCode": "C99999",
+                        "productModel": "LM358OOS",
+                        "brandName": "TEST",
+                        "standard": "SOP-8",
+                        "gdStockNum": 0,
+                        "jsStockNum": 0,
+                        "priceList": [{"startStep": 1, "originPrice": 1.25}],
+                    },
+                ],
+            }
+        )
+
+    res = ps.handle_part_search(
+        {"query": "电阻LM358", "providers": ["lcsc"], "limit": 2, "in_stock_only": True},
+        env=env,
+        transport=_transport,
+    )
+    assert res["ok"] is True
+    assert res["result_count"] == 2
+    assert seen["method"] == "POST"
+    assert seen["url"] == "https://open-api.jlc.com/lcsc/openapi/product/search/global"
+    assert seen["headers"]["Content-Type"] == "application/json"
+    expected_body = '{"keyword":"电阻LM358"}'
+    assert seen["body"] == expected_body.encode()
+
+    auth = seen["headers"]["Authorization"]
+    m = _re.fullmatch(
+        r'JOP appid="([^"]+)",accesskey="([^"]+)",nonce="([0-9a-f]{32})",timestamp="(\d+)",signature="([^"]+)"',
+        auth,
+    )
+    assert m is not None, f"unexpected Authorization header: {auth}"
+    appid, accesskey, nonce, ts, sig = m.groups()
+    assert appid == env["JLC_APP_ID"]
+    assert accesskey == env["JLC_ACCESS_KEY"]
+    expected_s2s = f"POST\n/lcsc/openapi/product/search/global\n{ts}\n{nonce}\n{expected_body}\n"
+    expected_sig = base64.b64encode(
+        hmac.new(env["JLC_SECRET_KEY"].encode("utf-8"), expected_s2s.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("ascii")
+    assert sig == expected_sig
+
+    hit = res["results"][0]
+    assert hit["provider"] == "lcsc"
+    assert hit["mpn"] == "LM358DR2G"
+    assert hit["manufacturer"] == "onsemi(安森美)"
+    assert hit["distributor_sku"] == "C7950"
+    assert hit["package"] == "SOIC-8"
+    assert hit["stock"] == 1304670
+    assert hit["moq"] == 10
+    assert hit["product_url"] == "https://item.szlcsc.com/8427.html"
+    assert hit["price_breaks"] == [
+        {"qty": 10, "unit_price": 0.28, "currency": "CNY"},
+        {"qty": 100, "unit_price": 0.2429, "currency": "CNY"},
+        {"qty": 1000, "unit_price": 0.19, "currency": "CNY"},
+    ]
+    # P1-2: Unicode superscript productId must not crash and falls back to SKU search URL
+    hit2 = res["results"][1]
+    assert hit2["distributor_sku"] == "C88888"
+    assert hit2["stock"] == 1200
+    assert hit2["product_url"] == "https://so.szlcsc.com/global.html?k=C88888"
+
+    dumped = json.dumps(res, ensure_ascii=False)
+    for leaked in (env["JLC_APP_ID"], env["JLC_ACCESS_KEY"], env["JLC_SECRET_KEY"], sig, "JOP appid="):
+        assert leaked not in dumped
+
+    # Fullwidth digits productId also falls back cleanly, and bool/0 ignored
+    res_ids = ps.handle_part_search(
+        {"query": "C54951947", "providers": ["lcsc"]},
+        env=env,
+        transport=lambda *_a, **_kw: _make_json_response(
+            {
+                "code": 200,
+                "data": [
+                    {
+                        "productId": "８４２７",
+                        "productCode": "C54951947",
+                        "productModel": "LM358P8",
+                        "productName": "LM358P8运放",
+                        "gdStockNum": 100,
+                        "priceList": [{"startStep": 5, "discountedPrice": 0.59877}],
+                    },
+                    {
+                        "productId": True,
+                        "productCode": "C54951948",
+                        "productModel": "LM358B",
+                        "gdStockNum": 10,
+                        "priceList": [{"startStep": 1, "productPrice": 0, "price": 1.2}],
+                    },
+                ],
+            }
+        ),
+    )
+    assert res_ids["results"][0]["product_url"] == "https://so.szlcsc.com/global.html?k=C54951947"
+    assert res_ids["results"][0]["description"] == "LM358P8运放"
+    assert res_ids["results"][1]["product_url"] == "https://so.szlcsc.com/global.html?k=C54951948"
+    assert res_ids["results"][1]["price_breaks"] == []
+
+    # JOP API non-200 code fails loud
+    res_api_err = ps.handle_part_search(
+        {"query": "LM358", "providers": ["lcsc"]},
+        env=env,
+        transport=lambda *_a, **_kw: _make_json_response(
+            {"code": 401, "success": False, "message": "Invalid JOP signature format", "traceId": "tr-123"}
+        ),
+    )
+    assert res_api_err["ok"] is False
+    assert "Invalid JOP signature format" in res_api_err["error"]
+
+
+def test_lcsc_jop_error_redacts_secrets_and_jop_header() -> None:
+    env = {
+        "JLC_APP_ID": "100000000000000001",
+        "JLC_ACCESS_KEY": "ak-leak-probe-9876",
+        "JLC_SECRET_KEY": "sk-leak-probe-5432-longsecret",
+    }
+    captured_auth: list[str] = []
+
+    def _err_transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> ps.HttpResponse:
+        captured_auth.append(headers["Authorization"])
+        return ps.HttpResponse(
+            status=401,
+            body=(
+                f'bad auth: {headers["Authorization"]} '
+                f'ak={env["JLC_ACCESS_KEY"]} sk={env["JLC_SECRET_KEY"]}'
+            ).encode(),
+        )
+
+    res = ps.handle_part_search({"query": "LM358", "providers": ["lcsc"]}, env=env, transport=_err_transport)
+    assert res["ok"] is False
+    assert res["code"] == "ALL_PROVIDERS_FAILED"
+    dumped = json.dumps(res, ensure_ascii=False)
+    assert captured_auth
+    sig = captured_auth[0].split('signature="', 1)[1].rstrip('"')
+    for leaked in (env["JLC_APP_ID"], env["JLC_ACCESS_KEY"], env["JLC_SECRET_KEY"], sig, "appid=", "accesskey="):
+        assert leaked not in dumped
+    assert "JOP [REDACTED]" in dumped
+
+    # Non-header JOP text keeps full diagnostics including traceId
+    res_diag = ps.handle_part_search(
+        {"query": "LM358", "providers": ["lcsc"]},
+        env=env,
+        transport=lambda *_a, **_kw: ps.HttpResponse(
+            status=401,
+            body=b'{"code":401,"msg":"Invalid JOP signature format","traceId":"abc123"}',
+        ),
+    )
+    assert "Invalid JOP signature format" in res_diag["error"]
+    assert "abc123" in res_diag["error"]
+
+    # Boundary straddling 240-char snippet redacts BEFORE truncation
+    res_boundary = ps.handle_part_search(
+        {"query": "LM358", "providers": ["lcsc"]},
+        env=env,
+        transport=lambda *_a, **_kw: ps.HttpResponse(
+            status=401,
+            body=(("x" * 228) + env["JLC_SECRET_KEY"]).encode(),
+        ),
+    )
+    assert "sk-leak-probe" not in res_boundary["error"]
+
+    # JSON-escaped slash inside signature is redacted
+    escaped = ps.redact_secrets(r'{"sig":"ab\/cd\/ef=="}', ("ab/cd/ef==",))
+    assert "ab" not in escaped and "[REDACTED]" in escaped
+
+
+def test_lcsc_jop_bom_multicurrency_and_cli_no_leak() -> None:
+    env = {
+        "MOUSER_API_KEY": "mk-dummy-bom",
+        "JLC_APP_ID": "100000000000000001",
+        "JLC_ACCESS_KEY": "ak-cli-secret-111",
+        "JLC_SECRET_KEY": "sk-cli-secret-222",
+    }
+
+    def _transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> ps.HttpResponse:
+        if "open-api.jlc.com" in url:
+            return _make_json_response(
+                {
+                    "code": 200,
+                    "data": [
+                        {
+                            "productId": 8427,
+                            "productCode": "C7950",
+                            "productModel": "LM358DR",
+                            "brandName": "TI",
+                            "standard": "SOIC-8",
+                            "gdStockNum": 5000,
+                            "priceList": [{"startStep": 1, "discountedPrice": 0.7}],
+                        }
+                    ],
+                }
+            )
+        return _make_json_response(
+            {
+                "SearchResults": {
+                    "Parts": [
+                        {
+                            "ManufacturerPartNumber": "LM358DR",
+                            "Manufacturer": "TI",
+                            "MouserPartNumber": "595-LM358DR",
+                            "AvailabilityInStock": "2000",
+                            "LifecycleStatus": "Active",
+                            "PriceBreaks": [{"Quantity": 1, "Price": "$0.20", "Currency": "USD"}],
+                        }
+                    ]
+                }
+            }
+        )
+
+    bom = ps.handle_compare_bom(
+        {"items": [{"ref": "U1", "query": "LM358DR", "qty": 100}], "providers": ["mouser", "lcsc"]},
+        env=env,
+        transport=_transport,
+    )
+    assert bom["ok"] is True
+    assert bom["items"][0]["multi_currency_candidates"] is True
+    assert set(bom["items"][0]["best_by_currency"].keys()) == {"CNY", "USD"}
+    assert bom["items"][0]["best_by_currency"]["CNY"]["provider"] == "lcsc"
+    assert bom["items"][0]["best_by_currency"]["CNY"]["extended_price"] == 70.0
+    assert bom["items"][0]["best_by_currency"]["USD"]["provider"] == "mouser"
+    assert bom["items"][0]["best_by_currency"]["USD"]["extended_price"] == 20.0
+    assert set(bom["summary"]["totals_by_currency"].keys()) == {"CNY"}
+    assert bom["summary"]["totals_by_currency"]["CNY"] == {"extended_price": 70.0, "item_count": 1}
+
+    proc = _run_module_cli(
+        ["--invoke"],
+        stdin_payload={
+            "tool": "mcp__part_search__part_provider_status",
+            "action": "part_provider_status",
+            "service": "part_search",
+            "arguments": {},
+            "caller": {"principal": "user-1"},
+        },
+        env_overrides={
+            "JLC_APP_ID": "100000000000000001",
+            "JLC_ACCESS_KEY": "ak-cli-secret-111",
+            "JLC_SECRET_KEY": "sk-cli-secret-222",
+        },
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["configured_providers"] == ["lcsc"]
+    assert out["providers"]["lcsc"]["mode"] == "jop_api"
+    for leaked in ("100000000000000001", "ak-cli-secret-111", "sk-cli-secret-222"):
+        assert leaked not in proc.stdout
+        assert leaked not in proc.stderr
 

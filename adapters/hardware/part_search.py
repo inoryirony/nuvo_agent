@@ -4,7 +4,7 @@ Pulsar ``ToolGatewayServer`` ``kind: exec`` adapter built strictly on Python std
 (zero third-party pip dependencies). Supports official APIs for:
 - Mouser (``MOUSER_API_KEY``)
 - DigiKey OAuth2 + Product Information v4 (``DIGIKEY_CLIENT_ID``, ``DIGIKEY_CLIENT_SECRET``)
-- LCSC / 立创 Open API (``LCSC_API_KEY``, ``LCSC_API_SECRET``, or ``LCSC_PUBLIC_ENDPOINT``)
+- LCSC / 立创 Open API (``JLC_APP_ID``/``JLC_ACCESS_KEY``/``JLC_SECRET_KEY`` for domestic JOP, ``LCSC_API_KEY``/``LCSC_API_SECRET``, or ``LCSC_PUBLIC_ENDPOINT``)
 
 CLI / ToolGatewayServer protocol:
     python -m adapters.hardware.part_search --describe
@@ -15,8 +15,10 @@ CLI / ToolGatewayServer protocol:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import hashlib
+import hmac
 import ipaddress
 import json
 import math
@@ -75,6 +77,9 @@ _KNOWN_SECRET_ENV_KEYS: tuple[str, ...] = (
     "DIGIKEY_CLIENT_SECRET",
     "LCSC_API_KEY",
     "LCSC_API_SECRET",
+    "JLC_APP_ID",
+    "JLC_ACCESS_KEY",
+    "JLC_SECRET_KEY",
 )
 
 _QUERY_SECRET_RE = re.compile(
@@ -82,6 +87,10 @@ _QUERY_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_HEADER_RE = re.compile(r"(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
+_JOP_AUTH_RE = re.compile(
+    r"\bJOP\s+(?:appid|accesskey|nonce|timestamp|signature)\s*=[^\r\n]*",
+    re.IGNORECASE,
+)
 _URL_USERINFO_RE = re.compile(r"(https?://)([^@\s/]+)@", re.IGNORECASE)
 _NUM_WITH_COMMAS_RE = re.compile(r"(\d[\d,]*)")
 _NEGATIVE_PRICE_RE = re.compile(r"(?:^|[\s$€£¥￥A-Za-z])-\s*(?:[A-Za-z]{0,3}\$|[€£¥￥$])?\s*(?:\d|\.\d)")
@@ -244,6 +253,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     out = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", out)
     out = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", out)
     out = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", out)
+    out = _JOP_AUTH_RE.sub("JOP [REDACTED]", out)
     secret_values = sorted(
         {str(s).strip() for s in extra_secrets if s and str(s).strip()},
         key=len,
@@ -253,6 +263,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
         if len(sec) >= 4:
             for variant in {
                 sec,
+                sec.replace("/", r"\/"),
                 urllib.parse.quote(sec, safe=""),
                 urllib.parse.quote_plus(sec),
             }:
@@ -631,7 +642,7 @@ def _decode_json_body(
     raw_text = resp.body.decode("utf-8", errors="replace")
     safe_url = sanitize_url(url)
     if resp.status >= 400:
-        snippet = redact_secrets(raw_text[:240].strip(), env_secrets)
+        snippet = redact_secrets(raw_text, env_secrets)[:240].strip()
         detail = f": {snippet}" if snippet else ""
         raise ProviderError(f"{provider} HTTP {resp.status} ({safe_url}){detail}")
     if not raw_text.strip():
@@ -1261,12 +1272,26 @@ class DigiKeyAdapter(PartProviderAdapter):
 
 
 class LcscAdapter(PartProviderAdapter):
-    """LCSC / 立创 Open API adapter (or optional configured HTTPS proxy endpoint; never scrapes HTML)."""
+    """LCSC / 立创 Open API adapter (domestic JLC JOP, international ips.lcsc.com, or HTTPS proxy)."""
 
     name = "lcsc"
     display_name = "LCSC"
     required_env_vars = ("LCSC_API_KEY", "LCSC_API_SECRET")
-    optional_env_vars = ("LCSC_PUBLIC_ENDPOINT",)
+    jop_env_vars: tuple[str, ...] = ("JLC_APP_ID", "JLC_ACCESS_KEY", "JLC_SECRET_KEY")
+    optional_env_vars = (
+        "JLC_APP_ID",
+        "JLC_ACCESS_KEY",
+        "JLC_SECRET_KEY",
+        "JLC_API_BASE",
+        "LCSC_PUBLIC_ENDPOINT",
+    )
+
+    def _has_jop_keys(self, env: Mapping[str, str]) -> bool:
+        return all(bool(str(env.get(k) or "").strip()) for k in self.jop_env_vars)
+
+    def _has_partial_jop_keys(self, env: Mapping[str, str]) -> bool:
+        present = sum(1 for k in self.jop_env_vars if str(env.get(k) or "").strip())
+        return 0 < present < len(self.jop_env_vars)
 
     def _has_official_keys(self, env: Mapping[str, str]) -> bool:
         return bool(str(env.get("LCSC_API_KEY") or "").strip()) and bool(
@@ -1276,7 +1301,30 @@ class LcscAdapter(PartProviderAdapter):
     def _raw_public_endpoint(self, env: Mapping[str, str]) -> str:
         return str(env.get("LCSC_PUBLIC_ENDPOINT") or "").strip()
 
+    @staticmethod
+    def _validate_jop_header_fields(app_id: str, access_key: str) -> str:
+        for label, val in (("JLC_APP_ID", app_id), ("JLC_ACCESS_KEY", access_key)):
+            if any(
+                ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ('"', "\\", ",", "=")
+                for ch in val
+            ):
+                return f"{label} contains forbidden header characters"
+        return ""
+
     def config_error(self, env: Mapping[str, str]) -> str:
+        if self._has_jop_keys(env):
+            app_id = str(env.get("JLC_APP_ID") or "").strip()
+            access_key = str(env.get("JLC_ACCESS_KEY") or "").strip()
+            hdr_err = self._validate_jop_header_fields(app_id, access_key)
+            if hdr_err:
+                return hdr_err
+            raw_base = str(env.get("JLC_API_BASE") or "").strip()
+            if raw_base:
+                try:
+                    validate_upstream_url(raw_base, label="JLC_API_BASE")
+                except ProviderError as exc:
+                    return str(exc)
+            return ""
         if self._has_official_keys(env):
             raw_base = str(env.get("LCSC_API_BASE") or "").strip()
             if raw_base:
@@ -1291,14 +1339,24 @@ class LcscAdapter(PartProviderAdapter):
                 validate_upstream_url(raw_ep, label="LCSC_PUBLIC_ENDPOINT")
             except ProviderError as exc:
                 return str(exc)
+            return ""
+        if self._has_partial_jop_keys(env):
+            missing = [k for k in self.jop_env_vars if not str(env.get(k) or "").strip()]
+            return f"incomplete JLC JOP credentials; missing: {', '.join(missing)}"
         return ""
 
     def is_configured(self, env: Mapping[str, str]) -> bool:
-        return self._has_official_keys(env) or bool(self._raw_public_endpoint(env))
+        return (
+            self._has_jop_keys(env)
+            or self._has_official_keys(env)
+            or bool(self._raw_public_endpoint(env))
+        )
 
     def mode(self, env: Mapping[str, str]) -> str:
         if self.config_error(env):
             return "unconfigured"
+        if self._has_jop_keys(env):
+            return "jop_api"
         if self._has_official_keys(env):
             return "official_api"
         if self._raw_public_endpoint(env):
@@ -1306,26 +1364,72 @@ class LcscAdapter(PartProviderAdapter):
         return "unconfigured"
 
     def status(self, env: Mapping[str, str]) -> dict[str, Any]:
+        has_jop = self._has_jop_keys(env)
         has_keys = self._has_official_keys(env)
         has_endpoint = bool(self._raw_public_endpoint(env))
         cfg_err = self.config_error(env)
-        configured = (has_keys or has_endpoint) and not cfg_err
-        if has_keys:
+        configured = (has_jop or has_keys or has_endpoint) and not cfg_err
+        if has_jop:
+            env_vars = list(self.jop_env_vars)
+            missing_vars: list[str] = []
+        elif has_keys:
             env_vars = list(self.required_env_vars)
+            missing_vars = []
         elif has_endpoint:
             env_vars = ["LCSC_PUBLIC_ENDPOINT"]
+            missing_vars = []
+        elif self._has_partial_jop_keys(env):
+            env_vars = list(self.jop_env_vars)
+            missing_vars = [k for k in self.jop_env_vars if not str(env.get(k) or "").strip()]
         else:
             env_vars = list(self.required_env_vars)
+            missing_vars = self.missing_env_vars(env)
         out: dict[str, Any] = {
             "configured": configured,
             "mode": self.mode(env),
             "env_vars": env_vars,
             "optional_env_vars": list(self.optional_env_vars),
-            "missing_env_vars": [] if (has_keys or has_endpoint) else self.missing_env_vars(env),
+            "missing_env_vars": missing_vars,
         }
         if cfg_err:
             out["config_error"] = cfg_err
         return out
+
+    def _build_jop_request(
+        self,
+        env: Mapping[str, str],
+        *,
+        query: str,
+        env_secrets: list[str],
+    ) -> tuple[str, dict[str, str], bytes]:
+        app_id = str(env.get("JLC_APP_ID") or "").strip()
+        access_key = str(env.get("JLC_ACCESS_KEY") or "").strip()
+        secret_key = str(env.get("JLC_SECRET_KEY") or "").strip()
+        if not (app_id and access_key and secret_key):
+            raise ProviderError("JLC_APP_ID/JLC_ACCESS_KEY/JLC_SECRET_KEY are not fully configured")
+        hdr_err = self._validate_jop_header_fields(app_id, access_key)
+        if hdr_err:
+            raise ProviderError(hdr_err)
+        base = str(env.get("JLC_API_BASE") or "https://open-api.jlc.com").strip().rstrip("/")
+        base = validate_upstream_url(base, label="JLC_API_BASE")
+        path = "/lcsc/openapi/product/search/global"
+        body_str = json.dumps({"keyword": query}, ensure_ascii=False, separators=(",", ":"))
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        s2s = f"POST\n{path}\n{timestamp}\n{nonce}\n{body_str}\n"
+        signature = base64.b64encode(
+            hmac.new(secret_key.encode("utf-8"), s2s.encode("utf-8"), hashlib.sha256).digest()
+        ).decode("ascii")
+        env_secrets.append(signature)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": (
+                f'JOP appid="{app_id}",accesskey="{access_key}",'
+                f'nonce="{nonce}",timestamp="{timestamp}",signature="{signature}"'
+            ),
+        }
+        return f"{base}{path}", headers, body_str.encode("utf-8")
 
     def _build_search_url(
         self,
@@ -1385,12 +1489,20 @@ class LcscAdapter(PartProviderAdapter):
         for pb in raw_prices:
             if not isinstance(pb, dict):
                 continue
-            qty = _parse_positive_int(
+            qty_raw = (
                 pb.get("ladder")
                 if pb.get("ladder") is not None
-                else pb.get("startNumber", pb.get("qty", 0)),
-                default=0,
+                else (
+                    pb.get("startNumber")
+                    if pb.get("startNumber") is not None
+                    else (
+                        pb.get("startStep")
+                        if pb.get("startStep") is not None
+                        else pb.get("qty", 0)
+                    )
+                )
             )
+            qty = _parse_positive_int(qty_raw, default=0)
             usd_raw = pb.get("usdPrice")
             cny_raw = pb.get("cnyPrice")
             has_usd = usd_raw is not None and str(usd_raw).strip() != ""
@@ -1405,12 +1517,19 @@ class LcscAdapter(PartProviderAdapter):
                 unit_price, cur = _parse_price(usd_raw, default_currency="USD")
             else:
                 explicit_cur = str(pb.get("currency") or default_currency).strip().upper()
-                raw_p = (
-                    pb.get("productPrice")
-                    if pb.get("productPrice") is not None
-                    else pb.get("unit_price", pb.get("price"))
-                )
-                unit_price, cur = _parse_price(raw_p, default_currency=explicit_cur)
+                disc_raw = pb.get("discountedPrice")
+                orig_raw = pb.get("originPrice")
+                if disc_raw is not None or orig_raw is not None:
+                    unit_price, cur = _parse_price(disc_raw, default_currency=explicit_cur)
+                    if unit_price is None:
+                        unit_price, cur = _parse_price(orig_raw, default_currency=explicit_cur)
+                else:
+                    raw_p = (
+                        pb.get("productPrice")
+                        if pb.get("productPrice") is not None
+                        else pb.get("unit_price", pb.get("price"))
+                    )
+                    unit_price, cur = _parse_price(raw_p, default_currency=explicit_cur)
             if qty >= 1 and unit_price is not None:
                 price_breaks.append({"qty": qty, "unit_price": unit_price, "currency": cur})
         return price_breaks
@@ -1422,14 +1541,21 @@ class LcscAdapter(PartProviderAdapter):
         in_stock_only: bool,
         explicit_lcsc_cur: str,
         default_currency: str,
+        is_jop: bool = False,
     ) -> dict[str, Any] | None:
         if not isinstance(item, dict):
             return None
-        stock = _parse_int_stock(
-            item.get("stockNumber")
-            if item.get("stockNumber") is not None
-            else item.get("stock", item.get("availableStock", 0))
-        )
+        raw_stock = item.get("stockNumber")
+        if raw_stock is None:
+            raw_stock = item.get("stock", item.get("availableStock"))
+        if raw_stock is None and (
+            item.get("gdStockNum") is not None or item.get("jsStockNum") is not None
+        ):
+            stock = _parse_int_stock(item.get("gdStockNum")) + _parse_int_stock(
+                item.get("jsStockNum")
+            )
+        else:
+            stock = _parse_int_stock(raw_stock)
         if in_stock_only and stock <= 0:
             return None
         sku = str(item.get("productCode") or item.get("lcscPart") or item.get("sku") or "").strip()
@@ -1442,8 +1568,21 @@ class LcscAdapter(PartProviderAdapter):
             else:
                 raw_status = "Unknown"
         product_url = str(item.get("productUrl") or item.get("product_url") or item.get("url") or "").strip()
-        if not product_url and sku:
-            product_url = f"https://www.lcsc.com/product-detail/{urllib.parse.quote(sku)}.html"
+        if not product_url:
+            raw_pid = item.get("productId")
+            pid_str = ""
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                pid_str = str(raw_pid)
+            elif isinstance(raw_pid, str):
+                pid_cand = raw_pid.strip()
+                if pid_cand.isascii() and pid_cand.isdigit() and int(pid_cand) > 0:
+                    pid_str = str(int(pid_cand))
+            if is_jop and pid_str:
+                product_url = f"https://item.szlcsc.com/{pid_str}.html"
+            elif is_jop and sku:
+                product_url = f"https://so.szlcsc.com/global.html?k={urllib.parse.quote(sku)}"
+            elif sku:
+                product_url = f"https://www.lcsc.com/product-detail/{urllib.parse.quote(sku)}.html"
         price_breaks = self._extract_price_breaks(item, explicit_lcsc_cur, default_currency)
         moq = _parse_positive_int(
             item.get("minBuyNumber") or item.get("minPacketNumber") or item.get("moq"),
@@ -1456,9 +1595,9 @@ class LcscAdapter(PartProviderAdapter):
             mpn=str(item.get("productModel") or item.get("mpn") or item.get("manufacturerPartNumber") or "").strip(),
             manufacturer=str(item.get("brandNameEn") or item.get("brandName") or item.get("manufacturer") or "").strip(),
             distributor_sku=sku,
-            description=str(item.get("productIntroEn") or item.get("productDescEn") or item.get("productName") or item.get("description") or "").strip(),
+            description=str(item.get("productIntroEn") or item.get("productDescEn") or item.get("description") or item.get("productName") or "").strip(),
             category=str(item.get("catalogName") or item.get("parentCatalogName") or item.get("category") or "").strip(),
-            package=str(item.get("encapStandard") or item.get("package") or "").strip(),
+            package=str(item.get("encapStandard") or item.get("standard") or item.get("package") or "").strip(),
             stock=stock,
             moq=moq,
             lifecycle=str(raw_status),
@@ -1481,12 +1620,32 @@ class LcscAdapter(PartProviderAdapter):
     ) -> list[dict[str, Any]]:
         api_key = str(env.get("LCSC_API_KEY") or "").strip()
         api_secret = str(env.get("LCSC_API_SECRET") or "").strip()
-        env_secrets = [api_key, api_secret, *_collect_env_secrets(env)]
-        url = self._build_search_url(
-            env, query=query, limit=limit, search_type=search_type, env_secrets=env_secrets
-        )
+        jlc_app_id = str(env.get("JLC_APP_ID") or "").strip()
+        jlc_access_key = str(env.get("JLC_ACCESS_KEY") or "").strip()
+        jlc_secret_key = str(env.get("JLC_SECRET_KEY") or "").strip()
+        env_secrets = [
+            api_key,
+            api_secret,
+            jlc_app_id,
+            jlc_access_key,
+            jlc_secret_key,
+            *_collect_env_secrets(env),
+        ]
+        is_jop = self._has_jop_keys(env)
+        if is_jop:
+            url, headers, body_bytes = self._build_jop_request(
+                env, query=query, env_secrets=env_secrets
+            )
+            method = "POST"
+        else:
+            url = self._build_search_url(
+                env, query=query, limit=limit, search_type=search_type, env_secrets=env_secrets
+            )
+            headers = {"Accept": "application/json"}
+            body_bytes = None
+            method = "GET"
         try:
-            resp = transport("GET", url, {"Accept": "application/json"}, None, timeout_sec)
+            resp = transport(method, url, headers, body_bytes, timeout_sec)
         except ProviderError as exc:
             raise ProviderError(redact_secrets(str(exc), env_secrets)) from None
         except Exception as exc:
@@ -1502,7 +1661,12 @@ class LcscAdapter(PartProviderAdapter):
         explicit_lcsc_cur = str(env.get("LCSC_CURRENCY") or "").strip().upper()
         if explicit_lcsc_cur == "RMB":
             explicit_lcsc_cur = "CNY"
-        default_currency = explicit_lcsc_cur or "USD"
+        if is_jop:
+            # Domestic JLC JOP priceList has no currency field and is always CNY.
+            explicit_lcsc_cur = "CNY"
+            default_currency = "CNY"
+        else:
+            default_currency = explicit_lcsc_cur or "USD"
 
         hits: list[dict[str, Any]] = []
         for item in self._extract_product_list(data):
@@ -1511,6 +1675,7 @@ class LcscAdapter(PartProviderAdapter):
                 in_stock_only=in_stock_only,
                 explicit_lcsc_cur=explicit_lcsc_cur,
                 default_currency=default_currency,
+                is_jop=is_jop,
             )
             if parsed is not None:
                 hits.append(parsed)
@@ -1700,7 +1865,7 @@ def _partition_provider_statuses(
         if cfg_err:
             config_errors.append(pname)
             safe_cfg_err = redact_secrets(cfg_err, env_secrets)
-            entry: dict[str, Any] = {"status": "error", **st}
+            entry: dict[str, Any] = {"status": "error", **st, "config_error": safe_cfg_err}
             if bom_item_count is not None:
                 entry.update(
                     {"ok_queries": 0, "error_queries": bom_item_count, "last_error": safe_cfg_err}
@@ -1799,8 +1964,9 @@ def handle_part_search(
     if not configured_providers and not config_error_providers:
         warnings.append(
             "No distributor API keys configured yet. Configure MOUSER_API_KEY, "
-            "DIGIKEY_CLIENT_ID + DIGIKEY_CLIENT_SECRET, or LCSC_API_KEY + LCSC_API_SECRET "
-            "(or LCSC_PUBLIC_ENDPOINT) to query live stock and pricing."
+            "DIGIKEY_CLIENT_ID + DIGIKEY_CLIENT_SECRET, "
+            "JLC_APP_ID + JLC_ACCESS_KEY + JLC_SECRET_KEY, or "
+            "LCSC_API_KEY + LCSC_API_SECRET (or LCSC_PUBLIC_ENDPOINT) to query live stock and pricing."
         )
         return {
             "ok": True,
@@ -2161,8 +2327,9 @@ def _build_unconfigured_bom_response(
 ) -> dict[str, Any]:
     warnings.append(
         "No distributor API keys configured yet. Configure MOUSER_API_KEY, "
-        "DIGIKEY_CLIENT_ID + DIGIKEY_CLIENT_SECRET, or LCSC_API_KEY + LCSC_API_SECRET "
-        "(or LCSC_PUBLIC_ENDPOINT) to run live BOM pricing and stock checks."
+        "DIGIKEY_CLIENT_ID + DIGIKEY_CLIENT_SECRET, "
+        "JLC_APP_ID + JLC_ACCESS_KEY + JLC_SECRET_KEY, or "
+        "LCSC_API_KEY + LCSC_API_SECRET (or LCSC_PUBLIC_ENDPOINT) to run live BOM pricing and stock checks."
     )
     return {
         "ok": True,

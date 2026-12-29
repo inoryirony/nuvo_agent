@@ -4,7 +4,7 @@ Use the `part_search` gateway tools when you need live distributor stock, pricin
 
 ## Available Tools
 
-1. **`part_provider_status`** — Read-only diagnostics showing which distributors have API credentials configured (`official_api`, `proxy_endpoint`, or `unconfigured`) and which environment variables are missing. Never exposes secret values.
+1. **`part_provider_status`** — Read-only diagnostics showing which distributors have API credentials configured (`jop_api`, `official_api`, `proxy_endpoint`, or `unconfigured`) and which environment variables are missing. Never exposes secret values.
 2. **`part_search`** — Search a keyword or manufacturer part number (MPN) across configured distributors in parallel and return normalized hits (`provider`, `mpn`, `manufacturer`, `distributor_sku`, `description`, `category`, `package`, `stock`, `moq`, `lifecycle`, `rohs`, `datasheet_url`, `product_url`, `price_breaks`).
    - Prefer `search_type="partnumber"` when the user gives an exact MPN (e.g., `TPA3255DDVR`).
    - Use `in_stock_only=true` when filtering strictly for immediately available parts.
@@ -17,7 +17,9 @@ Use the `part_search` gateway tools when you need live distributor stock, pricin
 
 - **Mouser**: `MOUSER_API_KEY`
 - **DigiKey**: `DIGIKEY_CLIENT_ID`, `DIGIKEY_CLIENT_SECRET` (optional: `DIGIKEY_SANDBOX`, `DIGIKEY_LOCALE_CURRENCY`, `DIGIKEY_LOCALE_SITE`)
-- **LCSC**: `LCSC_API_KEY`, `LCSC_API_SECRET` (optional: `LCSC_CURRENCY`), or an HTTPS proxy via `LCSC_PUBLIC_ENDPOINT`
+- **LCSC**:
+  - Domestic JLC Open Platform (JOP, preferred for China CNY pricing & dual-warehouse stock; ~200 calls/day quota — avoid redundant repeat queries): `JLC_APP_ID`, `JLC_ACCESS_KEY`, `JLC_SECRET_KEY` (optional: `JLC_API_BASE`, default `https://open-api.jlc.com`)
+  - International Open API: `LCSC_API_KEY`, `LCSC_API_SECRET` (optional: `LCSC_CURRENCY`), or an HTTPS proxy via `LCSC_PUBLIC_ENDPOINT`
 - **Timeout**: `PULSAR_PART_TIMEOUT_SEC` (default `15`)
 
 ## Working Guidelines

@@ -257,7 +257,10 @@
         "DIGIKEY_CLIENT_ID": "env:DIGIKEY_CLIENT_ID",
         "DIGIKEY_CLIENT_SECRET": "env:DIGIKEY_CLIENT_SECRET",
         "LCSC_API_KEY": "env:LCSC_API_KEY",
-        "LCSC_API_SECRET": "env:LCSC_API_SECRET"
+        "LCSC_API_SECRET": "env:LCSC_API_SECRET",
+        "JLC_APP_ID": "env:JLC_APP_ID",
+        "JLC_ACCESS_KEY": "env:JLC_ACCESS_KEY",
+        "JLC_SECRET_KEY": "env:JLC_SECRET_KEY"
       },
       "timeout_sec": 60
     },
