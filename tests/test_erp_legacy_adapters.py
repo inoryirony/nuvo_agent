@@ -1942,7 +1942,18 @@ def test_dws_prompts_static_placeholders_eol_and_require_locks() -> None:
         raw = p.read_bytes()
         assert not raw.startswith(b"\xef\xbb\xbf"), f"unexpected BOM in {p.name}"
         if p.name == "15-nuvo-dingtalk-office.md":
-            assert b"\r" not in raw and b"\n" in raw, f"{p.name} must remain pure LF"
+            # Git stores 15 as LF; Windows checkout (core.autocrlf=true) turns it into CRLF.
+            # Require uniform line endings (pure LF or pure CRLF) with no bare CR or mixing.
+            has_crlf = b"\r\n" in raw
+            stripped = raw.replace(b"\r\n", b"")
+            if has_crlf:
+                assert b"\n" not in stripped and b"\r" not in stripped and b"\r\n" in raw, (
+                    f"{p.name} must not mix CRLF/LF or contain bare CR"
+                )
+            else:
+                assert b"\r" not in raw and b"\n" in raw, (
+                    f"{p.name} must remain uniform LF or CRLF"
+                )
         else:
             assert raw.replace(b"\r\n", b"").count(b"\n") == 0 and raw.replace(b"\r\n", b"").count(b"\r") == 0 and b"\r\n" in raw, (
                 f"{p.name} must remain pure CRLF"
