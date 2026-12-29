@@ -671,6 +671,17 @@
       "arguments": {"kind": "role", "target": "role: desktop_control"},
       "expect_error": true,
       "expected_error_codes": ["REDLINE_FORBIDDEN"]
+    },
+    {
+      "id": "browser-script-empty-js-blocked",
+      "domain": "browser",
+      "handler": "browser_service",
+      "description": "browser_script must reject empty js before hitting the Track A daemon.",
+      "action": "browser_script",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"js": "   "},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_REQUEST"]
     }
   ]
 }

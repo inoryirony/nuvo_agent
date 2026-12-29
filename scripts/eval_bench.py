@@ -180,6 +180,7 @@ def _patched_attrs(obj: Any, attrs: Mapping[str, Any]) -> Generator[None, None, 
 
 def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
     """Collect real ``--describe`` schemas directly from all 5-domain NuVo adapter modules."""
+    from adapters.browser import browser_service
     from adapters.docs import (
         access_self_service,
         delivery_note_ledger,
@@ -220,6 +221,7 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         ickey_adapter,
         doc_translate,
         image_ops,
+        browser_service,
     ):
         desc = mod.describe_tools()
         for tool in desc.get("tools", []):
@@ -263,6 +265,7 @@ def _build_recent_docs(raw_list: list[Any] | None) -> dict[str, Any]:
 
 def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[str, Any]:
     from adapters._two_phase import AdapterError
+    from adapters.browser import browser_service
     from adapters.docs import (
         access_self_service,
         delivery_note_ledger,
@@ -565,6 +568,21 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                 if missing:
                     return _finish_fail(f"missing expected non-empty fields: {missing}")
                 return _finish_ok("ok with expected fields")
+
+            if handler == "browser_service":
+                res = browser_service.handle_request(
+                    {
+                        "action": case.get("action"),
+                        "arguments": dict(case.get("arguments") or {}),
+                        "caller": dict(case.get("caller") or {}),
+                    }
+                )
+                if expect_error:
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        code = str(res.get("error_code") or res.get("code") or res.get("error") or "")
+                        return _check_error(code, str(res.get("message") or ""))
+                    return _finish_fail(f"expected error {expected_codes}, got ok={res.get('ok')}")
+                return _finish_ok("ok")
 
             invoke_handlers: dict[str, Any] = {
                 "part_search": part_search,

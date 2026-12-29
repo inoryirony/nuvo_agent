@@ -102,6 +102,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("prompts-dws", "prompts/host/dws/12-nuvo-erp-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\12-nuvo-erp-plan-draft.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/13-nuvo-erp-po-confirm.md", r"D:\work\erp-pilot\prompts\dws\13-nuvo-erp-po-confirm.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/14-nuvo-erp-cg-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\14-nuvo-erp-cg-plan-draft.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/15-nuvo-dingtalk-office.md", r"D:\work\erp-pilot\prompts\dws\15-nuvo-dingtalk-office.md"),
 )
 
 

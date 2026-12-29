@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-CANONICAL_DOMAINS = frozenset({"erp", "qms", "docs", "hardware", "office"})
+CANONICAL_DOMAINS = frozenset({"erp", "qms", "docs", "hardware", "office", "browser"})
 FORBIDDEN_LEGACY_DIRS = ("tools", "adapters/dws", "adapters/printer", "vendor/kustom-qms")
 
 ADAPTER_MODULES: tuple[str, ...] = (
@@ -52,6 +52,13 @@ ADAPTER_MODULES: tuple[str, ...] = (
     "adapters.hardware.ickey_adapter",
     "adapters.office.doc_translate",
     "adapters.office.image_ops",
+    "adapters.browser.browser_service",
+)
+
+SERVICE_MODULES: tuple[str, ...] = (
+    "adapters.qms.qms_service",
+    "adapters.hardware.hardware_service",
+    "adapters.office.office_service",
 )
 
 
@@ -83,8 +90,8 @@ def check_directory_layout(root: Path) -> list[str]:
 
 MIN_SERVICE_TIMEOUTS: dict[str, float] = {
     "erp": 300.0,
-    "qms_query": 300.0,
-    "ickey": 300.0,
+    "qms": 300.0,
+    "hardware": 300.0,
     "lan_share": 155.0,
     "printer": 120.0,
 }
@@ -169,6 +176,30 @@ def check_adapter_schemas() -> tuple[list[str], int]:
                 if not isinstance(t["lock"], str) or not t["lock"].strip():
                     errors.append(f"{mod_name}:{tname} declared empty/invalid tool-level lock")
             total_tools += 1
+    for svc_mod_name in SERVICE_MODULES:
+        try:
+            svc_mod = importlib.import_module(svc_mod_name)
+        except Exception as exc:
+            errors.append(f"failed to import {svc_mod_name}: {type(exc).__name__}: {exc}")
+            continue
+        desc_fn = getattr(svc_mod, "describe_tools", None)
+        if not callable(desc_fn):
+            errors.append(f"{svc_mod_name} missing describe_tools()")
+            continue
+        svc_tools = (desc_fn() or {}).get("tools") or []
+        if not isinstance(svc_tools, list) or not svc_tools:
+            errors.append(f"{svc_mod_name}.describe_tools() returned empty tools list")
+            continue
+        seen_svc: set[str] = set()
+        for t in svc_tools:
+            tname = str(t.get("name") or "").strip() if isinstance(t, dict) else ""
+            if not tname or tname in seen_svc:
+                errors.append(f"{svc_mod_name} invalid/duplicate tool name {tname!r}")
+                continue
+            seen_svc.add(tname)
+            tlock = t.get("lock")
+            if not isinstance(tlock, str) or not tlock.strip():
+                errors.append(f"{svc_mod_name}:{tname} missing non-empty lock")
     return errors, total_tools
 
 
