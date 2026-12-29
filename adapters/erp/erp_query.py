@@ -131,6 +131,15 @@ _WIN_RESERVED_STEMS = frozenset(
 _SAFE_QUERY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _SAFE_BH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,30}$")
 _LABEL_UNSAFE_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
+_ROWS_POS_RE = re.compile(r"行数：[1-9]\d*")
+_EXPORT_ROWS_POS_RE = re.compile(r"(?:^|[\s（；])[1-9]\d*\s*行")
+_EXPORT_ROWS_ZERO_RE = re.compile(r"(?:^|[\s（；])0\s*行")
+
+
+def _is_empty_so_output(text: str, *, exported: bool) -> bool:
+    if exported:
+        return bool(_EXPORT_ROWS_ZERO_RE.search(text)) and not _EXPORT_ROWS_POS_RE.search(text)
+    return not _ROWS_POS_RE.search(text) and ("行数：0" in text or "（无数据）" in text)
 
 _FEATURE_CACHE: dict[str, tuple[int, int, dict[str, bool]]] = {}
 
@@ -368,7 +377,8 @@ def describe_tools() -> dict[str, Any]:
                 "lock": "erp",
                 "description": (
                     "查 sksoft ERP（只读）。按业务名词查：库存、物料、BOM、价格、供应商、采购计划(生成/下达)/采购订单/在途/跟踪、"
-                    "检验记录、生产计划、缺料、应付余额、员工名册。权限按你代表的那位 ERP 操作员的菜单权限校验，"
+                    "检验记录、生产计划、缺料、应付余额、员工名册。查客户订单/生产订单/交期请用 plan（010603，kc_ddjh）；"
+                    "罗孚四库未启用销售模块，so（070605）恒为 0 行。权限按你代表的那位 ERP 操作员的菜单权限校验，"
                     "返回 Markdown 表（含库名/行数/耗时），无权限会直接说明缺哪个菜单。先用 query=list 看全部 key 与参数。"
                     "多数查询默认四库同时查（newnuvo/nuvo/maixu/hangka），历史类查询默认回看 365 天。"
                     "用户要 Excel/表格/导出/清单文件时，用 export 参数一步生成（数据不经过对话、不受 limit 限制）："
@@ -381,7 +391,11 @@ def describe_tools() -> dict[str, Any]:
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": f"查询 key：{' | '.join(QUERY_KEYS)}；或 list",
+                            "description": (
+                                f"查询 key：{' | '.join(QUERY_KEYS)}；或 list。"
+                                "查客户订单/生产订单/交期请用 plan（010603，kc_ddjh）；"
+                                "罗孚四库未启用销售模块，so（070605）恒为 0 行"
+                            ),
                         },
                         "item": {"type": "string", "description": "物料编号精确匹配，如 11C1K17815AQ"},
                         "kw": {"type": "string", "description": "名称/规格关键词（忽略连字符与空格）"},
@@ -562,12 +576,26 @@ def handle_request(
     if rc == 2:
         result["denied"] = True
 
+    so_hint = ""
+    if query == "so" and rc == 0:
+        so_check_text = text
+        if exported and export_file is not None:
+            so_check_text = so_check_text.replace(str(export_file), "", 1)
+            if "：" in so_check_text:
+                so_check_text = so_check_text.split("：", 1)[-1]
+        if _is_empty_so_output(so_check_text, exported=exported):
+            so_hint = (
+                "\n提示：罗孚四库均未启用独立销售订单模块（xs_order_master/detail 恒为 0 行），"
+                "查客户/生产订单请改用 erp_query(query=\"plan\")（010603 订单产品计划 kc_ddjh）；"
+                "若提示缺 010603 菜单权限可联系管理员开通。"
+            )
+
     if exported and export_file is not None and not should_deliver:
         result["file"] = str(export_file)
         result["label"] = safe_label
         result["text"] = (
             f"{text}\n已按 deliver=false 仅落盘未推送（文件路径：{export_file}）；"
-            f"加工完成后可用 deliver_file 发送最终成品。{note}"
+            f"加工完成后可用 deliver_file 发送最终成品。{so_hint}{note}"
         )
         return result
 
@@ -581,7 +609,7 @@ def handle_request(
         delivery_msg = str(delivery_res.get("message") or "").strip()
 
     body = text.replace(str(export_file), export_file.name) if export_file is not None else text
-    result["text"] = (f"{body}\n{delivery_msg}" if delivery_msg else body) + note
+    result["text"] = (f"{body}\n{delivery_msg}" if delivery_msg else body) + so_hint + note
     return result
 
 

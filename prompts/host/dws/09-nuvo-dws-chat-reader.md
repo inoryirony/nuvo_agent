@@ -1,3 +1,4 @@
+<!-- require_locks: chat_group_read -->
 # 钉钉白名单业务群消息与图片读取规范（`dws_chat`）
 
 > 适用工具：`dws_chat_list_groups`、`dws_chat_read_messages`、`dws_chat_download_media`（直接按原名调用，禁止拼接 `mcp__` 前缀）

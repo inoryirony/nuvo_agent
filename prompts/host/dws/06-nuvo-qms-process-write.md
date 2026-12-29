@@ -1,3 +1,4 @@
+<!-- require_locks: qms_process_write -->
 # QMS 过程检验（QC检验录入 & 过程失效维修录入）操作规范
 
 目标表：`NUVOSQL.dbo.[过程失效]`（主键 `过程ID` 非自增，由底层在 `SERIALIZABLE` 事务中加锁顺序分配）。

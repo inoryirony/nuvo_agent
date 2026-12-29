@@ -1,3 +1,4 @@
+<!-- require_locks: qms_qa_write -->
 # QMS QA 成品最终检验单草稿操作规范
 
 当你被要求录入 QMS「QA 成品最终检验单」（落库 `NUVOSQL.dbo.QA检验单` 并生成 `\\ZLGL\N-质量管理\QA检验记录\<检验记录>.txt`）时，必须严格遵守以下两阶段流程：

@@ -1,3 +1,4 @@
+<!-- require_locks: erp_po_confirm -->
 # ERP 采购订单两阶段批量确认操作规范
 
 当用户查询待确认采购订单、要求批量确认采购订单或询问采购订单确认进度时，按以下规则使用 `erp_po_confirm_list` 与 `erp_po_confirm` 工具。

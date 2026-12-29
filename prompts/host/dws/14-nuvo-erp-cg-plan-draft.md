@@ -1,3 +1,4 @@
+<!-- require_locks: erp_cg_plan_draft -->
 # ERP 采购计划草稿录入（010611 / 010701）操作规范
 
 当用户要求在杭咖（`hangka`）账套批量录入采购计划（或把物料清单/Excel 转成 ERP 采购计划）时，按以下规则使用 `erp_cg_plan_draft` 工具。

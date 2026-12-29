@@ -1,3 +1,4 @@
+<!-- require_locks: qms_tracking_write -->
 # 原材料质量跟踪单（NK-QR-16-03）钉钉实名接力会签与存档打印
 
 适用工具：

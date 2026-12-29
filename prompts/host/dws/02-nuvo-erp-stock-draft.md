@@ -1,3 +1,4 @@
+<!-- require_locks: erp_stock_draft, erp_stock_out -->
 # ERP 单边出入库草稿单（`stock_draft`）操作规范
 
 当你被要求录入 ERP 单边入库单或出库单草稿时，使用 ERP 网关的 `stock_draft` 工具（兼容旧入口 `stock_out_2001`，默认 `newnuvo`、`10` 仓、`0113` 部门），严格遵守以下边界与两阶段确认流程：

@@ -1,3 +1,4 @@
+<!-- require_locks: dingtalk_self, dingtalk_contact, dingtalk_hr_read, dingtalk_oa_read, dingtalk_report_read, dingtalk_wiki_read -->
 # 钉钉企业应用办公只读查询（NuVo 组织叠加规则）
 
 > 本文件为 NuVo 组织叠加规范；通用的钉钉办公接口边界与线 A / 线 B / Legacy 区分以共享内核 Pulsar 的 `workflows/aide/channels/dws/README.md` 为基础。

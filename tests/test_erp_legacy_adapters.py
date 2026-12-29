@@ -1914,3 +1914,134 @@ def test_perm_flow_perm_status_and_bind_check_xt_yh(tmp_path: Path) -> None:
     assert "100001" in data["entries"] and "100002" in data["entries"]
     assert "100003" not in data["entries"] and "100004" not in data["entries"]
 
+
+def test_dws_prompts_static_placeholders_eol_and_require_locks() -> None:
+    import re
+    from pathlib import Path
+
+    dws_dir = Path(__file__).resolve().parents[1] / "prompts" / "host" / "dws"
+    files = sorted(dws_dir.glob("*.md"))
+    assert len(files) == 16
+    req_re = re.compile(r"^<!--\s*require_locks\s*:([^\r\n]*?)-->\r?\n", re.IGNORECASE)
+    lock_name_re = re.compile(r"^[A-Za-z0-9_.:-]+$")
+    expected_gated = {
+        "02-nuvo-erp-stock-draft.md",
+        "03-nuvo-qms-qa-draft.md",
+        "04-nuvo-qms-tracking-oa.md",
+        "06-nuvo-qms-process-write.md",
+        "09-nuvo-dws-chat-reader.md",
+        "10-nuvo-lan-mail.md",
+        "11-nuvo-qms-patrol-write.md",
+        "12-nuvo-erp-plan-draft.md",
+        "13-nuvo-erp-po-confirm.md",
+        "14-nuvo-erp-cg-plan-draft.md",
+        "15-nuvo-dingtalk-office.md",
+    }
+    found_gated: set[str] = set()
+    for p in files:
+        raw = p.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"unexpected BOM in {p.name}"
+        if p.name == "15-nuvo-dingtalk-office.md":
+            assert b"\r" not in raw and b"\n" in raw, f"{p.name} must remain pure LF"
+        else:
+            assert raw.replace(b"\r\n", b"").count(b"\n") == 0 and raw.replace(b"\r\n", b"").count(b"\r") == 0 and b"\r\n" in raw, (
+                f"{p.name} must remain pure CRLF"
+            )
+        txt = raw.decode("utf-8")
+        assert "{{now}}" not in txt and "{{session_id}}" not in txt, p.name
+        m = req_re.match(txt)
+        if m is not None:
+            found_gated.add(p.name)
+            tokens = [tok.strip() for tok in m.group(1).split(",") if tok.strip()]
+            assert tokens and all(lock_name_re.match(tok) for tok in tokens), (p.name, tokens)
+    assert found_gated == expected_gated
+    shared_txt = (dws_dir / "00-shared.md").read_text(encoding="utf-8")
+    assert 'query="plan"' in shared_txt and 'query="so"' in shared_txt
+
+
+def test_erp_query_so_schema_and_empty_hint(tmp_path: Path, monkeypatch) -> None:
+    from adapters.erp import erp_query
+
+    tool = erp_query.describe_tools()["tools"][0]
+    assert 'plan' in tool["description"] and 'so' in tool["description"]
+    q_desc = tool["inputSchema"]["properties"]["query"]["description"]
+    assert "plan" in q_desc and "so" in q_desc
+
+    script = tmp_path / "erp_query.py"
+    script.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setenv("DWS_ERP_QUERY_SCRIPT", str(script))
+    caller = {"channel": "dws", "principal": "LJM", "contact_id": "dws:u1", "accounts": {"erp": {"newnuvo": "ljm"}}}
+
+    empty_res = erp_query.handle_request(
+        {
+            "action": "erp_query",
+            "arguments": {"query": "so", "limit": 5},
+            "caller": caller,
+        },
+        runner=lambda cmd, env, timeout: (0, "查询：订单查询(070605)\u3000库：newnuvo\u3000行数：0\u3000耗时：32ms\n（无数据）\n", ""),
+    )
+    assert empty_res["ok"] is True
+    assert 'erp_query(query="plan")' in empty_res["text"]
+
+    nonempty_res = erp_query.handle_request(
+        {
+            "action": "erp_query",
+            "arguments": {"query": "so", "limit": 5},
+            "caller": caller,
+        },
+        runner=lambda cmd, env, timeout: (0, "查询：订单查询(070605)\u3000库：newnuvo\u3000行数：1\u3000耗时：32ms\n| 订单号 |\n| SO1 |\n", ""),
+    )
+    assert nonempty_res["ok"] is True
+    assert "未启用独立销售订单模块" not in nonempty_res["text"]
+    assert erp_query._is_empty_so_output("已导出：out.xlsx（newnuvo 0 行）", exported=True) is True
+    assert erp_query._is_empty_so_output("已导出：out.xlsx（newnuvo 12 行）", exported=True) is False
+
+    # Early return (export + deliver=false) with filename containing "12 行" still attaches hint
+    fake_export, _ = erp_query._export_target("订单 12 行.xlsx", "ljm", script)
+    fake_export.parent.mkdir(parents=True, exist_ok=True)
+    fake_export.write_bytes(b"xlsx")
+    export_res = erp_query.handle_request(
+        {
+            "action": "erp_query",
+            "arguments": {"query": "so", "export": "订单 12 行.xlsx", "deliver": False},
+            "caller": caller,
+        },
+        runner=lambda cmd, env, timeout: (
+            0,
+            f"已导出 {fake_export}：newnuvo 0 行，共 0 行 × 5 列",
+            "",
+        ),
+    )
+    assert export_res["ok"] is True
+    assert export_res["exported"] is True
+    assert 'erp_query(query="plan")' in export_res["text"]
+
+    # rc=2 (all DBs denied) must NOT attach so_hint
+    denied_res = erp_query.handle_request(
+        {
+            "action": "erp_query",
+            "arguments": {"query": "so", "limit": 5},
+            "caller": caller,
+        },
+        runner=lambda cmd, env, timeout: (2, "库 newnuvo 无权限 070605", ""),
+    )
+    assert denied_res["ok"] is False
+    assert denied_res.get("denied") is True
+    assert 'erp_query(query="plan")' not in denied_res["text"]
+
+    # Non-so query ("plan") with 0 rows must NOT attach so_hint
+    plan_res = erp_query.handle_request(
+        {
+            "action": "erp_query",
+            "arguments": {"query": "plan", "limit": 5},
+            "caller": caller,
+        },
+        runner=lambda cmd, env, timeout: (
+            0,
+            "查询：订单产品计划(010603)\u3000库：newnuvo\u3000行数：0\u3000耗时：32ms\n（无数据）\n",
+            "",
+        ),
+    )
+    assert plan_res["ok"] is True
+    assert 'erp_query(query="plan")' not in plan_res["text"]
+
