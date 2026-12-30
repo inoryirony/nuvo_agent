@@ -532,6 +532,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dws-bin", default="", help="Path to dws binary (overrides NUVO_DWS_BIN)")
     ap.add_argument("--output-dir", default="", help="Directory for generated .xlsx file")
     ap.add_argument("--skip-empty", action="store_true", help="Skip sending when both today_count and month_count are 0")
+    ap.add_argument("--skip-no-new", action="store_true", help="Skip sending when today_count is 0 (no new discrepancies today)")
     ap.add_argument("--dry-run", action="store_true", help="Generate xlsx & summary without sending")
     return ap
 
@@ -662,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.skip_empty and int(summary.get("today_count") or 0) == 0 and int(summary.get("month_count") or 0) == 0:
         result["skipped"] = True
         result["reason"] = "no_discrepancies"
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.skip_no_new and int(summary.get("today_count") or 0) == 0:
+        result["skipped"] = True
+        result["reason"] = "no_new_discrepancies"
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 

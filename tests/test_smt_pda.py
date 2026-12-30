@@ -3615,6 +3615,64 @@ def test_corrupt_idempotent_cache_and_qms_sync_fail_closed(tmp_path: Path) -> No
     assert updated is False
 
 
+def test_push_arrival_diff_daily_skip_no_new(tmp_path: Path, monkeypatch, capsys) -> None:
+    import importlib.util
+    from unittest.mock import patch as _patch
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "push_arrival_diff_daily.py"
+    spec = importlib.util.spec_from_file_location("push_arrival_diff_daily_skip", str(script_path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_dir = tmp_path / "out"
+    monkeypatch.setenv("DWS_CLIENT_ID", "cid-test")
+    monkeypatch.setenv("DWS_CLIENT_SECRET", "csec-test")
+
+    summary_no_new = {
+        "ok": True,
+        "date": "2026-12-30",
+        "month": "2026-12",
+        "today_count": 0,
+        "month_count": 2,
+        "month_open": 0,
+        "month_resolved": 2,
+    }
+    with (
+        _patch.object(mod, "_fetch_from_store", return_value=(summary_no_new, b"PK\x03\x04fake")),
+        _patch.object(mod, "_send_via_robot", side_effect=AssertionError("should not push")),
+    ):
+        rc_skip = mod.main([
+            "--db", str(tmp_path / "unused.db"),
+            "--date", "2026-12-30",
+            "--month", "2026-12",
+            "--output-dir", str(out_dir),
+            "--skip-no-new",
+        ])
+    assert rc_skip == 0
+    payload_skip = json.loads(capsys.readouterr().out)
+    assert payload_skip["skipped"] is True
+    assert payload_skip["reason"] == "no_new_discrepancies"
+    assert payload_skip["summary"]["today_count"] == 0
+    assert payload_skip["summary"]["month_count"] == 2
+
+    # When today HAS a new discrepancy, --skip-no-new does NOT skip.
+    summary_has_new = {**summary_no_new, "today_count": 1, "today_no_po": 1, "today_open": 1}
+    with _patch.object(mod, "_fetch_from_store", return_value=(summary_has_new, b"PK\x03\x04fake")):
+        rc_send = mod.main([
+            "--db", str(tmp_path / "unused.db"),
+            "--date", "2026-12-30",
+            "--month", "2026-12",
+            "--output-dir", str(out_dir),
+            "--skip-no-new",
+            "--dry-run",
+        ])
+    assert rc_send == 0
+    payload_send = json.loads(capsys.readouterr().out)
+    assert not payload_send.get("skipped")
+    assert payload_send["summary"]["today_count"] == 1
+
+
 
 
 
