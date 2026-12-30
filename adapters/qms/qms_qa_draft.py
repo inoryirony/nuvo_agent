@@ -51,6 +51,9 @@ from adapters._common import (  # noqa: E402
     payload_digest as _shared_payload_digest,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
+from adapters._tool_compat import (  # noqa: E402
+    is_reparse_or_symlink as _shared_is_reparse_or_symlink,
+)
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
@@ -1164,7 +1167,68 @@ def _official_template_dir() -> Path:
     return Path(DEFAULT_OFFICIAL_TEMPLATE_DIR)
 
 
-def _allowed_import_dirs() -> list[Path]:
+def _caller_lane_inbox_dir(caller: dict[str, Any] | None) -> Path | None:
+    """Return validated ``<lane_dir>/inbox`` path from ``caller``, or None if absent/unsafe."""
+    if not isinstance(caller, dict):
+        return None
+    raw_lane = caller.get("lane_dir")
+    if not isinstance(raw_lane, str):
+        return None
+    lane_s = raw_lane.strip()
+    if not lane_s:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_s):
+        return None
+    slash_norm = lane_s.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")):
+        return None
+    if ".." in [p for p in re.split(r"[\\/]+", lane_s) if p]:
+        return None
+    if re.match(r"^[A-Za-z]:[\\/]", lane_s):
+        norm = ntpath.normpath(slash_norm)
+        _, tail = ntpath.splitdrive(norm)
+        if not tail.strip("\\"):
+            return None
+        return Path(ntpath.join(norm, "inbox"))
+    if lane_s.startswith("/") and not lane_s.startswith("//"):
+        if os.name == "nt":
+            return None
+        norm = os.path.normpath(lane_s)
+        if norm == "/":
+            return None
+        return Path(norm) / "inbox"
+    return None
+
+
+def _check_no_reparse_within(raw_path: str, base_dir: Path) -> bool:
+    """Return True iff lane_dir, inbox root, and every segment down to raw_path are non-symlink/reparse."""
+    if _shared_is_reparse_or_symlink(base_dir.parent) or _shared_is_reparse_or_symlink(base_dir):
+        return False
+    try:
+        base_resolved = base_dir.resolve(strict=True)
+    except OSError:
+        return False
+    base_norm = _lexical_norm(str(base_resolved))
+    cur = Path(os.path.abspath(raw_path))
+    while True:
+        if _shared_is_reparse_or_symlink(cur):
+            return False
+        try:
+            cur_resolved = cur.resolve(strict=True)
+        except OSError:
+            return False
+        cur_norm = _lexical_norm(str(cur_resolved))
+        if cur_norm == base_norm:
+            return True
+        if not _is_lexical_under(cur_norm, base_norm):
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _allowed_import_dirs(caller: dict[str, Any] | None = None) -> list[Path]:
     raw = str(os.environ.get("NUVO_QMS_ALLOWED_IMPORT_DIRS") or "").strip()
     if raw:
         # Support both ';' (Windows) and os.pathsep when splitting custom dir lists.
@@ -1177,6 +1241,9 @@ def _allowed_import_dirs() -> list[Path]:
             str(_official_template_dir()),
             str(_txt_dir()),
         ]
+    lane_inbox = _caller_lane_inbox_dir(caller)
+    if lane_inbox is not None:
+        parts.append(str(lane_inbox))
     out: list[Path] = []
     seen: set[str] = set()
     for p in parts:
@@ -1250,7 +1317,7 @@ def _resolve_file_under_dir(candidate: Path, base_dir: Path) -> Path | None:
     return resolved
 
 
-def _resolve_allowed_import_path(raw_path: Any) -> Path:
+def _resolve_allowed_import_path(raw_path: Any, caller: dict[str, Any] | None = None) -> Path:
     raw = str(raw_path or "").strip()
     if not raw:
         raise AdapterError("INVALID_ARG", "source_file is empty")
@@ -1262,9 +1329,13 @@ def _resolve_allowed_import_path(raw_path: Any) -> Path:
         raise AdapterError("SOURCE_FILE_FORBIDDEN", "Device or extended path prefixes are forbidden in source_file.")
 
     # 1. Pure lexical allowlist check BEFORE any disk/SMB access (prevents UNC NTLM leaks & file probing)
-    allowed = _allowed_import_dirs()
+    static_allowed = _allowed_import_dirs()
+    allowed = _allowed_import_dirs(caller)
+    lane_inbox = _caller_lane_inbox_dir(caller)
     cand_lex = _lexical_norm(raw)
-    if not any(_is_lexical_under(cand_lex, _lexical_norm(str(base))) for base in allowed):
+    matched_static_lex = any(_is_lexical_under(cand_lex, _lexical_norm(str(base))) for base in static_allowed)
+    matched_lane_lex = lane_inbox is not None and _is_lexical_under(cand_lex, _lexical_norm(str(lane_inbox)))
+    if not matched_static_lex and not matched_lane_lex:
         raise AdapterError(
             "SOURCE_FILE_FORBIDDEN",
             "source_file must reside inside an allowed inbox/template directory.",
@@ -1280,6 +1351,20 @@ def _resolve_allowed_import_path(raw_path: Any) -> Path:
             "UNSUPPORTED_FILE_TYPE",
             f"Unsupported template file extension {ext!r}; allowed: .xls, .xlsx, .txt",
         )
+
+    # Reject traversal and symlinked lane/inbox roots before touching candidate on disk.
+    if not matched_static_lex and lane_inbox is not None:
+        if ".." in [p for p in re.split(r"[\\/]+", raw) if p] or (
+            _shared_is_reparse_or_symlink(lane_inbox.parent) or _shared_is_reparse_or_symlink(lane_inbox)
+        ):
+            raise AdapterError(
+                "SOURCE_FILE_FORBIDDEN",
+                "source_file escapes lane inbox via traversal or symlink/reparse point.",
+                details={
+                    "source_file": raw,
+                    "allowed_dirs": [str(d) for d in allowed],
+                },
+            )
 
     # 2. Resolve symlinks strictly (fail closed on OSError) and verify resolved path is still inside allowlist
     try:
@@ -1297,7 +1382,15 @@ def _resolve_allowed_import_path(raw_path: Any) -> Path:
             details={"source_file": raw},
         ) from exc
 
-    if not any(_is_under_dir_resolved(resolved, base) for base in allowed):
+    matched_static = any(_is_under_dir_resolved(resolved, base) for base in static_allowed)
+    matched_lane = (
+        not matched_static
+        and lane_inbox is not None
+        and ".." not in [p for p in re.split(r"[\\/]+", raw) if p]
+        and _check_no_reparse_within(raw, lane_inbox)
+        and _is_under_dir_resolved(resolved, lane_inbox)
+    )
+    if not matched_static and not matched_lane:
         raise AdapterError(
             "SOURCE_FILE_FORBIDDEN",
             "Resolved source_file escapes allowed inbox/template directories.",
@@ -3052,10 +3145,13 @@ def invoke_qms_exec(
                 pass
 
 
-def _resolve_template_for_spec(spec: QaDraftSpec) -> tuple[str, Path, list[str], str]:
+def _resolve_template_for_spec(
+    spec: QaDraftSpec,
+    caller: dict[str, Any] | None = None,
+) -> tuple[str, Path, list[str], str]:
     """Resolve template lines from source_file, saved qa-templates, official SKU dir, or historical QA检验记录."""
     if spec.source_file:
-        src_path = _resolve_allowed_import_path(spec.source_file)
+        src_path = _resolve_allowed_import_path(spec.source_file, caller=caller)
         parsed = parse_qa_source_file(src_path)
         return f"file:{src_path.name}", src_path, list(parsed["lines"]), "source_file"
 
@@ -3158,7 +3254,7 @@ def _handle_import_template(args: dict[str, Any], caller: dict[str, Any], inspec
     meta_aql: tuple[str, str, str] = ("0", "1.0", "2.5")
 
     if raw_src:
-        src_path = _resolve_allowed_import_path(raw_src)
+        src_path = _resolve_allowed_import_path(raw_src, caller=caller)
         parsed = parse_qa_source_file(src_path)
         base_lines = list(parsed["lines"])
         meta_model = str(parsed.get("model_spec") or "")
@@ -4164,7 +4260,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         commit = commit_raw
 
         spec_initial = parse_draft_spec(args, inspector, _skip_aql_validation=True)
-        tpl_name, tpl_path, raw_tpl_lines, tpl_origin = _resolve_template_for_spec(spec_initial)
+        tpl_name, tpl_path, raw_tpl_lines, tpl_origin = _resolve_template_for_spec(spec_initial, caller=caller)
         tpl_aql = extract_template_aql(raw_tpl_lines)
         spec = parse_draft_spec(args, inspector, template_aql=tpl_aql, strict_aql=True)
 

@@ -1038,3 +1038,71 @@ def test_p1_round2_policy_data_lan_share_unknown_chat_and_printer_channel(
     with pytest.raises(AdapterError) as exc_ch:
         printer_service._extract_contact_id({"channel": "wecom", "contact_id": "dws:qa_user_1"})
     assert exc_ch.value.code == "CHANNEL_MISMATCH"
+
+
+def test_printer_caller_lane_inbox_containment_and_symlink_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane_dir = tmp_path / "lanes" / "dm" / "user_a"
+    lane_inbox_msg = lane_dir / "inbox" / "msg1"
+    lane_artifacts = lane_dir / "artifacts"
+    lane_sessions = lane_dir / "sessions"
+    other_inbox = tmp_path / "lanes" / "dm" / "user_b" / "inbox" / "msg1"
+    outside = tmp_path / "outside"
+    for d in (lane_inbox_msg, lane_artifacts, lane_sessions, other_inbox, outside):
+        d.mkdir(parents=True)
+
+    fake_script = tmp_path / "print_job.ps1"
+    fake_script.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("DWS_PRINT_SCRIPT", str(fake_script))
+    monkeypatch.delenv("DWS_PRINT_ALLOWED_DIRS", raising=False)
+    monkeypatch.delenv("DWS_ERP_EXPORT_DIR", raising=False)
+    monkeypatch.delenv("DWS_ARTIFACTS_DIR", raising=False)
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_DISABLE", "1")
+
+    inbox_pdf = lane_inbox_msg / "staged.pdf"
+    inbox_pdf.write_bytes(b"%PDF-1.4")
+    artifact_pdf = lane_artifacts / "out.pdf"
+    artifact_pdf.write_bytes(b"%PDF-1.4")
+    session_pdf = lane_sessions / "secret.pdf"
+    session_pdf.write_bytes(b"%PDF-1.4")
+    sibling_pdf = other_inbox / "other.pdf"
+    sibling_pdf.write_bytes(b"%PDF-1.4")
+    outside_pdf = outside / "outside.pdf"
+    outside_pdf.write_bytes(b"%PDF-1.4")
+
+    escape_link = lane_inbox_msg / "escape.pdf"
+    escape_link.symlink_to(outside_pdf)
+
+    caller = {"lane_dir": str(lane_dir), "inbox_dir": ""}
+    ok_runner = lambda cmd, env, timeout_s: (  # noqa: E731
+        0,
+        json.dumps({"ok": True, "action": "print", "job_id": 11, "copies": 1, "file": "ok.pdf"}),
+        "",
+    )
+    never_run = lambda cmd, env, timeout_s: pytest.fail("ps_runner must not execute")  # noqa: E731
+
+    assert printer_service.handle_print_file({"path": str(inbox_pdf)}, caller, ps_runner=ok_runner)["ok"] is True
+    assert printer_service.handle_print_file({"path": str(artifact_pdf)}, caller, ps_runner=ok_runner)["ok"] is True
+
+    for bad in (
+        str(session_pdf),
+        str(sibling_pdf),
+        str(outside_pdf),
+        f"{lane_inbox_msg}/../../sessions/secret.pdf",
+        f"{lane_inbox_msg}/../../../user_b/inbox/msg1/other.pdf",
+        str(escape_link),
+    ):
+        res = printer_service.handle_print_file({"path": bad}, caller, ps_runner=never_run)
+        assert res["ok"] is False, f"Expected block for {bad!r}"
+        assert res["error"] == "path_not_allowed"
+
+    # Symlinked <lane_dir>/inbox MUST NOT expose target dir directly or via the symlink
+    sym_lane = tmp_path / "lanes" / "dm" / "user_sym"
+    sym_lane.mkdir(parents=True)
+    (sym_lane / "inbox").symlink_to(outside)
+    sym_caller = {"lane_dir": str(sym_lane), "inbox_dir": ""}
+    for bad in (str(sym_lane / "inbox" / "outside.pdf"), str(outside_pdf)):
+        res = printer_service.handle_print_file({"path": bad}, sym_caller, ps_runner=never_run)
+        assert res["ok"] is False
+        assert res["error"] == "path_not_allowed"

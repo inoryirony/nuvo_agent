@@ -30,6 +30,7 @@ import io
 import json
 import logging
 import math
+import ntpath
 import os
 import re
 import secrets
@@ -229,16 +230,76 @@ def _split_allowed_dirs_env(raw: str) -> list[str]:
     return parts
 
 
-def _get_allowed_roots() -> tuple[bool, list[Path], str, str]:
-    """Return ``(enforced, resolved_roots, err_code, err_msg)`` for PULSAR_DOC_ALLOWED_DIRS.
+def _caller_lane_roots(caller: dict[str, Any] | None, *, for_write: bool = False) -> list[Path]:
+    """Return validated resolved `<lane_dir>/inbox` (read-only) and `<lane_dir>/artifacts` roots."""
+    if not isinstance(caller, dict):
+        return []
+    raw_lane = caller.get("lane_dir")
+    if not isinstance(raw_lane, str):
+        return []
+    lane_s = raw_lane.strip()
+    if not lane_s:
+        return []
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_s):
+        return []
+    slash_norm = lane_s.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")) or lane_s.startswith(("\\\\", "//")):
+        return []
+    if ".." in [p for p in re.split(r"[\\/]+", lane_s) if p]:
+        return []
+    if os.name == "nt" and re.match(r"^[A-Za-z]:[\\/]", lane_s):
+        norm = ntpath.normpath(slash_norm)
+        _, tail = ntpath.splitdrive(norm)
+        if not tail.strip("\\"):
+            return []
+        lane_path = Path(norm)
+    elif lane_s.startswith("/"):
+        if os.name == "nt":
+            return []
+        norm = os.path.normpath(lane_s)
+        if norm == "/":
+            return []
+        lane_path = Path(norm)
+    else:
+        return []
+    if not lane_path.is_absolute() or lane_path.parent == lane_path:
+        return []
+    if _shared_is_reparse_or_symlink(lane_path, lstat_fn=os.lstat):
+        return []
+    sub_names = ("artifacts",) if for_write else ("inbox", "artifacts")
+    roots: list[Path] = []
+    for sub_name in sub_names:
+        sub = lane_path / sub_name
+        if _shared_is_reparse_or_symlink(sub, lstat_fn=os.lstat):
+            continue
+        try:
+            resolved = Path(os.path.realpath(str(sub)))
+        except OSError:
+            continue
+        if not any(_same_path(resolved, existing) for existing in roots):
+            roots.append(resolved)
+    return roots
+
+
+def _get_allowed_roots(
+    caller: dict[str, Any] | None = None,
+    *,
+    for_write: bool = False,
+) -> tuple[bool, list[Path], str, str]:
+    """Return ``(enforced, resolved_roots, err_code, err_msg)`` for PULSAR_DOC_ALLOWED_DIRS / caller lane roots.
 
     Fail-closed policy (aligned with ``image_ops.py`` / ``eda_audit.py``):
       - When PULSAR_DOC_ALLOWED_DIRS is present in ``os.environ`` but empty/whitespace,
-        fails closed with ``CONFIG_ERROR``.
-      - When PULSAR_DOC_ALLOWED_DIRS is absent, fails closed with ``CONFIG_ERROR``
-        unless ``PULSAR_DOC_ALLOW_UNRESTRICTED=1`` is explicitly set for local CLI use.
+        fails closed with ``CONFIG_ERROR`` even if ``caller.lane_dir`` is provided.
+      - When PULSAR_DOC_ALLOWED_DIRS is non-empty, its roots apply plus validated
+        ``<caller.lane_dir>/inbox`` (read-only) and ``<caller.lane_dir>/artifacts``.
+      - When PULSAR_DOC_ALLOWED_DIRS is absent, uses validated caller lane roots if present;
+        otherwise fails closed with ``CONFIG_ERROR`` unless ``PULSAR_DOC_ALLOW_UNRESTRICTED=1``.
     """
+    lane_roots = _caller_lane_roots(caller, for_write=for_write)
     if "PULSAR_DOC_ALLOWED_DIRS" not in os.environ:
+        if lane_roots:
+            return True, lane_roots, "", ""
         if str(os.environ.get("PULSAR_DOC_ALLOW_UNRESTRICTED") or "").strip() == "1":
             return False, [], "", ""
         return (
@@ -271,7 +332,11 @@ def _get_allowed_roots() -> tuple[bool, list[Path], str, str]:
             resolved = Path(os.path.realpath(str(p)))
         except OSError as exc:
             return True, [], "CONFIG_ERROR", f"invalid allowed directory {entry!r}: {exc}"
-        roots.append(resolved)
+        if not any(_same_path(resolved, existing) for existing in roots):
+            roots.append(resolved)
+    for lr in lane_roots:
+        if not any(_same_path(lr, existing) for existing in roots):
+            roots.append(lr)
     return True, roots, "", ""
 
 
@@ -296,21 +361,33 @@ def _validate_path(
     *,
     role: str,
     must_exist: bool = False,
+    caller: dict[str, Any] | None = None,
 ) -> tuple[Path | None, dict[str, Any] | None]:
-    """Validate and resolve *raw_path* enforcing PULSAR_DOC_ALLOWED_DIRS fail-closed."""
+    """Validate and resolve *raw_path* enforcing PULSAR_DOC_ALLOWED_DIRS / caller lane roots fail-closed."""
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, {"ok": False, "code": "INVALID_ARG", "error": f"{role} must be a non-empty string"}
     if "\x00" in raw_path:
         return None, {"ok": False, "code": "INVALID_ARG", "error": f"{role} contains invalid NUL byte"}
 
-    expanded = Path(raw_path.strip()).expanduser()
+    raw_s = raw_path.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in raw_s):
+        return None, {"ok": False, "code": "INVALID_ARG", "error": f"{role} contains control characters"}
+    slash_raw = raw_s.replace("/", "\\")
+    if slash_raw.startswith(("\\\\?\\", "\\\\.\\")) or raw_s.startswith(("\\\\", "//")):
+        return None, {"ok": False, "code": "PATH_NOT_ALLOWED", "error": f"{role} extended/UNC path is not allowed"}
+    if ".." in [p for p in re.split(r"[\\/]+", raw_s) if p]:
+        return None, {"ok": False, "code": "PATH_NOT_ALLOWED", "error": f"{role} must not contain '..'"}
+
+    expanded = Path(raw_s).expanduser()
     abs_path = Path(os.path.abspath(str(expanded)))
     try:
         real_path = Path(os.path.realpath(str(abs_path)))
     except OSError as exc:
         return None, {"ok": False, "code": "INVALID_PATH", "error": f"cannot resolve {role}: {exc}"}
 
-    enforced, roots, root_code, root_err = _get_allowed_roots()
+    enforced, roots, root_code, root_err = _get_allowed_roots(
+        caller=caller, for_write=(role == "output_path")
+    )
     if enforced:
         if root_err or not roots:
             return None, {
@@ -862,8 +939,13 @@ def _run_soffice_convert(
 # ---------------------------------------------------------------------------
 
 
-def doc_normalize(arguments: dict[str, Any]) -> dict[str, Any]:
-    input_real, err = _validate_path(arguments.get("input_path"), role="input_path", must_exist=True)
+def doc_normalize(
+    arguments: dict[str, Any],
+    caller: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    input_real, err = _validate_path(
+        arguments.get("input_path"), role="input_path", must_exist=True, caller=caller
+    )
     if err or input_real is None:
         return err or {"ok": False, "code": "INVALID_ARG", "error": "invalid input_path"}
 
@@ -910,7 +992,9 @@ def doc_normalize(arguments: dict[str, Any]) -> dict[str, Any]:
     has_output_dir = "output_dir" in arguments and arguments["output_dir"] is not None
 
     if has_output_path:
-        output_real, err_out = _validate_path(arguments["output_path"], role="output_path", must_exist=False)
+        output_real, err_out = _validate_path(
+            arguments["output_path"], role="output_path", must_exist=False, caller=caller
+        )
         if err_out or output_real is None:
             return err_out or {"ok": False, "code": "INVALID_ARG", "error": "invalid output_path"}
     elif has_output_dir:
@@ -918,12 +1002,22 @@ def doc_normalize(arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_dir, str) or not raw_dir.strip() or "\x00" in raw_dir:
             return {"ok": False, "code": "INVALID_ARG", "error": "output_dir must be a non-empty string"}
         derived = str(Path(raw_dir.strip()) / f"{input_real.stem}.{raw_target}")
-        output_real, err_out = _validate_path(derived, role="output_path", must_exist=False)
+        output_real, err_out = _validate_path(
+            derived, role="output_path", must_exist=False, caller=caller
+        )
         if err_out or output_real is None:
             return err_out or {"ok": False, "code": "INVALID_ARG", "error": "invalid output_dir"}
     else:
-        derived = str(input_real.parent / f"{input_real.stem}.{raw_target}")
-        output_real, err_out = _validate_path(derived, role="output_path", must_exist=False)
+        lane_write_roots = _caller_lane_roots(caller, for_write=True)
+        lane_read_roots = _caller_lane_roots(caller, for_write=False)
+        in_lane_inbox = any(
+            lr.name.lower() == "inbox" and _is_within_root(input_real, lr) for lr in lane_read_roots
+        )
+        out_dir = lane_write_roots[0] if (in_lane_inbox and lane_write_roots) else input_real.parent
+        derived = str(out_dir / f"{input_real.stem}.{raw_target}")
+        output_real, err_out = _validate_path(
+            derived, role="output_path", must_exist=False, caller=caller
+        )
         if err_out or output_real is None:
             return err_out or {"ok": False, "code": "INVALID_ARG", "error": "invalid derived output_path"}
 
@@ -2003,10 +2097,12 @@ def _handle_ooxml_extract(input_real: Path, ext: str, fmt: str) -> dict[str, Any
 
 
 def _parse_ooxml_write_opts(
-    arguments: dict[str, Any], input_real: Path
+    arguments: dict[str, Any],
+    input_real: Path,
+    caller: dict[str, Any] | None = None,
 ) -> tuple[_OoxmlWriteOpts | None, dict[str, Any] | None]:
     output_real, err_out = _validate_path(
-        arguments.get("output_path"), role="output_path", must_exist=False
+        arguments.get("output_path"), role="output_path", must_exist=False, caller=caller
     )
     if err_out or output_real is None:
         return None, err_out or {"ok": False, "code": "INVALID_ARG", "error": "invalid output_path"}
@@ -2169,7 +2265,10 @@ def _handle_ooxml_translate(
     return res
 
 
-def doc_translate_ooxml(arguments: dict[str, Any]) -> dict[str, Any]:
+def doc_translate_ooxml(
+    arguments: dict[str, Any],
+    caller: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     action = str(arguments.get("action") or "").strip().lower()
     if action not in ("extract", "apply", "translate"):
         return {
@@ -2178,7 +2277,9 @@ def doc_translate_ooxml(arguments: dict[str, Any]) -> dict[str, Any]:
             "error": "action must be one of: extract, apply, translate",
         }
 
-    input_real, err = _validate_path(arguments.get("input_path"), role="input_path", must_exist=True)
+    input_real, err = _validate_path(
+        arguments.get("input_path"), role="input_path", must_exist=True, caller=caller
+    )
     if err or input_real is None:
         return err or {"ok": False, "code": "INVALID_ARG", "error": "invalid input_path"}
 
@@ -2204,7 +2305,7 @@ def doc_translate_ooxml(arguments: dict[str, Any]) -> dict[str, Any]:
     if action == "extract":
         return _handle_ooxml_extract(input_real, ext, fmt)
 
-    wopts, err_w = _parse_ooxml_write_opts(arguments, input_real)
+    wopts, err_w = _parse_ooxml_write_opts(arguments, input_real, caller=caller)
     if err_w or wopts is None:
         return err_w or {"ok": False, "code": "INVALID_ARG", "error": "invalid output options"}
 
@@ -2364,8 +2465,11 @@ class _PdfTranslateReq:
 
 def _parse_pdf_translate_req(
     arguments: dict[str, Any],
+    caller: dict[str, Any] | None = None,
 ) -> tuple[_PdfTranslateReq | None, dict[str, Any] | None]:
-    input_real, err = _validate_path(arguments.get("input_path"), role="input_path", must_exist=True)
+    input_real, err = _validate_path(
+        arguments.get("input_path"), role="input_path", must_exist=True, caller=caller
+    )
     if err or input_real is None:
         return None, err or {"ok": False, "code": "INVALID_ARG", "error": "invalid input_path"}
     if input_real.suffix.lower() != ".pdf":
@@ -2375,7 +2479,7 @@ def _parse_pdf_translate_req(
             "error": f"doc_translate_pdf requires a .pdf input file, got {input_real.suffix!r}",
         }
     output_real, err_out = _validate_path(
-        arguments.get("output_path"), role="output_path", must_exist=False
+        arguments.get("output_path"), role="output_path", must_exist=False, caller=caller
     )
     if err_out or output_real is None:
         return None, err_out or {"ok": False, "code": "INVALID_ARG", "error": "invalid output_path"}
@@ -2496,8 +2600,11 @@ def _evaluate_pdf_page_parity(
     return page_parity, page_overflow, warnings
 
 
-def doc_translate_pdf(arguments: dict[str, Any]) -> dict[str, Any]:
-    req, req_err = _parse_pdf_translate_req(arguments)
+def doc_translate_pdf(
+    arguments: dict[str, Any],
+    caller: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    req, req_err = _parse_pdf_translate_req(arguments, caller=caller)
     if req_err or req is None:
         return req_err or {"ok": False, "code": "INVALID_ARG", "error": "invalid arguments"}
 
@@ -2808,18 +2915,17 @@ def invoke_action(
     arguments: dict[str, Any] | None = None,
     caller: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    del caller  # Generic tool; access control is enforced by ToolGatewayServer locks + PULSAR_DOC_ALLOWED_DIRS
     args = arguments if isinstance(arguments, dict) else {}
     act = str(action or "").strip()
     if act.startswith("mcp__"):
         act = act.rsplit("__", 1)[-1].strip()
 
     if act == "doc_normalize":
-        return doc_normalize(args)
+        return doc_normalize(args, caller=caller)
     if act == "doc_translate_ooxml":
-        return doc_translate_ooxml(args)
+        return doc_translate_ooxml(args, caller=caller)
     if act == "doc_translate_pdf":
-        return doc_translate_pdf(args)
+        return doc_translate_pdf(args, caller=caller)
     return {"ok": False, "code": "UNKNOWN_ACTION", "error": f"unknown action: {act}"}
 
 

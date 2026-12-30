@@ -1491,3 +1491,144 @@ def test_run_soffice_convert_timeout_kills_process_tree(
     )
     doc_translate._kill_process_tree(54321)
     assert ("run", ["taskkill", "/PID", "54321", "/T", "/F"]) in killed
+
+
+def test_caller_lane_inbox_and_fail_closed_env_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared_dir = tmp_path / "shared"
+    lane_dir = tmp_path / "lanes" / "dm" / "user_a"
+    lane_inbox_msg = lane_dir / "inbox" / "msg1"
+    lane_artifacts = lane_dir / "artifacts"
+    lane_sessions = lane_dir / "sessions"
+    other_inbox = tmp_path / "lanes" / "dm" / "user_b" / "inbox" / "msg1"
+    outside = tmp_path / "outside"
+    for d in (shared_dir, lane_inbox_msg, lane_artifacts, lane_sessions, other_inbox, outside):
+        d.mkdir(parents=True)
+
+    in_doc = lane_inbox_msg / "staged.docx"
+    out_art = lane_artifacts / "translated.docx"
+    shared_doc = shared_dir / "shared.docx"
+    sess_doc = lane_sessions / "secret.docx"
+    sibling_doc = other_inbox / "other.docx"
+    outside_doc = outside / "outside.docx"
+    for p in (in_doc, shared_doc, sess_doc, sibling_doc, outside_doc):
+        _make_docx_fixture(p)
+
+    caller = {"lane_dir": str(lane_dir), "inbox_dir": ""}
+
+    # 1. Empty PULSAR_DOC_ALLOWED_DIRS="" MUST still fail closed even when caller.lane_dir is set
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", "")
+    res_empty = doc_translate.invoke_action(
+        action="doc_translate_ooxml",
+        arguments={"action": "extract", "input_path": str(in_doc)},
+        caller=caller,
+    )
+    assert res_empty["ok"] is False
+    assert res_empty["code"] == "CONFIG_ERROR"
+
+    # 2. Absent PULSAR_DOC_ALLOWED_DIRS allows caller's <lane_dir>/inbox and <lane_dir>/artifacts ONLY
+    monkeypatch.delenv("PULSAR_DOC_ALLOWED_DIRS", raising=False)
+    monkeypatch.delenv("PULSAR_DOC_ALLOW_UNRESTRICTED", raising=False)
+    res_ok = doc_translate.invoke_action(
+        action="doc_translate_ooxml",
+        arguments={"action": "extract", "input_path": str(in_doc)},
+        caller=caller,
+    )
+    assert res_ok["ok"] is True
+
+    res_apply = doc_translate.invoke_action(
+        action="doc_translate_ooxml",
+        arguments={
+            "action": "apply",
+            "input_path": str(in_doc),
+            "output_path": str(out_art),
+            "translations": {"seg_0001": "Translated"},
+        },
+        caller=caller,
+    )
+    assert res_apply["ok"] is True
+    assert out_art.is_file()
+
+    # doc_normalize and doc_translate_pdf also enforce caller lane inbox/artifacts
+    res_norm_block = doc_translate.invoke_action(
+        action="doc_normalize",
+        arguments={"input_path": str(sess_doc)},
+        caller=caller,
+    )
+    assert res_norm_block["ok"] is False
+    assert res_norm_block["code"] == "PATH_NOT_ALLOWED"
+
+    res_pdf_block = doc_translate.invoke_action(
+        action="doc_translate_pdf",
+        arguments={"input_path": str(sibling_doc), "output_path": str(out_art), "target_lang": "en"},
+        caller=caller,
+    )
+    assert res_pdf_block["ok"] is False
+    assert res_pdf_block["code"] == "PATH_NOT_ALLOWED"
+
+    # Negative: sibling lane, sessions, outside, traversal, escaping symlink, internal symlink
+    escape_link = lane_inbox_msg / "escape.docx"
+    escape_link.symlink_to(outside_doc)
+    internal_link = lane_inbox_msg / "alias.docx"
+    internal_link.symlink_to(in_doc)
+    for bad in (
+        str(sibling_doc),
+        str(sess_doc),
+        str(outside_doc),
+        f"{lane_inbox_msg}/../../sessions/secret.docx",
+        f"{lane_inbox_msg}/../../../user_b/inbox/msg1/other.docx",
+        str(escape_link),
+        str(internal_link),
+    ):
+        res_bad = doc_translate.invoke_action(
+            action="doc_translate_ooxml",
+            arguments={"action": "extract", "input_path": bad},
+            caller=caller,
+        )
+        assert res_bad["ok"] is False, f"Expected block for {bad!r}"
+        assert res_bad["code"] == "PATH_NOT_ALLOWED"
+
+    # Symlinked <lane_dir>/inbox MUST NOT grant access to target dir
+    sym_lane = tmp_path / "lanes" / "dm" / "user_sym"
+    sym_lane.mkdir(parents=True)
+    (sym_lane / "inbox").symlink_to(outside)
+    res_sym_inbox = doc_translate.invoke_action(
+        action="doc_translate_ooxml",
+        arguments={"action": "extract", "input_path": str(sym_lane / "inbox" / "outside.docx")},
+        caller={"lane_dir": str(sym_lane)},
+    )
+    assert res_sym_inbox["ok"] is False
+    assert res_sym_inbox["code"] == "PATH_NOT_ALLOWED"
+
+    # 3. Non-empty PULSAR_DOC_ALLOWED_DIRS works alongside caller's <lane_dir>/inbox
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(shared_dir))
+    assert (
+        doc_translate.invoke_action(
+            action="doc_translate_ooxml",
+            arguments={"action": "extract", "input_path": str(shared_doc)},
+            caller=caller,
+        )["ok"]
+        is True
+    )
+    assert (
+        doc_translate.invoke_action(
+            action="doc_translate_ooxml",
+            arguments={"action": "extract", "input_path": str(in_doc)},
+            caller=caller,
+        )["ok"]
+        is True
+    )
+    assert (
+        doc_translate.invoke_action(
+            action="doc_translate_ooxml",
+            arguments={"action": "extract", "input_path": str(sibling_doc)},
+            caller=caller,
+        )["code"]
+        == "PATH_NOT_ALLOWED"
+    )
+
+    # 4. Invalid lane_dir values ignored (fail closed without env)
+    monkeypatch.delenv("PULSAR_DOC_ALLOWED_DIRS", raising=False)
+    for bad_lane in ("relative/lane", "/", r"C:\\", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
+        assert doc_translate._caller_lane_roots({"lane_dir": bad_lane}) == []

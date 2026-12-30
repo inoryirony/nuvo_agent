@@ -534,3 +534,70 @@ def test_blank_mark_and_controlled_replay_store(monkeypatch: pytest.MonkeyPatch,
     replay_path = mod._replay_store_path()
     assert str(replay_path).startswith(str(tmp_path / "state"))
     assert str(replay_path) != str(Path(tempfile.gettempdir()) / replay_path.name)
+
+
+def test_caller_lane_inbox_source_file_security(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = tmp_path / "configured_allowed"
+    allowed.mkdir()
+    lane_dir = tmp_path / "lanes" / "dm" / "user_a"
+    lane_inbox_msg = lane_dir / "inbox" / "msg1"
+    lane_sessions = lane_dir / "sessions"
+    other_inbox = tmp_path / "lanes" / "dm" / "user_b" / "inbox" / "msg1"
+    outside = tmp_path / "outside"
+    for d in (lane_inbox_msg, lane_sessions, other_inbox, outside):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("NUVO_QMS_ALLOWED_PATROL_DIRS", str(allowed))
+    caller = {**_zhy_caller("dm"), "lane_dir": str(lane_dir)}
+
+    cfg_file = allowed / "cfg.xls"
+    cfg_file.write_bytes(b"fake")
+    staged_file = lane_inbox_msg / "patrol.xlsx"
+    staged_file.write_bytes(b"fake")
+    sibling_file = other_inbox / "other.xlsx"
+    sibling_file.write_bytes(b"fake")
+    session_file = lane_sessions / "sess.xls"
+    session_file.write_bytes(b"secret")
+    outside_file = outside / "secret.xlsx"
+    outside_file.write_bytes(b"secret")
+
+    # Positive: configured dir and caller's own <lane_dir>/inbox/msg1/... both allowed
+    assert mod.resolve_allowed_source_file(str(cfg_file), caller=caller) == cfg_file.resolve()
+    assert mod.resolve_allowed_source_file(str(staged_file), caller=caller) == staged_file.resolve()
+    # Backward compat: omitting caller keeps existing allowlist behavior
+    assert mod.resolve_allowed_source_file(str(cfg_file)) == cfg_file.resolve()
+    with pytest.raises(mod.AdapterError) as exc_nocaller:
+        mod.resolve_allowed_source_file(str(staged_file))
+    assert exc_nocaller.value.code == "SOURCE_FILE_NOT_ALLOWED"
+
+    # Negative: sibling lane, sessions, traversal, escaping symlink, internal symlink
+    escape_link = lane_inbox_msg / "escape.xlsx"
+    escape_link.symlink_to(outside_file)
+    internal_link = lane_inbox_msg / "alias.xlsx"
+    internal_link.symlink_to(staged_file)
+    for bad in (
+        str(sibling_file),
+        str(session_file),
+        str(outside_file),
+        f"{lane_inbox_msg}/../../sessions/sess.xls",
+        f"{lane_inbox_msg}/../../../user_b/inbox/msg1/other.xlsx",
+        f"{lane_inbox_msg}/../msg1/patrol.xlsx",
+        str(escape_link),
+        str(internal_link),
+    ):
+        with pytest.raises(mod.AdapterError) as exc:
+            mod.resolve_allowed_source_file(bad, caller=caller)
+        assert exc.value.code == "SOURCE_FILE_NOT_ALLOWED", f"Expected block for {bad!r}"
+
+    # Symlinked <lane_dir>/inbox MUST be blocked
+    sym_lane = tmp_path / "lanes" / "dm" / "user_sym"
+    sym_lane.mkdir(parents=True)
+    (sym_lane / "inbox").symlink_to(outside)
+    with pytest.raises(mod.AdapterError) as exc_sym_inbox:
+        mod.resolve_allowed_source_file(str(sym_lane / "inbox" / "secret.xlsx"), caller={"lane_dir": str(sym_lane)})
+    assert exc_sym_inbox.value.code == "SOURCE_FILE_NOT_ALLOWED"
+
+    # Invalid lane_dir values (relative, root, '..', extended prefix, UNC) are ignored
+    for bad_lane in ("relative/lane", "/", r"C:\\", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
+        assert mod._caller_lane_inbox_dir({"lane_dir": bad_lane}) is None
+    assert mod._caller_lane_inbox_dir({"lane_dir": r"D:\state\lanes\dm\user_a"}) is not None

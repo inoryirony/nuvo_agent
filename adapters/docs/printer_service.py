@@ -256,7 +256,25 @@ def _allowed_roots(caller: dict[str, Any]) -> list[Path]:
 
     lane_dir = str(caller.get("lane_dir") or "").strip()
     if lane_dir:
-        raw_roots.append(str(Path(lane_dir) / "artifacts"))
+        has_ctrl = any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_dir)
+        slash_norm = lane_dir.replace("/", "\\")
+        is_dev_or_unc = slash_norm.startswith(("\\\\?\\", "\\\\.\\")) or lane_dir.startswith(
+            ("\\\\", "//")
+        )
+        lane_path = Path(lane_dir)
+        lane_parts = re.split(r"[\\/]+", lane_dir)
+        if (
+            not has_ctrl
+            and not is_dev_or_unc
+            and lane_path.is_absolute()
+            and lane_path.parent != lane_path
+            and ".." not in lane_parts
+            and not is_reparse_or_symlink(lane_path)
+        ):
+            for sub_name in ("artifacts", "inbox"):
+                sub = lane_path / sub_name
+                if not is_reparse_or_symlink(sub):
+                    raw_roots.append(str(sub))
 
     inbox_dir = str(caller.get("inbox_dir") or "").strip()
     if inbox_dir:

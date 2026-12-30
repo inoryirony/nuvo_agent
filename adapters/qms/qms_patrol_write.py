@@ -38,6 +38,9 @@ from adapters._common import (  # noqa: E402
     verify_adapter_preview_header as _shared_verify_preview_header,
     verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
+from adapters._tool_compat import (  # noqa: E402
+    is_reparse_or_symlink as _shared_is_reparse_or_symlink,
+)
 from adapters.qms._qms_common import (  # noqa: E402
     require_dm_only as _shared_require_dm_only,
     resolve_qms_operator as _shared_resolve_qms_operator,
@@ -174,16 +177,89 @@ def _allowed_inspectors() -> tuple[str, ...]:
     return tuple(parts) if parts else DEFAULT_PATROL_INSPECTORS
 
 
-def _allowed_source_dirs() -> tuple[str, ...]:
+def _caller_lane_inbox_dir(caller: dict[str, Any] | None) -> Path | None:
+    """Return validated ``<lane_dir>/inbox`` path from ``caller``, or None if absent/unsafe."""
+    if not isinstance(caller, dict):
+        return None
+    raw_lane = caller.get("lane_dir")
+    if not isinstance(raw_lane, str):
+        return None
+    lane_s = raw_lane.strip()
+    if not lane_s:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_s):
+        return None
+    slash_norm = lane_s.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")):
+        return None
+    if ".." in [p for p in re.split(r"[\\/]+", lane_s) if p]:
+        return None
+    if re.match(r"^[A-Za-z]:[\\/]", lane_s):
+        norm = ntpath.normpath(slash_norm)
+        _, tail = ntpath.splitdrive(norm)
+        if not tail.strip("\\"):
+            return None
+        return Path(ntpath.join(norm, "inbox"))
+    if lane_s.startswith("/") and not lane_s.startswith("//"):
+        if os.name == "nt":
+            return None
+        norm = os.path.normpath(lane_s)
+        if norm == "/":
+            return None
+        return Path(norm) / "inbox"
+    return None
+
+
+def _check_no_reparse_within(raw_path: str, base_dir: Path) -> bool:
+    """Return True iff lane_dir, inbox root, and every segment down to raw_path are non-symlink/reparse."""
+    if _shared_is_reparse_or_symlink(base_dir.parent) or _shared_is_reparse_or_symlink(base_dir):
+        return False
+    try:
+        base_resolved = base_dir.resolve(strict=True)
+    except OSError:
+        return False
+    base_norm = _normalize_lexical_path(str(base_resolved))
+    cur = Path(os.path.abspath(raw_path))
+    while True:
+        if _shared_is_reparse_or_symlink(cur):
+            return False
+        try:
+            cur_resolved = cur.resolve(strict=True)
+        except OSError:
+            return False
+        cur_norm = _normalize_lexical_path(str(cur_resolved))
+        if cur_norm == base_norm:
+            return True
+        if not _is_within_lexical_dir(cur_norm, base_norm):
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _allowed_source_dirs(caller: dict[str, Any] | None = None) -> tuple[str, ...]:
     raw = str(os.environ.get("NUVO_QMS_ALLOWED_PATROL_DIRS") or "").strip()
     if raw:
-        return tuple(p.strip() for p in raw.split(";") if p.strip())
-    return (
-        r"D:\work\erp-pilot\robot-inbox",
-        r"D:\work\erp-pilot\uploads",
-        r"\\ZLGL\N-质量管理\巡检记录",
-        r"\\ZLGL\N-质量管理\system\data",
-    )
+        parts = [p.strip() for p in raw.split(";") if p.strip()]
+    else:
+        parts = [
+            r"D:\work\erp-pilot\robot-inbox",
+            r"D:\work\erp-pilot\uploads",
+            r"\\ZLGL\N-质量管理\巡检记录",
+            r"\\ZLGL\N-质量管理\system\data",
+        ]
+    lane_inbox = _caller_lane_inbox_dir(caller)
+    if lane_inbox is not None:
+        parts.append(str(lane_inbox))
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        key = p.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return tuple(out)
 
 
 def _replay_store_path() -> Path:
@@ -376,25 +452,39 @@ def _check_path_safety_raw(raw: str, label: str) -> str:
         raise AdapterError("INVALID_ARG", f"{label} cannot be empty.")
     if any(ch in s for ch in ("\x00", "\r", "\n")):
         raise AdapterError("INVALID_ARG", f"{label} contains forbidden control characters.")
-    if s.startswith(_EXTENDED_WIN_PREFIXES):
+    if s.replace("/", "\\").startswith(_EXTENDED_WIN_PREFIXES):
         raise AdapterError("SOURCE_FILE_NOT_ALLOWED", f"{label} extended/device path prefix is not allowed.")
     return s
 
 
-def resolve_allowed_source_file(raw_path: str) -> Path:
+def resolve_allowed_source_file(raw_path: str, caller: dict[str, Any] | None = None) -> Path:
     """Two-stage containment check (lexical pre-check before touching FS, then resolve(strict=True))."""
     s = _check_path_safety_raw(raw_path, "source_file")
     if not s.lower().endswith((".xls", ".xlsx")):
         raise AdapterError("INVALID_ARG", "source_file must be a .xls or .xlsx spreadsheet.")
 
-    allowed_dirs = _allowed_source_dirs()
+    static_dirs = _allowed_source_dirs()
+    allowed_dirs = _allowed_source_dirs(caller)
+    lane_inbox = _caller_lane_inbox_dir(caller)
     cand_lex = _normalize_lexical_path(s)
-    if not any(_is_within_lexical_dir(cand_lex, _normalize_lexical_path(base)) for base in allowed_dirs):
+    matched_static_lex = any(_is_within_lexical_dir(cand_lex, _normalize_lexical_path(base)) for base in static_dirs)
+    matched_lane_lex = lane_inbox is not None and _is_within_lexical_dir(cand_lex, _normalize_lexical_path(str(lane_inbox)))
+    if not matched_static_lex and not matched_lane_lex:
         raise AdapterError(
             "SOURCE_FILE_NOT_ALLOWED",
             f"source_file {s!r} is outside allowed directories.",
             details={"allowed_dirs": list(allowed_dirs)},
         )
+
+    if not matched_static_lex and lane_inbox is not None:
+        if ".." in [p for p in re.split(r"[\\/]+", s) if p] or (
+            _shared_is_reparse_or_symlink(lane_inbox.parent) or _shared_is_reparse_or_symlink(lane_inbox)
+        ):
+            raise AdapterError(
+                "SOURCE_FILE_NOT_ALLOWED",
+                f"source_file escapes lane inbox via traversal or symlink/reparse point: {s!r}",
+                details={"allowed_dirs": list(allowed_dirs)},
+            )
 
     try:
         resolved = Path(s).resolve(strict=True)
@@ -405,7 +495,7 @@ def resolve_allowed_source_file(raw_path: str) -> Path:
         raise AdapterError("SOURCE_FILE_NOT_FOUND", f"source_file is not a regular file: {s}")
 
     resolved_matched = False
-    for base in allowed_dirs:
+    for base in static_dirs:
         try:
             base_resolved = Path(base).resolve(strict=False)
             resolved.relative_to(base_resolved)
@@ -415,6 +505,19 @@ def resolve_allowed_source_file(raw_path: str) -> Path:
             continue
         except OSError:
             continue
+
+    if (
+        not resolved_matched
+        and lane_inbox is not None
+        and ".." not in [p for p in re.split(r"[\\/]+", s) if p]
+        and _check_no_reparse_within(s, lane_inbox)
+    ):
+        try:
+            lane_resolved = lane_inbox.resolve(strict=True)
+            resolved.relative_to(lane_resolved)
+            resolved_matched = True
+        except (ValueError, OSError):
+            pass
 
     if not resolved_matched:
         raise AdapterError(
@@ -719,7 +822,11 @@ def _derive_anomaly_summary(items: list[dict[str, Any]], explicit_anomaly: Any) 
     return joined
 
 
-def build_patrol_plan(args: dict[str, Any], inspector: str) -> tuple[dict[str, Any], list[str]]:
+def build_patrol_plan(
+    args: dict[str, Any],
+    inspector: str,
+    caller: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     """Build normalized patrol payload + operator warnings from either source_file or structured args."""
     warnings: list[str] = []
 
@@ -735,7 +842,7 @@ def build_patrol_plan(args: dict[str, Any], inspector: str) -> tuple[dict[str, A
     parsed_src: dict[str, Any] | None = None
     source_file_str = str(args.get("source_file") or "").strip()
     if source_file_str:
-        src_path = resolve_allowed_source_file(source_file_str)
+        src_path = resolve_allowed_source_file(source_file_str, caller=caller)
         parsed_src = parse_patrol_spreadsheet(src_path)
         src_insp = str(parsed_src.get("source_inspector") or "")
         if src_insp and src_insp != inspector:
@@ -1266,7 +1373,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             note = _validate_clean_text("note", args.get("note"), max_len=200)
             token = ""
 
-        plan, warnings = build_patrol_plan(args, inspector)
+        plan, warnings = build_patrol_plan(args, inspector, caller=caller)
         token_payload = {
             "department": plan["department"],
             "inspector": plan["inspector"],

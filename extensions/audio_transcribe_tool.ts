@@ -7,6 +7,10 @@ const TIMEOUT_MS = 125_000;
 
 interface TaskCtx {
 	contactId: string;
+	channel: string;
+	laneDir: string;
+	localAsrToken: string;
+	localAsrKey: string;
 	isOwner: boolean;
 }
 
@@ -21,15 +25,21 @@ function readTaskContext(): TaskCtx {
 		}
 	}
 	if (!raw) raw = (process.env.DWS_TASK_CONTEXT || "").trim();
-	if (!raw) return { contactId: "", isOwner: false };
+	if (!raw) {
+		return { contactId: "", channel: "", laneDir: "", localAsrToken: "", localAsrKey: "", isOwner: false };
+	}
 	try {
 		const obj = JSON.parse(raw) as Record<string, unknown>;
 		const contactId = String(obj.conversation_id || obj.contact_id || obj.speaker_id || "").trim();
+		const channel = String(obj.channel || "").trim();
+		const laneDir = String(obj.lane_dir || "").trim();
+		const localAsrToken = String(obj.local_asr_token || "").trim();
+		const localAsrKey = String(obj.local_asr_key || "").trim();
 		const role = String(obj.speaker_role || "").trim().toLowerCase();
 		const isOwner = role === "owner" || obj.is_owner === true;
-		return { contactId, isOwner };
+		return { contactId, channel, laneDir, localAsrToken, localAsrKey, isOwner };
 	} catch {
-		return { contactId: "", isOwner: false };
+		return { contactId: "", channel: "", laneDir: "", localAsrToken: "", localAsrKey: "", isOwner: false };
 	}
 }
 
@@ -76,16 +86,38 @@ const audioTranscribe = defineTool({
 		} else if (typeof p.hotwords === "string") {
 			body.hotwords = p.hotwords;
 		}
-		// Enforce per-user inbox isolation for non-owner callers.
-		if (!ctx.isOwner && ctx.contactId) {
-			body.caller_id = ctx.contactId;
+		// Fail-closed: non-owner callers must present a verified identity/scope token.
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		if (ctx.isOwner) {
+			if (ctx.localAsrKey) {
+				headers["X-Local-Transcribe-Key"] = ctx.localAsrKey;
+			}
+		} else {
+			if (!ctx.contactId && !ctx.localAsrToken) {
+				const err = { ok: false, error: "missing_caller_context" };
+				return { content: [{ type: "text" as const, text: JSON.stringify(err) }], details: err };
+			}
+			if (ctx.contactId) {
+				const prefixed =
+					ctx.channel && !ctx.contactId.includes(":")
+						? `${ctx.channel}:${ctx.contactId}`
+						: ctx.contactId;
+				body.caller_id = prefixed;
+			}
+			if (ctx.localAsrToken) {
+				headers["X-Local-Transcribe-Scope"] = ctx.localAsrToken;
+			}
+			const ownWorkspace = (process.env.PULSAR_AIDE_OWN_WORKSPACE || ctx.laneDir || "").trim();
+			if (ownWorkspace) {
+				body.lane_dir = ownWorkspace;
+			}
 		}
 		const ac = new AbortController();
 		const timer = setTimeout(() => ac.abort(), TIMEOUT_MS);
 		try {
 			const resp = await fetch(url, {
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers,
 				body: JSON.stringify(body),
 				signal: ac.signal,
 			});

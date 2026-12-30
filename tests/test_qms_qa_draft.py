@@ -2860,3 +2860,70 @@ def test_item_overrides_per_item_defects_and_note(tmp_path: Path, monkeypatch: p
     assert mod._slot_defect_mismatch_warnings(dirty_tpl, 0, 0) == [
         "逐项重缺陷合计（3）与表头重缺陷总数（0）不一致，请确认是否漏填或需分批修改。"
     ]
+
+
+def test_caller_lane_inbox_import_path_security(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = tmp_path / "configured_allowed"
+    allowed.mkdir()
+    lane_dir = tmp_path / "lanes" / "dm" / "user_a"
+    lane_inbox_msg = lane_dir / "inbox" / "msg1"
+    lane_sessions = lane_dir / "sessions"
+    other_inbox = tmp_path / "lanes" / "dm" / "user_b" / "inbox" / "msg1"
+    outside = tmp_path / "outside"
+    for d in (lane_inbox_msg, lane_sessions, other_inbox, outside):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("NUVO_QMS_ALLOWED_IMPORT_DIRS", str(allowed))
+    caller = {"principal": "ZHY", "contact_id": "dws:076151525524150210", "accounts": {"qms": "zhy"}, "lane_dir": str(lane_dir)}
+
+    cfg_file = allowed / "cfg.txt"
+    cfg_file.write_text("ok", encoding="utf-8")
+    staged_file = lane_inbox_msg / "qa.xlsx"
+    staged_file.write_bytes(b"fake")
+    sibling_file = other_inbox / "other.xlsx"
+    sibling_file.write_bytes(b"fake")
+    session_file = lane_sessions / "sess.txt"
+    session_file.write_text("secret", encoding="utf-8")
+    outside_file = outside / "secret.xlsx"
+    outside_file.write_bytes(b"secret")
+
+    # Positive: configured dir and caller's own <lane_dir>/inbox/msg1/... both allowed
+    assert mod._resolve_allowed_import_path(str(cfg_file), caller=caller) == cfg_file.resolve()
+    assert mod._resolve_allowed_import_path(str(staged_file), caller=caller) == staged_file.resolve()
+    # Backward compat: omitting caller still rejects lane inbox while keeping configured dir
+    assert mod._resolve_allowed_import_path(str(cfg_file)) == cfg_file.resolve()
+    with pytest.raises(mod.AdapterError) as exc_nocaller:
+        mod._resolve_allowed_import_path(str(staged_file))
+    assert exc_nocaller.value.code == "SOURCE_FILE_FORBIDDEN"
+
+    # Negative: sibling lane, sessions, traversal, escaping symlink, internal symlink
+    escape_link = lane_inbox_msg / "escape.xlsx"
+    escape_link.symlink_to(outside_file)
+    internal_link = lane_inbox_msg / "alias.xlsx"
+    internal_link.symlink_to(staged_file)
+    for bad in (
+        str(sibling_file),
+        str(session_file),
+        str(outside_file),
+        f"{lane_inbox_msg}/../../sessions/sess.txt",
+        f"{lane_inbox_msg}/../../../user_b/inbox/msg1/other.xlsx",
+        f"{lane_inbox_msg}/../msg1/qa.xlsx",
+        str(escape_link),
+        str(internal_link),
+    ):
+        with pytest.raises(mod.AdapterError) as exc:
+            mod._resolve_allowed_import_path(bad, caller=caller)
+        assert exc.value.code == "SOURCE_FILE_FORBIDDEN", f"Expected block for {bad!r}"
+
+    # Symlinked <lane_dir>/inbox MUST be blocked
+    sym_lane = tmp_path / "lanes" / "dm" / "user_sym"
+    sym_lane.mkdir(parents=True)
+    (sym_lane / "inbox").symlink_to(outside)
+    with pytest.raises(mod.AdapterError) as exc_sym_inbox:
+        mod._resolve_allowed_import_path(str(sym_lane / "inbox" / "secret.xlsx"), caller={"lane_dir": str(sym_lane)})
+    assert exc_sym_inbox.value.code == "SOURCE_FILE_FORBIDDEN"
+
+    # Invalid lane_dir values (relative, root, '..', extended prefix) are ignored
+    for bad_lane in ("relative/lane", "/", r"C:\\", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
+        assert mod._caller_lane_inbox_dir({"lane_dir": bad_lane}) is None
+    assert mod._caller_lane_inbox_dir({"lane_dir": r"D:\state\lanes\dm\user_a"}) is not None

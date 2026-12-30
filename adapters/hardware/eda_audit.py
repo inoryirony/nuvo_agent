@@ -84,6 +84,36 @@ class EdaAuditError(ValueError):
     """Domain error for invalid paths, disallowed roots, corrupt containers, or unsupported formats."""
 
 
+_LANE_INTERNAL_BLOCKED = frozenset(
+    {
+        "sessions",
+        "history",
+        "worktrees",
+        ".git",
+        ".pulsar",
+        "agents.md",
+        "claude.md",
+        "soul.md",
+        "memory.md",
+        "identity.md",
+        "user.md",
+    }
+)
+
+
+def _check_lane_internal_blocked(norm_path: Path, lane_root: Path) -> None:
+    if "PULSAR_EDA_ALLOWED_DIRS" in os.environ:
+        return
+    try:
+        rel = Path(os.path.relpath(str(norm_path), str(lane_root)))
+    except ValueError:
+        return
+    if rel.parts and rel.parts[0] != ".." and rel.parts[0].lower() in _LANE_INTERNAL_BLOCKED:
+        raise EdaAuditError(
+            f"access denied: internal lane entry '{rel.parts[0]}' is forbidden"
+        )
+
+
 def _resolve_allowed_roots(
     caller: Mapping[str, Any] | None = None,
     *,
@@ -208,6 +238,7 @@ def _validate_input_path(
             if blocked:
                 raise EdaAuditError(f"access denied: {reason}")
             raise EdaAuditError("access denied: path is outside allowed directories")
+        _check_lane_internal_blocked(norm_path, anchor_root)
 
     _check_components_no_blocked_links(
         norm_path,
