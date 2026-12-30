@@ -16,19 +16,24 @@ from __future__ import annotations
 import base64
 import csv
 import ctypes
+import faulthandler
 import io
 import ipaddress
 import json
+import math
 import os
 import random
 import re
 import signal
+import socket
+import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import deque
 from ctypes import wintypes
-from datetime import datetime
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, ClassVar
@@ -78,10 +83,141 @@ _CAPTURE_MIME_HINTS = (
     "text/xml",
     "text/plain",
 )
+_STREAM_MIME_HINTS = (
+    "text/event-stream",
+    "application/octet-stream",
+    "application/x-ndjson",
+    "application/stream+json",
+    "application/grpc-web",
+    "multipart/",
+    "video/",
+    "audio/",
+    "application/pdf",
+    "application/zip",
+    "application/wasm",
+)
 _SKIP_EXTS = (
     ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
     ".ico", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".map",
 )
+_MAX_REQUEST_TIMEOUT_MS = 165_000
+_DEFAULT_WATCHDOG_SEC = 210.0
+WATCHDOG_POLL_SEC = 5.0
+
+
+def _write_stderr_raw(msg: str) -> None:
+    try:
+        os.write(2, msg.encode("utf-8", errors="replace"))
+    except Exception:
+        pass
+
+
+def _parse_watchdog_sec(raw: str | None, *, default: float = _DEFAULT_WATCHDOG_SEC) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        val = float(text)
+    except ValueError:
+        _write_stderr_raw(f"[track-a] invalid NUVO_TRACK_A_WATCHDOG_SEC={text!r}; using {default}s\n")
+        return default
+    if not math.isfinite(val) or val < 0:
+        _write_stderr_raw(f"[track-a] non-finite/negative NUVO_TRACK_A_WATCHDOG_SEC={text!r}; using {default}s\n")
+        return default
+    return val
+
+
+WATCHDOG_SEC = _parse_watchdog_sec(os.environ.get("NUVO_TRACK_A_WATCHDOG_SEC"))
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT: dict[str, Any] = {"path": None, "started": 0.0, "timeout_sec": 0.0, "gen": 0}
+
+
+def _set_inflight(path: str | None, *, timeout_sec: float | None = None) -> int:
+    with _INFLIGHT_LOCK:
+        _INFLIGHT["gen"] = int(_INFLIGHT.get("gen") or 0) + 1
+        gen = int(_INFLIGHT["gen"])
+        if path:
+            _INFLIGHT["path"] = path
+            _INFLIGHT["started"] = time.monotonic()
+            _INFLIGHT["timeout_sec"] = float(timeout_sec) if timeout_sec is not None else 0.0
+        else:
+            _INFLIGHT["path"] = None
+            _INFLIGHT["started"] = 0.0
+            _INFLIGHT["timeout_sec"] = 0.0
+        return gen
+
+
+def _check_watchdog_expired(now: float | None, threshold_sec: float) -> tuple[str, float, int, float] | None:
+    if not math.isfinite(threshold_sec) or threshold_sec <= 0:
+        return None
+    with _INFLIGHT_LOCK:
+        path = _INFLIGHT.get("path")
+        started = float(_INFLIGHT.get("started") or 0.0)
+        req_timeout = float(_INFLIGHT.get("timeout_sec") or 0.0)
+        gen = int(_INFLIGHT.get("gen") or 0)
+        cur = time.monotonic() if now is None else now
+    if not path or started <= 0.0:
+        return None
+    eff_threshold = max(threshold_sec, req_timeout)
+    elapsed = cur - started
+    if elapsed >= eff_threshold:
+        return str(path), elapsed, gen, eff_threshold
+    return None
+
+
+def _kill_own_tree_best_effort() -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+def _start_watchdog(threshold_sec: float, *, poll_sec: float = WATCHDOG_POLL_SEC) -> threading.Thread | None:
+    if not math.isfinite(threshold_sec) or threshold_sec <= 0:
+        return None
+
+    def _loop() -> None:
+        while True:
+            time.sleep(max(0.2, poll_sec))
+            expired = _check_watchdog_expired(None, threshold_sec)
+            if expired is None:
+                continue
+            path, elapsed, gen, eff_threshold = expired
+            with _INFLIGHT_LOCK:
+                if int(_INFLIGHT.get("gen") or 0) != gen or not _INFLIGHT.get("path"):
+                    continue
+            ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _write_stderr_raw(
+                f"[{ts}] WATCHDOG_TIMEOUT path={path} elapsed={elapsed:.1f}s threshold={eff_threshold:.1f}s; dumping threads and exiting\n"
+            )
+            try:
+                faulthandler.dump_traceback(file=2, all_threads=True)
+            except Exception:
+                pass
+            _kill_own_tree_best_effort()
+            os._exit(2)
+
+    t = threading.Thread(target=_loop, name="track-a-watchdog", daemon=True)
+    t.start()
+    return t
+
+
+class _TrackAHTTPServer(HTTPServer):
+    request_queue_size = 8
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 # JS injected to collect simplified interactive DOM (@eN) + optional visual badges
 SNAPSHOT_JS = r"""
@@ -788,6 +924,7 @@ class TrackABrowserManager:
         self._net_seq: int = 0
         self._net_log: deque[dict[str, Any]] = deque(maxlen=MAX_NET_ENTRIES)
         self._downloads: deque[dict[str, Any]] = deque(maxlen=50)
+        self._dialogs: deque[dict[str, Any]] = deque(maxlen=20)
         self._should_shutdown = False
 
     def _is_context_alive(self) -> bool:
@@ -820,7 +957,19 @@ class TrackABrowserManager:
                 if any(parsed_path.endswith(ext) for ext in _SKIP_EXTS):
                     return
                 ct = (resp.headers.get("content-type") or "").lower()
+                if any(s in ct for s in _STREAM_MIME_HINTS):
+                    return
+                cd = (resp.headers.get("content-disposition") or "").lower()
+                if "attachment" in cd:
+                    return
+                if status in (204, 205, 304) or (300 <= status < 400):
+                    return
+                cl_raw = (resp.headers.get("content-length") or "").strip()
+                if cl_raw.isascii() and cl_raw.isdigit() and int(cl_raw) > MAX_NET_BODY_BYTES:
+                    return
                 req = resp.request
+                if getattr(req, "method", "").upper() in ("HEAD", "OPTIONS"):
+                    return
                 rtype = getattr(req, "resource_type", "")
                 interesting = (
                     any(h in ct for h in _CAPTURE_MIME_HINTS)
@@ -888,6 +1037,27 @@ class TrackABrowserManager:
                     "error": str(exc),
                 })
 
+        def on_dialog(dialog: Any) -> None:
+            dtype = str(getattr(dialog, "type", "") or "").lower()
+            action_taken = "accept" if dtype == "beforeunload" else "dismiss"
+            try:
+                self._dialogs.append({
+                    "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "type": dtype,
+                    "message": str(getattr(dialog, "message", "") or "")[:200],
+                    "url": page.url,
+                    "action": action_taken,
+                })
+            except Exception:
+                pass
+            try:
+                if dtype == "beforeunload":
+                    dialog.accept()
+                else:
+                    dialog.dismiss()
+            except Exception as exc:
+                _write_stderr_raw(f"[track-a] dialog {action_taken} failed ({dtype}): {exc}\n")
+
         def on_close(_p: Page) -> None:
             self._attached_pages.discard(pid)
             if self._active_page is page:
@@ -895,6 +1065,7 @@ class TrackABrowserManager:
 
         page.on("response", on_response)
         page.on("download", on_download)
+        page.on("dialog", on_dialog)
         page.on("close", on_close)
 
     def ensure_context(self, profile: str | None = None, channel: str | None = None) -> BrowserContext:
@@ -959,6 +1130,8 @@ class TrackABrowserManager:
                 else:
                     raise last_err
 
+        ctx.set_default_timeout(30000)
+        ctx.set_default_navigation_timeout(30000)
         self._context = ctx
         self._profile = target_profile
         self._channel = target_channel
@@ -981,7 +1154,10 @@ class TrackABrowserManager:
         if tab_index is not None:
             if 0 <= tab_index < len(pages):
                 self._active_page = pages[tab_index]
-                self._active_page.bring_to_front()
+                try:
+                    self._active_page.bring_to_front()
+                except Exception:
+                    pass
                 return self._active_page
             raise ValueError(f"tab_index {tab_index} out of range (0..{len(pages) - 1})")
         if self._active_page is None or self._active_page.is_closed() or self._active_page not in pages:
@@ -1038,7 +1214,7 @@ class TrackABrowserManager:
         img_w = img_h = 0
         try:
             if include_screenshot:
-                png = page.screenshot(type="png", full_page=False)
+                png = page.screenshot(type="png", full_page=False, timeout=15000, animations="disabled")
                 image_b64, img_w, img_h = compress_screenshot(png)
         finally:
             if include_screenshot and annotate:
@@ -1061,6 +1237,7 @@ class TrackABrowserManager:
             "text_excerpt": snap.get("text_excerpt", ""),
             "recent_api_count": len(self._net_log),
             "recent_downloads": list(self._downloads)[-5:],
+            "recent_dialogs": list(self._dialogs)[-5:],
             "screenshot_jpeg_b64": image_b64,
             "screenshot_size": [img_w, img_h] if image_b64 else None,
         }
@@ -1275,7 +1452,7 @@ class TrackABrowserManager:
             return res
 
         if action in ("sms", "wait_sms", "wait"):
-            timeout_ms = int(payload.get("timeout_ms") or 30000)
+            timeout_ms = max(1000, min(int(payload.get("timeout_ms") or 30000), _MAX_REQUEST_TIMEOUT_MS))
             pattern = payload.get("pattern") or r"\d{4,8}"
             iv = max(200, min(int(payload.get("interval_ms") or 1000), 3000))
             started = time.time()
@@ -1414,7 +1591,7 @@ class TrackABrowserManager:
         url = (payload.get("url") or "").strip()
         new_tab = bool(payload.get("new_tab", False))
         wait_until = payload.get("wait_until") or "domcontentloaded"
-        timeout_ms = int(payload.get("timeout_ms") or 30000)
+        timeout_ms = max(1000, min(int(payload.get("timeout_ms") or 30000), _MAX_REQUEST_TIMEOUT_MS))
         include_screenshot = bool(payload.get("include_screenshot", True))
 
         ctx = self.ensure_context(profile=profile, channel=channel)
@@ -1425,7 +1602,10 @@ class TrackABrowserManager:
         else:
             page = self.get_page(tab_index=payload.get("tab_index"), profile=profile, channel=channel)
 
-        page.bring_to_front()
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
         if url:
             if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
                 url = "https://" + url
@@ -1480,7 +1660,10 @@ class TrackABrowserManager:
             page = self.get_page()
         else:
             page = self.get_page(tab_index=tab_index)
-            page.bring_to_front()
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
             # Small human-like jitter before action
             time.sleep(random.uniform(0.05, 0.14))
 
@@ -1891,6 +2074,8 @@ MANAGER = TrackABrowserManager()
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, format: str, *args: Any) -> None:
         # Keep daemon quiet unless errors occur
         pass
@@ -1945,24 +2130,31 @@ class Handler(BaseHTTPRequestHandler):
         if length == 0:
             return {}
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("INVALID_JSON_OBJECT")
+        return parsed
 
     def do_GET(self) -> None:
         if not self._validate_local_request(require_json=False):
             return
         if self.path == "/health":
-            self._send_json(200, {
-                "ok": True,
-                "pid": os.getpid(),
-                "profile": MANAGER._profile,
-                "channel": MANAGER._channel or "patchright-chromium",
-                "browser_alive": MANAGER._is_context_alive(),
-                "tabs": MANAGER.list_tabs(),
-                "downloads_dir": str(DOWNLOADS_DIR),
-                "profiles_dir": str(PROFILES_DIR),
-                "eval_args": EVAL_ARGS_SUPPORTED,
-                "web_secrets_supported": WEB_SECRETS_SUPPORTED,
-            })
+            _set_inflight("/health", timeout_sec=30.0)
+            try:
+                self._send_json(200, {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "profile": MANAGER._profile,
+                    "channel": MANAGER._channel or "patchright-chromium",
+                    "browser_alive": MANAGER._is_context_alive(),
+                    "tabs": MANAGER.list_tabs(),
+                    "downloads_dir": str(DOWNLOADS_DIR),
+                    "profiles_dir": str(PROFILES_DIR),
+                    "eval_args": EVAL_ARGS_SUPPORTED,
+                    "web_secrets_supported": WEB_SECRETS_SUPPORTED,
+                })
+            finally:
+                _set_inflight(None)
             return
         if self.path == "/secrets":
             try:
@@ -1975,6 +2167,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._validate_local_request(require_json=True):
             return
+        _set_inflight(self.path)
+        payload: dict[str, Any] = {}
         try:
             payload = self._read_json()
             if self.path == "/open":
@@ -2007,7 +2201,8 @@ class Handler(BaseHTTPRequestHandler):
         except OverflowError as exc:
             self._send_json(413, {"ok": False, "error": str(exc)})
         except Exception as exc:
-            is_fill_secret = self.path == "/act" and str((locals().get("payload") or {}).get("action") or "").strip().lower() == "fill_secret"
+            act_name = str(payload.get("action") or "").strip().lower() if isinstance(payload, dict) else ""
+            is_fill_secret = self.path == "/act" and act_name == "fill_secret"
             if is_fill_secret:
                 self._send_json(500, {"ok": False, "error": str(exc) if re.match(r"^[A-Z0-9_]+(?::|$)", str(exc)) else f"FILL_SECRET_FAILED: {type(exc).__name__}"})
             else:
@@ -2016,15 +2211,18 @@ class Handler(BaseHTTPRequestHandler):
                     "error": str(exc),
                     "traceback": traceback.format_exc(limit=4),
                 })
+        finally:
+            _set_inflight(None)
 
 
 def main() -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
-    server = HTTPServer((HOST, PORT), Handler)
+    server = _TrackAHTTPServer((HOST, PORT), Handler)
     STATE_FILE.write_text(
         json.dumps({"pid": os.getpid(), "host": HOST, "port": PORT, "started_at": datetime.now().isoformat()}, indent=2),
         encoding="utf-8",
     )
+    _start_watchdog(WATCHDOG_SEC)
 
     def _sig(_signum, _frame):
         MANAGER._should_shutdown = True

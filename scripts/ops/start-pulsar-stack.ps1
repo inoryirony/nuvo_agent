@@ -142,7 +142,15 @@ function Test-HttpHealth([string[]]$Urls, [int]$TimeoutMs = 4000, [switch]$Requi
                 $errResp.Close()
                 $lastErr = "$url returned HTTP $code"
             } else {
-                $lastErr = "$url error: " + $_.Exception.Message
+                $parts = @("status=$($_.Exception.Status)", $_.Exception.Message)
+                if ($_.Exception.InnerException) {
+                    $inner = $_.Exception.InnerException
+                    if ($inner -is [System.Net.Sockets.SocketException]) {
+                        $parts += "sock=$($inner.SocketErrorCode)"
+                    }
+                    $parts += $inner.Message
+                }
+                $lastErr = "$url error: " + ($parts -join ' | ')
             }
         } catch {
             $lastErr = "$url error: " + $_.Exception.Message
@@ -400,36 +408,142 @@ try {
     $browserDir = Join-Path $root 'browser'
     $browserPy = Join-Path $browserDir '.venv\Scripts\python.exe'
     $browserDaemon = Join-Path $browserDir 'track_a_daemon.py'
+    $browserProfilesDir = Join-Path $browserDir 'profiles'
+    $browserOutLog = Join-Path $browserDir 'track_a_daemon.out.log'
+    $browserErrLog = Join-Path $browserDir 'track_a_daemon.err.log'
+    $browserUnhealthyFile = Join-Path $browserDir 'track-a-unhealthy.json'
     $browserStatus = 'skipped'
+    function Clear-OrphanTrackABrowsers {
+        param([string]$ProfilesPrefix)
+        if ([string]::IsNullOrWhiteSpace($ProfilesPrefix)) { return }
+        $normPrefix = $ProfilesPrefix.TrimEnd('\')
+        $allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, Name, CommandLine
+        if (-not $allProcs) { return }
+        $liveDaemons = @{}
+        foreach ($pr in $allProcs) {
+            if (([string]$pr.Name -like 'python*') -and ([string]$pr.CommandLine -like '*track_a_daemon.py*')) {
+                $liveDaemons[[int]$pr.ProcessId] = $true
+            }
+        }
+        if ($liveDaemons.Count -gt 0) { return }
+        $orphans = $allProcs | Where-Object { ([string]$_.Name -match '^(msedge|chrome|chromium)\.exe$') -and ([string]$_.CommandLine -like ('*' + $normPrefix + '*')) }
+        foreach ($op in $orphans) {
+            Stop-Process -Id ([int]$op.ProcessId) -Force -ErrorAction SilentlyContinue
+            Write-Log "track-a-browser cleaned orphan browser pid=$($op.ProcessId) name=$($op.Name)"
+        }
+    }
+    function Read-TrackAUnhealthyState {
+        param([string]$StatePath)
+        if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) { return $null }
+        try {
+            $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+            return ($raw | ConvertFrom-Json)
+        } catch { return $null }
+    }
+    function Write-TrackAUnhealthyState {
+        param([string]$StatePath, [int]$TargetPid, [int]$Count, [string]$ErrText)
+        try {
+            $obj = [ordered]@{ pid = $TargetPid; count = [Math]::Max(0, $Count); ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); last_error = $ErrText }
+            Set-Content -LiteralPath $StatePath -Value ($obj | ConvertTo-Json -Compress) -Encoding UTF8 -NoNewline
+        } catch { }
+    }
+    function Start-TrackABrowser {
+        param([string]$PyExe, [string]$DaemonPath, [string]$WorkDir, [string]$SecretsPath, [string]$OutLog, [string]$ErrLog)
+        $errItem = Get-Item -LiteralPath $ErrLog -ErrorAction SilentlyContinue
+        if ($errItem -and (-not $errItem.PSIsContainer) -and ($errItem.Length -gt 0)) {
+            try {
+                Move-Item -LiteralPath $ErrLog -Destination ($ErrLog + '.prev') -Force -ErrorAction Stop
+            } catch {
+                Write-Log ('track-a-browser warn rotate err log failed: ' + $_.Exception.Message)
+            }
+        }
+        $prevBrowserDir = $env:NUVO_BROWSER_DIR
+        $prevSecretsDir = $env:NUVO_SECRETS_DIR
+        $prevPyUtf8 = $env:PYTHONUTF8
+        try {
+            $env:NUVO_BROWSER_DIR = $WorkDir
+            $env:NUVO_SECRETS_DIR = $SecretsPath
+            $env:PYTHONUTF8 = '1'
+            $daemonArg = if ($DaemonPath -match '\s') { '"{0}"' -f $DaemonPath } else { $DaemonPath }
+            $proc = Start-Process -FilePath $PyExe `
+                -ArgumentList @('-u', '-X', 'utf8', $daemonArg) `
+                -WorkingDirectory $WorkDir `
+                -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput $OutLog `
+                -RedirectStandardError $ErrLog
+            Write-Log "track-a-browser started pid=$($proc.Id)"
+            for ($i = 0; $i -lt 10; $i++) {
+                Start-Sleep -Seconds 1
+                $l = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($l) { return $l }
+                if ($proc.HasExited) {
+                    Write-Log "track-a-browser exited early pid=$($proc.Id) code=$($proc.ExitCode)"
+                    return $null
+                }
+            }
+            return $null
+        } finally {
+            $env:NUVO_BROWSER_DIR = $prevBrowserDir
+            $env:NUVO_SECRETS_DIR = $prevSecretsDir
+            $env:PYTHONUTF8 = $prevPyUtf8
+        }
+    }
+    function Stop-TrackABrowserTree {
+        param([int]$OwnerPid)
+        $allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, Name, CreationDate, CommandLine
+        if (-not $allProcs) { return $false }
+        $byPid = @{}
+        foreach ($p in $allProcs) { $byPid[[int]$p.ProcessId] = $p }
+        $owner = $byPid[$OwnerPid]
+        if (-not $owner -or ([string]$owner.Name -notlike 'python*') -or ([string]$owner.CommandLine -notlike '*track_a_daemon.py*')) {
+            Write-Log "track-a-browser refuse kill unexpected owner pid=$OwnerPid"
+            return $false
+        }
+        $seedPid = $OwnerPid
+        $parentProc = $byPid[[int]$owner.ParentProcessId]
+        if ($parentProc -and ([string]$parentProc.Name -like 'python*') -and ([string]$parentProc.CommandLine -like '*track_a_daemon.py*') -and ($parentProc.CreationDate -le $owner.CreationDate)) {
+            $seedPid = [int]$parentProc.ProcessId
+        }
+        $toKill = New-Object System.Collections.Generic.List[int]
+        $queue = New-Object System.Collections.Generic.Queue[int]
+        $queue.Enqueue($seedPid)
+        $seen = @{}
+        while ($queue.Count -gt 0) {
+            $cur = $queue.Dequeue()
+            if ($seen.ContainsKey($cur)) { continue }
+            $seen[$cur] = $true
+            $curProc = $byPid[$cur]
+            $toKill.Add($cur)
+            foreach ($ch in ($allProcs | Where-Object { [int]$_.ParentProcessId -eq $cur })) {
+                $cpid = [int]$ch.ProcessId
+                if ($seen.ContainsKey($cpid)) { continue }
+                if ($curProc -and $ch.CreationDate -and $curProc.CreationDate -and ($ch.CreationDate -lt $curProc.CreationDate)) { continue }
+                $queue.Enqueue($cpid)
+            }
+        }
+        for ($i = $toKill.Count - 1; $i -ge 0; $i--) {
+            Stop-Process -Id $toKill[$i] -Force -ErrorAction SilentlyContinue
+        }
+        for ($w = 0; $w -lt 6; $w++) {
+            Start-Sleep -Milliseconds 500
+            $still = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $still) { break }
+        }
+        Write-Log "track-a-browser killed hung tree seed=$seedPid count=$($toKill.Count)"
+        return $true
+    }
     if ((Test-Path -LiteralPath $browserPy) -and (Test-Path -LiteralPath $browserDaemon)) {
         $browserListener = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $browserListener) {
-            $prevBrowserDir = $env:NUVO_BROWSER_DIR
-            $prevSecretsDir = $env:NUVO_SECRETS_DIR
-            $prevPyUtf8 = $env:PYTHONUTF8
             try {
-                $env:NUVO_BROWSER_DIR = $browserDir
-                $env:NUVO_SECRETS_DIR = Join-Path $root 'secrets'
-                $env:PYTHONUTF8 = '1'
-                $daemonArg = if ($browserDaemon -match '\s') { '"{0}"' -f $browserDaemon } else { $browserDaemon }
-                Start-Process -FilePath $browserPy `
-                    -ArgumentList @('-u', '-X', 'utf8', $daemonArg) `
-                    -WorkingDirectory $browserDir `
-                    -WindowStyle Hidden `
-                    -RedirectStandardOutput (Join-Path $browserDir 'track_a_daemon.out.log') `
-                    -RedirectStandardError (Join-Path $browserDir 'track_a_daemon.err.log') | Out-Null
-                Write-Log 'track-a-browser started'
-                for ($i = 0; $i -lt 10; $i++) {
-                    Start-Sleep -Seconds 1
-                    $browserListener = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if ($browserListener) { break }
+                Clear-OrphanTrackABrowsers -ProfilesPrefix $browserProfilesDir
+                $browserListener = Start-TrackABrowser -PyExe $browserPy -DaemonPath $browserDaemon -WorkDir $browserDir -SecretsPath (Join-Path $root 'secrets') -OutLog $browserOutLog -ErrLog $browserErrLog
+                if ($browserListener) {
+                    Write-TrackAUnhealthyState -StatePath $browserUnhealthyFile -TargetPid ([int]$browserListener.OwningProcess) -Count 0 -ErrText ''
                 }
             } catch {
                 Add-Failure 'track-a-browser-18924' ('start failed: ' + $_.Exception.Message)
-            } finally {
-                $env:NUVO_BROWSER_DIR = $prevBrowserDir
-                $env:NUVO_SECRETS_DIR = $prevSecretsDir
-                $env:PYTHONUTF8 = $prevPyUtf8
             }
         }
         $browserHealth = @{ Ok = $false; Error = 'port 18924 not listening' }
@@ -437,17 +551,76 @@ try {
             $browserHealth = Test-HttpHealth -Urls @('http://127.0.0.1:18924/health') -TimeoutMs 6000 -RequireJsonOk
         }
         if ($browserHealth.Ok) {
+            Remove-Item -LiteralPath $browserUnhealthyFile -Force -ErrorAction SilentlyContinue
             $browserStatus = 'True'
             Write-Log "track-a-browser healthy pid=$($browserListener.OwningProcess) status=$($browserHealth.StatusCode)"
-        } elseif ($browserListener -and ([string]$browserHealth.Error -match 'timed out|timeout|超时')) {
-            # Single-threaded Playwright daemon may be busy on a long /open, /script, or SMS wait while listener PID is alive
-            $browserStatus = 'Busy'
-            Write-Log "track-a-browser busy pid=$($browserListener.OwningProcess) detail=$($browserHealth.Error)"
+        } elseif ($browserListener) {
+            $curPid = [int]$browserListener.OwningProcess
+            $nowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $prevState = Read-TrackAUnhealthyState -StatePath $browserUnhealthyFile
+            $unhealthyCount = 0
+            if ($prevState -and ([int]$prevState.pid -eq $curPid)) {
+                $ageSec = $nowUnix - [long]$prevState.ts
+                if ($ageSec -ge 10 -and $ageSec -le 900) {
+                    $unhealthyCount = [Math]::Max(0, [int]$prevState.count)
+                } elseif ($ageSec -lt 10) {
+                    # Back-to-back manual run: don't double-count the same busy request
+                    $unhealthyCount = [Math]::Max(0, [int]$prevState.count) - 1
+                }
+            }
+            $unhealthyCount = [Math]::Max(1, $unhealthyCount + 1)
+            $errText = [string]$browserHealth.Error
+            Write-TrackAUnhealthyState -StatePath $browserUnhealthyFile -TargetPid $curPid -Count $unhealthyCount -ErrText $errText
+            $isRefused = ($errText -match '积极拒绝|refused|reset|actively refused|10061|10054|forcibly closed|强迫关闭|ConnectFailure|ConnectionClosed|ReceiveFailure')
+            if ($isRefused -or $unhealthyCount -ge 2) {
+                Write-Log "track-a-browser self-heal triggered pid=$curPid count=$unhealthyCount refused=$isRefused detail=$errText"
+                try {
+                    $killed = Stop-TrackABrowserTree -OwnerPid $curPid
+                    if ($killed) {
+                        $browserListener = Start-TrackABrowser -PyExe $browserPy -DaemonPath $browserDaemon -WorkDir $browserDir -SecretsPath (Join-Path $root 'secrets') -OutLog $browserOutLog -ErrLog $browserErrLog
+                        if ($browserListener) {
+                            Write-TrackAUnhealthyState -StatePath $browserUnhealthyFile -TargetPid ([int]$browserListener.OwningProcess) -Count 0 -ErrText ''
+                            $browserHealth = Test-HttpHealth -Urls @('http://127.0.0.1:18924/health') -TimeoutMs 6000 -RequireJsonOk
+                        }
+                    } else {
+                        # Listener may have been replaced by watchdog during probe; re-check before reporting failure
+                        $browserListener = Get-NetTCPConnection -State Listen -LocalPort 18924 -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($browserListener) {
+                            $browserHealth = Test-HttpHealth -Urls @('http://127.0.0.1:18924/health') -TimeoutMs 6000 -RequireJsonOk
+                        }
+                    }
+                } catch {
+                    $browserHealth = @{ Ok = $false; Error = ('self-heal failed: ' + $_.Exception.Message) }
+                }
+                if ($browserHealth.Ok) {
+                    Remove-Item -LiteralPath $browserUnhealthyFile -Force -ErrorAction SilentlyContinue
+                    $browserStatus = 'True'
+                    Write-Log "track-a-browser self-heal recovered pid=$($browserListener.OwningProcess) status=$($browserHealth.StatusCode)"
+                } else {
+                    $errTail = ''
+                    if (Test-Path -LiteralPath $browserErrLog -PathType Leaf) {
+                        try { $errTail = ' errTail=' + ((Get-Content -LiteralPath $browserErrLog -Tail 5 -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' | ') } catch { }
+                    }
+                    $browserStatus = 'False'
+                    Add-Failure 'track-a-browser-18924' ($browserHealth.Error + $errTail)
+                }
+            } elseif ($errText -match 'timed out|timeout|超时') {
+                # Single transient timeout: single-threaded Playwright daemon may be busy on a long /open or SMS wait
+                $browserStatus = 'Busy'
+                Write-Log "track-a-browser busy pid=$curPid count=$unhealthyCount detail=$errText"
+            } else {
+                # First non-refused non-timeout error (e.g. HTTP 500): alert now; self-heal on next consecutive failure
+                $errTail = ''
+                if (Test-Path -LiteralPath $browserErrLog -PathType Leaf) {
+                    try { $errTail = ' errTail=' + ((Get-Content -LiteralPath $browserErrLog -Tail 5 -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' | ') } catch { }
+                }
+                $browserStatus = 'False'
+                Add-Failure 'track-a-browser-18924' ($browserHealth.Error + $errTail)
+            }
         } else {
-            $errLog = Join-Path $browserDir 'track_a_daemon.err.log'
             $errTail = ''
-            if (Test-Path -LiteralPath $errLog -PathType Leaf) {
-                try { $errTail = ' errTail=' + ((Get-Content -LiteralPath $errLog -Tail 5 -ErrorAction SilentlyContinue) -join ' | ') } catch { }
+            if (Test-Path -LiteralPath $browserErrLog -PathType Leaf) {
+                try { $errTail = ' errTail=' + ((Get-Content -LiteralPath $browserErrLog -Tail 5 -Encoding UTF8 -ErrorAction SilentlyContinue) -join ' | ') } catch { }
             }
             $browserStatus = 'False'
             Add-Failure 'track-a-browser-18924' ($browserHealth.Error + $errTail)

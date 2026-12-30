@@ -436,3 +436,135 @@ def test_ops_scripts_prompt_and_drift_contracts() -> None:
     # check_prod_drift.py maps track_a_daemon.py
     drift_txt = (REPO_ROOT / "scripts" / "ops" / "check_prod_drift.py").read_text(encoding="utf-8")
     assert 'DriftMapping("extensions", "extensions/track_a_daemon.py", r"D:\\work\\erp-pilot\\browser\\track_a_daemon.py")' in drift_txt
+
+
+def test_anti_hang_server_watchdog_dialog_sse_and_screenshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mod = _load_daemon_module(monkeypatch, tmp_path)
+
+    # HTTPServer backlog bounded (fast self-heal on wedged server) + Windows exclusive bind
+    assert mod._TrackAHTTPServer.request_queue_size == 8
+    assert mod._TrackAHTTPServer.allow_reuse_address is (mod.os.name != "nt")
+    assert mod.Handler.timeout == 10
+
+    # _parse_watchdog_sec rejects NaN/inf/negative/garbage, allows explicit 0
+    assert mod._parse_watchdog_sec(None) == 210.0
+    assert mod._parse_watchdog_sec("0") == 0.0
+    assert mod._parse_watchdog_sec("240") == 240.0
+    for bad in ("nan", "inf", "-inf", "-5", "abc"):
+        assert mod._parse_watchdog_sec(bad) == 210.0
+
+    # Watchdog expiry helper with generation & dynamic per-request timeout
+    mod._set_inflight(None)
+    assert mod._check_watchdog_expired(1000.0, 210.0) is None
+    g1 = mod._set_inflight("/act", timeout_sec=260.0)
+    started = float(mod._INFLIGHT["started"])
+    assert mod._check_watchdog_expired(started + 220.0, 210.0) is None
+    expired = mod._check_watchdog_expired(started + 261.0, 210.0)
+    assert expired is not None and expired[0] == "/act" and expired[2] == g1 and expired[3] == 260.0
+    assert mod._check_watchdog_expired(started + 500.0, 0.0) is None
+    g2 = mod._set_inflight(None)
+    assert g2 > g1
+    assert mod._check_watchdog_expired(started + 500.0, 210.0) is None
+
+    # do_POST tracks/clears _INFLIGHT (incl. non-dict JSON) and do_GET(/health) tracks _INFLIGHT
+    h = mod.Handler.__new__(mod.Handler)
+    h.path = "/unknown"
+    h.headers = {"Host": f"127.0.0.1:{mod.PORT}", "Content-Type": "application/json", "Content-Length": "2"}  # type: ignore[assignment]
+    h.rfile = io.BytesIO(b"[]")  # type: ignore[assignment]
+    sent: list[tuple[int, dict[str, Any]]] = []
+    h._send_json = lambda code, obj: sent.append((code, obj))  # type: ignore[method-assign]
+    h.do_POST()
+    assert sent[-1][0] == 500 and "INVALID_JSON_OBJECT" in sent[-1][1]["error"]
+    assert mod._INFLIGHT["path"] is None
+
+    # Page listeners: skip streaming/binary/redirect/204/HEAD/attachment/oversized body() and handle JS dialogs safely
+    mgr = mod.TrackABrowserManager()
+    handlers: dict[str, Any] = {}
+    seen_screenshot_kwargs: dict[str, Any] = {}
+
+    class _FakePage:
+        url = "https://passport.ickey.cn/passport/login/bindpage/"
+
+        def on(self, event: str, cb: Any) -> None:
+            handlers[event] = cb
+
+        def evaluate(self, js: str, arg: Any = None) -> dict[str, Any]:
+            return {"url": self.url, "title": "bind", "elements": [], "tables": [], "text_excerpt": ""}
+
+        def screenshot(self, **kwargs: Any) -> bytes:
+            seen_screenshot_kwargs.update(kwargs)
+            return b"FAKEPNG"
+
+    page = _FakePage()
+    mgr._attach_page_listeners(page)
+    assert "response" in handlers and "dialog" in handlers
+
+    body_called: list[str] = []
+
+    class _FakeReq:
+        def __init__(self, method: str = "GET", resource_type: str = "fetch") -> None:
+            self.method = method
+            self.resource_type = resource_type
+
+    class _FakeResp:
+        def __init__(self, *, status: int = 200, headers: dict[str, str], method: str = "GET") -> None:
+            self.status = status
+            self.url = "https://passport.ickey.cn/api/stream"
+            self.headers = headers
+            self.request = _FakeReq(method=method)
+
+        def body(self) -> bytes:
+            body_called.append(self.url)
+            return b"data: hi\n\n"
+
+    for resp_case in (
+        _FakeResp(headers={"content-type": "text/event-stream; charset=utf-8"}),
+        _FakeResp(headers={"content-type": "application/octet-stream"}),
+        _FakeResp(headers={"content-type": "application/x-ndjson"}),
+        _FakeResp(headers={"content-type": "application/stream+json"}),
+        _FakeResp(headers={"content-type": "multipart/x-mixed-replace"}),
+        _FakeResp(headers={"content-type": "video/mp4"}),
+        _FakeResp(headers={"content-type": "audio/mpeg"}),
+        _FakeResp(headers={"content-type": "application/pdf"}),
+        _FakeResp(headers={"content-type": "application/json", "content-disposition": "attachment; filename=a.json"}),
+        _FakeResp(headers={"content-type": "application/json", "content-length": str(mod.MAX_NET_BODY_BYTES + 1)}),
+        _FakeResp(status=204, headers={"content-type": "application/json"}),
+        _FakeResp(status=304, headers={"content-type": "application/json"}),
+        _FakeResp(headers={"content-type": "application/json"}, method="HEAD"),
+        _FakeResp(headers={"content-type": "application/json"}, method="OPTIONS"),
+    ):
+        handlers["response"](resp_case)
+    assert body_called == []
+
+    events: list[tuple[str, str]] = []
+
+    class _FakeDialog:
+        def __init__(self, dtype: str, message: str, *, fail: bool = False) -> None:
+            self.type = dtype
+            self.message = message
+            self._fail = fail
+
+        def accept(self) -> None:
+            if self._fail:
+                raise RuntimeError("boom")
+            events.append(("accept", self.type))
+
+        def dismiss(self) -> None:
+            if self._fail:
+                raise RuntimeError("boom")
+            events.append(("dismiss", self.type))
+
+    handlers["dialog"](_FakeDialog("beforeunload", "Leave site?"))
+    handlers["dialog"](_FakeDialog("alert", "Notice"))
+    handlers["dialog"](_FakeDialog("confirm", "Sure?", fail=True))
+    assert events == [("accept", "beforeunload"), ("dismiss", "alert")]
+    assert [d["action"] for d in mgr._dialogs] == ["accept", "dismiss", "dismiss"]
+
+    # Snapshot passes bounded screenshot timeout, animations disabled, and exposes recent_dialogs
+    monkeypatch.setattr(mod, "compress_screenshot", lambda _png: ("YWJj", 10, 10))
+    snap = mgr.snapshot(page, include_screenshot=True, annotate=False)
+    assert snap["screenshot_jpeg_b64"] == "YWJj"
+    assert len(snap["recent_dialogs"]) == 3
+    assert seen_screenshot_kwargs.get("timeout") == 15000
+    assert seen_screenshot_kwargs.get("animations") == "disabled"
+    assert seen_screenshot_kwargs.get("full_page") is False

@@ -480,3 +480,41 @@ def test_start_pulsar_stack_manages_smt_pda_8860():
     assert "failures=" in fmt
     assert "$smtStatus" in args
     assert args[-1] == "$failures.Count"
+
+
+def test_start_pulsar_stack_self_heals_track_a_18924():
+    """start-pulsar-stack.ps1 section 7 detects refused/2x unhealthy 18924, guards PID reuse/orphans, rotates .prev."""
+    stack_raw = (OPS_DIR / "start-pulsar-stack.ps1").read_bytes()
+    assert stack_raw.startswith(b"\xef\xbb\xbf")
+    assert not stack_raw[3:].startswith(b"\xef\xbb\xbf"), "duplicate UTF-8 BOM"
+    assert b"\n" not in stack_raw.replace(b"\r\n", b"")
+    assert b"\r" not in stack_raw.replace(b"\r\n", b"")
+    stack_txt = stack_raw[3:].decode("utf-8")
+
+    # Test-HttpHealth exposes SocketErrorCode & InnerException for PS 5.1 refused/reset matching
+    assert "SocketErrorCode" in stack_txt
+    assert "InnerException" in stack_txt
+
+    sec7 = stack_txt.split("# 7) Track A persistent browser daemon", 1)[1].split("# 8) SMT-PDA HTTP server", 1)[0]
+    for tok in (
+        "track-a-unhealthy.json",
+        "function Clear-OrphanTrackABrowsers",
+        "function Read-TrackAUnhealthyState",
+        "function Write-TrackAUnhealthyState",
+        "function Start-TrackABrowser",
+        "function Stop-TrackABrowserTree",
+        "10061|10054|forcibly closed|强迫关闭|ConnectFailure|ConnectionClosed|ReceiveFailure",
+        "Name -notlike 'python*'",
+        "track_a_daemon.py*",
+        "CreationDate",
+        "HasExited",
+        "$unhealthyCount -ge 2",
+        "ParentProcessId",
+        "Stop-Process -Id",
+        ".prev",
+        "self-heal triggered",
+        "self-heal recovered",
+        "Remove-Item -LiteralPath $browserUnhealthyFile",
+        "track-a-browser busy",
+    ):
+        assert tok in sec7, f"missing token in section 7: {tok!r}"
