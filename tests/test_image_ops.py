@@ -1097,6 +1097,93 @@ def test_security_fail_closed_allowlist_caller_roots_and_unrestricted_opt_out(tm
     assert res_optout["ok"] is True
 
 
+def test_security_lane_dir_overrides_static_allowed_dirs_and_protects_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    robot_inbox = tmp_path / "robot-inbox"
+    lanes_root = tmp_path / "lanes"
+    own_lane = lanes_root / "group" / "dws__own"
+    sibling_lane = lanes_root / "group" / "dws__other"
+    (own_lane / "inbox" / "m1").mkdir(parents=True)
+    (own_lane / "artifacts").mkdir(parents=True)
+    (own_lane / "sessions").mkdir(parents=True)
+    sibling_lane.mkdir(parents=True)
+    robot_inbox.mkdir(parents=True)
+
+    own_img = _make_quadrant_image(own_lane / "inbox" / "m1" / "a.png")
+    sess_img = _make_quadrant_image(own_lane / "sessions" / "s.png")
+    sib_img = _make_quadrant_image(sibling_lane / "b.png")
+    raw_img = _make_quadrant_image(robot_inbox / "raw.png")
+
+    static_env = f"{robot_inbox};{lanes_root}"
+    monkeypatch.setenv("PULSAR_IMAGE_ALLOWED_DIRS", static_env)
+    caller = {"lane_dir": str(own_lane), "inbox_dir": ""}
+
+    # Non-owner blocked from robot-inbox, sibling lane, sessions/, and writing into inbox/
+    for bad_in in (raw_img, sib_img, sess_img):
+        res_bad = image_ops.invoke_action(
+            action="image_clean_scan",
+            arguments={"input_path": str(bad_in), "output_path": str(own_lane / "artifacts" / "x.png")},
+            caller=caller,
+        )
+        assert res_bad["ok"] is False
+        assert res_bad["code"] == "PATH_NOT_ALLOWED"
+
+    res_write_inbox = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(own_img), "output_path": str(own_lane / "inbox" / "m1" / "bad.png")},
+        caller=caller,
+    )
+    assert res_write_inbox["ok"] is False
+    assert res_write_inbox["code"] == "PATH_NOT_ALLOWED"
+
+    # Non-owner allowed reading own inbox -> writing own artifacts (and default output redirects to artifacts/)
+    res_ok = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(own_img), "output_path": str(own_lane / "artifacts" / "clean.png")},
+        caller=caller,
+    )
+    assert res_ok["ok"] is True
+    assert (own_lane / "artifacts" / "clean.png").is_file()
+
+    res_default_ok = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(own_img)},
+        caller=caller,
+    )
+    assert res_default_ok["ok"] is True
+    assert Path(res_default_ok["output_path"]).parent == own_lane / "artifacts"
+
+    # Invalid / unsafe lane_dir fails closed even with static env set
+    for bad_lane in ("relative/lane", "/", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
+        res_bad_lane = image_ops.invoke_action(
+            action="image_clean_scan",
+            arguments={"input_path": str(raw_img)},
+            caller={"lane_dir": bad_lane},
+        )
+        assert res_bad_lane["ok"] is False
+        assert res_bad_lane["code"] == "PATH_NOT_ALLOWED"
+
+    # Empty PULSAR_IMAGE_ALLOWED_DIRS still fails closed even with caller.lane_dir
+    monkeypatch.setenv("PULSAR_IMAGE_ALLOWED_DIRS", "   ")
+    res_empty_env = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(own_img)},
+        caller=caller,
+    )
+    assert res_empty_env["ok"] is False
+    assert res_empty_env["code"] == "CONFIG_ERROR"
+
+    # Owner (empty lane_dir) retains access to static PULSAR_IMAGE_ALLOWED_DIRS
+    monkeypatch.setenv("PULSAR_IMAGE_ALLOWED_DIRS", static_env)
+    res_owner = image_ops.invoke_action(
+        action="image_clean_scan",
+        arguments={"input_path": str(raw_img), "output_path": str(robot_inbox / "owner_clean.png")},
+        caller={},
+    )
+    assert res_owner["ok"] is True
+
+
 def test_security_path_traversal_empty_env_and_symlink_ancestor(tmp_path: Path) -> None:
     real_base = tmp_path / "real_base"
     work_dir = real_base / "work"

@@ -291,15 +291,48 @@ def _get_allowed_roots(
     Fail-closed policy (aligned with ``image_ops.py`` / ``eda_audit.py``):
       - When PULSAR_DOC_ALLOWED_DIRS is present in ``os.environ`` but empty/whitespace,
         fails closed with ``CONFIG_ERROR`` even if ``caller.lane_dir`` is provided.
-      - When PULSAR_DOC_ALLOWED_DIRS is non-empty, its roots apply plus validated
-        ``<caller.lane_dir>/inbox`` (read-only) and ``<caller.lane_dir>/artifacts``.
-      - When PULSAR_DOC_ALLOWED_DIRS is absent, uses validated caller lane roots if present;
-        otherwise fails closed with ``CONFIG_ERROR`` unless ``PULSAR_DOC_ALLOW_UNRESTRICTED=1``.
+      - When ``caller.lane_dir`` is non-empty (isolated non-owner DM/group lane),
+        ONLY validated ``<caller.lane_dir>/inbox`` (read-only) and ``<caller.lane_dir>/artifacts``
+        (read-write) are allowed; static ``PULSAR_DOC_ALLOWED_DIRS`` entries (such as
+        ``robot-inbox`` or parent ``lanes``) are strictly ignored for non-owner isolation.
+      - Only when ``caller.lane_dir`` is empty (Owner / local CLI) does
+        ``PULSAR_DOC_ALLOWED_DIRS`` (or ``PULSAR_DOC_ALLOW_UNRESTRICTED=1``) apply.
     """
-    lane_roots = _caller_lane_roots(caller, for_write=for_write)
-    if "PULSAR_DOC_ALLOWED_DIRS" not in os.environ:
-        if lane_roots:
-            return True, lane_roots, "", ""
+    env_present = "PULSAR_DOC_ALLOWED_DIRS" in os.environ
+    raw = os.environ.get("PULSAR_DOC_ALLOWED_DIRS", "")
+    entries: list[str] = []
+    if env_present:
+        if not raw.strip():
+            return (
+                True,
+                [],
+                "CONFIG_ERROR",
+                "PULSAR_DOC_ALLOWED_DIRS is set but empty; refusing to disable path allowlist",
+            )
+        entries = _split_allowed_dirs_env(raw)
+        if not entries:
+            return (
+                True,
+                [],
+                "CONFIG_ERROR",
+                "PULSAR_DOC_ALLOWED_DIRS is set but contains no valid directories",
+            )
+    has_caller_lane = (
+        isinstance(caller, dict)
+        and isinstance(caller.get("lane_dir"), str)
+        and bool(caller["lane_dir"].strip())
+    )
+    if has_caller_lane:
+        lane_roots = _caller_lane_roots(caller, for_write=for_write)
+        if not lane_roots:
+            return (
+                True,
+                [],
+                "PATH_NOT_ALLOWED",
+                "invalid or unsafe caller lane_dir",
+            )
+        return True, lane_roots, "", ""
+    if not env_present:
         if str(os.environ.get("PULSAR_DOC_ALLOW_UNRESTRICTED") or "").strip() == "1":
             return False, [], "", ""
         return (
@@ -308,22 +341,6 @@ def _get_allowed_roots(
             "CONFIG_ERROR",
             "no allowed directories configured (fail-closed): set PULSAR_DOC_ALLOWED_DIRS "
             "or PULSAR_DOC_ALLOW_UNRESTRICTED=1 for local CLI use",
-        )
-    raw = os.environ.get("PULSAR_DOC_ALLOWED_DIRS", "")
-    if not raw.strip():
-        return (
-            True,
-            [],
-            "CONFIG_ERROR",
-            "PULSAR_DOC_ALLOWED_DIRS is set but empty; refusing to disable path allowlist",
-        )
-    entries = _split_allowed_dirs_env(raw)
-    if not entries:
-        return (
-            True,
-            [],
-            "CONFIG_ERROR",
-            "PULSAR_DOC_ALLOWED_DIRS is set but contains no valid directories",
         )
     roots: list[Path] = []
     for entry in entries:
@@ -334,9 +351,6 @@ def _get_allowed_roots(
             return True, [], "CONFIG_ERROR", f"invalid allowed directory {entry!r}: {exc}"
         if not any(_same_path(resolved, existing) for existing in roots):
             roots.append(resolved)
-    for lr in lane_roots:
-        if not any(_same_path(lr, existing) for existing in roots):
-            roots.append(lr)
     return True, roots, "", ""
 
 

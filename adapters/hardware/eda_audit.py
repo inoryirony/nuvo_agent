@@ -101,8 +101,17 @@ _LANE_INTERNAL_BLOCKED = frozenset(
 )
 
 
-def _check_lane_internal_blocked(norm_path: Path, lane_root: Path) -> None:
-    if "PULSAR_EDA_ALLOWED_DIRS" in os.environ:
+class _LaneScopedRoots(list[Path]):
+    """Allowed roots strictly scoped to a non-owner caller's lane_dir."""
+
+
+def _check_lane_internal_blocked(
+    norm_path: Path,
+    lane_root: Path,
+    *,
+    enforce_lane_rules: bool = False,
+) -> None:
+    if not enforce_lane_rules and "PULSAR_EDA_ALLOWED_DIRS" in os.environ:
         return
     try:
         rel = Path(os.path.relpath(str(norm_path), str(lane_root)))
@@ -114,6 +123,39 @@ def _check_lane_internal_blocked(norm_path: Path, lane_root: Path) -> None:
         )
 
 
+def _validate_caller_lane_dir(raw_dir: str) -> Path:
+    win = os.name == "nt"
+    lane_s = raw_dir.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_s):
+        raise EdaAuditError("access denied: invalid control character in caller lane_dir")
+    slash_norm = lane_s.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")) or lane_s.startswith(("\\\\", "//")):
+        raise EdaAuditError("access denied: extended or UNC caller lane_dir is forbidden")
+    if ".." in [p for p in re.split(r"[\\/]+", lane_s) if p]:
+        raise EdaAuditError("access denied: path traversal in caller lane_dir is forbidden")
+    if win and re.match(r"^[A-Za-z]:[\\/]", lane_s):
+        import ntpath
+
+        norm = ntpath.normpath(slash_norm)
+        _, tail = ntpath.splitdrive(norm)
+        if not tail.strip("\\"):
+            raise EdaAuditError("access denied: drive root is forbidden as caller lane_dir")
+        lane_path = Path(norm)
+    elif not win and lane_s.startswith("/"):
+        norm = os.path.normpath(lane_s)
+        if norm == "/":
+            raise EdaAuditError("access denied: filesystem root is forbidden as caller lane_dir")
+        lane_path = Path(norm)
+    else:
+        raise EdaAuditError("access denied: caller lane_dir must be an absolute local path")
+    if not lane_path.is_absolute() or lane_path.parent == lane_path:
+        raise EdaAuditError("access denied: invalid caller lane_dir")
+    blocked, _, reason = inspect_reparse_or_symlink(lane_path, is_windows=win)
+    if blocked:
+        raise EdaAuditError(f"access denied: unsafe caller lane_dir: {reason}")
+    return lane_path.resolve()
+
+
 def _resolve_allowed_roots(
     caller: Mapping[str, Any] | None = None,
     *,
@@ -122,22 +164,26 @@ def _resolve_allowed_roots(
 ) -> list[Path] | None:
     """Resolve allowed root directories (fail-closed unless explicitly opted out)."""
     env_map = os.environ if env is None else env
-    if "PULSAR_EDA_ALLOWED_DIRS" in env_map:
-        raw = str(env_map.get("PULSAR_EDA_ALLOWED_DIRS") or "")
-        parts = raw.split(";") if os.name == "nt" else re.split(r"[;:]", raw)
-        cleaned = [Path(p.strip()).expanduser().resolve() for p in parts if p.strip()]
-        if not cleaned:
+    env_present = "PULSAR_EDA_ALLOWED_DIRS" in env_map
+    raw_env = str(env_map.get("PULSAR_EDA_ALLOWED_DIRS") or "")
+    cleaned_env: list[Path] = []
+    if env_present:
+        parts = raw_env.split(";") if os.name == "nt" else re.split(r"[;:]", raw_env)
+        cleaned_env = [Path(p.strip()).expanduser().resolve() for p in parts if p.strip()]
+        if not cleaned_env:
             raise EdaAuditError("CONFIG_ERROR: PULSAR_EDA_ALLOWED_DIRS is set but empty (fail-closed)")
-        return cleaned
+
+    raw_lane = caller.get("lane_dir") if caller else None
+    if isinstance(raw_lane, str) and raw_lane.strip():
+        return _LaneScopedRoots([_validate_caller_lane_dir(raw_lane)])
+
+    if env_present:
+        return cleaned_env
 
     if caller:
-        roots: list[Path] = []
-        for key in ("lane_dir", "inbox_dir"):
-            val = caller.get(key)
-            if isinstance(val, str) and val.strip():
-                roots.append(Path(val.strip()).expanduser().resolve())
-        if roots:
-            return roots
+        raw_inbox = caller.get("inbox_dir")
+        if isinstance(raw_inbox, str) and raw_inbox.strip():
+            return [Path(raw_inbox.strip()).expanduser().resolve()]
 
     if allow_unrestricted or str(env_map.get("PULSAR_EDA_ALLOW_UNRESTRICTED") or "").strip() == "1":
         return None
@@ -238,7 +284,11 @@ def _validate_input_path(
             if blocked:
                 raise EdaAuditError(f"access denied: {reason}")
             raise EdaAuditError("access denied: path is outside allowed directories")
-        _check_lane_internal_blocked(norm_path, anchor_root)
+        _check_lane_internal_blocked(
+            norm_path,
+            anchor_root,
+            enforce_lane_rules=isinstance(allowed_roots, _LaneScopedRoots),
+        )
 
     _check_components_no_blocked_links(
         norm_path,

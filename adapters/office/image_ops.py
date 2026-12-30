@@ -261,8 +261,61 @@ _LANE_INTERNAL_BLOCKED = frozenset(
 )
 
 
-def _check_lane_internal_blocked(norm_path: Path, lane_root: Path) -> None:
-    if "PULSAR_IMAGE_ALLOWED_DIRS" in os.environ:
+class _LaneScopedDirs(list[tuple[Path, Path]]):
+    """Allowed roots strictly scoped to a non-owner caller's lane_dir."""
+
+    def __init__(self, items: Sequence[tuple[Path, Path]], *, lane_pair: tuple[Path, Path]) -> None:
+        super().__init__(items)
+        self.lane_pair = lane_pair
+
+
+def _validate_caller_lane_dir(
+    raw_dir: str,
+    *,
+    is_windows: bool | None = None,
+    lstat_fn: Callable[[Path], Any] = os.lstat,
+) -> tuple[Path, Path]:
+    win = (os.name == "nt") if is_windows is None else is_windows
+    lane_s = raw_dir.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_s):
+        raise ImageOpsError("PATH_NOT_ALLOWED", "invalid control character in caller lane_dir")
+    slash_norm = lane_s.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")) or lane_s.startswith(("\\\\", "//")):
+        raise ImageOpsError("PATH_NOT_ALLOWED", "extended or UNC caller lane_dir is forbidden")
+    if ".." in [p for p in re.split(r"[\\/]+", lane_s) if p]:
+        raise ImageOpsError("PATH_NOT_ALLOWED", "path traversal in caller lane_dir is forbidden")
+    if win and re.match(r"^[A-Za-z]:[\\/]", lane_s):
+        import ntpath
+
+        norm = ntpath.normpath(slash_norm)
+        _, tail = ntpath.splitdrive(norm)
+        if not tail.strip("\\"):
+            raise ImageOpsError("PATH_NOT_ALLOWED", "drive root is forbidden as caller lane_dir")
+        lane_path = Path(norm)
+    elif not win and lane_s.startswith("/"):
+        norm = os.path.normpath(lane_s)
+        if norm == "/":
+            raise ImageOpsError("PATH_NOT_ALLOWED", "filesystem root is forbidden as caller lane_dir")
+        lane_path = Path(norm)
+    else:
+        raise ImageOpsError("PATH_NOT_ALLOWED", "caller lane_dir must be an absolute local path")
+    if not lane_path.is_absolute() or lane_path.parent == lane_path:
+        raise ImageOpsError("PATH_NOT_ALLOWED", "invalid caller lane_dir")
+    blocked, _, reason = inspect_reparse_or_symlink(
+        lane_path, lstat_fn=lstat_fn, is_windows=win
+    )
+    if blocked:
+        raise ImageOpsError("PATH_NOT_ALLOWED", f"unsafe caller lane_dir: {reason}")
+    return (_normalize_platform_path(lane_path), _anchor_allowed_root(lane_path))
+
+
+def _check_lane_internal_blocked(
+    norm_path: Path,
+    lane_root: Path,
+    *,
+    enforce_lane_rules: bool = False,
+) -> None:
+    if not enforce_lane_rules and "PULSAR_IMAGE_ALLOWED_DIRS" in os.environ:
         return
     try:
         rel = Path(os.path.relpath(str(norm_path), str(lane_root)))
@@ -275,6 +328,12 @@ def _check_lane_internal_blocked(norm_path: Path, lane_root: Path) -> None:
         )
 
 
+def _is_within_lane_inbox(norm_path: Path, lane_pair: tuple[Path, Path]) -> bool:
+    return _path_is_within(norm_path, lane_pair[0] / "inbox") or _path_is_within(
+        norm_path, lane_pair[1] / "inbox"
+    )
+
+
 def _parse_allowed_dirs(
     env: Mapping[str, str] | None = None,
     *,
@@ -284,13 +343,18 @@ def _parse_allowed_dirs(
     """Resolve active allowed root directories as `(normalized_root, parent_resolved_root)` pairs.
 
     Fail-closed policy:
-      1. If `PULSAR_IMAGE_ALLOWED_DIRS` is present in `env`:
-         Split on `;` on Windows, or `;`/`:` on POSIX. Fail-closed (`CONFIG_ERROR`) if empty.
-      2. Else if `caller` provides non-empty `lane_dir` and/or `inbox_dir`:
-         Use those caller roots.
-      3. Else if `PULSAR_IMAGE_ALLOW_UNRESTRICTED=1` is explicitly set in `env`:
+      1. If `PULSAR_IMAGE_ALLOWED_DIRS` is present in `env` and empty/whitespace:
+         Fail-closed (`CONFIG_ERROR`) even if `caller.lane_dir` is provided.
+      2. If `caller` provides a non-empty `lane_dir` (isolated non-owner DM/group lane):
+         Strictly validate and scope to that `lane_dir` (plus explicit `caller.inbox_dir` if non-empty);
+         NEVER union with static `PULSAR_IMAGE_ALLOWED_DIRS` (so `robot-inbox` and sibling lanes stay blocked).
+      3. Else if `PULSAR_IMAGE_ALLOWED_DIRS` is present in `env` (Owner / local CLI):
+         Split on `;` on Windows, or `;`/`:` on POSIX.
+      4. Else if `caller` provides non-empty `inbox_dir`:
+         Use that caller root.
+      5. Else if `PULSAR_IMAGE_ALLOW_UNRESTRICTED=1` is explicitly set in `env`:
          Return `None` (local standalone CLI debugging opt-out; symlink/extension/size checks still apply).
-      4. Otherwise:
+      6. Otherwise:
          Fail closed with `CONFIG_ERROR`.
     """
     env_map = os.environ if env is None else env
@@ -300,25 +364,34 @@ def _parse_allowed_dirs(
         p = Path(raw_dir)
         return (_normalize_platform_path(p), _anchor_allowed_root(p))
 
-    if "PULSAR_IMAGE_ALLOWED_DIRS" in env_map:
-        raw = str(env_map.get("PULSAR_IMAGE_ALLOWED_DIRS") or "")
-        parts = raw.split(";") if win else re.split(r"[;:]", raw)
-        cleaned = [p.strip() for p in parts if p.strip()]
-        if not cleaned:
+    env_present = "PULSAR_IMAGE_ALLOWED_DIRS" in env_map
+    raw_env = str(env_map.get("PULSAR_IMAGE_ALLOWED_DIRS") or "")
+    cleaned_env: list[str] = []
+    if env_present:
+        parts = raw_env.split(";") if win else re.split(r"[;:]", raw_env)
+        cleaned_env = [p.strip() for p in parts if p.strip()]
+        if not cleaned_env:
             raise ImageOpsError(
                 "CONFIG_ERROR",
                 "PULSAR_IMAGE_ALLOWED_DIRS is set but empty; refusing path access (fail-closed)",
             )
-        return [_to_root_pair(p) for p in cleaned]
+
+    raw_lane = caller.get("lane_dir") if caller else None
+    if isinstance(raw_lane, str) and raw_lane.strip():
+        lane_pair = _validate_caller_lane_dir(raw_lane, is_windows=win)
+        scoped_roots: list[tuple[Path, Path]] = [lane_pair]
+        raw_inbox = caller.get("inbox_dir") if caller else None
+        if isinstance(raw_inbox, str) and raw_inbox.strip():
+            scoped_roots.append(_to_root_pair(raw_inbox.strip()))
+        return _LaneScopedDirs(scoped_roots, lane_pair=lane_pair)
+
+    if env_present:
+        return [_to_root_pair(p) for p in cleaned_env]
 
     if caller:
-        caller_roots: list[tuple[Path, Path]] = []
-        for key in ("lane_dir", "inbox_dir"):
-            val = caller.get(key)
-            if isinstance(val, str) and val.strip():
-                caller_roots.append(_to_root_pair(val.strip()))
-        if caller_roots:
-            return caller_roots
+        raw_inbox = caller.get("inbox_dir")
+        if isinstance(raw_inbox, str) and raw_inbox.strip():
+            return [_to_root_pair(raw_inbox.strip())]
 
     if str(env_map.get("PULSAR_IMAGE_ALLOW_UNRESTRICTED") or "").strip() == "1":
         return None
@@ -414,7 +487,11 @@ def _validate_path(
                 "PATH_NOT_ALLOWED",
                 f"path for '{name}' is outside allowed directories: {s}",
             )
-        _check_lane_internal_blocked(norm_path, matched_root)
+        _check_lane_internal_blocked(
+            norm_path,
+            matched_root,
+            enforce_lane_rules=isinstance(allowed_dirs, _LaneScopedDirs),
+        )
 
     _check_components_no_blocked_links(
         norm_path,
@@ -464,9 +541,13 @@ def _resolve_and_validate_output_path(
     input_paths: Sequence[Path],
     overwrite: bool,
 ) -> Path:
+    lane_pair = allowed_dirs.lane_pair if isinstance(allowed_dirs, _LaneScopedDirs) else None
     if raw_out is None:
         assert default_input is not None
-        candidate = str(_default_output_path(default_input, default_suffix, ext=default_ext))
+        out_cand = _default_output_path(default_input, default_suffix, ext=default_ext)
+        if lane_pair is not None and _is_within_lane_inbox(default_input, lane_pair):
+            out_cand = lane_pair[0] / "artifacts" / out_cand.name
+        candidate = str(out_cand)
     else:
         candidate = raw_out
     output_path = _validate_path(
@@ -475,6 +556,11 @@ def _resolve_and_validate_output_path(
         allowed_dirs=allowed_dirs,
         must_exist=False,
     )
+    if lane_pair is not None and _is_within_lane_inbox(output_path, lane_pair):
+        raise ImageOpsError(
+            "PATH_NOT_ALLOWED",
+            "writing inside lane inbox/ is forbidden; write output_path under artifacts/",
+        )
     _check_overwrite(output_path, input_paths=input_paths, overwrite=overwrite)
     return output_path
 

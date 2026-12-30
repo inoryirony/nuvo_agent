@@ -1601,15 +1601,16 @@ def test_caller_lane_inbox_and_fail_closed_env_precedence(
     assert res_sym_inbox["ok"] is False
     assert res_sym_inbox["code"] == "PATH_NOT_ALLOWED"
 
-    # 3. Non-empty PULSAR_DOC_ALLOWED_DIRS works alongside caller's <lane_dir>/inbox
+    # 3. Non-empty PULSAR_DOC_ALLOWED_DIRS MUST NOT widen a non-owner caller with lane_dir;
+    #    owner/CLI (empty lane_dir) retains full access to PULSAR_DOC_ALLOWED_DIRS.
     monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(shared_dir))
     assert (
         doc_translate.invoke_action(
             action="doc_translate_ooxml",
             arguments={"action": "extract", "input_path": str(shared_doc)},
             caller=caller,
-        )["ok"]
-        is True
+        )["code"]
+        == "PATH_NOT_ALLOWED"
     )
     assert (
         doc_translate.invoke_action(
@@ -1627,6 +1628,22 @@ def test_caller_lane_inbox_and_fail_closed_env_precedence(
         )["code"]
         == "PATH_NOT_ALLOWED"
     )
+    assert (
+        doc_translate.invoke_action(
+            action="doc_translate_ooxml",
+            arguments={"action": "extract", "input_path": str(shared_doc)},
+            caller={},
+        )["ok"]
+        is True
+    )
+    for bad_lane in ("relative/lane", "/", r"C:\\", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
+        bad_res = doc_translate.invoke_action(
+            action="doc_translate_ooxml",
+            arguments={"action": "extract", "input_path": str(shared_doc)},
+            caller={"lane_dir": bad_lane},
+        )
+        assert bad_res["ok"] is False
+        assert bad_res["code"] == "PATH_NOT_ALLOWED"
 
     # 4. Invalid lane_dir values ignored (fail closed without env)
     monkeypatch.delenv("PULSAR_DOC_ALLOWED_DIRS", raising=False)

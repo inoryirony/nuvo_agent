@@ -300,6 +300,74 @@ def test_describe_and_fail_closed_caller(tmp_path: Path) -> None:
     assert "outside allowed directories" in outside["error"]
 
 
+def test_lane_dir_overrides_static_allowed_dirs_and_blocks_internal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    robot_inbox = tmp_path / "robot-inbox"
+    lanes_root = tmp_path / "lanes"
+    own_lane = lanes_root / "group" / "dws__own"
+    sibling_lane = lanes_root / "group" / "dws__other"
+    (own_lane / "inbox").mkdir(parents=True)
+    (own_lane / "sessions").mkdir(parents=True)
+    sibling_lane.mkdir(parents=True)
+    robot_inbox.mkdir(parents=True)
+
+    sch_bytes = _build_synthetic_sch()
+    own_sch = own_lane / "inbox" / "own.SchDoc"
+    sess_sch = own_lane / "sessions" / "sess.SchDoc"
+    sib_sch = sibling_lane / "sib.SchDoc"
+    raw_sch = robot_inbox / "raw.SchDoc"
+    for p in (own_sch, sess_sch, sib_sch, raw_sch):
+        p.write_bytes(sch_bytes)
+
+    static_env = f"{robot_inbox};{lanes_root}"
+    monkeypatch.setenv("PULSAR_EDA_ALLOWED_DIRS", static_env)
+    caller = {"lane_dir": str(own_lane)}
+
+    for bad in (raw_sch, sib_sch, sess_sch):
+        res_bad = eda_audit.invoke_action(
+            action="eda_inspect_altium",
+            arguments={"sch_path": str(bad)},
+            caller=caller,
+        )
+        assert res_bad["ok"] is False
+
+    res_ok = eda_audit.invoke_action(
+        action="eda_inspect_altium",
+        arguments={"sch_path": str(own_sch)},
+        caller=caller,
+    )
+    assert res_ok["ok"] is True
+
+    # Owner (empty lane_dir) retains access to static PULSAR_EDA_ALLOWED_DIRS
+    res_owner = eda_audit.invoke_action(
+        action="eda_inspect_altium",
+        arguments={"sch_path": str(raw_sch)},
+        caller={},
+    )
+    assert res_owner["ok"] is True
+
+    # Empty static env still fails closed even with caller.lane_dir
+    monkeypatch.setenv("PULSAR_EDA_ALLOWED_DIRS", "  ")
+    res_empty = eda_audit.invoke_action(
+        action="eda_inspect_altium",
+        arguments={"sch_path": str(own_sch)},
+        caller=caller,
+    )
+    assert res_empty["ok"] is False
+    assert "CONFIG_ERROR" in res_empty["error"]
+
+    # Invalid / unsafe lane_dir fails closed
+    monkeypatch.setenv("PULSAR_EDA_ALLOWED_DIRS", static_env)
+    for bad_lane in ("relative/lane", "/", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
+        res_bad_lane = eda_audit.invoke_action(
+            action="eda_inspect_altium",
+            arguments={"sch_path": str(raw_sch)},
+            caller={"lane_dir": bad_lane},
+        )
+        assert res_bad_lane["ok"] is False
+
+
 def test_inspect_altium_ministream_utf8_win1252_dups_and_macos_junk(tmp_path: Path) -> None:
     zip_path = tmp_path / "board.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
