@@ -1,0 +1,36 @@
+#!/usr/bin/env sh
+set -eu
+
+zero_sha="0000000000000000000000000000000000000000"
+saw_ref=0
+has_non_delete=0
+
+if [ ! -t 0 ]; then
+    while read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
+        [ -z "${local_sha:-}" ] && continue
+        saw_ref=1
+        [ "$local_sha" = "$zero_sha" ] && continue
+        has_non_delete=1
+    done
+fi
+
+if [ "$saw_ref" -eq 1 ] && [ "$has_non_delete" -eq 0 ]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
+
+if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
+elif [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
+    PYTHON_BIN="$REPO_ROOT/.venv/Scripts/python.exe"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+else
+    echo "[pre-push] ERROR: Python interpreter not found (.venv/bin/python, .venv/Scripts/python.exe, python3)." >&2
+    exit 1
+fi
+
+exec "$PYTHON_BIN" "$REPO_ROOT/scripts/ops/verify.py" --mode fast

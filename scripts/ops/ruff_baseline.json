@@ -1,0 +1,230 @@
+{
+  "version": 1,
+  "targets": [
+    "adapters",
+    "extensions",
+    "scripts",
+    "services",
+    "tests"
+  ],
+  "exclude": [
+    "services/srm"
+  ],
+  "total": 366,
+  "by_code": {
+    "B904": 1,
+    "BLE001": 216,
+    "DTZ005": 11,
+    "F841": 1,
+    "PGH003": 11,
+    "PLC0414": 3,
+    "PT011": 10,
+    "S110": 55,
+    "S112": 4,
+    "SIM300": 1,
+    "TRY004": 46,
+    "UP031": 7
+  },
+  "entries": {
+    "adapters/_two_phase.py": {
+      "BLE001": 2,
+      "S110": 1
+    },
+    "adapters/browser/browser_service.py": {
+      "BLE001": 2
+    },
+    "adapters/docs/lan_share_adapter.py": {
+      "BLE001": 3,
+      "S110": 2,
+      "TRY004": 1
+    },
+    "adapters/docs/oa_voucher.py": {
+      "BLE001": 8,
+      "S110": 1,
+      "TRY004": 2
+    },
+    "adapters/docs/printer_route.py": {
+      "BLE001": 3,
+      "S110": 1,
+      "TRY004": 3
+    },
+    "adapters/docs/printer_service.py": {
+      "BLE001": 4,
+      "TRY004": 1
+    },
+    "adapters/erp/_erp_cli.py": {
+      "PLC0414": 1
+    },
+    "adapters/erp/erp_kit_check.py": {
+      "BLE001": 1
+    },
+    "adapters/erp/erp_mrp_compile.py": {
+      "BLE001": 1
+    },
+    "adapters/erp/erp_plan_draft.py": {
+      "PLC0414": 2
+    },
+    "adapters/hardware/eda_audit.py": {
+      "BLE001": 1
+    },
+    "adapters/hardware/part_search.py": {
+      "BLE001": 9
+    },
+    "adapters/media/audio_transcribe_service.py": {
+      "BLE001": 1
+    },
+    "adapters/office/doc_translate.py": {
+      "BLE001": 6
+    },
+    "adapters/office/image_ops.py": {
+      "BLE001": 2
+    },
+    "adapters/qms/_qms_sql.py": {
+      "BLE001": 2,
+      "S110": 2,
+      "TRY004": 3
+    },
+    "adapters/qms/qms_patrol_write.py": {
+      "BLE001": 3,
+      "S110": 1
+    },
+    "adapters/qms/qms_process_write.py": {
+      "BLE001": 12,
+      "S110": 11
+    },
+    "adapters/qms/qms_qa_draft.py": {
+      "BLE001": 2,
+      "S110": 1
+    },
+    "adapters/qms/qms_tracking_write.py": {
+      "BLE001": 6,
+      "S110": 5
+    },
+    "adapters/web/web_search_service.py": {
+      "BLE001": 1,
+      "S110": 1
+    },
+    "extensions/track_a_daemon.py": {
+      "B904": 1,
+      "BLE001": 42,
+      "DTZ005": 11,
+      "F841": 1,
+      "S110": 16,
+      "S112": 1,
+      "TRY004": 2,
+      "UP031": 7
+    },
+    "scripts/eval_bench.py": {
+      "BLE001": 2,
+      "TRY004": 3
+    },
+    "scripts/ops/_oa_sync_common.py": {
+      "BLE001": 1
+    },
+    "scripts/ops/check_onboard.py": {
+      "BLE001": 3
+    },
+    "scripts/ops/check_prod_drift.py": {
+      "BLE001": 2,
+      "S110": 1
+    },
+    "scripts/ops/check_repo_contracts.py": {
+      "BLE001": 5
+    },
+    "scripts/ops/check_watched_tasks.py": {
+      "BLE001": 1,
+      "TRY004": 1
+    },
+    "scripts/ops/engram_dream_helper.py": {
+      "BLE001": 7,
+      "S112": 2,
+      "TRY004": 3
+    },
+    "scripts/ops/push_arrival_diff_daily.py": {
+      "BLE001": 2,
+      "TRY004": 1
+    },
+    "scripts/ops/sandbox_acceptance.py": {
+      "BLE001": 1,
+      "TRY004": 1
+    },
+    "scripts/ops/start_dws_robot_receiver.py": {
+      "BLE001": 1,
+      "TRY004": 1
+    },
+    "scripts/ops/start_tool_gateway.py": {
+      "BLE001": 1,
+      "TRY004": 1
+    },
+    "scripts/ops/sync_identity_maps.py": {
+      "TRY004": 5
+    },
+    "scripts/ops/verify_template.py": {
+      "TRY004": 1
+    },
+    "scripts/ops_briefing_shadow.py": {
+      "BLE001": 4,
+      "TRY004": 2
+    },
+    "services/erp_platform/integration/sksoft/smt_ops.py": {
+      "BLE001": 3
+    },
+    "services/erp_platform/integration/smt_store.py": {
+      "BLE001": 5,
+      "S112": 1
+    },
+    "services/erp_platform/tools/smt-pda/server.py": {
+      "BLE001": 44,
+      "S110": 3
+    },
+    "services/erp_platform/workflows/smt/probe_smt_iqc.py": {
+      "BLE001": 1,
+      "TRY004": 1
+    },
+    "services/erp_platform/workflows/smt/worker_smt_iqc.py": {
+      "BLE001": 1
+    },
+    "services/ickey/ickey_query.py": {
+      "BLE001": 1
+    },
+    "services/kustom_qms/qms_iqc_write.py": {
+      "BLE001": 3,
+      "TRY004": 3
+    },
+    "services/kustom_qms/qmsquery/qms_query.py": {
+      "BLE001": 6,
+      "S110": 3,
+      "TRY004": 1
+    },
+    "services/lan_share/lan_share.py": {
+      "BLE001": 11,
+      "PGH003": 11,
+      "S110": 4,
+      "TRY004": 1
+    },
+    "services/sksoft_erp/erp_sql.py": {
+      "TRY004": 9
+    },
+    "services/sksoft_erp/erpquery/erp_query.py": {
+      "S110": 1
+    },
+    "services/sksoft_erp/erpquery/perm_flow.py": {
+      "S110": 1
+    },
+    "tests/test_erp_sql.py": {
+      "PT011": 4
+    },
+    "tests/test_identity_ssot_and_onboard.py": {
+      "PT011": 1
+    },
+    "tests/test_qms_legacy_adapters.py": {
+      "SIM300": 1
+    },
+    "tests/test_qms_query.py": {
+      "PT011": 3
+    },
+    "tests/test_qms_sql_backend.py": {
+      "PT011": 2
+    }
+  }
+}

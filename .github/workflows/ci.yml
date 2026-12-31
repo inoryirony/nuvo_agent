@@ -1,0 +1,43 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nuvo_agent
+    steps:
+      - name: Checkout nuvo_agent
+        uses: actions/checkout@v4
+        with:
+          path: nuvo_agent
+
+      - name: Optional sibling pulsar checkout (for full cross-repo verification)
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: inoryirony/pulsar
+          path: pulsar
+          token: ${{ secrets.PULSAR_READ_TOKEN || github.token }}
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies (locked, excluding services/srm)
+        run: uv sync --frozen --inexact --extra dev --extra pulsar-compat
+
+      - name: Fast hardening gates (ruff ratchet, ps1 BOM/CRLF, 10 repo contracts, eval_bench)
+        run: uv run --no-sync python scripts/ops/verify.py --mode fast
+
+      - name: Unit & hardening gate tests (excluding services/srm)
+        run: uv run --no-sync python scripts/ops/verify.py --mode full --skip-fast
