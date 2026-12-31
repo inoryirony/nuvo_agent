@@ -1085,7 +1085,7 @@ def run_shadow_briefing(
         proc_days = max(1, _to_int(thresholds.get("process_lookback_days", 14)))
         raw_proc = _fetch(
             "qms_process",
-            "mcp__qms_process__qms_process_lookup",
+            "mcp__qms__qms_process_lookup",
             {
                 "unrepaired_only": True,
                 "date_from": (ref_date - timedelta(days=proc_days)).isoformat(),
@@ -1105,7 +1105,7 @@ def run_shadow_briefing(
         patrol_days = max(1, _to_int(thresholds.get("patrol_lookback_days", 3)))
         raw_patrol = _fetch(
             "qms_patrol",
-            "mcp__qms_patrol__qms_patrol_lookup",
+            "mcp__qms__qms_patrol_lookup",
             {
                 "date_from": (ref_date - timedelta(days=patrol_days)).isoformat(),
                 "date_to": ref_date.isoformat(),
@@ -1122,7 +1122,7 @@ def run_shadow_briefing(
     # 4. QMS QA drafts & rejections
     try:
         qa_limit = max(1, min(20, _to_int(thresholds.get("qa_limit", 20))))
-        raw_qa = _fetch("qms_qa", "mcp__qms_qa__qms_qa_lookup", {"limit": qa_limit})
+        raw_qa = _fetch("qms_qa", "mcp__qms__qms_qa_lookup", {"limit": qa_limit})
         qa_res = collect_qms_qa(raw_qa, ref_date=ref_date)
         sources["qms_qa"] = {"ok": True, "summary": f"抽样 {qa_res['metrics']['sampled_rows']} 批"}
         findings.extend(qa_res["findings"])

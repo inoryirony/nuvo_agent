@@ -22,7 +22,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -31,6 +30,8 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ERP_PLATFORM_ROOT = _REPO_ROOT / "services" / "erp_platform"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_ERP_PLATFORM_ROOT) not in sys.path:
     sys.path.insert(0, str(_ERP_PLATFORM_ROOT))
 
@@ -39,21 +40,15 @@ from integration.smt_store import (  # noqa: E402  # ty: ignore[import-not-found
     SmtStore,
 )
 
+from adapters import _dingtalk  # noqa: E402
+
 DEFAULT_RECIPIENT_ID = "015362621635481857"
 DEFAULT_RECIPIENT_NAME = "赵利燕"
 DEFAULT_PILOT_ENV_FILE = r"D:\work\erp-pilot\pilot-env.json" if sys.platform == "win32" else ""
 DEFAULT_TARGETS_FILE = r"D:\work\erp-state\iqc-notify-targets.json" if sys.platform == "win32" else ""
 
-DINGTALK_TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
-DINGTALK_MEDIA_UPLOAD_URL = "https://oapi.dingtalk.com/media/upload"
-DINGTALK_ROBOT_DM_URL = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
-DINGTALK_ROBOT_GROUP_URL = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
-
-_TOKEN_QS_RE = re.compile(r"(access_token=)[^&\s\"']+")
-
-
 def _redact_secret_url(text: str) -> str:
-    return _TOKEN_QS_RE.sub(r"\1***", str(text or ""))
+    return _dingtalk.redact_dingtalk_text(text)
 
 
 def _default_output_dir() -> str:
@@ -294,24 +289,16 @@ def build_markdown_summary(
 
 
 def _robot_get_token(cid: str, csec: str, *, timeout_s: float = 15.0) -> str:
-    req = urllib.request.Request(
-        DINGTALK_TOKEN_URL,
-        data=json.dumps({"appKey": cid, "appSecret": csec}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(_redact_secret_url(f"钉钉取 token 失败 HTTP {exc.code}: {err_body}")) from exc
-    except Exception as exc:
-        raise RuntimeError(_redact_secret_url(f"钉钉取 token 失败: {exc}")) from exc
-    tok = str(data.get("accessToken") or "").strip() if isinstance(data, dict) else ""
-    if not tok:
-        raise RuntimeError(_redact_secret_url(f"钉钉 accessToken 缺失: {data}"))
-    return tok
+        return _dingtalk.get_access_token(
+            cid,
+            csec,
+            use_cache=False,
+            timeout_s=timeout_s,
+            error_body_limit=300,
+        )
+    except _dingtalk.DingTalkError as exc:
+        raise RuntimeError(_redact_secret_url(f"钉钉取 token 失败: {exc.message}")) from exc
 
 
 def _robot_upload_file(token: str, file_path: str, *, timeout_s: float = 60.0) -> str:
@@ -329,26 +316,20 @@ def _robot_upload_file(token: str, file_path: str, *, timeout_s: float = 60.0) -
         data,
         f"\r\n--{boundary}--\r\n".encode("ascii"),
     ])
-    url = f"{DINGTALK_MEDIA_UPLOAD_URL}?access_token={urllib.parse.quote(token, safe='')}&type=file"
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
+    url = f"{_dingtalk.DINGTALK_MEDIA_UPLOAD_URL}?access_token={urllib.parse.quote(token, safe='')}&type=file"
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(_redact_secret_url(f"钉钉 media/upload 失败 HTTP {exc.code}: {err_body}")) from exc
-    except Exception as exc:
-        raise RuntimeError(_redact_secret_url(f"钉钉 media/upload 失败: {exc}")) from exc
-    payload = json.loads(raw) if raw else {}
-    media_id = str(payload.get("media_id") or "").strip() if isinstance(payload, dict) else ""
+        payload = _dingtalk.http_json(
+            "POST",
+            url,
+            raw_body=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            timeout_s=timeout_s,
+            check_errcode=True,
+            error_body_limit=300,
+        )
+    except _dingtalk.DingTalkError as exc:
+        raise RuntimeError(_redact_secret_url(f"钉钉 media/upload 失败: {exc.message}")) from exc
+    media_id = str(payload.get("media_id") or "").strip()
     if not media_id:
         raise RuntimeError(_redact_secret_url(f"钉钉 media_id 缺失: {payload}"))
     return media_id
@@ -366,30 +347,19 @@ def _robot_send_dm_batch(
     chunks: list[dict[str, Any]] = []
     for i in range(0, len(user_ids), 20):
         chunk = user_ids[i:i + 20]
-        body = {
-            "robotCode": robot_code,
-            "userIds": chunk,
-            "msgKey": msg_key,
-            "msgParam": json.dumps(msg_param, ensure_ascii=False),
-        }
-        req = urllib.request.Request(
-            DINGTALK_ROBOT_DM_URL,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "x-acs-dingtalk-access-token": token,
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                resp_data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(_redact_secret_url(f"机器人单聊发送失败 ({msg_key}) HTTP {exc.code}: {err_body}")) from exc
-        except Exception as exc:
-            raise RuntimeError(_redact_secret_url(f"机器人单聊发送失败 ({msg_key}): {exc}")) from exc
-        pqk = str(resp_data.get("processQueryKey") or "").strip() if isinstance(resp_data, dict) else ""
+            resp_data = _dingtalk.send_robot_dm(
+                token,
+                robot_code,
+                chunk,
+                msg_key,
+                msg_param,
+                timeout_s=timeout_s,
+                error_body_limit=300,
+            )
+        except _dingtalk.DingTalkError as exc:
+            raise RuntimeError(_redact_secret_url(f"机器人单聊发送失败 ({msg_key}): {exc.message}")) from exc
+        pqk = str(resp_data.get("processQueryKey") or "").strip()
         if not pqk:
             raise RuntimeError(_redact_secret_url(f"机器人单聊发送缺少 processQueryKey ({msg_key}): {resp_data}"))
         invalid = list(resp_data.get("invalidStaffIdList") or [])
@@ -406,30 +376,23 @@ def _robot_send_group(
     *,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    body = {
-        "robotCode": robot_code,
-        "openConversationId": open_cid,
-        "msgKey": msg_key,
-        "msgParam": json.dumps(msg_param, ensure_ascii=False),
-    }
-    req = urllib.request.Request(
-        DINGTALK_ROBOT_GROUP_URL,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-acs-dingtalk-access-token": token,
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            resp_data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(_redact_secret_url(f"机器人群发失败 ({msg_key}, {open_cid}) HTTP {exc.code}: {err_body}")) from exc
-    except Exception as exc:
-        raise RuntimeError(_redact_secret_url(f"机器人群发失败 ({msg_key}, {open_cid}): {exc}")) from exc
-    pqk = str(resp_data.get("processQueryKey") or "").strip() if isinstance(resp_data, dict) else ""
+        resp_data = _dingtalk.http_json(
+            "POST",
+            _dingtalk.DINGTALK_ROBOT_GROUP_URL,
+            headers={"x-acs-dingtalk-access-token": token},
+            body={
+                "robotCode": robot_code,
+                "openConversationId": open_cid,
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            },
+            timeout_s=timeout_s,
+            error_body_limit=300,
+        )
+    except _dingtalk.DingTalkError as exc:
+        raise RuntimeError(_redact_secret_url(f"机器人群发失败 ({msg_key}, {open_cid}): {exc.message}")) from exc
+    pqk = str(resp_data.get("processQueryKey") or "").strip()
     if not pqk:
         raise RuntimeError(_redact_secret_url(f"机器人群发缺少 processQueryKey ({msg_key}, {open_cid}): {resp_data}"))
     return {"openConversationId": open_cid, "processQueryKey": pqk}

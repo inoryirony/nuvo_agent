@@ -2992,7 +2992,11 @@ def test_arrival_diff_closed_loop_buyer_followup_summary_and_daily_push(tmp_path
                 return _FakeResp({"processQueryKey": f"pqk-{len(seen_calls)}", "invalidStaffIdList": []})
             raise AssertionError(f"unexpected URL: {url}")
 
-        with _patch.object(mod.urllib.request, "urlopen", side_effect=_fake_urlopen):
+        class _FakeOpener:
+            def open(self, req, timeout=15.0):
+                return _fake_urlopen(req, timeout=timeout)
+
+        with _patch.object(mod.urllib.request, "build_opener", return_value=_FakeOpener()):
             r_res = mod._send_via_robot(
                 "cid_app", "sec_app", pt["recipients"], "日报标题", "日报正文", payload["xlsx_path"],
             )

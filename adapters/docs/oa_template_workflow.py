@@ -19,10 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,8 +30,8 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from adapters import _dingtalk as _dt  # noqa: E402
 from adapters._tool_compat import (  # noqa: E402
-    NoRedirectHandler,
     is_reparse_or_symlink,
     replace_file_atomic,
 )
@@ -65,13 +62,7 @@ _WIN_RESERVED_NAMES = frozenset(
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROC_INST_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{7,127}$")
-_SECRET_REDACT_RE = re.compile(
-    r'("(?:access_?token|appSecret|client_?secret|token|secret)"\s*:\s*")[^"]*(")',
-    re.IGNORECASE,
-)
-_DINGTALK_API_BASE = "https://api.dingtalk.com"
-
-_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_DINGTALK_API_BASE = _dt.DINGTALK_API_BASE
 
 
 @dataclass
@@ -179,7 +170,7 @@ def _canonical_template_bytes(tpl: dict[str, Any]) -> bytes:
 
 
 def _redact_text(text: str) -> str:
-    return _SECRET_REDACT_RE.sub(r"\1<REDACTED>\2", str(text or ""))[:240]
+    return _dt.redact_dingtalk_text(text, limit=240)
 
 
 def _assert_not_symlink(path: Path, label: str = "文件") -> None:
@@ -232,37 +223,17 @@ def _http_json(
     headers: dict[str, str] | None = None,
     timeout_s: float = 20.0,
 ) -> dict[str, Any]:
-    req_headers = {"Accept": "application/json"}
-    if headers:
-        req_headers.update(headers)
-    data_bytes: bytes | None = None
-    if body is not None:
-        data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
-    opener = urllib.request.build_opener(NoRedirectHandler())
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        err_body = ""
-        try:
-            err_body = _redact_text(exc.read().decode("utf-8", errors="replace"))
-        except OSError:
-            pass
-        raise AdapterError(
-            "DINGTALK_API_FAILED",
-            f"钉钉 OpenAPI 请求失败（HTTP {exc.code}）：{err_body or exc.reason}",
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise AdapterError("DINGTALK_API_FAILED", f"钉钉 OpenAPI 连接失败：{exc}") from exc
-    try:
-        parsed = json.loads(raw or "{}")
-    except json.JSONDecodeError as exc:
-        raise AdapterError("DINGTALK_API_BAD_JSON", f"钉钉 OpenAPI 返回异常 JSON：{exc}") from exc
-    if not isinstance(parsed, dict):
-        raise AdapterError("DINGTALK_API_BAD_JSON", "钉钉 OpenAPI 返回非对象结构。")
-    return parsed
+        return _dt.http_json(
+            method,
+            url,
+            body=body,
+            headers=headers,
+            timeout_s=timeout_s,
+            error_body_limit=240,
+        )
+    except _dt.DingTalkError as exc:
+        raise AdapterError(exc.code, exc.message) from exc
 
 
 def _default_get_access_token() -> str:
@@ -273,25 +244,10 @@ def _default_get_access_token() -> str:
             "DINGTALK_CREDENTIALS_MISSING",
             "缺少 DWS_CLIENT_ID / DWS_CLIENT_SECRET，无法调用钉钉审批接口。",
         )
-    now = time.time()
-    cached = _TOKEN_CACHE.get(client_id)
-    if cached is not None and cached[1] > now:
-        return cached[0]
-    payload = _http_json(
-        "POST",
-        f"{_DINGTALK_API_BASE}/v1.0/oauth2/accessToken",
-        body={"appKey": client_id, "appSecret": client_secret},
-        timeout_s=15.0,
-    )
-    tok = str(payload.get("accessToken") or "").strip()
-    if not tok:
-        raise AdapterError("DINGTALK_API_FAILED", "钉钉未返回有效的 accessToken。")
     try:
-        expire_in = int(payload.get("expireIn") or 7200)
-    except (TypeError, ValueError):
-        expire_in = 7200
-    _TOKEN_CACHE[client_id] = (tok, now + max(60, expire_in - 120))
-    return tok
+        return _dt.get_access_token(client_id, client_secret, use_cache=True, timeout_s=15.0)
+    except _dt.DingTalkError as exc:
+        raise AdapterError(exc.code, exc.message) from exc
 
 
 def _get_token(deps: WorkflowDeps | None) -> str:
@@ -427,18 +383,10 @@ def _default_send_dm_notification(
     if not client_id:
         raise AdapterError("DINGTALK_CREDENTIALS_MISSING", "缺少 DWS_CLIENT_ID，无法发送结果通知。")
     tok = _get_token(deps)
-    _http_json(
-        "POST",
-        f"{_DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend",
-        headers={"x-acs-dingtalk-access-token": tok},
-        body={
-            "robotCode": client_id,
-            "userIds": [user_id],
-            "msgKey": "sampleText",
-            "msgParam": json.dumps({"content": text}, ensure_ascii=False),
-        },
-        timeout_s=15.0,
-    )
+    try:
+        _dt.send_robot_dm(tok, client_id, [user_id], "sampleText", {"content": text}, timeout_s=15.0)
+    except _dt.DingTalkError as exc:
+        raise AdapterError(exc.code, exc.message) from exc
     return True
 
 
