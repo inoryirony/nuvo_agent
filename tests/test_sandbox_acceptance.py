@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -519,3 +520,127 @@ def test_preflight_pf02_rejects_empty_rows_and_non_one_value(tmp_path: Path) -> 
     )["PF02"]
     assert pf02_bad_val.ok is False
     assert "unexpected value 0" in pf02_bad_val.detail
+
+
+def test_live_ro_lr06_passes_with_allowlisted_drift_and_fails_on_other_drift_or_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1) Only default allowlisted skills/project-follow-up/SKILL.md drifted -> PASS with transparent allowed_drift
+    only_allowed = {
+        "ok": False,
+        "entries": [
+            {"repo_rel": "scripts/ops/start_tool_gateway.py", "status": "ok"},
+            {"repo_rel": "skills/project-follow-up/SKILL.md", "status": "drifted"},
+        ],
+    }
+    pass_detail = sa._run_lr06_drift_check(drift_fn=lambda: only_allowed)
+    assert "drift_ok=1/2" in pass_detail
+    assert "non_ok_disallowed=0" in pass_detail
+    assert "allowed_drift=['skills/project-follow-up/SKILL.md(drifted)']" in pass_detail
+
+    # 2) Clean repo -> PASS with empty allowed_drift=[]
+    all_ok = {
+        "ok": True,
+        "entries": [
+            {"repo_rel": "scripts/ops/start_tool_gateway.py", "status": "ok"},
+            {"repo_rel": "skills/project-follow-up/SKILL.md", "status": "ok"},
+        ],
+    }
+    clean_detail = sa._run_lr06_drift_check(drift_fn=lambda: all_ok)
+    assert "drift_ok=2/2" in clean_detail
+    assert "allowed_drift=[]" in clean_detail
+
+    # 3) Any non-allowlisted drift -> strictly FAIL
+    extra_drift = {
+        "ok": False,
+        "entries": [
+            {"repo_rel": "skills/project-follow-up/SKILL.md", "status": "drifted"},
+            {"repo_rel": "scripts/ops/start_tool_gateway.py", "status": "drifted"},
+        ],
+    }
+    with pytest.raises(AssertionError, match=r"disallowed_drift\(1\).*scripts/ops/start_tool_gateway\.py\(drifted\)"):
+        sa._run_lr06_drift_check(drift_fn=lambda: extra_drift)
+
+    # 4) Missing file (even on allowlisted path or other path) -> strictly FAIL
+    missing_allowlisted = {
+        "ok": False,
+        "entries": [
+            {"repo_rel": "scripts/ops/start_tool_gateway.py", "status": "ok"},
+            {"repo_rel": "skills/project-follow-up/SKILL.md", "status": "missing_prod"},
+        ],
+    }
+    with pytest.raises(AssertionError, match=r"skills/project-follow-up/SKILL\.md\(missing_prod\)"):
+        sa._run_lr06_drift_check(drift_fn=lambda: missing_allowlisted)
+
+    missing_other = {
+        "ok": False,
+        "entries": [
+            {"repo_rel": "skills/project-follow-up/SKILL.md", "status": "drifted"},
+            {"repo_rel": "adapters/erp/erp_service.py", "status": "missing_repo"},
+        ],
+    }
+    with pytest.raises(AssertionError, match=r"adapters/erp/erp_service\.py\(missing_repo\)"):
+        sa._run_lr06_drift_check(drift_fn=lambda: missing_other)
+
+    # 5) Explicit empty allowlist disables default allowlist -> FAIL
+    with pytest.raises(AssertionError, match=r"skills/project-follow-up/SKILL\.md\(drifted\)"):
+        sa._run_lr06_drift_check(allow_drift_rel=[], drift_fn=lambda: only_allowed)
+
+    # 5b) Explicit top-level error field fails even if entries is non-empty
+    err_with_entries = {
+        "ok": False,
+        "error": "prod dir unreachable",
+        "entries": [{"repo_rel": "scripts/ops/start_tool_gateway.py", "status": "ok"}],
+    }
+    with pytest.raises(RuntimeError, match=r"check_prod_drift failed: prod dir unreachable"):
+        sa._run_lr06_drift_check(drift_fn=lambda: err_with_entries)
+
+    # 6) Wiring through _run_live_ro_suite & run_acceptance("live-ro", allow_drift_rel=...)
+    pilot_dir = tmp_path / "pilot"
+    _seed_pilot_dir(pilot_dir)
+    monkeypatch.delenv("PULSAR_GATEWAY_SIGNING_KEY", raising=False)
+    monkeypatch.setattr(sa, "DEFAULT_PILOT_DIR", pilot_dir)
+    monkeypatch.setattr(sa, "_http_get_status", lambda _url, **_kw: (200, "ok"))
+    monkeypatch.setattr(sa, "_default_drift_check", lambda: only_allowed)
+
+    cases_pass = sa._run_live_ro_suite(pilot_dir)
+    lr06_pass = _case_by_id(cases_pass)["LR06"]
+    assert lr06_pass.ok is True
+    assert "allowed_drift=['skills/project-follow-up/SKILL.md(drifted)']" in lr06_pass.detail
+
+    report_fail = sa.run_acceptance("live-ro", pilot_dir=pilot_dir, allow_drift_rel=[])
+    lr06_fail = next(c for c in report_fail["cases"] if c["case_id"] == "LR06")
+    assert lr06_fail["ok"] is False
+    assert "skills/project-follow-up/SKILL.md(drifted)" in lr06_fail["detail"]
+
+
+def test_configure_utf8_stdio_allows_replacement_char_on_gbk_stream() -> None:
+    raw_buf = io.BytesIO()
+    gbk_stream = io.TextIOWrapper(raw_buf, encoding="gbk", errors="strict")
+
+    sa._configure_utf8_stdio(stdout=gbk_stream, stderr=io.StringIO())
+    payload = json.dumps({"detail": "Win11 控制台输出\ufffd安全"}, ensure_ascii=False)
+    gbk_stream.write(payload)
+    gbk_stream.flush()
+
+    assert raw_buf.getvalue().decode("utf-8") == payload
+    # Streams without .reconfigure must be safely ignored.
+    sa._configure_utf8_stdio(stdout=object(), stderr=io.StringIO())
+
+    # Closed / detached TextIOWrapper and streams whose reconfigure() raises OSError/UnsupportedOperation must not crash.
+    closed_stream = io.TextIOWrapper(io.BytesIO(), encoding="gbk")
+    closed_stream.close()
+    detached_stream = io.TextIOWrapper(io.BytesIO(), encoding="gbk")
+    detached_stream.detach()
+
+    class _OSErrorStream:
+        def reconfigure(self, **_kwargs: Any) -> None:
+            raise OSError("invalid console handle")
+
+    class _UnsupportedStream:
+        def reconfigure(self, **_kwargs: Any) -> None:
+            raise io.UnsupportedOperation("reconfigure unsupported")
+
+    sa._configure_utf8_stdio(stdout=closed_stream, stderr=detached_stream)
+    sa._configure_utf8_stdio(stdout=_OSErrorStream(), stderr=_UnsupportedStream())
+

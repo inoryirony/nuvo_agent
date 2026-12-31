@@ -6,6 +6,7 @@ Strictly offline: all DingTalk calls are mocked against adapters._dingtalk.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import io
 import json
@@ -620,7 +621,9 @@ def test_example_config_and_start_pulsar_stack_contracts() -> None:
 def test_query_windows_scheduled_tasks_tolerates_utf8_bom_and_uses_nobom_ps1(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert "System.Text.UTF8Encoding($false)" in cwt._WIN_QUERY_PS1
+    assert "$ProgressPreference = 'SilentlyContinue'" in cwt._WIN_QUERY_PS1
+    assert "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)" in cwt._WIN_QUERY_PS1
+    assert "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)" in cwt._WIN_QUERY_PS1
     assert "[System.Text.Encoding]::UTF8" not in cwt._WIN_QUERY_PS1
 
     captured: dict[str, Any] = {}
@@ -651,7 +654,11 @@ def test_query_windows_scheduled_tasks_tolerates_utf8_bom_and_uses_nobom_ps1(
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     snaps = cwt.query_windows_scheduled_tasks(["NuVo-Arrival-Diff-Daily"])
-    assert captured["kwargs"]["encoding"] == "utf-8-sig"
+    enc = captured["kwargs"]["encoding"]
+    assert enc == "utf-8"
+    stdin_bytes = captured["kwargs"]["input"].encode(enc)
+    assert stdin_bytes.isascii()
+    assert not stdin_bytes.startswith(b"\xef\xbb\xbf")
     assert "NuVo-Arrival-Diff-Daily" in snaps
     assert snaps["NuVo-Arrival-Diff-Daily"]["exists"] is True
     assert snaps["NuVo-Arrival-Diff-Daily"]["last_task_result"] == 0
@@ -803,3 +810,90 @@ def test_all_channels_fail_skips_cooldown_and_pilot_env_expands_vars(
     assert not state_path.exists()
     assert r["send_error"] is not None
     assert "dm(" in r["send_error"] and "group(" in r["send_error"]
+
+
+def test_query_windows_scheduled_tasks_sends_pure_ascii_json_and_ps51_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    task_names = ["诺沃-到货差异巡检", "NuVo-Arrival-Diff-Daily"]
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        payload = json.dumps(
+            [
+                {
+                    "name": "诺沃-到货差异巡检",
+                    "exists": True,
+                    "enabled": True,
+                    "state": "Ready",
+                    "last_task_result": 0,
+                    "last_run_time": BASE_NOW.isoformat(),
+                },
+                {
+                    "name": "NuVo-Arrival-Diff-Daily",
+                    "exists": True,
+                    "enabled": True,
+                    "state": "Ready",
+                    "last_task_result": 0,
+                    "last_run_time": BASE_NOW.isoformat(),
+                },
+            ],
+            ensure_ascii=False,
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    snaps = cwt.query_windows_scheduled_tasks(task_names)
+    stdin_raw = captured["kwargs"]["input"]
+    enc = captured["kwargs"]["encoding"]
+    assert isinstance(stdin_raw, str)
+    assert enc == "utf-8"
+    stdin_bytes = stdin_raw.encode(enc)
+    assert stdin_bytes.isascii(), f"encoded stdin bytes must be pure ASCII for PS 5.1 GBK safety: {stdin_bytes!r}"
+    assert not stdin_bytes.startswith(b"\xef\xbb\xbf"), f"encoded stdin must not carry UTF-8 BOM: {stdin_bytes!r}"
+    assert r"\u" in stdin_raw
+    assert json.loads(stdin_bytes.decode("ascii")) == task_names
+
+    cmd = captured["cmd"]
+    enc_idx = cmd.index("-EncodedCommand") + 1
+    ps_script = base64.b64decode(cmd[enc_idx]).decode("utf-16-le")
+    assert "$ProgressPreference = 'SilentlyContinue'" in ps_script
+    assert "try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }" in ps_script
+    assert ".TrimStart([char]0xFEFF)" in ps_script
+    assert set(snaps) == set(task_names)
+
+
+def test_configure_utf8_stdio_handles_gbk_replacement_char_and_non_reconfigurable_streams() -> None:
+    raw_buf = io.BytesIO()
+    gbk_stream = io.TextIOWrapper(raw_buf, encoding="gbk", errors="strict")
+    cwt._configure_utf8_stdio(stdout=gbk_stream, stderr=io.StringIO())
+
+    text = json.dumps({"msg": "中文状态\ufffd无异常"}, ensure_ascii=False)
+    gbk_stream.write(text)
+    gbk_stream.flush()
+    assert raw_buf.getvalue().decode("utf-8") == text
+
+    # Streams without .reconfigure must be safely ignored.
+    cwt._configure_utf8_stdio(stdout=object(), stderr=io.StringIO())
+
+    # Closed / detached TextIOWrapper and streams whose reconfigure() raises OSError/UnsupportedOperation must not crash.
+    closed_stream = io.TextIOWrapper(io.BytesIO(), encoding="gbk")
+    closed_stream.close()
+    detached_stream = io.TextIOWrapper(io.BytesIO(), encoding="gbk")
+    detached_stream.detach()
+
+    class _OSErrorStream:
+        def reconfigure(self, **_kwargs: Any) -> None:
+            raise OSError("invalid console handle")
+
+    class _UnsupportedStream:
+        def reconfigure(self, **_kwargs: Any) -> None:
+            raise io.UnsupportedOperation("reconfigure unsupported")
+
+    cwt._configure_utf8_stdio(stdout=closed_stream, stderr=detached_stream)
+    cwt._configure_utf8_stdio(stdout=_OSErrorStream(), stderr=_UnsupportedStream())
+

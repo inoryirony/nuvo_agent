@@ -902,7 +902,34 @@ def _run_sandbox_suite(
 # ---------------------------------------------------------------------------
 
 
-def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
+def _run_lr06_drift_check(
+    *,
+    allow_drift_rel: Sequence[str] | None = None,
+    drift_fn: Callable[[], dict[str, Any]] | None = None,
+) -> str:
+    allowed_drifts = _normalize_allowed_drift_rels(allow_drift_rel)
+    drift_check = drift_fn or _default_drift_check
+    ok_count, total_count, allowed_hits, disallowed_hits = _evaluate_drift_report(
+        drift_check(),
+        allowed_drifts,
+    )
+    if disallowed_hits:
+        raise AssertionError(
+            f"disallowed_drift({len(disallowed_hits)}): {', '.join(disallowed_hits[:8])}"
+            f" allowed_drift={allowed_hits}"
+        )
+    return (
+        f"drift_ok={ok_count}/{total_count}"
+        f" non_ok_disallowed=0 allowed_drift={allowed_hits}"
+    )
+
+
+def _run_live_ro_suite(
+    pilot_dir: Path,
+    *,
+    allow_drift_rel: Sequence[str] | None = None,
+    drift_fn: Callable[[], dict[str, Any]] | None = None,
+) -> list[CaseResult]:
     _ensure_repo_imports()
     from adapters._pilot_env import load_pilot_env
 
@@ -970,13 +997,6 @@ def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
         assert payload.get("ok") is True and "configured_providers" in payload, f"part_provider_status not ok: {payload}"
         return f"providers={payload.get('configured_providers')}"
 
-    def _drift_check() -> str:
-        cmd = [sys.executable, str(REPO_ROOT / "scripts" / "ops" / "check_prod_drift.py"), "--check"]
-        r = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-        assert r.returncode == 0, f"drift failed rc={r.returncode}: {r.stdout[-300:]} {r.stderr[-200:]}"
-        summary = [ln for ln in r.stdout.splitlines() if ln.startswith("Summary:")]
-        return summary[-1] if summary else "ok"
-
     results.append(_run_case("LR01", "All 6 NuVo ports alive", "live-ro", _ports))
     if signing_key:
         results.append(_run_case("LR02", "Gateway >=16 services, >=9 groups, tools/list <70KB", "live-ro", _gw_topology))
@@ -986,7 +1006,17 @@ def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
     else:
         results.append(CaseResult("LR02", "Gateway signing key present", "live-ro", False, f"missing signing key in {env_path}"))
     if pilot_dir.resolve() == DEFAULT_PILOT_DIR.resolve():
-        results.append(_run_case("LR06", "check_prod_drift.py --check", "live-ro", _drift_check))
+        results.append(
+            _run_case(
+                "LR06",
+                "check_prod_drift.py --check --json",
+                "live-ro",
+                lambda: _run_lr06_drift_check(
+                    allow_drift_rel=allow_drift_rel,
+                    drift_fn=drift_fn,
+                ),
+            )
+        )
     return results
 
 
@@ -1144,6 +1174,38 @@ def _default_watched_tasks_run(cfg_path: Path, state_path: Path) -> tuple[int, s
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _evaluate_drift_report(
+    drift_report: Any,
+    allowed_drifts: frozenset[str],
+) -> tuple[int, int, list[str], list[str]]:
+    """Classify structured ``check_prod_drift.py --check --json`` entries against ``allowed_drifts``."""
+    if not isinstance(drift_report, dict):
+        raise TypeError(f"drift report must be dict, got {type(drift_report).__name__}")
+    if drift_report.get("error"):
+        raise RuntimeError(f"check_prod_drift failed: {drift_report['error']}")
+    raw_entries = drift_report.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise RuntimeError("check_prod_drift failed: empty or missing drift entries")
+
+    allowed_hits: list[str] = []
+    disallowed_hits: list[str] = []
+    ok_count = 0
+    for idx, entry in enumerate(raw_entries):
+        if not isinstance(entry, dict):
+            raise TypeError(
+                f"drift entry[{idx}] must be dict, got {type(entry).__name__}"
+            )
+        status = str(entry.get("status") or "").strip()
+        rel = str(entry.get("repo_rel") or "").replace("\\", "/").strip().removeprefix("./")
+        if status == "ok":
+            ok_count += 1
+        elif status == "drifted" and rel in allowed_drifts:
+            allowed_hits.append(f"{rel}({status})")
+        else:
+            disallowed_hits.append(f"{rel or '<missing>'}({status or 'empty'})")
+    return ok_count, len(raw_entries), allowed_hits, disallowed_hits
+
+
 def _normalize_allowed_drift_rels(allow_drift_rel: Sequence[str] | None) -> frozenset[str]:
     source = DEFAULT_ALLOWED_DRIFT_RELS if allow_drift_rel is None else allow_drift_rel
     cleaned: set[str] = set()
@@ -1201,30 +1263,10 @@ def _run_preflight_suite(
         if pulsar_dirty:
             dirty_errs.append(f"pulsar dirty({len(pulsar_dirty)}): {', '.join(pulsar_dirty[:5])}")
 
-        drift_report = drift_check()
-        if not isinstance(drift_report, dict):
-            raise TypeError(f"drift report must be dict, got {type(drift_report).__name__}")
-        raw_entries = drift_report.get("entries")
-        if not isinstance(raw_entries, list) or not raw_entries:
-            err_msg = drift_report.get("error") or "empty or missing drift entries"
-            raise RuntimeError(f"check_prod_drift failed: {err_msg}")
-
-        allowed_hits: list[str] = []
-        disallowed_hits: list[str] = []
-        ok_count = 0
-        for idx, entry in enumerate(raw_entries):
-            if not isinstance(entry, dict):
-                raise TypeError(
-                    f"drift entry[{idx}] must be dict, got {type(entry).__name__}"
-                )
-            status = str(entry.get("status") or "").strip()
-            rel = str(entry.get("repo_rel") or "").replace("\\", "/").strip().removeprefix("./")
-            if status == "ok":
-                ok_count += 1
-            elif status == "drifted" and rel in allowed_drifts:
-                allowed_hits.append(f"{rel}({status})")
-            else:
-                disallowed_hits.append(f"{rel or '<missing>'}({status or 'empty'})")
+        ok_count, total_count, allowed_hits, disallowed_hits = _evaluate_drift_report(
+            drift_check(),
+            allowed_drifts,
+        )
 
         if disallowed_hits:
             dirty_errs.append(
@@ -1234,7 +1276,7 @@ def _run_preflight_suite(
             raise AssertionError("; ".join(dirty_errs))
         allowed_suffix = f" allowed_drift={allowed_hits}" if allowed_hits else " allowed_drift=[]"
         return (
-            f"git_clean=2/2 drift_ok={ok_count}/{len(raw_entries)}"
+            f"git_clean=2/2 drift_ok={ok_count}/{total_count}"
             f" non_ok_disallowed=0{allowed_suffix}"
         )
 
@@ -1430,7 +1472,7 @@ def run_acceptance(
     elif mode == "sandbox":
         cases = _run_sandbox_suite(pr) if pr is not None else [CaseResult("SB00", "Locate Pulsar repo", "sandbox", False, "PULSAR_REPO not found")]
     elif mode == "live-ro":
-        cases = _run_live_ro_suite(pilot_dir)
+        cases = _run_live_ro_suite(pilot_dir, allow_drift_rel=allow_drift_rel)
     elif mode == "preflight":
         cases = _run_preflight_suite(
             pulsar_repo=pr,
@@ -1459,7 +1501,25 @@ def _format_case_line(case: dict[str, Any]) -> str:
     return f"{prefix} {case['case_id']} {case['title']} ({case['ms']}ms) — {detail}"
 
 
+def _configure_utf8_stdio(
+    stdout: Any | None = None,
+    stderr: Any | None = None,
+) -> None:
+    """Safely switch stdout/stderr to UTF-8 with replacement on Windows GBK consoles."""
+    for stream in (
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    ):
+        try:
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                reconf(encoding="utf-8", errors="replace")
+        except (OSError, ValueError, AttributeError):
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="NuVo sandbox, live-ro & preflight acceptance suite")
     ap.add_argument("--mode", choices=("offline", "sandbox", "live-ro", "preflight"), default="offline")
     ap.add_argument("--pulsar-repo", default="", help="Path to pulsar repository checkout")
@@ -1476,7 +1536,7 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-drift-rel",
         action="append",
         default=None,
-        help="Repo-relative path allowed to drift in PF01 (repeatable; defaults to skills/project-follow-up/SKILL.md)",
+        help="Repo-relative path allowed to drift in PF01 / LR06 (repeatable; defaults to skills/project-follow-up/SKILL.md)",
     )
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)

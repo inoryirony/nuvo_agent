@@ -47,8 +47,9 @@ _DM_BATCH_SIZE = 20
 
 _WIN_QUERY_PS1 = r"""
 $ErrorActionPreference = 'Stop'
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false); [Console]::InputEncoding = $utf8NoBom; [Console]::OutputEncoding = $utf8NoBom
-$raw = [Console]::In.ReadToEnd()
+$ProgressPreference = 'SilentlyContinue'
+try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
+$raw = [Console]::In.ReadToEnd().TrimStart([char]0xFEFF)
 $names = @()
 if (-not [string]::IsNullOrWhiteSpace($raw)) {
     $parsed = $raw | ConvertFrom-Json
@@ -259,7 +260,7 @@ def normalize_snapshots(raw: Any) -> dict[str, dict[str, Any]]:
                 if isinstance(val, Mapping):
                     items.append(_normalize_snapshot_item(val, fallback_name=str(key)))
     else:
-        raise ValueError("snapshot JSON must be a list or object")
+        raise TypeError("snapshot JSON must be a list or object")
 
     by_name: dict[str, dict[str, Any]] = {}
     for snap in items:
@@ -292,13 +293,13 @@ def query_windows_scheduled_tasks(
             "live Task Scheduler query is only supported on Windows; pass --input-json on non-Windows hosts"
         )
     encoded = base64.b64encode(_WIN_QUERY_PS1.encode("utf-16-le")).decode("ascii")
-    stdin_payload = json.dumps(list(task_names), ensure_ascii=False)
+    stdin_payload = json.dumps(list(task_names), ensure_ascii=True)
     proc = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         input=stdin_payload,
         capture_output=True,
         text=True,
-        encoding="utf-8-sig",
+        encoding="utf-8",
         errors="replace",
         timeout=timeout_s,
         check=False,
@@ -829,7 +830,7 @@ def check_watched_tasks(
     elif input_json is not None and str(input_json).strip():
         try:
             snap_map = load_snapshots_from_json(input_json)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
             return {
                 "ok": False,
                 "status": "snapshot_error",
@@ -854,7 +855,14 @@ def check_watched_tasks(
     else:
         try:
             snap_map = query_windows_scheduled_tasks(task_names)
-        except Exception as exc:
+        except (
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+        ) as exc:
             return {
                 "ok": False,
                 "status": "snapshot_error",
@@ -1137,13 +1145,25 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _configure_utf8_stdio(
+    stdout: Any | None = None,
+    stderr: Any | None = None,
+) -> None:
+    """Safely switch stdout/stderr to UTF-8 with replacement on Windows GBK consoles."""
+    for stream in (
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    ):
+        try:
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                reconf(encoding="utf-8", errors="replace")
+        except (OSError, ValueError, AttributeError):
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
-    reconf_out = getattr(sys.stdout, "reconfigure", None)
-    if callable(reconf_out):
-        reconf_out(encoding="utf-8", errors="replace")
-    reconf_err = getattr(sys.stderr, "reconfigure", None)
-    if callable(reconf_err):
-        reconf_err(encoding="utf-8", errors="replace")
+    _configure_utf8_stdio()
 
     args = build_parser().parse_args(argv)
     report = check_watched_tasks(
