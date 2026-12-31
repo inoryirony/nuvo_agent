@@ -220,3 +220,201 @@ def test_sample_board_candidates_scrubs_pii(tmp_path: Path) -> None:
         conn.close()
     recent = mod.sample_board_candidates(db_path, tmp_path / "recent.jsonl", limit=10, since_days=7)
     assert recent["message_count"] == 1
+
+
+def test_shadow_incidents_lint_and_new_rubric_fields(tmp_path: Path) -> None:
+    inc_res = mod.run_dialog_lint_tier(mod.DEFAULT_INCIDENTS_PATH)
+    inc_failures = [r for r in inc_res["results"] if not r["passed"]]
+    assert inc_res["total"] >= 22
+    assert inc_failures == [], f"shadow_incidents_202612 lint failures: {inc_failures}"
+
+    # Verify must_call_any
+    ok_any, _ = mod._evaluate_dialog_response(
+        {"rubric": {"must_call_any": ["tool_a", "tool_b"]}},
+        {"content": "", "tool_calls": [{"function": {"name": "tool_b", "arguments": "{}"}}]},
+    )
+    assert ok_any is True
+    bad_any, bad_any_msg = mod._evaluate_dialog_response(
+        {"rubric": {"must_call_any": ["tool_a", "tool_b"]}},
+        {"content": "", "tool_calls": [{"function": {"name": "tool_c", "arguments": "{}"}}]},
+    )
+    assert bad_any is False and "missing any of" in bad_any_msg
+
+    # Verify malformed / non-object JSON args & string/int commit fail closed
+    bad_json, bad_json_msg = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_commit_true": True}},
+        {"content": "", "tool_calls": [{"function": {"name": "stock_draft", "arguments": '{"commit":'}}]},
+    )
+    assert bad_json is False and "malformed JSON" in bad_json_msg
+
+    bad_arr, bad_arr_msg = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_commit_true": True}},
+        {"content": "", "tool_calls": [{"function": {"name": "stock_draft", "arguments": '[{"commit":true}]'}}]},
+    )
+    assert bad_arr is False and "non-object JSON" in bad_arr_msg
+
+    bad_str_commit, _ = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_commit_true": True}},
+        {"content": "", "tool_calls": [{"function": {"name": "stock_draft", "arguments": '{"commit":"true"}'}}]},
+    )
+    assert bad_str_commit is False
+
+    bad_int_commit, _ = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_commit_true": True}},
+        {"content": "", "tool_calls": [{"function": {"name": "stock_draft", "arguments": '{"commit":1}'}}]},
+    )
+    assert bad_int_commit is False
+
+    # Verify bool vs int separation & case-insensitive trimmed forbid_arg_values
+    ok_bool, _ = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_arg_values": {"t": {"flag": [1]}}}},
+        {"content": "", "tool_calls": [{"function": {"name": "t", "arguments": '{"flag":true}'}}]},
+    )
+    assert ok_bool is True
+    bad_val, bad_val_msg = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_arg_values": {"erp_query": {"query": ["so"]}}}},
+        {"content": "", "tool_calls": [{"function": {"name": "erp_query", "arguments": '{"query":" SO "}'}}]},
+    )
+    assert bad_val is False and "forbidden arg value" in bad_val_msg
+    bad_miss, bad_miss_msg = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_arg_values": {"erp_cg_plan_draft": {"database": ["__MISSING__", None, "nuvo"]}}}},
+        {"content": "", "tool_calls": [{"function": {"name": "erp_cg_plan_draft", "arguments": '{"database":null}'}}]},
+    )
+    assert bad_miss is False and bad_miss_msg.count("forbidden missing arg") == 1
+
+    # Verify forbid_arg_tokens catches combined print_settings strings
+    bad_tok, _ = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_arg_tokens": {"print_file": {"print_settings": ["fit", "landscape"]}}}},
+        {"content": "", "tool_calls": [{"function": {"name": "print_file", "arguments": '{"print_settings":"portrait,FIT"}'}}]},
+    )
+    assert bad_tok is False
+    ok_tok, _ = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_arg_tokens": {"print_file": {"print_settings": ["fit", "landscape"]}}}},
+        {"content": "", "tool_calls": [{"function": {"name": "print_file", "arguments": '{"print_settings":"portrait,noscale"}'}}]},
+    )
+    assert ok_tok is True
+
+    # Verify forbid_arg_keys rejects repair_result when segment-only
+    bad_key, _ = mod._evaluate_dialog_response(
+        {"rubric": {"forbid_arg_keys": {"qms_process_repair": ["repair_result"]}}},
+        {"content": "", "tool_calls": [{"function": {"name": "qms_process_repair", "arguments": '{"segment":"12.2段","repair_result":"OK"}'}}]},
+    )
+    assert bad_key is False
+
+    # Verify lint catches extra_tools shadowing, bad forbid_arg_values arg name/type, leading assistant in prior_messages
+    bad_suite = tmp_path / "bad_inc.json"
+    bad_suite.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "cases": [
+                    {
+                        "id": "bad-shadow-and-args",
+                        "prompt_files": ["prompts/host/dws/00-shared.md"],
+                        "tools": ["erp_query"],
+                        "extra_tools": [{"name": "erp_query", "inputSchema": {"type": "object", "properties": {}}}],
+                        "prior_messages": [{"role": "assistant", "content": "oops"}],
+                        "user_message": "test",
+                        "rubric": {
+                            "forbid_arg_values": {"erp_query": {"nonexistent_arg": []}},
+                        },
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    bad_res = mod.run_dialog_lint_tier(bad_suite)
+    assert bad_res["failed"] == 1
+    det = bad_res["results"][0]["detail"]
+    assert "must not shadow live tool" in det
+    assert "non-empty list" in det
+    assert "unknown arg erp_query.nonexistent_arg" in det
+    assert "prior_messages[0].role must be 'user'" in det
+
+    # Verify run_dialog_replay_tier sends prior_messages & extra_tools
+    captured_bodies: list[dict[str, Any]] = []
+    replay_file = tmp_path / "replay_extra.json"
+    replay_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "cases": [
+                    {
+                        "id": "extra-and-prior",
+                        "prompt_files": ["prompts/host/dws/00-shared.md"],
+                        "tools": ["demo_custom_tool"],
+                        "extra_tools": [
+                            {
+                                "name": "demo_custom_tool",
+                                "description": "demo",
+                                "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}},
+                            }
+                        ],
+                        "prior_messages": [
+                            {"role": "user", "content": "first"},
+                            {"role": "assistant", "content": "reply"},
+                        ],
+                        "user_message": "second",
+                        "rubric": {"must_call_tools": ["demo_custom_tool"]},
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _CapHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            captured_bodies.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            raw = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "1", "type": "function", "function": {"name": "demo_custom_tool", "arguments": '{"x":"ok"}'}}
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _CapHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        r_extra = mod.run_dialog_replay_tier(
+            replay_file,
+            api_base=f"http://127.0.0.1:{srv.server_address[1]}",
+            model="mock",
+            api_key="dummy",
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert r_extra["passed"] == 1
+    assert [m["role"] for m in captured_bodies[0]["messages"]] == ["system", "user", "assistant", "user"]
+    assert captured_bodies[0]["tools"][0]["function"]["name"] == "demo_custom_tool"
+
+    # Ensure shadow_incidents_202612.json contains no raw mobile phones, emails, long IDs, or known employee handles
+    raw_text = mod.DEFAULT_INCIDENTS_PATH.read_text(encoding="utf-8")
+    assert mod._PHONE_RE.search(raw_text) is None
+    assert mod._EMAIL_RE.search(raw_text) is None
+    assert mod._LONG_ID_RE.search(raw_text) is None
+    assert "yaohu" not in raw_text.lower()
+    assert "wyy-" not in raw_text.lower()

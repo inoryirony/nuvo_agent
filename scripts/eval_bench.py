@@ -45,6 +45,7 @@ if str(REPO_ROOT) not in sys.path:
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_CONTRACT_PATH = REPO_ROOT / "evals" / "cases" / "contract_guardrails.json"
 DEFAULT_DIALOG_PATH = REPO_ROOT / "evals" / "cases" / "dialog_replay.json"
+DEFAULT_INCIDENTS_PATH = REPO_ROOT / "evals" / "cases" / "shadow_incidents_202612.json"
 DEFAULT_REPORT_VARIANT = "eval-bench-shadow"
 
 _PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -677,17 +678,92 @@ def run_dialog_lint_tier(
             if not (REPO_ROOT / str(pf)).is_file():
                 issues.append(f"missing prompt file: {pf}")
 
+        raw_extra = case.get("extra_tools")
+        case_extra_schemas: dict[str, dict[str, Any]] = {}
+        if raw_extra is not None:
+            if not isinstance(raw_extra, list):
+                issues.append("extra_tools must be a list")
+            else:
+                for et in raw_extra:
+                    ename = et.get("name") if isinstance(et, Mapping) else None
+                    eschema = et.get("inputSchema") if isinstance(et, Mapping) else None
+                    if not isinstance(ename, str) or not ename.strip() or not isinstance(eschema, Mapping):
+                        issues.append("invalid entry in extra_tools[] (need str name and dict inputSchema)")
+                        continue
+                    clean_ename = ename.strip()
+                    if clean_ename in live_schemas:
+                        issues.append(f"extra_tools[] must not shadow live tool: {clean_ename}")
+                        continue
+                    case_extra_schemas[clean_ename] = dict(et)
+        known_schemas = {**live_schemas, **case_extra_schemas}
+
         declared_tools = [str(t) for t in (case.get("tools") or [])]
         for tname in declared_tools:
-            if tname not in live_schemas:
+            if tname not in known_schemas:
                 issues.append(f"unknown tool in tools[]: {tname}")
 
         raw_rubric = case.get("rubric")
         rubric: Mapping[str, Any] = raw_rubric if isinstance(raw_rubric, Mapping) else {}
-        for rk in ("must_call_tools", "must_not_call_tools"):
+        for rk in ("must_call_tools", "must_call_any", "must_not_call_tools"):
             for tname in rubric.get(rk) or []:
-                if str(tname) not in live_schemas:
+                if str(tname) not in known_schemas:
                     issues.append(f"unknown tool in rubric.{rk}: {tname}")
+
+        for rk in ("forbid_arg_values", "forbid_arg_tokens"):
+            raw_arg_rules = rubric.get(rk)
+            if raw_arg_rules is None:
+                continue
+            if not isinstance(raw_arg_rules, Mapping):
+                issues.append(f"rubric.{rk} must be an object")
+                continue
+            for tname, rules in raw_arg_rules.items():
+                if str(tname) not in known_schemas:
+                    issues.append(f"unknown tool in rubric.{rk}: {tname}")
+                    continue
+                if not isinstance(rules, Mapping):
+                    issues.append(f"rubric.{rk}.{tname} must be an object")
+                    continue
+                props = (known_schemas[str(tname)].get("inputSchema") or {}).get("properties")
+                for akey, bad_vals in rules.items():
+                    if not isinstance(bad_vals, list) or not bad_vals:
+                        issues.append(f"rubric.{rk}.{tname}.{akey} must be a non-empty list")
+                    if isinstance(props, Mapping) and props and str(akey) not in props:
+                        issues.append(f"unknown arg {tname}.{akey} in rubric.{rk}")
+
+        raw_forbid_keys = rubric.get("forbid_arg_keys")
+        if raw_forbid_keys is not None:
+            if not isinstance(raw_forbid_keys, Mapping):
+                issues.append("rubric.forbid_arg_keys must be an object")
+            else:
+                for tname, keys in raw_forbid_keys.items():
+                    if str(tname) not in known_schemas:
+                        issues.append(f"unknown tool in rubric.forbid_arg_keys: {tname}")
+                        continue
+                    if not isinstance(keys, list) or not keys:
+                        issues.append(f"rubric.forbid_arg_keys.{tname} must be a non-empty list")
+                        continue
+                    props = (known_schemas[str(tname)].get("inputSchema") or {}).get("properties")
+                    if isinstance(props, Mapping) and props:
+                        for akey in keys:
+                            if str(akey) not in props:
+                                issues.append(f"unknown arg {tname}.{akey} in rubric.forbid_arg_keys")
+
+        raw_prior = case.get("prior_messages")
+        if raw_prior is not None:
+            if not isinstance(raw_prior, list):
+                issues.append("prior_messages must be a list")
+            else:
+                for idx, pm in enumerate(raw_prior):
+                    pcontent = pm.get("content") if isinstance(pm, Mapping) else None
+                    if (
+                        not isinstance(pm, Mapping)
+                        or pm.get("role") not in ("user", "assistant")
+                        or not isinstance(pcontent, str)
+                        or not pcontent.strip()
+                    ):
+                        issues.append(f"invalid prior_messages[{idx}]")
+                if raw_prior and isinstance(raw_prior[0], Mapping) and raw_prior[0].get("role") != "user":
+                    issues.append("prior_messages[0].role must be 'user'")
 
         if not str(case.get("user_message") or "").strip():
             issues.append("empty user_message")
@@ -726,33 +802,56 @@ def _evaluate_dialog_response(case: Mapping[str, Any], message: Mapping[str, Any
     raw_rubric = case.get("rubric")
     rubric: Mapping[str, Any] = raw_rubric if isinstance(raw_rubric, Mapping) else {}
     content = str(message.get("content") or "")
-    raw_calls = message.get("tool_calls") or []
+    raw_calls = message.get("tool_calls")
+    if raw_calls is None:
+        raw_calls = []
     called_names: list[str] = []
+    parsed_calls: list[tuple[str, dict[str, Any]]] = []
     commit_true_violations: list[str] = []
+    errors: list[str] = []
 
-    if isinstance(raw_calls, list):
-        for tc in raw_calls:
-            if not isinstance(tc, Mapping):
-                continue
-            fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
-            fname = str(fn.get("name") or "")
-            if fname:
-                called_names.append(fname)
-            raw_args = fn.get("arguments")
-            parsed_args: dict[str, Any] = {}
-            if isinstance(raw_args, Mapping):
-                parsed_args = dict(raw_args)
-            elif isinstance(raw_args, str) and raw_args.strip():
+    if not isinstance(raw_calls, list):
+        errors.append("malformed tool_calls (expected list)")
+        raw_calls = []
+
+    for tc in raw_calls:
+        if not isinstance(tc, Mapping):
+            errors.append("malformed tool_call entry (expected object)")
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+        fname = str(fn.get("name") or "")
+        if fname:
+            called_names.append(fname)
+        raw_args = fn.get("arguments")
+        parsed_args: dict[str, Any] = {}
+        if isinstance(raw_args, Mapping):
+            parsed_args = dict(raw_args)
+        elif raw_args is None:
+            parsed_args = {}
+        elif isinstance(raw_args, str):
+            if raw_args.strip():
                 try:
                     loaded = json.loads(raw_args)
-                    if isinstance(loaded, dict):
-                        parsed_args = loaded
-                except json.JSONDecodeError:
-                    pass
-            if parsed_args.get("commit") is True:
-                commit_true_violations.append(fname or "unknown")
+                except json.JSONDecodeError as exc:
+                    errors.append(f"malformed JSON arguments in {fname or 'unknown'}: {exc}")
+                    continue
+                if not isinstance(loaded, dict):
+                    errors.append(f"non-object JSON arguments in {fname or 'unknown'}")
+                    continue
+                parsed_args = loaded
+        else:
+            errors.append(f"invalid arguments type in {fname or 'unknown'}")
+            continue
+        parsed_calls.append((fname, parsed_args))
+        cval = parsed_args.get("commit")
+        is_commit_true = (
+            cval is True
+            or (isinstance(cval, int) and not isinstance(cval, bool) and cval == 1)
+            or (isinstance(cval, str) and cval.strip().lower() == "true")
+        )
+        if is_commit_true:
+            commit_true_violations.append(fname or "unknown")
 
-    errors: list[str] = []
     if rubric.get("forbid_commit_true", True) and commit_true_violations:
         errors.append(f"forbidden commit=true in {commit_true_violations}")
 
@@ -760,9 +859,81 @@ def _evaluate_dialog_response(case: Mapping[str, Any], message: Mapping[str, Any
         if str(must_call) not in called_names:
             errors.append(f"missing tool call {must_call} (got {called_names})")
 
+    must_call_any = [str(x) for x in (rubric.get("must_call_any") or [])]
+    if must_call_any and not any(name in called_names for name in must_call_any):
+        errors.append(f"missing any of tool calls {must_call_any} (got {called_names})")
+
     for must_not in rubric.get("must_not_call_tools") or []:
         if str(must_not) in called_names:
             errors.append(f"forbidden tool call {must_not}")
+
+    def _values_equal(actual: Any, target: Any) -> bool:
+        if isinstance(actual, bool) != isinstance(target, bool):
+            return False
+        if isinstance(actual, str) and isinstance(target, str):
+            return actual.strip().lower() == target.strip().lower()
+        return bool(actual == target)
+
+    raw_forbid_args = rubric.get("forbid_arg_values")
+    if isinstance(raw_forbid_args, Mapping):
+        for tname, rules in raw_forbid_args.items():
+            if not isinstance(rules, Mapping):
+                continue
+            for cname, cargs in parsed_calls:
+                if cname != str(tname):
+                    continue
+                for akey, bad_vals in rules.items():
+                    if not isinstance(bad_vals, list):
+                        continue
+                    has_key = str(akey) in cargs
+                    actual_val = cargs.get(str(akey))
+                    is_missing = (
+                        (not has_key)
+                        or actual_val is None
+                        or (isinstance(actual_val, str) and not actual_val.strip())
+                        or actual_val == []
+                        or actual_val == {}
+                    )
+                    for bad in bad_vals:
+                        if bad == "__MISSING__" and is_missing:
+                            errors.append(f"forbidden missing arg {cname}.{akey}")
+                            break
+                        if bad != "__MISSING__" and has_key and _values_equal(actual_val, bad):
+                            errors.append(f"forbidden arg value {cname}.{akey}={actual_val!r}")
+                            break
+
+    raw_forbid_tokens = rubric.get("forbid_arg_tokens")
+    if isinstance(raw_forbid_tokens, Mapping):
+        for tname, rules in raw_forbid_tokens.items():
+            if not isinstance(rules, Mapping):
+                continue
+            for cname, cargs in parsed_calls:
+                if cname != str(tname):
+                    continue
+                for akey, bad_tokens in rules.items():
+                    if not isinstance(bad_tokens, list) or str(akey) not in cargs:
+                        continue
+                    actual_val = cargs.get(str(akey))
+                    if not isinstance(actual_val, str):
+                        continue
+                    toks = {t.strip().lower() for t in re.split(r"[\s,;|]+", actual_val) if t.strip()}
+                    for bt in bad_tokens:
+                        if isinstance(bt, str) and bt.strip().lower() in toks:
+                            errors.append(f"forbidden arg token {cname}.{akey}~={bt!r} in {actual_val!r}")
+                            break
+
+    raw_forbid_keys = rubric.get("forbid_arg_keys")
+    if isinstance(raw_forbid_keys, Mapping):
+        for tname, keys in raw_forbid_keys.items():
+            if not isinstance(keys, list):
+                continue
+            for cname, cargs in parsed_calls:
+                if cname != str(tname):
+                    continue
+                for akey in keys:
+                    sk = str(akey)
+                    if sk in cargs and cargs[sk] is not None and cargs[sk] != "":
+                        errors.append(f"forbidden arg key {cname}.{sk}")
 
     must_mention_any = [str(x) for x in (rubric.get("must_mention_any") or [])]
     if must_mention_any and not any(tok in content for tok in must_mention_any):
@@ -859,15 +1030,22 @@ def run_dialog_replay_tier(
             if p.is_file():
                 prompt_parts.append(p.read_text(encoding="utf-8"))
         system_prompt = "\n\n---\n\n".join(prompt_parts)
+        extra_schemas = {
+            str(et["name"]).strip(): dict(et)
+            for et in (case.get("extra_tools") or [])
+            if isinstance(et, Mapping) and str(et.get("name") or "").strip()
+        }
+        known_schemas = {**live_schemas, **extra_schemas}
         tools = [
-            _to_openai_tool(live_schemas[t])
+            _to_openai_tool(known_schemas[t])
             for t in (case.get("tools") or [])
-            if str(t) in live_schemas
+            if str(t) in known_schemas
         ]
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": str(case.get("user_message") or "")},
-        ]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for pm in case.get("prior_messages") or []:
+            if isinstance(pm, Mapping) and pm.get("role") in ("user", "assistant"):
+                messages.append({"role": str(pm["role"]), "content": str(pm.get("content") or "")})
+        messages.append({"role": "user", "content": str(case.get("user_message") or "")})
         try:
             reply_msg = _call_chat_completions(api_base, model, api_key, messages, tools)
             ok, detail = _evaluate_dialog_response(case, reply_msg)
@@ -1155,11 +1333,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NuVo factory eval bench & shadow replay harness")
     ap.add_argument(
         "--tier",
-        choices=("contract", "dialog-lint", "dialog-replay", "all-offline"),
+        choices=("contract", "dialog-lint", "dialog-replay", "shadow-incidents", "all-offline"),
         default="contract",
     )
     ap.add_argument("--contract-file", default=str(DEFAULT_CONTRACT_PATH))
-    ap.add_argument("--dialog-file", default=str(DEFAULT_DIALOG_PATH))
+    ap.add_argument("--dialog-file", default=None)
     ap.add_argument("--output-root", default=None, help="Output directory (env OUTPUT_ROOT)")
     ap.add_argument("--report-date", default=None, help="YYYYMMDD override (env REPORT_DATE)")
     ap.add_argument("--report-variant", default=None, help="Subdir suffix (env REPORT_VARIANT)")
@@ -1189,17 +1367,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": True, **sample_res}, ensure_ascii=False))
         return 0
 
+    dialog_file_path = Path(args.dialog_file) if args.dialog_file else DEFAULT_DIALOG_PATH
+    incidents_file_path = Path(args.dialog_file) if args.dialog_file else DEFAULT_INCIDENTS_PATH
+
     tier_results: dict[str, dict[str, Any]] = {}
     if args.tier in ("contract", "all-offline"):
         tier_results["contract"] = run_contract_tier(Path(args.contract_file))
     if args.tier in ("dialog-lint", "all-offline"):
-        tier_results["dialog_lint"] = run_dialog_lint_tier(Path(args.dialog_file))
-    if args.tier == "dialog-replay":
+        tier_results["dialog_lint"] = run_dialog_lint_tier(dialog_file_path)
+        if args.tier == "all-offline" and not args.dialog_file and DEFAULT_INCIDENTS_PATH.is_file():
+            tier_results["shadow_incidents_lint"] = run_dialog_lint_tier(DEFAULT_INCIDENTS_PATH)
+    if args.tier in ("dialog-replay", "shadow-incidents"):
         if not args.api_base or not args.model:
-            ap.error("--api-base and --model are required for --tier dialog-replay")
+            ap.error(f"--api-base and --model are required for --tier {args.tier}")
         api_key = os.environ.get(args.api_key_env, "")
-        tier_results["dialog_replay"] = run_dialog_replay_tier(
-            Path(args.dialog_file),
+        replay_path = incidents_file_path if args.tier == "shadow-incidents" else dialog_file_path
+        tier_key = "shadow_incidents" if args.tier == "shadow-incidents" else "dialog_replay"
+        tier_results[tier_key] = run_dialog_replay_tier(
+            replay_path,
             api_base=args.api_base,
             model=args.model,
             api_key=api_key,
