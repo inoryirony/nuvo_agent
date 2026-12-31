@@ -186,9 +186,9 @@ function Write-PatrolXlsViaCom {
         $ws.Range("B2").Value2 = (Format-ExcelText $PatrolNo)
         $ws.Range("F2").Value2 = (Format-ExcelText $Inspector)
         $cellDate = $ws.Range("I2")
-        # Write as plain text so mobile DingTalk / WPS / Excel / LibreOffice all display YYYY年M月D日 (never 46387.0)
+        # Write as plain text so mobile DingTalk / WPS / Excel / LibreOffice all display yy/MM/dd (never 46387.0)
         $cellDate.NumberFormat = "@"
-        $cellDate.Value2 = $PatrolDate.ToString("yyyy年M月d日")
+        $cellDate.Value2 = $PatrolDate.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
         Release-ComObj $cellDate; $cellDate = $null
 
         # Row 6 (D6:G6): 4 time-slot models (cell-by-cell; legacy .xls template rejects 2D array Value2)
@@ -217,7 +217,7 @@ function Write-PatrolXlsViaCom {
         if ($null -ne $DeptSignDate) {
             $cellDate = $ws.Range("D32")
             $cellDate.NumberFormat = "@"
-            $cellDate.Value2 = $DeptSignDate.Value.ToString("yyyy年M月d日")
+            $cellDate.Value2 = $DeptSignDate.Value.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
             Release-ComObj $cellDate; $cellDate = $null
         } else {
             $ws.Range("D32").Value2 = "/"
@@ -226,7 +226,7 @@ function Write-PatrolXlsViaCom {
         if ($null -ne $VerifyDate) {
             $cellDate = $ws.Range("I32")
             $cellDate.NumberFormat = "@"
-            $cellDate.Value2 = $VerifyDate.Value.ToString("yyyy年M月d日")
+            $cellDate.Value2 = $VerifyDate.Value.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
             Release-ComObj $cellDate; $cellDate = $null
         } else {
             $ws.Range("I32").Value2 = "/"

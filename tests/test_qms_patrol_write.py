@@ -69,7 +69,7 @@ def test_ps1_static_invariants() -> None:
     # 6. Excel COM hardening + legacy-safe cell-by-cell write + hardened update_models
     assert "AutomationSecurity = 3" in text
     assert '$cellDate.NumberFormat = "@"' in text
-    assert 'ToString("yyyy年M月d日")' in text
+    assert 'ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)' in text
     assert "$ws.Cells.Item(7 + $i, 4 + $s).Value2" in text
     assert 'if ($action -eq "update_models")' in text
     assert "UNSAFE_LINK_NAME" in text
@@ -614,4 +614,4 @@ def test_patrol_exec_ps1_uses_chinese_ymd_date_format() -> None:
     assert 'ToString("M/d/yyyy")' not in text
     assert "ToOADate()" not in text
     assert text.count('$cellDate.NumberFormat = "@"') == 3
-    assert text.count('ToString("yyyy年M月d日")') == 3
+    assert text.count('ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)') == 3
