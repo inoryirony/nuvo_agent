@@ -868,14 +868,11 @@ def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
 
     def _ports() -> str:
         out: list[str] = []
-        for port in NUVO_HEALTH_PORTS:
-            health_path = "/" if port == 8824 else "/health"
+        path_map = {8824: "/", 8826: "/", 8860: "/api/health"}
+        for port in (*NUVO_HEALTH_PORTS, *NUVO_OTHER_PORTS):
+            health_path = path_map.get(port, "/health")
             code, _ = _http_get_status(f"http://127.0.0.1:{port}{health_path}", timeout=4.0)
             assert code == 200, f"port {port} {health_path} returned HTTP {code}"
-            out.append(f"{port}={code}")
-        for port in NUVO_OTHER_PORTS:
-            code, _ = _http_get_status(f"http://127.0.0.1:{port}/health", timeout=4.0)
-            assert code in (200, 401), f"port {port} returned HTTP {code}"
             out.append(f"{port}={code}")
         return " ".join(out)
 
