@@ -354,3 +354,169 @@ def test_task_context_bom_missing_and_prefixes(tmp_path: Path) -> None:
 def test_agent_features_removed_dead_query_erp_pipe() -> None:
     src = AGENT_FEATURES_TS.read_text(encoding="utf-8")
     assert "queryErpPipe" not in src
+
+
+def test_shell_guard_and_deliver_file_permissions_ssot_and_fallback(tmp_path: Path) -> None:
+    perm_file = tmp_path / "permissions.json"
+    map_file = tmp_path / "erp-wecom-map.json"
+    perm_file.write_text(
+        json.dumps(
+            {
+                "identities": {
+                    "ALICE": {"ids": ["dws:100001", "wecom:wob_alice"], "name": "AliceName", "accounts": {"erp": {"newnuvo": "perm_bh"}}},
+                    "NAMED_ONLY": {"ids": ["dws:100002"], "name": "OnlyName", "accounts": {}},
+                    "REVOKED": {"ids": ["dws:100003"], "accounts": {"erp": None}},
+                    "ASK": {"ids": ["dws:100004"], "accounts": {"erp": "ask"}},
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    map_file.write_text(
+        json.dumps(
+            {
+                "by_wecom_id": {
+                    "dws:100001": {"bh": "stale_map_bh"},
+                    "dws:100003": {"bh": "revoked_map_bh"},
+                    "dws:200001": {"bh": "map_fallback_bh"},
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) shell_guard.ts sessionIdentity() via echo guard script
+    echo_guard = tmp_path / "echo-guard.mjs"
+    echo_guard.write_text(
+        "import { readFileSync } from 'node:fs';\n"
+        "const payload = JSON.parse(readFileSync(0, 'utf8'));\n"
+        "console.log(JSON.stringify({ ok: false, reason: JSON.stringify(payload.identity) }));\n",
+        encoding="utf-8",
+    )
+    task_ctx_url = TASK_CONTEXT_TS.as_uri()
+    sg_loader = tmp_path / "sg-loader.mjs"
+    sg_loader.write_text(
+        "export async function resolve(specifier, context, nextResolve) {"
+        "  if (specifier === '@earendil-works/pi-coding-agent') {"
+        "    return { url: 'data:text/javascript,' + encodeURIComponent("
+        "      'export function isToolCallEventType(name, ev) { return ev?.toolName === name; }'"
+        "    ), shortCircuit: true };"
+        "  }"
+        "  if (specifier === './_task_context') {"
+        f"    return {{ url: {json.dumps(task_ctx_url)}, shortCircuit: true }};"
+        "  }"
+        "  return nextResolve(specifier, context);"
+        "}",
+        encoding="utf-8",
+    )
+    sg_driver = (
+        "import { register } from 'node:module';"
+        f"register({json.dumps(sg_loader.as_uri())});"
+        f"const mod = await import({json.dumps(SHELL_GUARD_TS.as_uri())});"
+        "const handlers = {};"
+        "mod.default({ on(ev, fn) { handlers[ev] = fn; } });"
+        "const res = await handlers.tool_call({ toolName: 'bash', input: { command: 'echo ok' } });"
+        "console.log(JSON.stringify(res));"
+    )
+
+    def _run_sg(cid: str, extra_env: dict[str, str] | None = None) -> dict[str, object]:
+        env = {
+            "DWS_AGENT_GUARD": str(echo_guard),
+            "DWS_ERP_WECOM_MAP": str(map_file),
+            "DWS_TASK_CONTEXT": json.dumps({"contact_id": cid}),
+            "DWS_PERMISSIONS_FILE": str(perm_file),
+        }
+        if extra_env:
+            env.update(extra_env)
+        proc = _run_node(["--experimental-strip-types", "--input-type=module", "-e", sg_driver], env=env)
+        assert proc.returncode == 0, proc.stderr
+        reason = json.loads(proc.stdout)["reason"].removeprefix("已拦下，没有执行：")
+        return json.loads(reason)
+
+    assert _run_sg("dws:100001")["bh"] == "perm_bh"
+    assert _run_sg("wecom:100001")["bh"] == ""
+    assert _run_sg("dws:100003")["bh"] == ""
+    assert _run_sg("dws:100004")["bh"] == ""
+    assert _run_sg("dws:200001")["bh"] == "map_fallback_bh"
+    assert _run_sg("dws:100001", {"NUVO_PERMISSIONS_FILE": ""})["bh"] == "stale_map_bh"
+
+    # P1-4: Corrupt / invalid-schema / empty permissions.json MUST fail closed (never resurrect legacy map)
+    bad_json = tmp_path / "corrupt-permissions.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    bad_schema = tmp_path / "bad-schema-permissions.json"
+    bad_schema.write_text(json.dumps({"identities": []}), encoding="utf-8")
+    empty_perm = tmp_path / "empty-permissions.json"
+    empty_perm.write_text("", encoding="utf-8")
+    for bad_perm in (bad_json, bad_schema, empty_perm):
+        assert _run_sg("dws:200001", {"DWS_PERMISSIONS_FILE": str(bad_perm)})["bh"] == ""
+        assert _run_sg("dws:100001", {"DWS_PERMISSIONS_FILE": str(bad_perm)})["bh"] == ""
+
+    # 2) deliver_file_tool.ts operatorLabel() via echo deliver script
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    sample_file = export_dir / "demo.txt"
+    sample_file.write_text("ok", encoding="utf-8")
+    echo_deliver = tmp_path / "echo-deliver.mjs"
+    echo_deliver.write_text(
+        "const args = process.argv.slice(2);\n"
+        "const idx = args.indexOf('--label');\n"
+        "console.log(JSON.stringify({ mode: 'pushed', message: idx >= 0 ? args[idx + 1] : '' }));\n",
+        encoding="utf-8",
+    )
+    deliver_ts = REPO_ROOT / "extensions" / "deliver_file_tool.ts"
+    dl_loader = tmp_path / "dl-loader.mjs"
+    dl_loader.write_text(
+        "export async function resolve(specifier, context, nextResolve) {"
+        "  if (specifier === '@earendil-works/pi-ai') {"
+        "    return { url: 'data:text/javascript,' + encodeURIComponent("
+        "      'export const Type = { Object: () => ({}), String: () => ({}), Optional: (x) => x, Union: () => ({}), Literal: () => ({}) };'"
+        "    ), shortCircuit: true };"
+        "  }"
+        "  if (specifier === '@earendil-works/pi-coding-agent') {"
+        "    return { url: 'data:text/javascript,' + encodeURIComponent("
+        "      'export function defineTool(t) { return t; }'"
+        "    ), shortCircuit: true };"
+        "  }"
+        "  if (specifier === './_task_context') {"
+        f"    return {{ url: {json.dumps(task_ctx_url)}, shortCircuit: true }};"
+        "  }"
+        "  return nextResolve(specifier, context);"
+        "}",
+        encoding="utf-8",
+    )
+    dl_driver = (
+        "import { register } from 'node:module';"
+        f"register({json.dumps(dl_loader.as_uri())});"
+        f"const mod = await import({json.dumps(deliver_ts.as_uri())});"
+        "let tool = null;"
+        "mod.default({ registerTool(t) { tool = t; } });"
+        f"const res = await tool.execute('tc1', {{ path: {json.dumps(str(sample_file))} }});"
+        "console.log(JSON.stringify(res));"
+    )
+
+    def _run_dl(cid: str, extra_env: dict[str, str] | None = None) -> str:
+        env = {
+            "DWS_EXPORT_DELIVER_SCRIPT": str(echo_deliver),
+            "DWS_ERP_EXPORT_DIR": str(export_dir),
+            "DWS_ERP_WECOM_MAP": str(map_file),
+            "DWS_PERMISSIONS_FILE": str(perm_file),
+            "DWS_TASK_CONTEXT": json.dumps({"contact_id": cid}),
+        }
+        if extra_env:
+            env.update(extra_env)
+        proc = _run_node(
+            ["--experimental-strip-types", "--input-type=module", "-e", dl_driver],
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)["content"][0]["text"]
+
+    assert _run_dl("dws:100001") == "[pushed] perm_bh"
+    assert _run_dl("wecom:100001") == "[pushed] wecom:100001"
+    assert _run_dl("dws:100002") == "[pushed] OnlyName"
+    assert _run_dl("dws:200001") == "[pushed] map_fallback_bh"
+    assert _run_dl("dws:999999") == "[pushed] dws:999999"
+    for bad_perm in (bad_json, bad_schema, empty_perm):
+        assert _run_dl("dws:200001", {"DWS_PERMISSIONS_FILE": str(bad_perm)}) == "[pushed] dws:200001"

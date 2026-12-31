@@ -36,7 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-CANONICAL_DOMAINS = frozenset({"erp", "qms", "docs", "hardware", "office", "browser"})
+CANONICAL_DOMAINS = frozenset({"erp", "qms", "docs", "hardware", "office", "browser", "web", "memory", "media", "files"})
 FORBIDDEN_LEGACY_DIRS = ("tools", "adapters/dws", "adapters/printer", "vendor/kustom-qms")
 
 ADAPTER_MODULES: tuple[str, ...] = (
@@ -59,6 +59,10 @@ ADAPTER_MODULES: tuple[str, ...] = (
     "adapters.office.doc_translate",
     "adapters.office.image_ops",
     "adapters.browser.browser_service",
+    "adapters.web.web_search_service",
+    "adapters.memory.engram_memory_service",
+    "adapters.media.audio_transcribe_service",
+    "adapters.files.deliver_file_service",
 )
 
 SERVICE_MODULES: tuple[str, ...] = (

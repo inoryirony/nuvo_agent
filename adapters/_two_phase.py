@@ -6,7 +6,9 @@ Centralizes:
 - Cross-platform file locking (Win32 `LockFileEx` on Windows / `fcntl.flock` on POSIX)
   and atomic JSON persistence (`mkstemp` + `fsync` + retry `os.replace`)
 - `TwoPhaseGuard` (delegating HMAC crypto to `adapters._common` -> Pulsar `preview_token`,
-  adding locked `.minted.json` same-turn commit guard and fast-fail preflight checks)
+  adding a unified stdlib SQLite backend with WAL + `BEGIN IMMEDIATE` atomic single-use
+  consumption, SHA-256 token hashing, TTL auto-pruning, and same-turn `run_id` guarding,
+  plus legacy `.json` store backward compatibility)
 - `require_dm_only` (DM-only + non-synthetic guard)
 - Best-effort `append_audit_jsonl` (never masks an already-committed write)
 - Standard Pulsar `kind: "exec"` gateway CLI harness (`configure_utf8_stdio`, `run_exec_cli`)
@@ -15,8 +17,10 @@ Centralizes:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -34,6 +38,57 @@ from adapters._common import (
 )
 
 DM_CHAT_TYPES = frozenset({"dm", "direct", "private", "p2p", "single", "console", "cli"})
+_SQLITE_SUFFIXES = frozenset({".sqlite3", ".sqlite", ".db"})
+_DEFAULT_WIN_PREVIEW_STORE = Path(r"D:\work\erp-state\preview_tokens.sqlite3")
+_SQLITE_BUSY_TIMEOUT_MS = 15000
+_SQLITE_INIT_SQL = (
+    "CREATE TABLE IF NOT EXISTS minted_tokens ("
+    "token_hash TEXT PRIMARY KEY, "
+    "scope TEXT NOT NULL DEFAULT '', "
+    "run_id TEXT NOT NULL, "
+    "expires_at REAL NOT NULL"
+    ")",
+    "CREATE TABLE IF NOT EXISTS used_tokens ("
+    "token_hash TEXT PRIMARY KEY, "
+    "scope TEXT NOT NULL DEFAULT '', "
+    "expires_at REAL NOT NULL"
+    ")",
+)
+
+
+def is_sqlite_store_path(path: Path | str) -> bool:
+    """Return True when `path` should use the unified SQLite token backend."""
+    suffix = Path(path).suffix.lower()
+    if suffix == ".json":
+        return False
+    return suffix in _SQLITE_SUFFIXES or suffix == ""
+
+
+def default_preview_store_path() -> Path:
+    """Return the unified SQLite preview token store path."""
+    explicit = os.environ.get("NUVO_PREVIEW_STORE", "").strip()
+    if explicit:
+        return Path(explicit)
+    if sys.platform == "win32":
+        return _DEFAULT_WIN_PREVIEW_STORE
+    state_dir = os.environ.get("NUVO_STATE_DIR", "").strip()
+    if state_dir:
+        return Path(state_dir) / "preview_tokens.sqlite3"
+    return Path.home() / ".nuvo" / "preview_tokens.sqlite3"
+
+
+def resolve_preview_store_path(*legacy_env_keys: str) -> Path:
+    """Resolve a preview token store path with legacy per-adapter env override support."""
+    for env_key in legacy_env_keys:
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            return Path(raw)
+    return default_preview_store_path()
+
+
+def hash_preview_token(token: str) -> str:
+    """Return the full SHA-256 hex digest of a preview token (never persists plaintext)."""
+    return hashlib.sha256(str(token or "").strip().encode("utf-8")).hexdigest()
 
 
 class AdapterError(Exception):
@@ -241,6 +296,103 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _sqlite_connect(
+    path: Path,
+    *,
+    error_cls: Callable[..., Exception] = AdapterError,
+) -> sqlite3.Connection:
+    target = Path(path)
+    last_exc: Exception | None = None
+    for attempt in range(1, 9):
+        conn: sqlite3.Connection | None = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                str(target),
+                timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,
+            )
+            conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            for stmt in _SQLITE_INIT_SQL:
+                conn.execute(stmt)
+            return conn
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < 8:
+                last_exc = exc
+                time.sleep(0.02 * attempt)
+                continue
+            raise _build_error(
+                error_cls,
+                "PREVIEW_STORE_ERROR",
+                f"Preview token SQLite store error: {exc}",
+            ) from exc
+        except (sqlite3.Error, OSError) as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            raise _build_error(
+                error_cls,
+                "PREVIEW_STORE_ERROR",
+                f"Preview token SQLite store error: {exc}",
+            ) from exc
+    raise _build_error(
+        error_cls,
+        "PREVIEW_STORE_ERROR",
+        f"Preview token SQLite store error: {last_exc}",
+    )
+
+
+def _sqlite_prune_expired(conn: sqlite3.Connection, now: float) -> None:
+    conn.execute("DELETE FROM minted_tokens WHERE expires_at <= ?", (now,))
+    conn.execute("DELETE FROM used_tokens WHERE expires_at <= ?", (now,))
+
+
+def _check_same_turn(
+    *,
+    commit_run_id: str,
+    mint_run_id: str | None,
+    mint_missing_flag: bool = False,
+    require_run_id: bool = True,
+    error_cls: Callable[..., Exception] = AdapterError,
+) -> None:
+    if require_run_id:
+        if not commit_run_id:
+            raise _build_error(
+                error_cls,
+                "SAME_TURN_COMMIT_FORBIDDEN",
+                "Formal commit requires a non-empty caller run_id to verify it runs in a new turn after dry-run.",
+                details={"run_id": None},
+            )
+        if mint_run_id is not None:
+            missing_mint_run = mint_missing_flag or not mint_run_id
+            if missing_mint_run or commit_run_id == mint_run_id:
+                raise _build_error(
+                    error_cls,
+                    "SAME_TURN_COMMIT_FORBIDDEN",
+                    "Dry-run preview (commit=false) and formal commit (commit=true) cannot run in the same turn; "
+                    "show the preview to the user and wait for explicit confirmation in a new turn.",
+                    details={"run_id": commit_run_id, "mint_run_id_missing": missing_mint_run},
+                )
+        return
+    if mint_run_id and (not commit_run_id or commit_run_id == mint_run_id):
+        raise _build_error(
+            error_cls,
+            "SAME_TURN_COMMIT_FORBIDDEN",
+            "Dry-run preview (commit=false) and formal commit (commit=true) cannot run in the same turn; "
+            "show the preview to the user and wait for explicit confirmation in a new turn.",
+            details={"run_id": commit_run_id or None, "mint_run_id_missing": False},
+        )
+
+
 class TwoPhaseGuard:
     """Reusable two-phase HMAC preview token + same-turn + replay guard."""
 
@@ -253,18 +405,24 @@ class TwoPhaseGuard:
         ttl_sec: int = 300,
         retention_sec: int = 3600,
         known_prefixes: tuple[str, ...] | None = None,
+        require_run_id: bool = True,
+        scope: str | None = None,
         error_cls: Callable[..., Exception] = AdapterError,
     ) -> None:
         self.prefix = prefix
+        self.scope = str(prefix if scope is None else scope)
         self.used_store_path = Path(used_store_path)
-        self.minted_store_path = (
-            Path(minted_store_path)
-            if minted_store_path is not None
-            else self.used_store_path.with_name(f"{self.used_store_path.stem}.minted.json")
-        )
+        self._use_sqlite = is_sqlite_store_path(self.used_store_path)
+        if minted_store_path is not None:
+            self.minted_store_path = Path(minted_store_path)
+        elif self._use_sqlite:
+            self.minted_store_path = self.used_store_path
+        else:
+            self.minted_store_path = self.used_store_path.with_name(f"{self.used_store_path.stem}.minted.json")
         self.ttl_sec = int(ttl_sec)
         self.retention_sec = int(retention_sec)
         self.known_prefixes = known_prefixes
+        self.require_run_id = bool(require_run_id)
         self.error_cls = error_cls
 
     @staticmethod
@@ -272,7 +430,56 @@ class TwoPhaseGuard:
         """Return a deterministic 32-hex-char SHA-256 fingerprint of a preview token."""
         return hashlib.sha256(str(token or "").strip().encode("utf-8")).hexdigest()[:32]
 
-    def _assert_not_same_turn(self, token: str, caller: dict[str, Any]) -> None:
+    def _check_cross_prefix(self, token: str) -> str:
+        raw_tok = str(token or "").strip()
+        parts = raw_tok.split(".")
+        if (
+            self.known_prefixes is not None
+            and len(parts) == 4
+            and parts[0] in self.known_prefixes
+            and parts[0] != self.prefix
+        ):
+            raise _build_error(
+                self.error_cls,
+                "PREVIEW_MISMATCH",
+                "preview_token was minted for a different tool/flow; run a fresh dry-run preview before committing.",
+            )
+        return raw_tok
+
+    def _assert_not_same_turn(self, token: str, caller: dict[str, Any], *, now_ts: int | None = None) -> None:
+        commit_run_id = str(caller.get("run_id") or "").strip()
+        if self._use_sqlite:
+            tok_hash = hash_preview_token(token)
+            now = float(time.time() if now_ts is None else now_ts)
+            conn = _sqlite_connect(self.minted_store_path, error_cls=self.error_cls)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                _sqlite_prune_expired(conn, now)
+                row = conn.execute(
+                    "SELECT run_id FROM minted_tokens WHERE token_hash = ?",
+                    (tok_hash,),
+                ).fetchone()
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_STORE_ERROR",
+                    f"Preview token SQLite store error: {exc}",
+                ) from exc
+            finally:
+                conn.close()
+            _check_same_turn(
+                commit_run_id=commit_run_id,
+                mint_run_id=(str(row[0] or "").strip() if row is not None else None),
+                require_run_id=self.require_run_id,
+                error_cls=self.error_cls,
+            )
+            return
+
         lock_path = self.minted_store_path.with_name(f"{self.minted_store_path.name}.lock")
         try:
             with file_lock(lock_path):
@@ -283,29 +490,55 @@ class TwoPhaseGuard:
                 "PREVIEW_STORE_ERROR",
                 f"Cannot lock minted preview token store: {exc}",
             ) from exc
-        commit_run_id = str(caller.get("run_id") or "").strip()
-        if not commit_run_id:
-            raise _build_error(
-                self.error_cls,
-                "SAME_TURN_COMMIT_FORBIDDEN",
-                "Formal commit requires a non-empty caller run_id to verify it runs in a new turn after dry-run.",
-                details={"run_id": None},
-            )
         rec = existing.get(self.token_fingerprint(token))
         if isinstance(rec, dict):
-            mint_run_id = str(rec.get("run_id") or "").strip()
-            missing_mint_run = rec.get("missing_run_id") is True or not mint_run_id
-            if missing_mint_run or commit_run_id == mint_run_id:
+            mint_run_id: str | None = str(rec.get("run_id") or "").strip()
+            mint_missing_flag = rec.get("missing_run_id") is True
+        else:
+            mint_run_id = None
+            mint_missing_flag = False
+        _check_same_turn(
+            commit_run_id=commit_run_id,
+            mint_run_id=mint_run_id,
+            mint_missing_flag=mint_missing_flag,
+            require_run_id=self.require_run_id,
+            error_cls=self.error_cls,
+        )
+
+    def _check_not_already_used(self, token: str, *, now_ts: int | None = None) -> None:
+        raw = str(token or "").strip()
+        if self._use_sqlite:
+            tok_hash = hash_preview_token(raw)
+            now = float(time.time() if now_ts is None else now_ts)
+            conn = _sqlite_connect(self.used_store_path, error_cls=self.error_cls)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                _sqlite_prune_expired(conn, now)
+                row = conn.execute(
+                    "SELECT 1 FROM used_tokens WHERE token_hash = ?",
+                    (tok_hash,),
+                ).fetchone()
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise _build_error(
                     self.error_cls,
-                    "SAME_TURN_COMMIT_FORBIDDEN",
-                    "Dry-run preview (commit=false) and formal commit (commit=true) cannot run in the same turn; "
-                    "show the preview to the user and wait for explicit confirmation in a new turn.",
-                    details={"run_id": commit_run_id, "mint_run_id_missing": missing_mint_run},
+                    "PREVIEW_STORE_ERROR",
+                    f"Preview token SQLite store error: {exc}",
+                ) from exc
+            finally:
+                conn.close()
+            if row is not None:
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_ALREADY_USED",
+                    "preview_token has already been consumed; run a fresh dry-run (commit=false) before committing again.",
                 )
+            return
 
-    def _check_not_already_used(self, token: str) -> None:
-        raw = str(token or "").strip()
         lock_path = self.used_store_path.with_name(f"{self.used_store_path.name}.lock")
         try:
             with file_lock(lock_path):
@@ -334,38 +567,68 @@ class TwoPhaseGuard:
         now_ts: int | None = None,
     ) -> tuple[str, int, str, str]:
         """Fast-fail commit guard BEFORE ERP login/SQL: header HMAC, same-turn, and replay checks."""
-        raw_tok = str(token or "").strip()
-        parts = raw_tok.split(".")
-        if (
-            self.known_prefixes is not None
-            and len(parts) == 4
-            and parts[0] in self.known_prefixes
-            and parts[0] != self.prefix
-        ):
-            raise _build_error(
-                self.error_cls,
-                "PREVIEW_MISMATCH",
-                "preview_token was minted for a different tool/flow; run a fresh dry-run preview before committing.",
-            )
+        raw_tok = self._check_cross_prefix(token)
         raw, exp, digest, sig = verify_adapter_preview_header(
             raw_tok,
             expected_prefix=self.prefix,
             now_ts=now_ts,
             error_cls=self.error_cls,
         )
-        self._assert_not_same_turn(raw, caller)
-        self._check_not_already_used(raw)
+        if self._use_sqlite and self.minted_store_path == self.used_store_path:
+            commit_run_id = str(caller.get("run_id") or "").strip()
+            tok_hash = hash_preview_token(raw)
+            now = float(time.time() if now_ts is None else now_ts)
+            conn = _sqlite_connect(self.used_store_path, error_cls=self.error_cls)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                _sqlite_prune_expired(conn, now)
+                mint_row = conn.execute(
+                    "SELECT run_id FROM minted_tokens WHERE token_hash = ?",
+                    (tok_hash,),
+                ).fetchone()
+                used_row = conn.execute(
+                    "SELECT 1 FROM used_tokens WHERE token_hash = ?",
+                    (tok_hash,),
+                ).fetchone()
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_STORE_ERROR",
+                    f"Preview token SQLite store error: {exc}",
+                ) from exc
+            finally:
+                conn.close()
+            _check_same_turn(
+                commit_run_id=commit_run_id,
+                mint_run_id=(str(mint_row[0] or "").strip() if mint_row is not None else None),
+                require_run_id=self.require_run_id,
+                error_cls=self.error_cls,
+            )
+            if used_row is not None:
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_ALREADY_USED",
+                    "preview_token has already been consumed; run a fresh dry-run (commit=false) before committing again.",
+                )
+            return raw, exp, digest, sig
+
+        self._assert_not_same_turn(raw, caller, now_ts=now_ts)
+        self._check_not_already_used(raw, now_ts=now_ts)
         return raw, exp, digest, sig
 
-    def mint(
+    def mint_digest(
         self,
-        payload: dict[str, Any],
+        digest: str,
         caller: dict[str, Any],
         *,
         now_ts: int | None = None,
-    ) -> str:
-        """Mint an HMAC preview token bound to `payload` and record `run_id` for same-turn guarding."""
-        digest = payload_digest(payload)
+    ) -> tuple[str, int]:
+        """Mint an HMAC preview token for a precomputed digest and persist `run_id` metadata."""
         token, exp_ts = mint_adapter_preview_token(
             prefix=self.prefix,
             digest=digest,
@@ -375,6 +638,32 @@ class TwoPhaseGuard:
         )
         run_id = str(caller.get("run_id") or "").strip()
         now = int(time.time()) if now_ts is None else int(now_ts)
+        if self._use_sqlite:
+            tok_hash = hash_preview_token(token)
+            conn = _sqlite_connect(self.minted_store_path, error_cls=self.error_cls)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                _sqlite_prune_expired(conn, float(now))
+                conn.execute(
+                    "INSERT OR REPLACE INTO minted_tokens (token_hash, scope, run_id, expires_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (tok_hash, self.scope, run_id, float(exp_ts)),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_STORE_ERROR",
+                    f"Preview token SQLite store error: {exc}",
+                ) from exc
+            finally:
+                conn.close()
+            return token, int(exp_ts)
+
         cutoff = now - max(self.retention_sec, self.ttl_sec)
         lock_path = self.minted_store_path.with_name(f"{self.minted_store_path.name}.lock")
         try:
@@ -404,7 +693,7 @@ class TwoPhaseGuard:
                     "exp": int(exp_ts),
                 }
                 if not run_id:
-                    # Explicitly mark missing run_id so commit fails closed instead of allowing same-turn self-approval.
+                    # Explicitly mark missing run_id so strict commit fails closed.
                     entry["missing_run_id"] = True
                 cleaned[self.token_fingerprint(token)] = entry
                 atomic_write_json(self.minted_store_path, cleaned)
@@ -414,7 +703,108 @@ class TwoPhaseGuard:
                 "PREVIEW_STORE_ERROR",
                 f"Cannot persist minted preview token metadata: {exc}",
             ) from exc
+        return token, int(exp_ts)
+
+    def mint(
+        self,
+        payload: dict[str, Any],
+        caller: dict[str, Any],
+        *,
+        now_ts: int | None = None,
+    ) -> str:
+        """Mint an HMAC preview token bound to `payload` and record `run_id` for same-turn guarding."""
+        token, _exp_ts = self.mint_digest(payload_digest(payload), caller, now_ts=now_ts)
         return token
+
+    def consume_digest(
+        self,
+        token: str,
+        expected_digest: str,
+        caller: dict[str, Any],
+        *,
+        now_ts: int | None = None,
+    ) -> None:
+        """Re-verify same-turn guard, match `expected_digest`, and consume token atomically."""
+        if self._use_sqlite:
+            raw_tok = self._check_cross_prefix(token)
+            raw, exp_ts, tok_digest, _sig = verify_adapter_preview_header(
+                raw_tok,
+                expected_prefix=self.prefix,
+                now_ts=now_ts,
+                error_cls=self.error_cls,
+            )
+            if not hmac.compare_digest(tok_digest, str(expected_digest)):
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_MISMATCH",
+                    "preview_token does not match the current request payload.",
+                )
+            commit_run_id = str(caller.get("run_id") or "").strip()
+            tok_hash = hash_preview_token(raw)
+            now = float(time.time() if now_ts is None else now_ts)
+            if self.minted_store_path != self.used_store_path:
+                self._assert_not_same_turn(raw, caller, now_ts=now_ts)
+            conn = _sqlite_connect(self.used_store_path, error_cls=self.error_cls)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                _sqlite_prune_expired(conn, now)
+                if self.minted_store_path == self.used_store_path:
+                    mint_row = conn.execute(
+                        "SELECT run_id FROM minted_tokens WHERE token_hash = ?",
+                        (tok_hash,),
+                    ).fetchone()
+                    _check_same_turn(
+                        commit_run_id=commit_run_id,
+                        mint_run_id=(str(mint_row[0] or "").strip() if mint_row is not None else None),
+                        require_run_id=self.require_run_id,
+                        error_cls=self.error_cls,
+                    )
+                conn.execute(
+                    "INSERT INTO used_tokens (token_hash, scope, expires_at) VALUES (?, ?, ?)",
+                    (tok_hash, self.scope, float(exp_ts)),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_ALREADY_USED",
+                    "preview_token has already been consumed; run a fresh dry-run (commit=false) before committing again.",
+                ) from exc
+            except sqlite3.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise _build_error(
+                    self.error_cls,
+                    "PREVIEW_STORE_ERROR",
+                    f"Preview token SQLite store error: {exc}",
+                ) from exc
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+            return
+
+        self._assert_not_same_turn(token, caller, now_ts=now_ts)
+        verify_and_consume_adapter_token(
+            token,
+            expected_prefix=self.prefix,
+            known_prefixes=self.known_prefixes,
+            expected_digest=expected_digest,
+            store_path=self.used_store_path,
+            now_ts=now_ts,
+            retention_sec=self.retention_sec,
+            error_cls=self.error_cls,
+        )
 
     def consume(
         self,
@@ -425,18 +815,44 @@ class TwoPhaseGuard:
         now_ts: int | None = None,
     ) -> None:
         """Re-verify same-turn guard, match canonical payload digest, and consume token atomically."""
-        self._assert_not_same_turn(token, caller)
-        digest = payload_digest(payload)
-        verify_and_consume_adapter_token(
-            token,
-            expected_prefix=self.prefix,
-            known_prefixes=self.known_prefixes,
-            expected_digest=digest,
-            store_path=self.used_store_path,
-            now_ts=now_ts,
-            retention_sec=self.retention_sec,
-            error_cls=self.error_cls,
+        self.consume_digest(token, payload_digest(payload), caller, now_ts=now_ts)
+
+
+def verify_and_consume_preview_token(
+    token: str,
+    *,
+    expected_prefix: str,
+    expected_digest: str,
+    store_path: Path,
+    known_prefixes: tuple[str, ...] | None = None,
+    caller: dict[str, Any] | None = None,
+    require_run_id: bool = False,
+    now_ts: int | None = None,
+    retention_sec: int = 3600,
+    error_cls: Callable[..., Exception] = AdapterError,
+) -> None:
+    """Verify and atomically consume a preview token against either SQLite or legacy JSON store."""
+    if is_sqlite_store_path(store_path):
+        guard = TwoPhaseGuard(
+            prefix=expected_prefix,
+            used_store_path=Path(store_path),
+            known_prefixes=known_prefixes,
+            require_run_id=require_run_id,
+            retention_sec=retention_sec,
+            error_cls=error_cls,
         )
+        guard.consume_digest(token, expected_digest, caller or {}, now_ts=now_ts)
+        return
+    verify_and_consume_adapter_token(
+        token,
+        expected_prefix=expected_prefix,
+        known_prefixes=known_prefixes,
+        expected_digest=expected_digest,
+        store_path=Path(store_path),
+        now_ts=now_ts,
+        retention_sec=retention_sec,
+        error_cls=error_cls,
+    )
 
 
 def require_dm_only(
@@ -543,8 +959,13 @@ __all__ = [
     "append_audit_jsonl",
     "atomic_write_json",
     "configure_utf8_stdio",
+    "default_preview_store_path",
     "file_lock",
+    "hash_preview_token",
+    "is_sqlite_store_path",
     "load_json_dict",
     "require_dm_only",
+    "resolve_preview_store_path",
     "run_exec_cli",
+    "verify_and_consume_preview_token",
 ]

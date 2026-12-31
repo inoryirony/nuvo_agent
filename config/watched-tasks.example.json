@@ -1,0 +1,21 @@
+{
+  "comment": "Copy to D:/work/erp-pilot/watched-tasks.json (or point NUVO_WATCHED_TASKS_FILE at it). Inspected warn-only by scripts/ops/start-pulsar-stack.ps1; never fails the stack exit code.",
+  "schema_note": "Each task entry accepts: name (required Scheduled Task name), max_stale_hours (positive number; warn if LastRunTime is older or never ran), allowed_results (optional integer array; defaults to [0, 267009] where 267009=SCHED_S_TASK_RUNNING).",
+  "tasks": [
+    {
+      "name": "NuVo-Arrival-Diff-Daily",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009]
+    },
+    {
+      "name": "NuVo-Access-Sync",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009]
+    },
+    {
+      "name": "NuVo-OA-Template-Sync",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009]
+    }
+  ]
+}

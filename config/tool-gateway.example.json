@@ -140,6 +140,7 @@
       "timeout_sec": 30
     },
     "printer": {
+      "comment": "In-place script example: D:\\work\\nuvo_agent\\services\\printing\\print_job.ps1",
       "kind": "exec",
       "lock": "print",
       "exposure": "deferred",
@@ -149,7 +150,7 @@
       "cwd": "D:/work/nuvo_agent",
       "discover": true,
       "env": {
-        "DWS_PRINT_SCRIPT": "D:/work/dws-chat-agent/scripts/print_job.ps1",
+        "DWS_PRINT_SCRIPT": "D:/work/nuvo_agent/services/printing/print_job.ps1",
         "DWS_PRINT_SUMATRA_EXE": "env:DWS_PRINT_SUMATRA_EXE",
         "DWS_PRINT_ALLOWED_DIRS": "D:/work/sksoft-erp/exports;D:/work/erp-pilot/robot-inbox",
         "DWS_ERP_EXPORT_DIR": "D:/work/sksoft-erp/exports",
@@ -158,6 +159,7 @@
       "timeout_sec": 150
     },
     "lan_share": {
+      "comment": "In-place script example: D:\\work\\nuvo_agent\\services\\lan_share\\lan_share.py",
       "kind": "exec",
       "lock": "files",
       "exposure": "direct",
@@ -166,7 +168,7 @@
       "discover": true,
       "env": {
         "DWS_LAN_SHARE_CONFIG": "D:/work/lan-share/lan-shares.json",
-        "DWS_LAN_SHARE_SCRIPT": "D:/work/lan-share/lan_share.py",
+        "DWS_LAN_SHARE_SCRIPT": "D:/work/nuvo_agent/services/lan_share/lan_share.py",
         "LAN_SHARE_AUDIT_LOG": "D:/work/lan-share/logs/audit.jsonl",
         "DWS_EXPORT_DELIVER_SCRIPT": "D:/work/sksoft-erp/erpquery/export_deliver.mjs",
         "DWS_CLIENT_ID": "env:DWS_CLIENT_ID",
@@ -189,7 +191,7 @@
       "timeout_sec": 30
     },
     "hardware": {
-      "comment": "Unified hardware service aggregating part_search (3 tools) and ickey (1 tool).",
+      "comment": "Unified hardware service aggregating part_search (3 tools) and ickey (1 tool). In-place ickey script example: D:\\work\\nuvo_agent\\services\\ickey\\ickey_query.py",
       "kind": "exec",
       "lock": "part_search",
       "exposure": "deferred",
@@ -207,7 +209,7 @@
         "JLC_APP_ID": "env:JLC_APP_ID",
         "JLC_ACCESS_KEY": "env:JLC_ACCESS_KEY",
         "JLC_SECRET_KEY": "env:JLC_SECRET_KEY",
-        "DWS_ICKEY_QUERY_SCRIPT": "D:/work/ickey/ickeyquery/ickey_query.py",
+        "DWS_ICKEY_QUERY_SCRIPT": "D:/work/nuvo_agent/services/ickey/ickey_query.py",
         "DWS_ICKEY_WECOM_MAP": "D:/work/ickey/ickey-wecom-map.json",
         "DWS_ICKEY_EXPORT_DIR": "D:/work/ickey/exports",
         "DWS_EXPORT_DELIVER_SCRIPT": "D:/work/sksoft-erp/erpquery/export_deliver.mjs",
@@ -266,6 +268,71 @@
         "NUVO_BROWSER_PORT": "18924"
       },
       "timeout_sec": 180
+    },
+    "web_search": {
+      "comment": "DeepSeek public web search & fetch gateway service (SSRF-guarded, API key kept in gateway env).",
+      "kind": "exec",
+      "lock": "web_search",
+      "exposure": "direct",
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/web/web_search_service.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "DEEPSEEK_API_KEY": "env:DEEPSEEK_API_KEY"
+      },
+      "timeout_sec": 45
+    },
+    "engram_memory": {
+      "comment": "Three-layer Engram memory gateway service (identity pinned from trusted caller; blocks transient permission writes).",
+      "kind": "exec",
+      "lock": "engram_memory",
+      "exposure": "direct",
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/memory/engram_memory_service.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "ENGRAM_ERP_MCP_SCRIPT": "D:/work/nuvo_agent/services/sksoft_erp/engram-erp-mcp.mjs",
+        "DWS_AGENT_CONFIG": "D:/work/sksoft-erp/prompt/erp-agent-config.json",
+        "NUVO_PERMISSIONS_FILE": "D:/work/erp-pilot/permissions.json",
+        "DWS_ERP_WECOM_MAP": "D:/work/sksoft-erp/erp-wecom-map.json",
+        "DWS_ERP_QUERY_SCRIPT": "D:/work/sksoft-erp/erpquery/erp_query.py"
+      },
+      "timeout_sec": 45
+    },
+    "audio_transcribe": {
+      "comment": "Local Qwen3-ASR audio transcription gateway service (non-owner strictly confined to caller lane_dir).",
+      "kind": "exec",
+      "lock": "audio_transcribe",
+      "exposure": "direct",
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/media/audio_transcribe_service.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "PULSAR_LOCAL_ASR_URL": "http://127.0.0.1:8826/api/local/transcribe",
+        "PULSAR_LOCAL_ASR_KEY": "env:PULSAR_LOCAL_ASR_KEY",
+        "PULSAR_LOCAL_ASR_TOKEN": "env:PULSAR_LOCAL_ASR_TOKEN"
+      },
+      "timeout_sec": 150
+    },
+    "deliver_file": {
+      "comment": "Safe chat file delivery gateway service reusing export_deliver.mjs and permissions.json SSOT.",
+      "kind": "exec",
+      "lock": "deliver_file",
+      "exposure": "direct",
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/files/deliver_file_service.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "env": {
+        "DWS_EXPORT_DELIVER_SCRIPT": "D:/work/sksoft-erp/erpquery/export_deliver.mjs",
+        "DWS_ERP_EXPORT_DIR": "D:/work/sksoft-erp/exports",
+        "DWS_QMS_EXPORT_DIR": "D:/work/kustom-qms/exports",
+        "DWS_ERP_QUERY_SCRIPT": "D:/work/sksoft-erp/erpquery/erp_query.py",
+        "NUVO_PERMISSIONS_FILE": "D:/work/erp-pilot/permissions.json",
+        "DWS_ERP_WECOM_MAP": "D:/work/sksoft-erp/erp-wecom-map.json",
+        "DWS_CLIENT_ID": "env:DWS_CLIENT_ID",
+        "DWS_CLIENT_SECRET": "env:DWS_CLIENT_SECRET"
+      },
+      "timeout_sec": 150
     },
     "dws_workspace": {
       "comment": "ToolGatewayServer maps 'python' to sys.executable and injects Pulsar's PYTHONPATH automatically.",

@@ -25,9 +25,12 @@ from adapters._common import decode_ps_bytes  # noqa: E402
 from adapters._export_deliver import (  # noqa: E402
     build_safe_subprocess_env,
     deliver_export_file,
-    is_bare_id_allowed_for_channel,
     normalize_chat_type,
-    parse_caller_identity,
+)
+from adapters._identity import (  # noqa: E402
+    caller_identity as _id_caller_identity,
+    lookup_erp_in_permissions,
+    map_candidates as _id_map_candidates,
 )
 from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
@@ -179,31 +182,11 @@ def _feature_enabled(name: str) -> bool:
 
 def _caller_identity(caller: dict[str, Any]) -> tuple[str, str, str]:
     """Return `(channel, raw_contact_id, bare_contact_id)` strictly from gateway `caller`."""
-    raw = str(caller.get("contact_id") or "").strip()
-    if not raw:
-        raw = str(caller.get("principal") or "").strip()
-    if not raw:
-        ch = str(caller.get("channel") or "dws").strip().lower() or "dws"
-        return ("dws" if ch == "dingtalk" else ch), "", ""
-    try:
-        channel, bare = parse_caller_identity({**caller, "contact_id": raw})
-    except ValueError as exc:
-        raise AdapterError("CHANNEL_MISMATCH", str(exc)) from exc
-    return channel, raw, bare
+    return _id_caller_identity(caller)
 
 
 def _map_candidates(channel: str, raw_cid: str, bare_cid: str) -> list[str]:
-    candidates: list[str] = []
-    if bare_cid:
-        candidates.append(f"{channel}:{bare_cid}")
-    if raw_cid and raw_cid != bare_cid and ":" in raw_cid:
-        pref = raw_cid.split(":", 1)[0].strip().lower()
-        norm_pref = "dws" if pref == "dingtalk" else pref
-        if norm_pref == channel:
-            candidates.append(raw_cid)
-    if is_bare_id_allowed_for_channel(channel, bare_cid):
-        candidates.append(bare_cid)
-    return list(dict.fromkeys(c for c in candidates if c))
+    return _id_map_candidates(channel, raw_cid, bare_cid)
 
 
 def _wecom_map_path(script_path: Path) -> Path:
@@ -226,6 +209,16 @@ def _resolve_query_identity(
     channel, raw_cid, bare_cid = _caller_identity(caller)
     map_path = _wecom_map_path(script_path)
     candidates = _map_candidates(channel, raw_cid, bare_cid)
+
+    lookup_id = f"{channel}:{bare_cid}" if bare_cid else raw_cid
+    if lookup_id:
+        perm_hit = lookup_erp_in_permissions(
+            lookup_id,
+            db,
+            default_candidates=(script_path.resolve().parent.parent.parent / "erp-pilot" / "permissions.json",),
+        )
+        if perm_hit is not None:
+            return lookup_id, perm_hit[0]
 
     if map_path.is_file() and candidates:
         try:
@@ -337,6 +330,7 @@ def _validate_bool(name: str, raw: Any, *, default: bool = False) -> bool:
 
 _QUERY_ENV_KEYS: tuple[str, ...] = (
     "NUVO_PERMISSIONS_FILE",
+    "DWS_PERMISSIONS_FILE",
     "DWS_ERP_WECOM_MAP",
     "DWS_AGENT_CONFIG",
     "DWS_ERP_PIPE_PATH",

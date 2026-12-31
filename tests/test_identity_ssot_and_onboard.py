@@ -776,3 +776,247 @@ def test_bare_string_erp_rejected_upgraded_and_matches_erp_cli_contract(
     ok, msg = perm_flow_mod.bind("999001", "909001", "bad_op", note="deny")
     assert ok is False and "格式异常" in msg
     assert json.loads(perm_file.read_text(encoding="utf-8"))["identities"]["BAD_ERP"]["accounts"]["erp"] == ["bad"]
+
+
+def test_shared_identity_ssot_python_and_engram_canonical_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate `adapters/_identity.py`, migrated adapters, and `engram-erp-lib.mjs` `canonicalId`."""
+    import os
+    import shutil
+    import subprocess
+
+    from adapters import _identity as id_mod
+    from adapters._two_phase import AdapterError
+    from adapters.erp import _erp_cli as erp_cli, erp_kit_check, erp_perm, erp_query
+    from adapters.qms import qms_query_adapter
+
+    perm_file = tmp_path / "permissions.json"
+    erp_map = tmp_path / "erp-wecom-map.json"
+    qms_map = tmp_path / "qms-wecom-map.json"
+    cfg_file = tmp_path / "erp-agent-config.json"
+    q_script = tmp_path / "erp_query.py"
+    qms_script = tmp_path / "qms_query.py"
+    q_script.write_text("# stub\n", encoding="utf-8")
+    qms_script.write_text("# stub\n", encoding="utf-8")
+    cfg_file.write_text(
+        json.dumps({"admin": {"bh": "mll", "dingtalk_ids": [], "wecom_ids": []}, "paths": {"root": str(tmp_path)}}),
+        encoding="utf-8",
+    )
+
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "ALICE": {
+                    "ids": ["dws:100001", "wecom:wob_alice001"],
+                    "name": "AliceSSOT",
+                    "accounts": {
+                        "erp": {"newnuvo": "al_nv", "hangka": "al_hk"},
+                        "qms": {"nuvo": "AliceQMS", "hangka": "AliceQmsHk"},
+                    },
+                },
+                "STR_USER": {
+                    "ids": ["dws:100002"],
+                    "accounts": {"erp": "str_op", "qms": "StrQMS"},
+                },
+                "REVOKED": {
+                    "ids": ["dws:100003"],
+                    "accounts": {"erp": None, "qms": None},
+                },
+                "ASK_USER": {
+                    "ids": ["dws:100004"],
+                    "accounts": {"erp": {"newnuvo": "ask"}},
+                },
+                "ALIAS_ONLY": ["wecom:wob_alias001", "dws:100005"],
+                "BH_ONLY_DT": {
+                    "ids": ["dws:100006"],
+                    "accounts": {"erp": {"newnuvo": "bh_shared"}},
+                },
+                "BH_ONLY_WECOM": {
+                    "ids": ["wecom:wob_bh001"],
+                    "accounts": {"erp": {"newnuvo": "bh_shared"}},
+                },
+                "DUP_A": {"ids": ["dws:100009"], "accounts": {"erp": "op_a"}},
+                "DUP_B": {"ids": ["dws:100009"], "accounts": {"erp": "op_b"}},
+                "LEGACY_NO_WOB": {"ids": ["dws:100010"], "accounts": {"erp": {"newnuvo": "leg_op"}}},
+                "AMBIG_MAP_DT": {"ids": ["dws:100011"], "accounts": {"erp": {"newnuvo": "dup_bh"}}},
+                "SEC_DB_ONLY": {"ids": ["dws:100012"], "accounts": {"erp": {"newnuvo": "own_nv", "hangka": "al_nv"}}},
+                "WE_NON_WOB": {"ids": ["dws:abc123"], "accounts": {"erp": {"newnuvo": "dt_abc"}}},
+            }
+        },
+    )
+    _write_json(
+        erp_map,
+        {
+            "by_wecom_id": {
+                "dws:100001": {"bh": "stale_map_bh"},
+                "dws:100003": {"bh": "revoked_map_bh"},
+                "dws:100005": {"bh": "alias_map_bh"},
+                "dws:200001": {"bh": "fallback_bridge_bh"},
+                "200002": {"bh": "map_only_dt"},
+                "200003": {"bh": "dup_bh"},
+                "wob_maponly01": {"bh": "map_only_dt"},
+                "wob_legacy01": {"bh": "leg_op"},
+                "wob_dup_a": {"bh": "dup_bh"},
+                "wob_dup_b": {"bh": "dup_bh"},
+            }
+        },
+    )
+    _write_json(
+        qms_map,
+        {
+            "by_wecom_id": {
+                "dws:100001": {"name": "StaleQmsMap"},
+                "dws:200001": {"name": "FallbackQmsMap"},
+            }
+        },
+    )
+
+    monkeypatch.delenv("NUVO_PERMISSIONS_FILE", raising=False)
+    monkeypatch.setenv("DWS_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("NUVO_ERP_WECOM_MAP", str(erp_map))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(erp_map))
+    monkeypatch.setenv("DWS_QMS_WECOM_MAP", str(qms_map))
+    monkeypatch.setenv("DWS_AGENT_CONFIG", str(cfg_file))
+
+    # 1) Priority: caller > permissions.json (via DWS_PERMISSIONS_FILE alias) > legacy map
+    assert (
+        id_mod.resolve_erp_operator(
+            {"contact_id": "dws:100001", "accounts": {"erp": {"newnuvo": "caller_op"}}},
+            "newnuvo",
+        )
+        == "caller_op"
+    )
+    assert id_mod.resolve_erp_operator({"contact_id": "dws:100001"}, "newnuvo") == "al_nv"
+    assert id_mod.resolve_erp_operator({"contact_id": "dws:100001"}, "hangka") == "al_hk"
+    assert id_mod.resolve_erp_operator({"contact_id": "dws:100005"}, "newnuvo") == "alias_map_bh"
+    assert id_mod.resolve_erp_operator({"contact_id": "dws:200001"}, "newnuvo") == "fallback_bridge_bh"
+
+    # Flat legacy map compatibility
+    flat_map = tmp_path / "flat-map.json"
+    _write_json(flat_map, {"dws:300001": {"newnuvo": "flat_op"}})
+    assert (
+        id_mod.resolve_erp_operator(
+            {"contact_id": "dws:300001"},
+            "newnuvo",
+            permissions_path="",
+            wecom_map_path=flat_map,
+        )
+        == "flat_op"
+    )
+
+    # Dict identity in SSOT fails closed (no resurrection from stale legacy map)
+    for bad_id in ("dws:100003", "dws:100004"):
+        with pytest.raises(AdapterError) as exc_erp:
+            id_mod.resolve_erp_operator({"contact_id": bad_id}, "newnuvo")
+        assert exc_erp.value.code == "UNBOUND_ERP_ACCOUNT"
+    with pytest.raises(AdapterError) as exc_dup:
+        id_mod.resolve_erp_operator({"contact_id": "dws:100009"}, "newnuvo")
+    assert exc_dup.value.code == "IDENTITY_CONFLICT"
+
+    # QMS priority + label resolution
+    assert (
+        id_mod.resolve_qms_operator(
+            {"contact_id": "dws:100001", "accounts": {"qms": {"nuvo": "CallerQMS"}}},
+            "nuvo",
+        )
+        == ("CallerQMS", "CallerQMS")
+    )
+    assert id_mod.resolve_qms_operator({"contact_id": "dws:100001"}, "hangka") == ("AliceQmsHk", "AliceQMS")
+    assert id_mod.resolve_qms_operator({"contact_id": "dws:100002"}, "nuvo") == ("StrQMS", "StrQMS")
+    with pytest.raises(AdapterError) as exc_qms_hk:
+        id_mod.resolve_qms_operator({"contact_id": "dws:100002"}, "hangka")
+    assert exc_qms_hk.value.code == "UNBOUND_QMS_ACCOUNT"
+    assert id_mod.resolve_qms_operator({"contact_id": "dws:200001"}, "nuvo") == ("FallbackQmsMap", "FallbackQmsMap")
+    assert qms_query_adapter._operator_label("dws", "100001", qms_script) == "AliceQMS"
+    assert qms_query_adapter._operator_label("dws", "200001", qms_script) == "FallbackQmsMap"
+
+    # 2) Migrated ERP read sites honor permissions.json over stale map and fail closed when revoked
+    assert erp_cli.resolve_erp_bh({"principal": "dws:100001"}, "hangka") == "al_hk"
+    assert erp_query._resolve_query_identity({"contact_id": "dws:100001"}, q_script, "hangka") == ("dws:100001", "al_hk")
+    assert erp_query._resolve_query_identity({"contact_id": "dws:200001"}, q_script, "newnuvo") == ("dws:200001", "fallback_bridge_bh")
+    with pytest.raises(AdapterError):
+        erp_query._resolve_query_identity({"contact_id": "dws:100003"}, q_script, "newnuvo")
+    assert erp_perm._resolve_effective_wecom_id({"contact_id": "dws:100001"}, q_script) == ("100001", "al_nv")
+    assert erp_perm._resolve_effective_wecom_id({"contact_id": "dws:100003"}, q_script) == ("100003", "")
+    assert erp_perm._resolve_effective_wecom_id({"contact_id": "dws:200001"}, q_script) == ("200001", "fallback_bridge_bh")
+    kit_cfg = erp_kit_check._load_config()
+    assert erp_kit_check._resolve_operator_bh({"contact_id": "dws:100001"}, kit_cfg, "hangka") == ("al_hk", False)
+    assert erp_kit_check._resolve_operator_bh({"contact_id": "dws:200001"}, kit_cfg, "newnuvo") == ("fallback_bridge_bh", False)
+
+    # P2-1: non-wob_ wecom: prefix must not match dws: candidates
+    assert id_mod.perm_id_candidates("wecom:abc123") == {"abc123", "wecom:abc123"}
+    assert "dws:abc123" not in id_mod.perm_id_candidates("wecom:abc123")
+    assert id_mod.perm_id_candidates("wecom:wob_abc") == {"wob_abc", "wecom:wob_abc", "dws:wob_abc"}
+
+    # NUVO_PERMISSIONS_FILE="" explicitly disables SSOT even when DWS_PERMISSIONS_FILE is set
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", "")
+    assert id_mod.resolve_erp_operator({"contact_id": "dws:100001"}, "newnuvo") == "stale_map_bh"
+
+    # 3) engram-erp-lib.mjs canonicalId: preserves INDIVIDUAL:wob_* continuity via permissions.json + map fallback
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    engram_home = tmp_path / "engram-home"
+    engram_home.mkdir()
+    shutil.copy2(erp_map, engram_home / "erp-wecom-map.json")
+    lib_uri = (REPO_ROOT / "services" / "sksoft_erp" / "engram-erp-lib.mjs").as_uri()
+    js = (
+        f"import {{ canonicalId }} from {json.dumps(lib_uri)};\n"
+        "console.log(JSON.stringify({\n"
+        "  aliceBare: canonicalId('100001'),\n"
+        "  alicePrefixed: canonicalId('dws:100001'),\n"
+        "  bhReverse: canonicalId('100006'),\n"
+        "  permToMapBh: canonicalId('100010'),\n"
+        "  ambigPermToMapBh: canonicalId('100011'),\n"
+        "  ambigMapFallback: canonicalId('200003'),\n"
+        "  secDbNoCross: canonicalId('100012'),\n"
+        "  wecomUnlisted: canonicalId('wecom:wob_unlisted99'),\n"
+        "  wecomNonWobNoCross: canonicalId('wecom:abc123'),\n"
+        "  dupSafe: canonicalId('100009'),\n"
+        "  mapFallback: canonicalId('200002'),\n"
+        "  wobSelf: canonicalId('wob_alice001'),\n"
+        "}));\n"
+    )
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", js],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "ENGRAM_ERP_HOME": str(engram_home),
+            "DWS_PERMISSIONS_FILE": str(perm_file),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout)
+    assert out["aliceBare"] == "wob_alice001"
+    assert out["alicePrefixed"] == "wob_alice001"
+    assert out["bhReverse"] == "wob_bh001"
+    assert out["permToMapBh"] == "wob_legacy01"
+    assert out["ambigPermToMapBh"] == "100011"
+    assert out["ambigMapFallback"] == "200003"
+    assert out["secDbNoCross"] == "100012"
+    assert out["wecomUnlisted"] == "wob_unlisted99"
+    assert out["wecomNonWobNoCross"] == "wecom:abc123"
+    assert out["dupSafe"] == "100009"
+    assert out["mapFallback"] == "wob_maponly01"
+    assert out["wobSelf"] == "wob_alice001"
+
+    # Without permissions file, canonicalId smoothly falls back to erp-wecom-map.json and strips wecom:wob_*
+    proc_fb = subprocess.run(
+        [
+            node,
+            "--input-type=module",
+            "-e",
+            f"import {{ canonicalId }} from {json.dumps(lib_uri)};"
+            "console.log(JSON.stringify({ map: canonicalId('200002'), wob: canonicalId('wecom:wob_unlisted99') }));",
+        ],
+        env={"PATH": os.environ.get("PATH", ""), "ENGRAM_ERP_HOME": str(engram_home)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(proc_fb.stdout) == {"map": "wob_maponly01", "wob": "wob_unlisted99"}

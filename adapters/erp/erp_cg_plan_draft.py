@@ -40,7 +40,9 @@ from adapters._two_phase import (  # noqa: E402
     AdapterError,
     TwoPhaseGuard,
     append_audit_jsonl,
+    is_sqlite_store_path,
     require_dm_only,
+    resolve_preview_store_path,
     run_exec_cli,
 )
 from adapters.erp._erp_cli import (  # noqa: E402
@@ -198,10 +200,17 @@ def _state_path(env_key: str, filename: str) -> Path:
 
 
 def _build_guard() -> TwoPhaseGuard:
+    used_path = resolve_preview_store_path("NUVO_ERP_CG_PLAN_USED_STORE")
+    minted_raw = str(os.environ.get("NUVO_ERP_CG_PLAN_MINTED_STORE") or "").strip()
+    minted_path = (
+        Path(minted_raw)
+        if minted_raw
+        else (used_path if is_sqlite_store_path(used_path) else used_path.with_name(f"{used_path.stem}.minted.json"))
+    )
     return TwoPhaseGuard(
         prefix=PREVIEW_PREFIX,
-        used_store_path=_state_path("NUVO_ERP_CG_PLAN_USED_STORE", "cg-plan-used-tokens.json"),
-        minted_store_path=_state_path("NUVO_ERP_CG_PLAN_MINTED_STORE", "cg-plan-minted-tokens.json"),
+        used_store_path=used_path,
+        minted_store_path=minted_path,
         known_prefixes=(PREVIEW_PREFIX, "pplan", "pmrp", "ppoc", "p2001", "pstock"),
     )
 

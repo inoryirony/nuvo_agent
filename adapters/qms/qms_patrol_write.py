@@ -33,18 +33,19 @@ if _REPO_ROOT not in sys.path:
 
 from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
-    mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
     verify_adapter_preview_header as _shared_verify_preview_header,
-    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
 from adapters._tool_compat import (  # noqa: E402
     is_reparse_or_symlink as _shared_is_reparse_or_symlink,
 )
+from adapters._two_phase import (  # noqa: E402
+    TwoPhaseGuard,
+    resolve_preview_store_path,
+)
 from adapters.qms._qms_common import (  # noqa: E402
     require_dm_only as _shared_require_dm_only,
     resolve_qms_operator as _shared_resolve_qms_operator,
-    resolve_qms_state_path as _shared_resolve_qms_state_path,
 )
 from adapters.qms._template_validator import (  # noqa: E402
     TemplateValidationError,
@@ -262,10 +263,34 @@ def _allowed_source_dirs(caller: dict[str, Any] | None = None) -> tuple[str, ...
     return tuple(out)
 
 
+_KNOWN_PREVIEW_PREFIXES = (
+    "ppat",
+    "pproc",
+    "ptrk",
+    "pqa",
+    "pqt",
+    "pqaa",
+    "pqau",
+    "pplan",
+    "ppoc",
+    "pmrp",
+    "pstock",
+    "p2001",
+)
+
+
 def _replay_store_path() -> Path:
-    return _shared_resolve_qms_state_path(
-        "nuvo_qms_patrol_used_tokens.sqlite3",
-        env_override="NUVO_QMS_PATROL_REPLAY_DB",
+    return resolve_preview_store_path("NUVO_QMS_PATROL_REPLAY_DB")
+
+
+def _make_guard() -> TwoPhaseGuard:
+    return TwoPhaseGuard(
+        prefix=PREVIEW_PREFIX,
+        used_store_path=_replay_store_path(),
+        ttl_sec=PREVIEW_TTL_SEC,
+        known_prefixes=_KNOWN_PREVIEW_PREFIXES,
+        require_run_id=False,
+        error_cls=AdapterError,
     )
 
 
@@ -387,12 +412,7 @@ def _mint_preview_token(*, caller: dict[str, Any], inspector: str, payload: dict
         "payload": payload,
     }
     digest = _shared_payload_digest(canonical)
-    return _shared_mint_preview_token(
-        prefix=PREVIEW_PREFIX,
-        digest=digest,
-        ttl_sec=PREVIEW_TTL_SEC,
-        error_cls=lambda code, msg: AdapterError(code, msg),
-    )
+    return _make_guard().mint_digest(digest, caller)
 
 
 def _verify_preview_header(token: str) -> None:
@@ -419,13 +439,7 @@ def _verify_and_consume_preview_token(
         "payload": payload,
     }
     digest = _shared_payload_digest(canonical)
-    _shared_verify_and_consume_token(
-        token,
-        expected_prefix=PREVIEW_PREFIX,
-        expected_digest=digest,
-        store_path=_replay_store_path(),
-        error_cls=lambda code, msg: AdapterError(code, msg),
-    )
+    _make_guard().consume_digest(token, digest, caller)
 
 
 def _is_windows_style_path(p: str) -> bool:

@@ -32,6 +32,9 @@ LOCK_NAME = "browser"
 _MAX_TEXT_CHARS = 28_000
 _MAX_SAVED_SNAPS = 20
 _MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_MAX_MCP_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_MCP_IMAGES = 8
+_ALLOWED_MCP_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _MAX_TIMEOUT_MS = 165_000
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -201,7 +204,61 @@ def _ensure_daemon_capability(*, need_web_secrets: bool = False, need_eval_args:
         )
 
 
-def _compact_snapshot_result(data: dict[str, Any], heading: str = "") -> dict[str, Any]:
+def _mcp_content_enabled(params: dict[str, Any] | None = None) -> bool:
+    if isinstance(params, dict) and "include_mcp_content" in params and params["include_mcp_content"] is not None:
+        return bool(params["include_mcp_content"])
+    raw = str(os.environ.get("NUVO_BROWSER_MCP_CONTENT") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _sniff_image_mime(img_bytes: bytes) -> str:
+    if img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if img_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if img_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(img_bytes) >= 12 and img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _build_mcp_image_block(raw_b64: str, *, default_mime: str = "") -> dict[str, str] | None:
+    _ = default_mime
+    if not raw_b64 or not isinstance(raw_b64, str):
+        return None
+    payload = raw_b64.strip()
+    if payload.startswith("data:") and "," in payload:
+        _header, payload = payload.split(",", 1)
+    compact = "".join(payload.split())
+    if not compact or len(compact) > ((_MAX_MCP_IMAGE_BYTES + 2) // 3) * 4:
+        return None
+    try:
+        img_bytes = base64.b64decode(compact, validate=True)
+    except Exception:
+        return None
+    if not img_bytes or len(img_bytes) > _MAX_MCP_IMAGE_BYTES:
+        return None
+    final_mime = _sniff_image_mime(img_bytes)
+    if final_mime not in _ALLOWED_MCP_IMAGE_MIMES:
+        return None
+    return {"type": "image", "data": compact, "mimeType": final_mime}
+
+
+def _attach_mcp_content(out: dict[str, Any], image_blocks: list[dict[str, str]]) -> dict[str, Any]:
+    if not image_blocks:
+        return out
+    summary_text = json.dumps(out, ensure_ascii=False)
+    out["_mcp_content"] = [{"type": "text", "text": summary_text}, *image_blocks[:_MAX_MCP_IMAGES]]
+    return out
+
+
+def _compact_snapshot_result(
+    data: dict[str, Any],
+    heading: str = "",
+    *,
+    include_mcp_content: bool = True,
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "ok": True,
         "heading": heading or None,
@@ -217,27 +274,53 @@ def _compact_snapshot_result(data: dict[str, Any], heading: str = "") -> dict[st
         "elements": data.get("elements") or [],
         "text_excerpt": str(data.get("text_excerpt") or "").strip()[:2500],
     }
+    image_blocks: list[dict[str, str]] = []
     b64 = data.get("screenshot_jpeg_b64")
     if isinstance(b64, str) and b64:
         snap_path = _save_b64_image(b64, prefix="gw_snap", ext="jpg")
         if snap_path:
             out["screenshot_path"] = snap_path
             out["screenshot_hint"] = "如需查看标注截图（红标数字与 @eN 对应），请用 read 工具读取 screenshot_path。"
-    return {k: v for k, v in out.items() if v is not None}
+        if include_mcp_content:
+            block = _build_mcp_image_block(b64, default_mime="image/jpeg")
+            if block is not None:
+                image_blocks.append(block)
+    result = {k: v for k, v in out.items() if v is not None}
+    if include_mcp_content and image_blocks:
+        return _attach_mcp_content(result, image_blocks)
+    return result
 
 
-def _compact_captcha_result(data: dict[str, Any]) -> dict[str, Any]:
+def _compact_captcha_result(
+    data: dict[str, Any],
+    *,
+    include_mcp_content: bool = True,
+) -> dict[str, Any]:
     out = dict(data)
+    image_blocks: list[dict[str, str]] = []
+
+    def _collect_mcp_image(raw: Any, default_mime: str) -> None:
+        if not include_mcp_content or len(image_blocks) >= _MAX_MCP_IMAGES:
+            return
+        if isinstance(raw, str) and raw:
+            block = _build_mcp_image_block(raw, default_mime=default_mime)
+            if block is not None:
+                image_blocks.append(block)
+
     raw_b64 = out.pop("image_png_b64", None)
     if not out.get("saved_path") and isinstance(raw_b64, str) and raw_b64:
         saved = _save_b64_image(raw_b64, prefix="gw_captcha", ext="png")
         if saved:
             out["saved_path"] = saved
+    _collect_mcp_image(raw_b64, "image/png")
+
     raw_orig_b64 = out.pop("raw_png_b64", None)
     if not out.get("raw_saved_path") and isinstance(raw_orig_b64, str) and raw_orig_b64:
         raw_saved = _save_b64_image(raw_orig_b64, prefix="gw_captcha_raw", ext="png")
         if raw_saved:
             out["raw_saved_path"] = raw_saved
+    _collect_mcp_image(raw_orig_b64, "image/png")
+
     raw_chars = out.get("chars")
     if isinstance(raw_chars, list):
         compact_chars: list[dict[str, Any]] = []
@@ -251,14 +334,19 @@ def _compact_captcha_result(data: dict[str, Any]) -> dict[str, Any]:
                 cpath = _save_b64_image(cb64, prefix=f"gw_ocr_{idx}", ext="png")
                 if cpath:
                     item["saved_path"] = cpath
+            _collect_mcp_image(cb64, "image/png")
             compact_chars.append(item)
         out["chars"] = compact_chars
-    if isinstance(out.get("screenshot_jpeg_b64"), str) and out["screenshot_jpeg_b64"]:
-        snap = _save_b64_image(out.pop("screenshot_jpeg_b64"), prefix="gw_captcha_snap", ext="jpg")
+
+    snap_b64 = out.pop("screenshot_jpeg_b64", None)
+    if isinstance(snap_b64, str) and snap_b64:
+        snap = _save_b64_image(snap_b64, prefix="gw_captcha_snap", ext="jpg")
         if snap:
             out["screenshot_path"] = snap
-    else:
-        out.pop("screenshot_jpeg_b64", None)
+        _collect_mcp_image(snap_b64, "image/jpeg")
+
+    if include_mcp_content and image_blocks:
+        return _attach_mcp_content(out, image_blocks)
     return out
 
 
@@ -295,6 +383,7 @@ def describe_tools() -> dict[str, Any]:
                         "profile": {"type": "string", "description": "持久化 Profile 名称，默认 'default'"},
                         "new_tab": {"type": "boolean", "description": "是否新建标签页打开，默认 false"},
                         "include_screenshot": {"type": "boolean", "description": "是否保存标注截图供 read 查看，默认 true"},
+                        "include_mcp_content": {"type": "boolean", "description": "是否在返回值中附带 _mcp_content base64 图片块，默认随 NUVO_BROWSER_MCP_CONTENT 开启"},
                         "close_browser": {"type": "boolean", "description": "设为 true 时安全关闭浏览器并保存 Cookie"},
                     },
                 },
@@ -309,6 +398,7 @@ def describe_tools() -> dict[str, Any]:
                     "properties": {
                         "tab_index": {"type": "integer"},
                         "include_screenshot": {"type": "boolean"},
+                        "include_mcp_content": {"type": "boolean"},
                         "annotate": {"type": "boolean"},
                         "max_elements": {"type": "integer"},
                     },
@@ -363,6 +453,7 @@ def describe_tools() -> dict[str, Any]:
                         "wait_ms": {"type": "integer"},
                         "tab_index": {"type": "integer"},
                         "include_screenshot": {"type": "boolean"},
+                        "include_mcp_content": {"type": "boolean"},
                     },
                 },
             },
@@ -424,6 +515,7 @@ def describe_tools() -> dict[str, Any]:
                         "profile": {"type": "string"},
                         "tab_index": {"type": "integer"},
                         "include_screenshot": {"type": "boolean"},
+                        "include_mcp_content": {"type": "boolean"},
                     },
                 },
             },
@@ -439,6 +531,7 @@ def describe_tools() -> dict[str, Any]:
                         "image_b64": {"type": "string"},
                         "profile": {"type": "string"},
                         "tab_index": {"type": "integer"},
+                        "include_mcp_content": {"type": "boolean"},
                     },
                 },
             },
@@ -473,15 +566,25 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     params = dict(args) if isinstance(args, dict) else {}
 
     if action == "browser_open":
+        want_mcp = _mcp_content_enabled(params)
+        params.pop("include_mcp_content", None)
         if params.get("close_browser"):
             _daemon_post("/close", {"shutdown": False})
             return {"ok": True, "closed": True, "message": "已关闭轨道 A 浏览器并保存持久化 Profile 状态。"}
-        return _compact_snapshot_result(_daemon_post("/open", params), "【轨道 A 持久化有头浏览器已就绪】")
+        return _compact_snapshot_result(
+            _daemon_post("/open", params),
+            "【轨道 A 持久化有头浏览器已就绪】",
+            include_mcp_content=want_mcp,
+        )
 
     if action == "browser_snapshot":
-        return _compact_snapshot_result(_daemon_post("/snapshot", params))
+        want_mcp = _mcp_content_enabled(params)
+        params.pop("include_mcp_content", None)
+        return _compact_snapshot_result(_daemon_post("/snapshot", params), include_mcp_content=want_mcp)
 
     if action == "browser_act":
+        want_mcp = _mcp_content_enabled(params)
+        params.pop("include_mcp_content", None)
         act_name = str(params.get("action") or "").strip()
         if not act_name:
             raise AdapterError("INVALID_REQUEST", "browser_act requires 'action'.")
@@ -493,7 +596,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 raise AdapterError("INVALID_RESPONSE", "missing secrets array from /act list_secrets")
             return {"ok": True, "count": len(data["secrets"]), "secrets": data["secrets"]}
         heading = "【安全凭证填充完成】" if act_name == "fill_secret" else f"【动作完成: {act_name}】"
-        return _compact_snapshot_result(data, heading)
+        return _compact_snapshot_result(data, heading, include_mcp_content=want_mcp)
 
     if action == "browser_extract":
         return _truncate_payload(_daemon_post("/extract", params))
@@ -502,15 +605,25 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         return _truncate_payload(_daemon_post("/network", params))
 
     if action == "browser_captcha":
+        want_mcp = _mcp_content_enabled(params)
+        params.pop("include_mcp_content", None)
         body = dict(params)
         if body.get("tab_index") is None:
             body["tab_index"] = 0
         raw_to = _parse_timeout_ms(params.get("timeout_ms"), default_ms=0) if params.get("timeout_ms") else 0
         to_s = min(170.0, raw_to / 1000.0 + 20.0) if raw_to > 0 else 90.0
-        return _compact_captcha_result(_daemon_post("/captcha", body, timeout_sec=to_s))
+        return _compact_captcha_result(
+            _daemon_post("/captcha", body, timeout_sec=to_s),
+            include_mcp_content=want_mcp,
+        )
 
     if action == "browser_ocr":
-        return _compact_captcha_result(_daemon_post("/ocr", params, timeout_sec=60.0))
+        want_mcp = _mcp_content_enabled(params)
+        params.pop("include_mcp_content", None)
+        return _compact_captcha_result(
+            _daemon_post("/ocr", params, timeout_sec=60.0),
+            include_mcp_content=want_mcp,
+        )
 
     if action == "browser_script":
         src = str(params.get("js") or "").strip()

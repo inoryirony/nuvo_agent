@@ -47,12 +47,14 @@ if _REPO_ROOT not in sys.path:
 from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
-    mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
-    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
 )
 from adapters._tool_compat import (  # noqa: E402
     is_reparse_or_symlink as _shared_is_reparse_or_symlink,
+)
+from adapters._two_phase import (  # noqa: E402
+    TwoPhaseGuard,
+    resolve_preview_store_path,
 )
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
@@ -2904,11 +2906,35 @@ def _qms_root() -> Path:
     return Path(os.environ.get("NUVO_QMS_ROOT") or r"D:\work\kustom-qms")
 
 
+_KNOWN_PREVIEW_PREFIXES = (
+    "pqa",
+    "pqt",
+    "pqaa",
+    "pqau",
+    "pproc",
+    "ptrk",
+    "ppat",
+    "pplan",
+    "ppoc",
+    "pmrp",
+    "pstock",
+    "p2001",
+)
+
+
 def _used_token_store_path() -> Path:
-    custom = str(os.environ.get("NUVO_QMS_QA_PREVIEW_STORE") or "").strip()
-    if custom:
-        return Path(custom)
-    return _qms_root() / "sessions" / ".qms_qa_draft_used.json"
+    return resolve_preview_store_path("NUVO_QMS_QA_PREVIEW_STORE")
+
+
+def _make_guard(prefix: str) -> TwoPhaseGuard:
+    return TwoPhaseGuard(
+        prefix=prefix,
+        used_store_path=_used_token_store_path(),
+        ttl_sec=PREVIEW_TTL_SEC,
+        known_prefixes=_KNOWN_PREVIEW_PREFIXES,
+        require_run_id=False,
+        error_cls=AdapterError,
+    )
 
 
 def _txt_dir() -> Path:
@@ -2987,14 +3013,14 @@ def _preview_payload_digest(
     )
 
 
-def _mint_generic_token(prefix: str, digest: str, *, now_ts: int | None = None) -> tuple[str, int]:
-    return _shared_mint_preview_token(
-        prefix=prefix,
-        digest=digest,
-        ttl_sec=PREVIEW_TTL_SEC,
-        now_ts=now_ts,
-        error_cls=AdapterError,
-    )
+def _mint_generic_token(
+    prefix: str,
+    digest: str,
+    *,
+    caller: dict[str, Any] | None = None,
+    now_ts: int | None = None,
+) -> tuple[str, int]:
+    return _make_guard(prefix).mint_digest(digest, caller or {}, now_ts=now_ts)
 
 
 def _verify_and_consume_generic_token(
@@ -3002,16 +3028,10 @@ def _verify_and_consume_generic_token(
     *,
     prefix: str,
     expected_digest: str,
+    caller: dict[str, Any] | None = None,
     now_ts: int | None = None,
 ) -> None:
-    _shared_verify_and_consume_token(
-        token,
-        expected_prefix=prefix,
-        expected_digest=expected_digest,
-        store_path=_used_token_store_path(),
-        now_ts=now_ts,
-        error_cls=AdapterError,
-    )
+    _make_guard(prefix).consume_digest(token, expected_digest, caller or {}, now_ts=now_ts)
 
 
 def mint_preview_token(
@@ -3022,7 +3042,7 @@ def mint_preview_token(
     now_ts: int | None = None,
 ) -> tuple[str, int]:
     digest = _preview_payload_digest(caller=caller, spec=spec, content_sha256=content_sha256)
-    return _mint_generic_token("pqa", digest, now_ts=now_ts)
+    return _mint_generic_token("pqa", digest, caller=caller, now_ts=now_ts)
 
 
 def verify_and_consume_preview_token(
@@ -3034,7 +3054,13 @@ def verify_and_consume_preview_token(
     now_ts: int | None = None,
 ) -> None:
     expected_digest = _preview_payload_digest(caller=caller, spec=spec, content_sha256=content_sha256)
-    _verify_and_consume_generic_token(token, prefix="pqa", expected_digest=expected_digest, now_ts=now_ts)
+    _verify_and_consume_generic_token(
+        token,
+        prefix="pqa",
+        expected_digest=expected_digest,
+        caller=caller,
+        now_ts=now_ts,
+    )
 
 
 def _decode_ps_bytes(raw: bytes) -> str:
@@ -3352,6 +3378,7 @@ def _handle_import_template(args: dict[str, Any], caller: dict[str, Any], inspec
             str(args.get("preview_token") or ""),
             prefix="pqt",
             expected_digest=digest,
+            caller=caller,
         )
         tdir.mkdir(parents=True, exist_ok=True)
         # Atomic write .txt and .meta.json
@@ -3424,7 +3451,7 @@ def _handle_import_template(args: dict[str, Any], caller: dict[str, Any], inspec
         ),
     }
     if not commit:
-        tok, exp_ts = _mint_generic_token("pqt", digest)
+        tok, exp_ts = _mint_generic_token("pqt", digest, caller=caller)
         res["preview_token"] = tok
         res["preview_expires_at"] = exp_ts
     return res
@@ -3664,6 +3691,7 @@ def _handle_audit(args: dict[str, Any], caller: dict[str, Any], auditor: str) ->
             str(args.get("preview_token") or ""),
             prefix="pqaa",
             expected_digest=digest,
+            caller=caller,
         )
 
     audit_payload = {
@@ -3719,7 +3747,7 @@ def _handle_audit(args: dict[str, Any], caller: dict[str, Any], auditor: str) ->
         "status_hint": status_hint,
     }
     if not commit:
-        tok, exp_ts = _mint_generic_token("pqaa", digest)
+        tok, exp_ts = _mint_generic_token("pqaa", digest, caller=caller)
         res["preview_token"] = tok
         res["preview_expires_at"] = exp_ts
     return res
@@ -4138,6 +4166,7 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
             str(args.get("preview_token") or ""),
             prefix="pqau",
             expected_digest=digest,
+            caller=caller,
         )
 
     update_payload = {
@@ -4185,7 +4214,7 @@ def _handle_update_draft(args: dict[str, Any], caller: dict[str, Any], editor: s
         ),
     }
     if not commit:
-        tok, exp_ts = _mint_generic_token("pqau", digest)
+        tok, exp_ts = _mint_generic_token("pqau", digest, caller=caller)
         res["preview_token"] = tok
         res["preview_expires_at"] = exp_ts
     if (

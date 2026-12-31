@@ -1008,3 +1008,265 @@ def test_ps1_hardening_invariants_and_encodings() -> None:
     assert resolve_block.index("Get-CachedResolve") < resolve_block.index("Ensure-Host")
     assert "ConvertTo-Json -Depth 5 -Compress" in bridge_src
     assert "ConvertTo-Json -Compress" in bridge_src
+
+
+def test_sqlite_shared_store_cross_adapter_no_plaintext_and_same_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-sqlite-secret-12345")
+    db_path = tmp_path / "preview_tokens.sqlite3"
+    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(db_path))
+
+    g_plan = tp.TwoPhaseGuard(
+        prefix="pplan",
+        used_store_path=tp.default_preview_store_path(),
+        ttl_sec=300,
+        known_prefixes=("pplan", "ppoc", "pqa"),
+    )
+    g_po = tp.TwoPhaseGuard(
+        prefix="ppoc",
+        used_store_path=tp.default_preview_store_path(),
+        ttl_sec=300,
+        known_prefixes=("pplan", "ppoc", "pqa"),
+    )
+    g_qa = tp.TwoPhaseGuard(
+        prefix="pqa",
+        used_store_path=tp.default_preview_store_path(),
+        ttl_sec=300,
+        known_prefixes=("pplan", "ppoc", "pqa"),
+        require_run_id=False,
+    )
+    assert g_plan.minted_store_path == db_path
+    assert g_po.used_store_path == db_path
+
+    p1 = {"order": "A"}
+    p2 = {"order": "B"}
+    p3 = {"qa": "C"}
+    t1 = g_plan.mint(p1, _caller(run_id="r1"), now_ts=1_700_000_000)
+    t2 = g_po.mint(p2, _caller(run_id="r1"), now_ts=1_700_000_000)
+    t3 = g_qa.mint(p3, _caller(run_id="r10"), now_ts=1_700_000_000)
+    t3_legacy = g_qa.mint({"qa": "legacy"}, _caller(run_id=None), now_ts=1_700_000_000)
+
+    # Same-turn blocked for strict ERP and for QMS when run_id is present
+    with pytest.raises(tp.AdapterError) as exc_s1:
+        g_plan.preflight_commit_guard(t1, _caller(run_id="r1"), now_ts=1_700_000_005)
+    assert exc_s1.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+    with pytest.raises(tp.AdapterError) as exc_s2:
+        g_qa.consume(t3, p3, _caller(run_id="r10"), now_ts=1_700_000_005)
+    assert exc_s2.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+    # Dropping run_id on commit cannot bypass a run_id recorded at mint time
+    with pytest.raises(tp.AdapterError) as exc_s3:
+        g_qa.consume(t3, p3, _caller(run_id=""), now_ts=1_700_000_005)
+    assert exc_s3.value.code == "SAME_TURN_COMMIT_FORBIDDEN"
+
+    # Cross-prefix token rejected
+    with pytest.raises(tp.AdapterError) as exc_x:
+        g_plan.consume(t2, p2, _caller(run_id="r2"), now_ts=1_700_000_005)
+    assert exc_x.value.code == "PREVIEW_MISMATCH"
+
+    # Consume all three in new turns (plus legacy QMS without run_id)
+    g_plan.consume(t1, p1, _caller(run_id="r2"), now_ts=1_700_000_010)
+    g_po.consume(t2, p2, _caller(run_id="r2"), now_ts=1_700_000_010)
+    g_qa.consume(t3, p3, _caller(run_id="r11"), now_ts=1_700_000_010)
+    g_qa.consume(t3_legacy, {"qa": "legacy"}, _caller(run_id=None), now_ts=1_700_000_010)
+
+    # Verify WAL + schema + SHA-256 hashes only (no plaintext token anywhere in DB)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert str(journal).lower() == "wal"
+        minted_rows = conn.execute("SELECT token_hash, scope, run_id, expires_at FROM minted_tokens").fetchall()
+        used_rows = conn.execute("SELECT token_hash, scope, expires_at FROM used_tokens").fetchall()
+    finally:
+        conn.close()
+
+    assert {r[1] for r in minted_rows} == {"pplan", "ppoc", "pqa"}
+    assert {r[1] for r in used_rows} == {"pplan", "ppoc", "pqa"}
+    assert len(used_rows) == 4
+    raw_bytes = db_path.read_bytes()
+    for tok in (t1, t2, t3, t3_legacy):
+        assert tok.encode("utf-8") not in raw_bytes
+        expected_hash = tp.hash_preview_token(tok)
+        assert len(expected_hash) == 64
+        assert any(r[0] == expected_hash for r in used_rows)
+
+    # Replay rejected
+    with pytest.raises(tp.AdapterError) as exc_rep:
+        g_po.consume(t2, p2, _caller(run_id="r3"), now_ts=1_700_000_020)
+    assert exc_rep.value.code == "PREVIEW_ALREADY_USED"
+
+
+def test_sqlite_atomic_concurrent_single_consume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-sqlite-race-secret-999")
+    db_path = tmp_path / "race.sqlite3"
+    guard = tp.TwoPhaseGuard(prefix="pplan", used_store_path=db_path, ttl_sec=300)
+    payload = {"doc": "RACE-001"}
+    token = guard.mint(payload, _caller(run_id="mint-turn"), now_ts=1_700_000_000)
+
+    n_threads = 12
+    barrier = threading.Barrier(n_threads)
+    results: list[str] = []
+    lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        local_guard = tp.TwoPhaseGuard(prefix="pplan", used_store_path=db_path, ttl_sec=300)
+        barrier.wait()
+        try:
+            local_guard.consume(token, payload, _caller(run_id=f"commit-{idx}"), now_ts=1_700_000_010)
+            outcome = "OK"
+        except tp.AdapterError as exc:
+            outcome = exc.code
+        with lock:
+            results.append(outcome)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert results.count("OK") == 1
+    assert results.count("PREVIEW_ALREADY_USED") == n_threads - 1
+
+
+def test_sqlite_ttl_cleanup_and_corrupt_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-sqlite-ttl-secret-123")
+    db_path = tmp_path / "ttl.sqlite3"
+    guard = tp.TwoPhaseGuard(prefix="pplan", used_store_path=db_path, ttl_sec=60)
+    t_old = guard.mint({"k": 1}, _caller(run_id="r1"), now_ts=1_000)
+    guard.consume(t_old, {"k": 1}, _caller(run_id="r2"), now_ts=1_010)
+
+    # Trigger TTL cleanup on a later check/mint
+    t_new = guard.mint({"k": 2}, _caller(run_id="r3"), now_ts=1_200)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        minted_hashes = {r[0] for r in conn.execute("SELECT token_hash FROM minted_tokens").fetchall()}
+        used_hashes = {r[0] for r in conn.execute("SELECT token_hash FROM used_tokens").fetchall()}
+    finally:
+        conn.close()
+    assert tp.hash_preview_token(t_old) not in minted_hashes
+    assert tp.hash_preview_token(t_old) not in used_hashes
+    assert tp.hash_preview_token(t_new) in minted_hashes
+
+    # Corrupt SQLite file fails closed
+    bad_db = tmp_path / "corrupt.sqlite3"
+    bad_db.write_bytes(b"this is definitely not a sqlite database")
+    bad_guard = tp.TwoPhaseGuard(prefix="pplan", used_store_path=bad_db, ttl_sec=60)
+    with pytest.raises(tp.AdapterError) as exc_bad:
+        bad_guard.mint({"k": 3}, _caller(run_id="r4"), now_ts=1_200)
+    assert exc_bad.value.code == "PREVIEW_STORE_ERROR"
+
+
+def test_default_preview_store_and_legacy_json_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    monkeypatch.setenv("NUVO_PREVIEW_SECRET", "unit-test-compat-secret-456")
+    monkeypatch.delenv("NUVO_PREVIEW_STORE", raising=False)
+    monkeypatch.delenv("NUVO_STATE_DIR", raising=False)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert str(tp.default_preview_store_path()) == r"D:\work\erp-state\preview_tokens.sqlite3"
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("NUVO_STATE_DIR", str(tmp_path / "st"))
+    assert tp.default_preview_store_path() == tmp_path / "st" / "preview_tokens.sqlite3"
+
+    unified = tmp_path / "custom.sqlite3"
+    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(unified))
+    assert tp.resolve_preview_store_path("NUVO_PLAN_TOKEN_STORE") == unified
+
+    legacy_json = tmp_path / "legacy.json"
+    monkeypatch.setenv("NUVO_PLAN_TOKEN_STORE", str(legacy_json))
+    assert tp.resolve_preview_store_path("NUVO_PLAN_TOKEN_STORE") == legacy_json
+    assert tp.is_sqlite_store_path(legacy_json) is False
+    assert tp.is_sqlite_store_path(unified) is True
+    assert tp.is_sqlite_store_path(tmp_path / "tokens") is True
+
+    # Legacy JSON env override still uses JSON files end-to-end
+    json_guard = tp.TwoPhaseGuard(prefix="pplan", used_store_path=legacy_json)
+    tok = json_guard.mint({"legacy": 1}, _caller(run_id="r1"), now_ts=1_700_000_000)
+    assert json_guard.minted_store_path == tmp_path / "legacy.minted.json"
+    assert json_guard.minted_store_path.is_file()
+    json_guard.consume(tok, {"legacy": 1}, _caller(run_id="r2"), now_ts=1_700_000_005)
+    assert legacy_json.is_file()
+
+
+def test_all_12_adapters_default_to_unified_preview_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    unified = tmp_path / "unified.sqlite3"
+    legacy_envs = (
+        "NUVO_PLAN_TOKEN_STORE",
+        "NUVO_ERP_PO_CONFIRM_USED_STORE",
+        "NUVO_ERP_PO_CONFIRM_MINTED_STORE",
+        "NUVO_ERP_CG_PLAN_USED_STORE",
+        "NUVO_ERP_CG_PLAN_MINTED_STORE",
+        "NUVO_ERP_MRP_COMPILE_USED_STORE",
+        "NUVO_ERP_MRP_COMPILE_MINTED_STORE",
+        "NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE",
+        "NUVO_ERP_STOCK_PICK_PREVIEW_STORE",
+        "NUVO_ERP_PO_PREVIEW_STORE",
+        "NUVO_ERP_PURCHASE_INBOUND_PREVIEW_STORE",
+        "NUVO_QMS_QA_PREVIEW_STORE",
+        "NUVO_QMS_PROCESS_PREVIEW_STORE",
+        "NUVO_QMS_TRACKING_PREVIEW_STORE",
+        "NUVO_QMS_PATROL_REPLAY_DB",
+    )
+    for k in legacy_envs:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(unified))
+
+    erp_plan = importlib.import_module("adapters.erp.erp_plan_draft")
+    erp_poc = importlib.import_module("adapters.erp.erp_po_confirm")
+    erp_cg = importlib.import_module("adapters.erp.erp_cg_plan_draft")
+    erp_mrp = importlib.import_module("adapters.erp.erp_mrp_compile")
+    erp_stk = importlib.import_module("adapters.erp.erp_stock_draft")
+    erp_pick = importlib.import_module("adapters.erp.erp_stock_pick")
+    erp_po = importlib.import_module("adapters.erp.erp_po")
+    erp_pi = importlib.import_module("adapters.erp.erp_purchase_inbound")
+    qms_qa = importlib.import_module("adapters.qms.qms_qa_draft")
+    qms_proc = importlib.import_module("adapters.qms.qms_process_write")
+    qms_trk = importlib.import_module("adapters.qms.qms_tracking_write")
+    qms_pat = importlib.import_module("adapters.qms.qms_patrol_write")
+
+    from types import SimpleNamespace
+
+    dummy_cfg = SimpleNamespace(root_dir=tmp_path)
+    guards = [
+        erp_plan._make_guard(),
+        erp_poc._make_guard(),
+        erp_cg._build_guard(),
+        erp_mrp._build_guard(),
+        erp_stk._make_guard("pstock"),
+        erp_pick._make_guard(dummy_cfg),  # type: ignore[arg-type]
+        erp_po._make_guard(dummy_cfg),  # type: ignore[arg-type]
+        erp_pi._make_guard(dummy_cfg),  # type: ignore[arg-type]
+        qms_qa._make_guard("pqa"),
+        qms_proc._make_guard(),
+        qms_trk._make_guard(),
+        qms_pat._make_guard(),
+    ]
+    assert len(guards) == 12
+    for g in guards:
+        assert g.used_store_path == unified
+        assert g.minted_store_path == unified
+        assert g._use_sqlite is True

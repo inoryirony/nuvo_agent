@@ -45,17 +45,120 @@ const readJsonFile = (file, fallback) => {
   try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return fallback; }
 };
 
-/** 记忆主体按 ERP 操作员归一：钉钉 userId 若与某个企微 userid 绑定同一个 bh，就沿用那个企微 userid 做主体
- *  （私人层 scope、部门归属、主体注册都是按它键的），同一个人的两个钉钉账号也因此共用一份私人记忆。
- *  没有企微对应项的钉钉 userId 原样返回，自己就是一个主体。 */
+const permissionsFilePath = () => {
+  if (Object.hasOwn(process.env, 'NUVO_PERMISSIONS_FILE')) return (process.env.NUVO_PERMISSIONS_FILE || '').trim();
+  if (Object.hasOwn(process.env, 'DWS_PERMISSIONS_FILE')) return (process.env.DWS_PERMISSIONS_FILE || '').trim();
+  return '';
+};
+
+const permIdCandidates = (rawId) => {
+  const s = String(rawId || '').trim();
+  if (!s) return new Set();
+  const low = s.toLowerCase();
+  let bare = s;
+  let prefix = '';
+  if (low.startsWith('dws:')) { bare = s.slice(4).trim(); prefix = 'dws'; }
+  else if (low.startsWith('wecom:')) { bare = s.slice(6).trim(); prefix = 'wecom'; }
+  else if (low.startsWith('dingtalk:')) { bare = s.slice(9).trim(); prefix = 'dws'; }
+  if (!bare) return new Set();
+  if (bare.startsWith('wob_')) return new Set([bare, `wecom:${bare}`, `dws:${bare}`]);
+  if (prefix === 'wecom') return new Set([bare, `wecom:${bare}`]);
+  return new Set([bare, `dws:${bare}`]);
+};
+
+const extractWecomBareId = (entry) => {
+  if (!entry || typeof entry !== 'object') return '';
+  const ids = Array.isArray(entry) ? entry : (Array.isArray(entry.ids) ? entry.ids : []);
+  for (const raw of ids) {
+    if (typeof raw !== 'string') continue;
+    const t = raw.trim();
+    if (t.toLowerCase().startsWith('wecom:wob_')) return t.slice('wecom:'.length).trim();
+    if (t.startsWith('wob_')) return t;
+  }
+  return '';
+};
+
+const extractErpBhs = (entry) => {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+  const rawErp = entry.accounts?.erp;
+  if (typeof rawErp === 'string') {
+    const v = rawErp.trim().toLowerCase();
+    return v && v !== 'ask' ? [v] : [];
+  }
+  if (rawErp && typeof rawErp === 'object' && !Array.isArray(rawErp)) {
+    const nv = typeof rawErp.newnuvo === 'string' ? rawErp.newnuvo.trim().toLowerCase() : '';
+    return nv && nv !== 'ask' ? [nv] : [];
+  }
+  return [];
+};
+
+const findWecomTwinByBhInPermissions = (identities, targetBh) => {
+  const norm = String(targetBh || '').trim().toLowerCase();
+  if (!norm || norm === 'ask') return '';
+  const matches = [];
+  for (const entry of Object.values(identities)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const twin = extractWecomBareId(entry);
+    if (!twin) continue;
+    if (extractErpBhs(entry).includes(norm)) matches.push(twin);
+  }
+  const uniq = [...new Set(matches)];
+  return uniq.length === 1 ? uniq[0] : '';
+};
+
+/** 记忆主体按 ERP 操作员归一：优先查 permissions.json（NUVO_PERMISSIONS_FILE / DWS_PERMISSIONS_FILE），
+ *  若对应 identity 的 ids 含 wecom:wob_* 则优先返回裸 wob_*（防老用户 INDIVIDUAL:wob_* 私人记忆断链）；
+ *  未命中或未配置 permissions.json 时透明回退 erp-wecom-map.json。 */
 export function canonicalId(id) {
   const s = String(id || '').trim();
-  if (!DT_ID_RE.test(s)) return s;
+  if (!s || s.startsWith('wob_')) return s;
+  const fallbackId = s.toLowerCase().startsWith('wecom:wob_') ? s.slice(6).trim() : s;
+  const bare = s.toLowerCase().startsWith('dws:') ? s.slice(4).trim() : s;
+  const permFile = permissionsFilePath();
+  let identities = null;
+  if (permFile) {
+    const data = readJsonFile(permFile, null);
+    if (data && typeof data === 'object' && data.identities && typeof data.identities === 'object' && !Array.isArray(data.identities)) {
+      identities = data.identities;
+      const cands = permIdCandidates(s);
+      if (cands.size > 0) {
+        const hits = [];
+        for (const pval of Object.values(identities)) {
+          const ids = Array.isArray(pval) ? pval : (pval && typeof pval === 'object' && Array.isArray(pval.ids) ? pval.ids : null);
+          if (ids && ids.some((i) => typeof i === 'string' && cands.has(i.trim()))) hits.push(pval);
+        }
+        if (hits.length > 1) return s;
+        if (hits.length === 1) {
+          const twin = extractWecomBareId(hits[0]);
+          if (twin) return twin;
+          const bhs = extractErpBhs(hits[0]);
+          for (const b of bhs) {
+            const byBh = findWecomTwinByBhInPermissions(identities, b);
+            if (byBh) return byBh;
+          }
+          if (bhs.length > 0) {
+            const map = readJsonFile(MAP_FILE, { by_wecom_id: {} }).by_wecom_id || {};
+            for (const b of bhs) {
+              const mapTwins = Object.keys(map).filter((k) => k.startsWith('wob_') && String(map[k]?.bh || '').trim().toLowerCase() === b);
+              if (mapTwins.length === 1) return mapTwins[0];
+            }
+          }
+          return fallbackId;
+        }
+      }
+    }
+  }
+  if (!DT_ID_RE.test(bare)) return fallbackId;
   const map = readJsonFile(MAP_FILE, { by_wecom_id: {} }).by_wecom_id || {};
-  const bh = map[s]?.bh;
-  if (!bh) return s;
-  const twin = Object.keys(map).find((k) => k.startsWith('wob_') && map[k]?.bh === bh);
-  return twin || s;
+  const bh = map[s]?.bh || map[bare]?.bh;
+  if (!bh) return fallbackId;
+  if (identities) {
+    const pTwin = findWecomTwinByBhInPermissions(identities, bh);
+    if (pTwin) return pTwin;
+  }
+  const normBh = String(bh).trim().toLowerCase();
+  const twins = Object.keys(map).filter((k) => k.startsWith('wob_') && String(map[k]?.bh || '').trim().toLowerCase() === normBh);
+  return twins.length === 1 ? twins[0] : s;
 }
 
 /** 部门名 → engram 可用的主体/scope 名（SCOPE_RE 禁止空白与冒号）。 */

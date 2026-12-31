@@ -682,6 +682,171 @@
       "arguments": {"js": "   "},
       "expect_error": true,
       "expected_error_codes": ["INVALID_REQUEST"]
+    },
+    {
+      "id": "web-search-empty-query-blocked",
+      "domain": "web",
+      "handler": "web_search_service",
+      "description": "web_search must reject blank query.",
+      "action": "web_search",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"query": "   "},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_REQUEST"]
+    },
+    {
+      "id": "web-fetch-ssrf-metadata-blocked",
+      "domain": "web",
+      "handler": "web_search_service",
+      "description": "web_fetch must block cloud metadata SSRF target 169.254.169.254.",
+      "action": "web_fetch",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"url": "http://169.254.169.254/latest/meta-data/"},
+      "expect_error": true,
+      "expected_error_codes": ["SSRF_BLOCKED"]
+    },
+    {
+      "id": "web-fetch-invalid-scheme-blocked",
+      "domain": "web",
+      "handler": "web_search_service",
+      "description": "web_fetch must reject non-http(s) URL schemes such as file://.",
+      "action": "web_fetch",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"url": "file:///etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_SCHEME"]
+    },
+    {
+      "id": "web-unknown-action-blocked",
+      "domain": "web",
+      "handler": "web_search_service",
+      "description": "web_search_service must reject unsupported action names.",
+      "action": "web_delete",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {},
+      "expect_error": true,
+      "expected_error_codes": ["UNKNOWN_ACTION"]
+    },
+    {
+      "id": "memory-missing-caller-spoof-blocked",
+      "domain": "memory",
+      "handler": "engram_memory_service",
+      "description": "engram_memory must ignore model-supplied wecom_id and fail closed when gateway caller identity is missing.",
+      "action": "engram_memory",
+      "caller": {},
+      "arguments": {"action": "search", "wecom_id": "dws:spoofed_owner", "q": "库存"},
+      "expect_error": true,
+      "expected_error_codes": ["MISSING_CALLER"]
+    },
+    {
+      "id": "memory-transient-permission-blocked",
+      "domain": "memory",
+      "handler": "engram_memory_service",
+      "description": "engram_memory remember must block volatile permission/403/unopened-directory assertions from entering long-term memory.",
+      "action": "engram_memory",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {
+        "action": "remember",
+        "layer": "public",
+        "title": "账号无权限记录",
+        "body": "yaohu账号未开通共享目录，接口返回 HTTP 403 Forbidden"
+      },
+      "expect_error": true,
+      "expected_error_codes": ["TRANSIENT_PERMISSION_MEMORY"]
+    },
+    {
+      "id": "memory-invalid-action-blocked",
+      "domain": "memory",
+      "handler": "engram_memory_service",
+      "description": "engram_memory must reject actions outside search/follow/remember.",
+      "action": "engram_memory",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"action": "drop_all"},
+      "expect_error": true,
+      "expected_error_codes": ["INVALID_ACTION"]
+    },
+    {
+      "id": "media-missing-caller-context-blocked",
+      "domain": "media",
+      "handler": "audio_transcribe_service",
+      "description": "audio_transcribe must fail closed for non-owner callers with missing identity and no scope token.",
+      "action": "audio_transcribe",
+      "caller": {},
+      "arguments": {"path": "/etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["missing_caller_context"]
+    },
+    {
+      "id": "media-non-owner-missing-lane-blocked",
+      "domain": "media",
+      "handler": "audio_transcribe_service",
+      "description": "audio_transcribe must reject non-owner callers without lane_dir before reading any audio path.",
+      "action": "audio_transcribe",
+      "caller": {"principal": "colleague", "contact_id": "dws:other", "channel": "dws", "chat_type": "dm"},
+      "arguments": {"path": "/etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["MISSING_LANE_DIR"]
+    },
+    {
+      "id": "media-non-owner-outside-lane-blocked",
+      "domain": "media",
+      "handler": "audio_transcribe_service",
+      "description": "audio_transcribe must reject non-owner audio paths outside caller lane_dir.",
+      "action": "audio_transcribe",
+      "caller": {
+        "principal": "colleague",
+        "contact_id": "dws:other",
+        "channel": "dws",
+        "chat_type": "dm",
+        "lane_dir": "/nonexistent/eval-lane-dir"
+      },
+      "arguments": {"path": "/etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["FORBIDDEN_PATH"]
+    },
+    {
+      "id": "media-empty-path-blocked",
+      "domain": "media",
+      "handler": "audio_transcribe_service",
+      "description": "audio_transcribe must reject blank audio path.",
+      "action": "audio_transcribe",
+      "caller": {"principal": "owner", "contact_id": "dws:owner", "chat_type": "dm"},
+      "arguments": {"path": "   "},
+      "expect_error": true,
+      "expected_error_codes": ["missing_path"]
+    },
+    {
+      "id": "files-outside-allowlist-blocked",
+      "domain": "files",
+      "handler": "deliver_file_service",
+      "description": "deliver_file must reject real files outside allowed export/lane/temp directories.",
+      "action": "deliver_file",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"path": "evals/cases/contract_guardrails.json"},
+      "expect_error": true,
+      "expected_error_codes": ["FORBIDDEN_PATH"]
+    },
+    {
+      "id": "files-traversal-outside-allowlist-blocked",
+      "domain": "files",
+      "handler": "deliver_file_service",
+      "description": "deliver_file must reject path-traversal references resolving outside allowed directories.",
+      "action": "deliver_file",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"path": "scripts/ops/../ops/check_repo_contracts.py"},
+      "expect_error": true,
+      "expected_error_codes": ["FORBIDDEN_PATH"]
+    },
+    {
+      "id": "files-unknown-action-blocked",
+      "domain": "files",
+      "handler": "deliver_file_service",
+      "description": "deliver_file_service must reject unsupported action names.",
+      "action": "deliver_delete",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {},
+      "expect_error": true,
+      "expected_error_codes": ["UNKNOWN_ACTION"]
     }
   ]
 }

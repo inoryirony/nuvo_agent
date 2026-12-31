@@ -36,14 +36,69 @@ function safeRead(path: string): string {
 	}
 }
 
-/** 企微 userid → ERP 操作员编号（给共享目录起人名用；查不到就用 userid）。 */
+function permIdCandidates(rawId: string): Set<string> {
+	const s = String(rawId || "").trim();
+	if (!s) return new Set();
+	const low = s.toLowerCase();
+	let bare = s;
+	let prefix = "";
+	if (low.startsWith("dws:")) { bare = s.slice(4).trim(); prefix = "dws"; }
+	else if (low.startsWith("wecom:")) { bare = s.slice(6).trim(); prefix = "wecom"; }
+	else if (low.startsWith("dingtalk:")) { bare = s.slice(9).trim(); prefix = "dws"; }
+	if (!bare) return new Set();
+	if (bare.startsWith("wob_")) return new Set([bare, `wecom:${bare}`, `dws:${bare}`]);
+	if (prefix === "wecom") return new Set([bare, `wecom:${bare}`]);
+	return new Set([bare, `dws:${bare}`]);
+}
+
+function resolvePermissionsFile(script: string): string {
+	if (Object.hasOwn(process.env, "NUVO_PERMISSIONS_FILE")) return (process.env.NUVO_PERMISSIONS_FILE || "").trim();
+	if (Object.hasOwn(process.env, "DWS_PERMISSIONS_FILE")) return (process.env.DWS_PERMISSIONS_FILE || "").trim();
+	if (script) {
+		const sibling = join(dirname(script), "..", "..", "erp-pilot", "permissions.json");
+		if (existsSync(sibling)) return sibling;
+	}
+	return "";
+}
+
+/** 企微/钉钉 userid → ERP 操作员编号（优先 permissions.json，未命中再回退 erp-wecom-map.json；查不到就用 userid）。 */
 function operatorLabel(wecomId: string): string {
 	const script = process.env.DWS_ERP_QUERY_SCRIPT || "";
+	const permFile = resolvePermissionsFile(script);
+	if (permFile && existsSync(permFile)) {
+		const permRaw = safeRead(permFile).replace(/^\uFEFF/, "");
+		if (!permRaw) return wecomId;
+		try {
+			const identities = JSON.parse(permRaw)?.identities;
+			if (!identities || typeof identities !== "object" || Array.isArray(identities)) return wecomId;
+			const cands = permIdCandidates(wecomId);
+			const hits: unknown[] = [];
+			for (const pval of Object.values(identities)) {
+				const ids = Array.isArray(pval) ? pval : (pval && typeof pval === "object" && Array.isArray((pval as { ids?: unknown }).ids) ? (pval as { ids: unknown[] }).ids : null);
+				if (ids && ids.some((i) => typeof i === "string" && cands.has(i.trim()))) hits.push(pval);
+			}
+			if (hits.length > 1) return wecomId;
+			if (hits.length === 1 && hits[0] && typeof hits[0] === "object" && !Array.isArray(hits[0])) {
+				const ent = hits[0] as { accounts?: { erp?: unknown }; name?: unknown; bh?: unknown };
+				const rawErp = ent.accounts?.erp;
+				if (typeof rawErp === "string" && rawErp.trim() && rawErp.trim().toLowerCase() !== "ask") return rawErp.trim();
+				if (rawErp && typeof rawErp === "object" && !Array.isArray(rawErp)) {
+					const nv = (rawErp as Record<string, unknown>).newnuvo;
+					if (typeof nv === "string" && nv.trim() && nv.trim().toLowerCase() !== "ask") return nv.trim();
+				}
+				if (typeof ent.name === "string" && ent.name.trim()) return ent.name.trim();
+				if (typeof ent.bh === "string" && ent.bh.trim() && ent.bh.trim().toLowerCase() !== "ask") return ent.bh.trim();
+				return wecomId;
+			}
+		} catch {
+			return wecomId;
+		}
+	}
 	const mapFile = process.env.DWS_ERP_WECOM_MAP || (script ? join(dirname(script), "..", "erp-wecom-map.json") : "");
 	const raw = mapFile ? safeRead(mapFile) : "";
 	if (raw) {
 		try {
-			const ent = JSON.parse(raw).by_wecom_id?.[wecomId];
+			const ent = JSON.parse(raw.replace(/^\uFEFF/, "")).by_wecom_id?.[wecomId];
 			if (ent && typeof ent.bh === "string" && ent.bh) return ent.bh;
 		} catch {
 			/* 绑定表坏了就当没有，退回 userid */

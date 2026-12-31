@@ -6,6 +6,7 @@ Authoritative mapping covers real files under:
 - kustom-qms (services/kustom_qms/* — never vendor/kustom-qms/)
 - lan-share (services/lan_share/*)
 - erp-pilot (scripts/ops/start-*, engram_dream_helper.py)
+- skills (skills/*/SKILL.md)
 
 Usage:
   python scripts/ops/check_prod_drift.py --check
@@ -78,7 +79,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("erp-pilot", "scripts/ops/start_dws_robot_receiver.py", r"D:\work\erp-pilot\scripts\start_dws_robot_receiver.py"),
     DriftMapping("erp-pilot", "scripts/ops/start_tool_gateway.py", r"D:\work\erp-pilot\scripts\start_tool_gateway.py"),
     DriftMapping("erp-pilot", "scripts/ops/engram_dream_helper.py", r"D:\work\erp-pilot\scripts\engram_dream_helper.py"),
-    # kept Pi runtime extensions + Track A daemon (11 files incl. _task_context.ts, lan_share_guard.ts & track_a_daemon.py; 11 legacy business .ts migrated to 8891 Python adapters)
+    # kept Pi runtime extensions + Track A daemon (12 files incl. _task_context.ts, lan_share_guard.ts, skills_discover.ts & track_a_daemon.py; 11 legacy business .ts migrated to 8891 Python adapters)
     DriftMapping("extensions", "extensions/_task_context.ts", r"D:\work\erp-pilot\agent-home\extensions\_task_context.ts"),
     DriftMapping("extensions", "extensions/agent_features.ts", r"D:\work\erp-pilot\agent-home\extensions\agent_features.ts"),
     DriftMapping("extensions", "extensions/audio_transcribe_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\audio_transcribe_tool.ts"),
@@ -88,6 +89,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("extensions", "extensions/engram_memory_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\engram_memory_tool.ts"),
     DriftMapping("extensions", "extensions/lan_share_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\lan_share_guard.ts"),
     DriftMapping("extensions", "extensions/shell_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\shell_guard.ts"),
+    DriftMapping("extensions", "extensions/skills_discover.ts", r"D:\work\erp-pilot\agent-home\extensions\skills_discover.ts"),
     DriftMapping("extensions", "extensions/track_a_daemon.py", r"D:\work\erp-pilot\browser\track_a_daemon.py"),
     DriftMapping("extensions", "extensions/web_search_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\web_search_tool.ts"),
     # active host DWS prompts (17 files)
@@ -108,6 +110,18 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("prompts-dws", "prompts/host/dws/14-nuvo-erp-cg-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\14-nuvo-erp-cg-plan-draft.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/15-nuvo-dingtalk-office.md", r"D:\work\erp-pilot\prompts\dws\15-nuvo-dingtalk-office.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/16-nuvo-erp-mrp-compile.md", r"D:\work\erp-pilot\prompts\dws\16-nuvo-erp-mrp-compile.md"),
+    # Pi on-demand skills (11 SKILL.md playbooks)
+    DriftMapping("skills", "skills/blocked-query-fallback/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\blocked-query-fallback\SKILL.md"),
+    DriftMapping("skills", "skills/computer-use-fallback/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\computer-use-fallback\SKILL.md"),
+    DriftMapping("skills", "skills/doc-translate/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\doc-translate\SKILL.md"),
+    DriftMapping("skills", "skills/ickey-query/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\ickey-query\SKILL.md"),
+    DriftMapping("skills", "skills/image-ops/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\image-ops\SKILL.md"),
+    DriftMapping("skills", "skills/office-polish/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\office-polish\SKILL.md"),
+    DriftMapping("skills", "skills/page-query/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\page-query\SKILL.md"),
+    DriftMapping("skills", "skills/part-search/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\part-search\SKILL.md"),
+    DriftMapping("skills", "skills/print-layout/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\print-layout\SKILL.md"),
+    DriftMapping("skills", "skills/project-follow-up/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\project-follow-up\SKILL.md"),
+    DriftMapping("skills", "skills/visual-qc-sop/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\visual-qc-sop\SKILL.md"),
 )
 
 

@@ -58,16 +58,16 @@ from adapters._common import (  # noqa: E402
     PreviewTokenError,
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
-    mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
-    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
     verify_token as _shared_verify_token,
 )
 from adapters._two_phase import (  # noqa: E402
     AdapterError,
     TwoPhaseGuard,
     require_dm_only,
+    resolve_preview_store_path,
     run_exec_cli,
+    verify_and_consume_preview_token as _shared_verify_and_consume_preview_token,
 )
 from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES as _ALLOWED_DBS_TUPLE,
@@ -698,20 +698,11 @@ def mint_preview_token(
         shortage_sig=shortage_sig,
         items_arg=items_arg,
     )
-    return _shared_mint_preview_token(
-        prefix=token_prefix,
-        digest=digest,
-        ttl_sec=PREVIEW_TTL_SEC,
-        now_ts=now_ts,
-        error_cls=AdapterError,
-    )
+    return _make_guard(token_prefix).mint_digest(digest, caller, now_ts=now_ts)
 
 
 def _used_token_store_path() -> Path:
-    custom = str(os.environ.get("NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE") or "").strip()
-    if custom:
-        return Path(custom)
-    return _erp_root() / "sessions" / ".stock_draft_used.json"
+    return resolve_preview_store_path("NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE")
 
 
 def _make_guard(token_prefix: str) -> TwoPhaseGuard:
@@ -719,7 +710,6 @@ def _make_guard(token_prefix: str) -> TwoPhaseGuard:
     return TwoPhaseGuard(
         prefix=token_prefix,
         used_store_path=used_path,
-        minted_store_path=used_path.with_name(f"{used_path.stem}.minted.json"),
         ttl_sec=PREVIEW_TTL_SEC,
         known_prefixes=("pstock", "p2001", "pplan", "ppoc", "pmrp"),
     )
@@ -759,12 +749,14 @@ def verify_and_consume_preview_token(
         shortage_sig=shortage_sig,
         items_arg=items_arg,
     )
-    _shared_verify_and_consume_token(
+    _shared_verify_and_consume_preview_token(
         token,
         expected_prefix=expected_prefix,
         known_prefixes=("pstock", "p2001"),
         expected_digest=expected_digest,
         store_path=_used_token_store_path(),
+        caller=caller,
+        require_run_id=False,
         now_ts=now_ts,
         error_cls=AdapterError,
     )

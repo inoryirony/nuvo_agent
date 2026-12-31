@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from adapters._common import decode_ps_bytes
+from adapters._identity import (
+    caller_identity as _id_caller_identity,
+    extract_db_bh_from_mapping as _extract_db_bh_from_mapping,
+    extract_wecom_map_bh as extract_wecom_map_bh,
+    lookup_erp_in_permissions,
+)
 from adapters._two_phase import (
     AdapterError,
     TwoPhaseGuard,
@@ -63,39 +69,11 @@ def resolve_database(raw: Any) -> str:
     return db
 
 
-def _extract_db_bh_from_mapping(mapping: dict[str, Any], database: str) -> str:
-    lowered: dict[str, str] = {}
-    for k, v in mapping.items():
-        if not isinstance(k, str) or not k.strip():
-            continue
-        if v is None:
-            continue
-        if not isinstance(v, str):
-            raise AdapterError(
-                "INVALID_ERP_ACCOUNT",
-                f"ERP account mapping for {k!r} must be a string, got {type(v).__name__}.",
-            )
-        val = v.strip()
-        if val:
-            lowered[k.strip().lower()] = val
-    return lowered.get(database) or lowered.get("*") or ""
-
-
-def extract_wecom_map_bh(entry: Any, database: str | None) -> str:
-    """Extract ERP operator code from a wecom-map entry, honoring optional `bh_by_db`."""
-    if not isinstance(entry, dict):
-        return ""
-    if database:
-        norm_db = database.strip().lower()
-        raw_by_db = entry.get("bh_by_db")
-        if norm_db and isinstance(raw_by_db, dict):
-            for k, v in raw_by_db.items():
-                if isinstance(k, str) and k.strip().lower() == norm_db and isinstance(v, str):
-                    override = v.strip()
-                    if override:
-                        return override
-    raw_bh = entry.get("bh")
-    return raw_bh.strip() if isinstance(raw_bh, str) else ""
+def _resolve_wecom_map_path(wecom_map_path: Path | None = None) -> Path:
+    if wecom_map_path is not None:
+        return Path(wecom_map_path)
+    env_path = str(os.environ.get("NUVO_ERP_WECOM_MAP") or "").strip()
+    return Path(env_path) if env_path else (erp_root() / "erp-wecom-map.json")
 
 
 def _extract_wecom_map_entry_bh(
@@ -276,6 +254,17 @@ def resolve_erp_bh(
             f"ERP account binding must be a database mapping object, got {type(account).__name__}.",
         )
 
+    if not bh and not has_gateway_accounts:
+        _, raw_cid, bare_cid = _id_caller_identity(caller)
+        lookup_id = raw_cid or bare_cid
+        if lookup_id:
+            perm_hit = lookup_erp_in_permissions(
+                lookup_id,
+                database,
+                default_candidates=(erp_root().parent / "erp-pilot" / "permissions.json",),
+            )
+            if perm_hit is not None:
+                bh = perm_hit[0]
     if not bh and not has_gateway_accounts:
         bh = _lookup_wecom_map_bh(caller, database, wecom_map_path=wecom_map_path)
 

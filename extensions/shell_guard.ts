@@ -19,7 +19,7 @@
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readTaskContext } from "./_task_context";
 
 const DEFAULT_TIMEOUT = seconds("DWS_SHELL_DEFAULT_TIMEOUT", 180);
@@ -122,16 +122,75 @@ function safeRead(path: string): string {
 	}
 }
 
-/** 当前联系人的聊天账号 userid（服务注入的会话上下文，LLM 改不了）→ 绑定表里对应的 ERP 操作员编号；
- *  conversation_id（钉钉会话）给 guard-command 的群消息收件人核对用 */
+function permIdCandidates(rawId: string): Set<string> {
+	const s = String(rawId || "").trim();
+	if (!s) return new Set();
+	const low = s.toLowerCase();
+	let bare = s;
+	let prefix = "";
+	if (low.startsWith("dws:")) { bare = s.slice(4).trim(); prefix = "dws"; }
+	else if (low.startsWith("wecom:")) { bare = s.slice(6).trim(); prefix = "wecom"; }
+	else if (low.startsWith("dingtalk:")) { bare = s.slice(9).trim(); prefix = "dws"; }
+	if (!bare) return new Set();
+	if (bare.startsWith("wob_")) return new Set([bare, `wecom:${bare}`, `dws:${bare}`]);
+	if (prefix === "wecom") return new Set([bare, `wecom:${bare}`]);
+	return new Set([bare, `dws:${bare}`]);
+}
+
+function resolvePermissionsFile(): string {
+	if (Object.hasOwn(process.env, "NUVO_PERMISSIONS_FILE")) return (process.env.NUVO_PERMISSIONS_FILE || "").trim();
+	if (Object.hasOwn(process.env, "DWS_PERMISSIONS_FILE")) return (process.env.DWS_PERMISSIONS_FILE || "").trim();
+	const sibling = join(dirname(WECOM_MAP), "..", "erp-pilot", "permissions.json");
+	return existsSync(sibling) ? sibling : "";
+}
+
+function lookupBhFromPermissions(wecomId: string): { found: boolean; bh: string } {
+	const permFile = resolvePermissionsFile();
+	if (!permFile || !existsSync(permFile)) return { found: false, bh: "" };
+	const raw = safeRead(permFile).replace(/^\uFEFF/, "");
+	if (!raw) return { found: true, bh: "" };
+	try {
+		const identities = JSON.parse(raw)?.identities;
+		if (!identities || typeof identities !== "object" || Array.isArray(identities)) return { found: true, bh: "" };
+		const cands = permIdCandidates(wecomId);
+		const hits: unknown[] = [];
+		for (const pval of Object.values(identities)) {
+			const ids = Array.isArray(pval) ? pval : (pval && typeof pval === "object" && Array.isArray((pval as { ids?: unknown }).ids) ? (pval as { ids: unknown[] }).ids : null);
+			if (ids && ids.some((i) => typeof i === "string" && cands.has(i.trim()))) hits.push(pval);
+		}
+		if (hits.length > 1) return { found: true, bh: "" };
+		if (hits.length === 1 && hits[0] && typeof hits[0] === "object" && !Array.isArray(hits[0])) {
+			const rawErp = (hits[0] as { accounts?: { erp?: unknown } }).accounts?.erp;
+			if (typeof rawErp === "string") {
+				const v = rawErp.trim();
+				return { found: true, bh: v && v.toLowerCase() !== "ask" ? v : "" };
+			}
+			if (rawErp && typeof rawErp === "object" && !Array.isArray(rawErp)) {
+				const nv = (rawErp as Record<string, unknown>).newnuvo;
+				const v = typeof nv === "string" ? nv.trim() : "";
+				return { found: true, bh: v && v.toLowerCase() !== "ask" ? v : "" };
+			}
+			return { found: true, bh: "" };
+		}
+	} catch {
+		return { found: true, bh: "" };
+	}
+	return { found: false, bh: "" };
+}
+
+/** 当前联系人的聊天账号 userid（服务注入的会话上下文，LLM 改不了）→ 优先查 permissions.json，
+ *  未命中再回退 erp-wecom-map.json；conversation_id（钉钉会话）给 guard-command 的群消息收件人核对用 */
 function sessionIdentity(): { wecom_id: string; bh: string; conversation_id?: string } | null {
 	const { rawContactId: wecomId, conversationId } = readTaskContext();
 	if (!wecomId) return null;
-	let bh = "";
-	try {
-		bh = String(JSON.parse(safeRead(WECOM_MAP).replace(/^\uFEFF/, "")).by_wecom_id?.[wecomId]?.bh || "");
-	} catch {
-		/* 绑定表坏了就只按企微账号核对 */
+	const perm = lookupBhFromPermissions(wecomId);
+	let bh = perm.bh;
+	if (!perm.found) {
+		try {
+			bh = String(JSON.parse(safeRead(WECOM_MAP).replace(/^\uFEFF/, "")).by_wecom_id?.[wecomId]?.bh || "");
+		} catch {
+			/* 绑定表坏了就只按企微账号核对 */
+		}
 	}
 	return conversationId ? { wecom_id: wecomId, bh, conversation_id: conversationId } : { wecom_id: wecomId, bh };
 }

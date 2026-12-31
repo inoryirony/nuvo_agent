@@ -40,16 +40,17 @@ if _REPO_ROOT not in sys.path:
 from adapters._common import (  # noqa: E402
     decode_ps_bytes as _shared_decode_ps_bytes,
     get_preview_secret as _shared_get_preview_secret,
-    mint_adapter_preview_token as _shared_mint_preview_token,
     payload_digest as _shared_payload_digest,
     verify_adapter_preview_header as _shared_verify_preview_header,
-    verify_and_consume_adapter_token as _shared_verify_and_consume_token,
+)
+from adapters._two_phase import (  # noqa: E402
+    TwoPhaseGuard,
+    resolve_preview_store_path,
 )
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     require_dm_only as _shared_require_dm_only,
     resolve_qms_operator as _shared_resolve_qms_operator,
-    resolve_qms_state_path as _shared_resolve_qms_state_path,
 )
 
 SERVICE_NAME = "qms_process"
@@ -1103,6 +1104,37 @@ def _preview_payload_digest(
     )
 
 
+_KNOWN_PREVIEW_PREFIXES = (
+    "pproc",
+    "pqa",
+    "pqt",
+    "pqaa",
+    "pqau",
+    "ptrk",
+    "ppat",
+    "pplan",
+    "ppoc",
+    "pmrp",
+    "pstock",
+    "p2001",
+)
+
+
+def _used_token_store_path() -> Path:
+    return resolve_preview_store_path("NUVO_QMS_PROCESS_PREVIEW_STORE")
+
+
+def _make_guard() -> TwoPhaseGuard:
+    return TwoPhaseGuard(
+        prefix=PREVIEW_PREFIX,
+        used_store_path=_used_token_store_path(),
+        ttl_sec=PREVIEW_TTL_SEC,
+        known_prefixes=_KNOWN_PREVIEW_PREFIXES,
+        require_run_id=False,
+        error_cls=AdapterError,
+    )
+
+
 def mint_preview_token(
     *,
     action: str,
@@ -1112,20 +1144,7 @@ def mint_preview_token(
     now_ts: int | None = None,
 ) -> tuple[str, int]:
     digest = _preview_payload_digest(action=action, caller=caller, operator=operator, payload=payload)
-    return _shared_mint_preview_token(
-        prefix=PREVIEW_PREFIX,
-        digest=digest,
-        ttl_sec=PREVIEW_TTL_SEC,
-        now_ts=now_ts,
-        error_cls=AdapterError,
-    )
-
-
-def _used_token_store_path() -> Path:
-    return _shared_resolve_qms_state_path(
-        ".qms_process_write_used.json",
-        env_override="NUVO_QMS_PROCESS_PREVIEW_STORE",
-    )
+    return _make_guard().mint_digest(digest, caller, now_ts=now_ts)
 
 
 def _parse_preview_token_parts(token: str, *, now_ts: int | None = None) -> tuple[str, int, str, str]:
@@ -1147,14 +1166,7 @@ def verify_and_consume_preview_token(
     now_ts: int | None = None,
 ) -> None:
     expected_digest = _preview_payload_digest(action=action, caller=caller, operator=operator, payload=payload)
-    _shared_verify_and_consume_token(
-        token,
-        expected_prefix=PREVIEW_PREFIX,
-        expected_digest=expected_digest,
-        store_path=_used_token_store_path(),
-        now_ts=now_ts,
-        error_cls=AdapterError,
-    )
+    _make_guard().consume_digest(token, expected_digest, caller, now_ts=now_ts)
 
 
 def _powershell_bin() -> str:

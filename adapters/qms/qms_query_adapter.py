@@ -37,6 +37,7 @@ from adapters._export_deliver import (  # noqa: E402
     normalize_chat_type,
     parse_caller_identity,
 )
+from adapters._identity import resolve_qms_operator_label  # noqa: E402
 from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 
@@ -83,6 +84,7 @@ _ALLOWED_ENV_KEYS: tuple[str, ...] = (
     "HOSTNAME",
     "NUVO_QMS_ROOT",
     "NUVO_PERMISSIONS_FILE",
+    "DWS_PERMISSIONS_FILE",
     "DWS_QMS_WECOM_MAP",
     "QMS_WECOM_MAP",
     "NUVO_ADMIN_CONTACT",
@@ -179,22 +181,12 @@ def _resolve_export_root(script: Path) -> Path:
 
 def _operator_label(channel: str, bare_uid: str, script: Path) -> str:
     map_file = _resolve_map_file(script)
-    if not map_file.is_file():
-        return bare_uid
-    try:
-        raw = map_file.read_text(encoding="utf-8-sig")
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            by_id = data.get("by_wecom_id")
-            if isinstance(by_id, dict):
-                ent = _lookup_map_entry(by_id, channel, bare_uid)
-                if isinstance(ent, dict):
-                    label = ent.get("name") or ent.get("yxq")
-                    if isinstance(label, str) and label.strip():
-                        return label.strip()
-    except (OSError, ValueError):
-        pass
-    return bare_uid
+    return resolve_qms_operator_label(
+        channel,
+        bare_uid,
+        wecom_map_path=map_file,
+        default_perm_candidates=(script.resolve().parent.parent.parent / "erp-pilot" / "permissions.json",),
+    )
 
 
 def _validate_export_filename(raw_name: Any) -> str:

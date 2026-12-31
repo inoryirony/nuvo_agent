@@ -1,7 +1,9 @@
+import datetime as _dt
 import os
 import tempfile
 import unittest
 from typing import Any, cast
+from unittest.mock import patch
 
 from services.erp_platform.integration.sksoft import smt_ops as _smt_ops
 from services.erp_platform.integration.sksoft.smt_ops import (
@@ -11,6 +13,14 @@ from services.erp_platform.integration.sksoft.smt_ops import (
     natural_loc_key,
     sql_lit,
 )
+
+_ORIG_DATE = _dt.date
+
+
+class _FixedDate(_ORIG_DATE):
+    @classmethod
+    def today(cls) -> _dt.date:
+        return _ORIG_DATE(2026, 12, 9)
 
 
 def _ops(fake: "FakePipeClient") -> SmtErpOps:
@@ -38,8 +48,11 @@ class TestSmtOps(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self._orig_write_log = _smt_ops.WRITE_LOG_PATH
         _smt_ops.WRITE_LOG_PATH = os.path.join(self._td.name, "smt-write-log.jsonl")
+        self._date_patcher = patch.object(_smt_ops._dt, "date", _FixedDate)
+        self._date_patcher.start()
 
     def tearDown(self):
+        self._date_patcher.stop()
         _smt_ops.WRITE_LOG_PATH = self._orig_write_log
         self._td.cleanup()
 

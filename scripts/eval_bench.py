@@ -133,6 +133,7 @@ def _isolated_adapter_env(base_dir: Path) -> Generator[None, None, None]:
     overrides: dict[str, str | None] = {
         "NUVO_ERP_ROOT": str(erp_root),
         "NUVO_PREVIEW_SECRET": "eval-bench-ephemeral-secret",
+        "DEEPSEEK_API_KEY": "eval-bench-ephemeral-deepseek-key",
         "NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE": str(base_dir / ".stock_draft_used.json"),
         "NUVO_ERP_ALLOWED_EVENTS": None,
         "DWS_AGENT_CONFIG": str(fake_agent_cfg),
@@ -193,7 +194,10 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         printer_service,
     )
     from adapters.erp import erp_service
+    from adapters.files import deliver_file_service
     from adapters.hardware import eda_audit, ickey_adapter, part_search
+    from adapters.media import audio_transcribe_service
+    from adapters.memory import engram_memory_service
     from adapters.office import doc_translate, image_ops
     from adapters.qms import (
         qms_iqc_adapter,
@@ -203,6 +207,7 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         qms_query_adapter,
         qms_tracking_write,
     )
+    from adapters.web import web_search_service
 
     schemas: dict[str, dict[str, Any]] = {}
     for mod in (
@@ -225,6 +230,10 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         doc_translate,
         image_ops,
         browser_service,
+        web_search_service,
+        engram_memory_service,
+        audio_transcribe_service,
+        deliver_file_service,
     ):
         desc = mod.describe_tools()
         for tool in desc.get("tools", []):
@@ -290,7 +299,10 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
         erp_stock_draft,
         erp_stock_pick,
     )
+    from adapters.files import deliver_file_service
     from adapters.hardware import eda_audit, ickey_adapter, part_search
+    from adapters.media import audio_transcribe_service
+    from adapters.memory import engram_memory_service
     from adapters.office import doc_translate, image_ops
     from adapters.qms import (
         qms_iqc_adapter,
@@ -300,6 +312,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
         qms_query_adapter,
         qms_tracking_write,
     )
+    from adapters.web import web_search_service
 
     case_id = str(case.get("id") or "unnamed")
     handler = str(case.get("handler") or "")
@@ -552,6 +565,10 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                 "lan_share_adapter": lan_share_adapter,
                 "policy_query_adapter": policy_query_adapter,
                 "ickey_adapter": ickey_adapter,
+                "web_search_service": web_search_service,
+                "engram_memory_service": engram_memory_service,
+                "audio_transcribe_service": audio_transcribe_service,
+                "deliver_file_service": deliver_file_service,
             }
             if handler in generic_handlers:
                 mod_obj = generic_handlers[handler]

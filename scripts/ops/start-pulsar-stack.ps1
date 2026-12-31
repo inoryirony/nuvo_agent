@@ -206,6 +206,92 @@ function Test-MeetingFunnel {
     }
 }
 
+function Test-WatchedScheduledTasks {
+    $cfgPath = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_WATCHED_TASKS_FILE)) {
+        $env:NUVO_WATCHED_TASKS_FILE.Trim()
+    } else {
+        Join-Path $root 'watched-tasks.json'
+    }
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
+        return 'skipped'
+    }
+    $cfg = $null
+    try {
+        $raw = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 -ErrorAction Stop
+        $cfg = $raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        Write-Alert -component 'watched-tasks' -level 'warn' -detail ("failed to parse ${cfgPath}: " + $_.Exception.Message)
+        return 'warn'
+    }
+    if ($null -eq $cfg -or $null -eq $cfg.tasks) {
+        Write-Alert -component 'watched-tasks' -level 'warn' -detail "invalid schema in ${cfgPath}: missing tasks array"
+        return 'warn'
+    }
+    $warnCount = 0
+    $checkedCount = 0
+    foreach ($t in @($cfg.tasks)) {
+        $taskName = if ($null -ne $t.name) { ([string]$t.name).Trim() } else { '' }
+        if ([string]::IsNullOrWhiteSpace($taskName)) {
+            $warnCount++
+            Write-Alert -component 'watched-tasks' -level 'warn' -detail "watched task entry in $cfgPath missing name"
+            continue
+        }
+        $checkedCount++
+        $maxStaleHours = 0.0
+        if ($null -ne $t.max_stale_hours) {
+            $parsedHours = 0.0
+            if ([double]::TryParse([string]$t.max_stale_hours, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedHours) -and $parsedHours -gt 0) {
+                $maxStaleHours = $parsedHours
+            }
+        }
+        $allowedResults = @(0, 267009)
+        if ($null -ne $t.allowed_results -and @($t.allowed_results).Count -gt 0) {
+            $parsedAllowed = New-Object System.Collections.Generic.List[int64]
+            foreach ($rc in @($t.allowed_results)) {
+                $parsedRc = [int64]0
+                if ([int64]::TryParse([string]$rc, [ref]$parsedRc)) {
+                    $parsedAllowed.Add($parsedRc)
+                }
+            }
+            if ($parsedAllowed.Count -gt 0) {
+                $allowedResults = $parsedAllowed.ToArray()
+            }
+        }
+        try {
+            $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+        } catch {
+            $warnCount++
+            Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task=$taskName query error: " + $_.Exception.Message)
+            continue
+        }
+        if ($null -eq $info) {
+            $warnCount++
+            Write-Alert -component 'watched-tasks' -level 'warn' -detail "task=$taskName not found"
+            continue
+        }
+        if ($maxStaleHours -gt 0) {
+            if ($null -eq $info.LastRunTime -or $info.LastRunTime -eq [DateTime]::MinValue -or $info.LastRunTime.Year -lt 2000) {
+                $warnCount++
+                Write-Alert -component 'watched-tasks' -level 'warn' -detail "task=$taskName has never run (max_stale_hours=$maxStaleHours)"
+            } else {
+                $ageHours = [Math]::Max(0.0, ([DateTime]::Now - $info.LastRunTime).TotalHours)
+                if ($ageHours -gt $maxStaleHours) {
+                    $warnCount++
+                    Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} stale age_hours={1:N1} max_stale_hours={2} last_run={3}" -f $taskName, $ageHours, $maxStaleHours, $info.LastRunTime.ToString('o'))
+                }
+            }
+        }
+        $lastResult = [int64]$info.LastTaskResult
+        if ($allowedResults -notcontains $lastResult) {
+            $warnCount++
+            Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} unexpected LastTaskResult={1} allowed={2}" -f $taskName, $lastResult, ($allowedResults -join ','))
+        }
+    }
+    Write-Log ("watched-tasks checked={0} warns={1} file={2}" -f $checkedCount, $warnCount, $cfgPath)
+    if ($warnCount -gt 0) { return 'warn' }
+    return 'ok'
+}
+
 $mutex = New-Object System.Threading.Mutex($false, 'Global\PulsarCutoverStack')
 $mutexAcquired = $false
 try {
@@ -771,6 +857,9 @@ try {
     } else {
         Write-Alert -component 'smt-pda-8860' -level 'warn' -detail "skipped: missing $smtSrv"
     }
+
+    # 9) External watched scheduled tasks health inspection (warn-only; never affects exit code)
+    $null = Test-WatchedScheduledTasks
 
     Write-Log ("status robot-receiver={0} pulsar={1} erp-exec={2} engram={3} tool-gateway={4} meeting-web={5} meeting-tunnel={6} track-a-browser={7} smt-pda={8} failures={9}" -f $robotOk, $pulsarHealth.Ok, $erpPipe.Ok, $engramHealth.Ok, $gwHealth.Ok, $meetingHealth.Ok, $meetingFunnelOk, $browserStatus, $smtStatus, $failures.Count)
     if ($failures.Count -gt 0) {

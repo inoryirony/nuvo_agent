@@ -43,7 +43,11 @@ from adapters._common import decode_ps_bytes  # noqa: E402
 from adapters._export_deliver import (  # noqa: E402
     build_safe_subprocess_env,
     is_bare_id_allowed_for_channel,
-    parse_caller_identity,
+)
+from adapters._identity import (  # noqa: E402
+    caller_identity as _id_caller_identity,
+    lookup_erp_in_permissions,
+    map_candidates as _id_map_candidates,
 )
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 from adapters.erp._erp_cli import (  # noqa: E402
@@ -288,31 +292,11 @@ def _load_config() -> KitConfig:
 
 
 def _caller_identity(caller: dict[str, Any]) -> tuple[str, str, str]:
-    raw = str(caller.get("contact_id") or "").strip()
-    if not raw:
-        raw = str(caller.get("principal") or "").strip()
-    if not raw:
-        ch = str(caller.get("channel") or "dws").strip().lower() or "dws"
-        return ("dws" if ch == "dingtalk" else ch), "", ""
-    try:
-        channel, bare = parse_caller_identity({**caller, "contact_id": raw})
-    except ValueError as exc:
-        raise AdapterError("CHANNEL_MISMATCH", str(exc)) from exc
-    return channel, raw, bare
+    return _id_caller_identity(caller)
 
 
 def _map_candidates(channel: str, raw_cid: str, bare_cid: str) -> list[str]:
-    candidates: list[str] = []
-    if bare_cid:
-        candidates.append(f"{channel}:{bare_cid}")
-    if raw_cid and raw_cid != bare_cid and ":" in raw_cid:
-        pref = raw_cid.split(":", 1)[0].strip().lower()
-        norm_pref = "dws" if pref == "dingtalk" else pref
-        if norm_pref == channel:
-            candidates.append(raw_cid)
-    if is_bare_id_allowed_for_channel(channel, bare_cid):
-        candidates.append(bare_cid)
-    return list(dict.fromkeys(c for c in candidates if c))
+    return _id_map_candidates(channel, raw_cid, bare_cid)
 
 
 def _resolve_operator_bh(caller: dict[str, Any], cfg: KitConfig, db: str) -> tuple[str, bool]:
@@ -327,6 +311,17 @@ def _resolve_operator_bh(caller: dict[str, Any], cfg: KitConfig, db: str) -> tup
     explicit = (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip()
     map_path = Path(explicit) if explicit else (cfg.root_dir / "erp-wecom-map.json")
     candidates = _map_candidates(channel, raw_cid, bare_cid)
+
+    perm_hit = lookup_erp_in_permissions(
+        f"{channel}:{bare_cid}",
+        db,
+        default_candidates=(cfg.root_dir.parent / "erp-pilot" / "permissions.json",),
+    )
+    if perm_hit is not None:
+        bh = perm_hit[0]
+        if not _BH_RE.match(bh) or ".." in bh or bh.startswith("-"):
+            raise AdapterError("INVALID_ERP_ACCOUNT", "绑定的 ERP 操作员编号格式异常，已拒绝。")
+        return bh, (is_admin or (bool(cfg.admin_bh) and bh.lower() == cfg.admin_bh))
 
     if map_path.is_file() and candidates:
         try:

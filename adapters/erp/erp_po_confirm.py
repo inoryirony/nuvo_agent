@@ -32,7 +32,9 @@ if str(_REPO_ROOT) not in sys.path:
 from adapters._two_phase import (  # noqa: E402
     AdapterError,
     TwoPhaseGuard,
+    is_sqlite_store_path,
     require_dm_only,
+    resolve_preview_store_path,
     run_exec_cli,
 )
 from adapters.erp._erp_cli import (  # noqa: E402
@@ -174,10 +176,17 @@ def _state_path(env_key: str, filename: str) -> Path:
 
 
 def _make_guard() -> TwoPhaseGuard:
+    used_path = resolve_preview_store_path("NUVO_ERP_PO_CONFIRM_USED_STORE")
+    minted_raw = os.environ.get("NUVO_ERP_PO_CONFIRM_MINTED_STORE", "").strip()
+    minted_path = (
+        Path(minted_raw)
+        if minted_raw
+        else (used_path if is_sqlite_store_path(used_path) else used_path.with_name(f"{used_path.stem}.minted.json"))
+    )
     return TwoPhaseGuard(
         prefix=PREVIEW_PREFIX,
-        used_store_path=_state_path("NUVO_ERP_PO_CONFIRM_USED_STORE", "po-confirm-used-tokens.json"),
-        minted_store_path=_state_path("NUVO_ERP_PO_CONFIRM_MINTED_STORE", "po-confirm-minted-tokens.json"),
+        used_store_path=used_path,
+        minted_store_path=minted_path,
         ttl_sec=PREVIEW_TTL_SEC,
         known_prefixes=(PREVIEW_PREFIX, "pplan", "pmrp", "p2001", "pstock", "pproc", "ppat", "ptrk", "pqa"),
     )

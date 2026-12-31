@@ -34,7 +34,6 @@ Security invariants:
 
 from __future__ import annotations
 
-import os
 import re
 import sys
 from collections.abc import Callable
@@ -51,6 +50,8 @@ if _REPO_ROOT not in sys.path:
 from adapters._two_phase import (  # noqa: E402
     AdapterError,
     TwoPhaseGuard,
+    is_sqlite_store_path,
+    resolve_preview_store_path,
     run_exec_cli,
 )
 from adapters.erp._erp_cli import (  # noqa: E402
@@ -291,15 +292,12 @@ def describe_tools() -> dict[str, Any]:
 
 
 def _used_token_store_path() -> Path:
-    explicit = str(os.environ.get("NUVO_PLAN_TOKEN_STORE") or "").strip()
-    if explicit:
-        return Path(explicit)
-    return _erp_root() / "sessions" / ".used-plan-preview-tokens.json"
+    return resolve_preview_store_path("NUVO_PLAN_TOKEN_STORE")
 
 
 def _mint_store_path() -> Path:
     used = _used_token_store_path()
-    return used.with_name(used.stem + ".minted.json")
+    return used if is_sqlite_store_path(used) else used.with_name(used.stem + ".minted.json")
 
 
 def _make_guard() -> TwoPhaseGuard:
@@ -307,7 +305,6 @@ def _make_guard() -> TwoPhaseGuard:
     return TwoPhaseGuard(
         prefix=PREVIEW_PREFIX,
         used_store_path=used_path,
-        minted_store_path=used_path.with_name(used_path.stem + ".minted.json"),
         ttl_sec=PREVIEW_TTL_SEC,
         known_prefixes=(PREVIEW_PREFIX, "pstock", "p2001", "ppoc", "pmrp"),
     )

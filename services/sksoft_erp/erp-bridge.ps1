@@ -21,11 +21,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$stateDir = if($env:NUVO_ERP_ROOT -and $env:NUVO_ERP_ROOT.Trim()){ $env:NUVO_ERP_ROOT.Trim() } else { $scriptDir }
 $psBin = if($env:NUVO_POWERSHELL_BIN){ $env:NUVO_POWERSHELL_BIN } else { 'powershell' }
 $erp = Join-Path $scriptDir 'erp.ps1'
-$sessDir = Join-Path $scriptDir 'sessions'
-if(-not $MapFile){ $MapFile = Join-Path $scriptDir 'erp-wecom-map.json' }
-if(-not $ConfigFile){ $ConfigFile = Join-Path $scriptDir 'prompt\erp-agent-config.json' }
+$sessDir = Join-Path $stateDir 'sessions'
+if(-not $MapFile){ $MapFile = Join-Path $stateDir 'erp-wecom-map.json' }
+if(-not $ConfigFile){ $ConfigFile = Join-Path $stateDir 'prompt\erp-agent-config.json' }
 if(-not (Test-Path $sessDir)){ New-Item -ItemType Directory -Path $sessDir | Out-Null }
 
 function SqlLit([string]$v){ return ("'" + ($v -replace "'", "''") + "'") }
@@ -44,7 +45,7 @@ function Test-ApprovalEvidence([string]$TargetId, [string]$TargetBh, [string]$Ms
   if($adminIds.Count -eq 0){ return @{ ok = $false; why = 'config admin.wecom_ids is empty' } }
   if($ApprovedBy -and $ApprovedBy -ne $adminBh){ return @{ ok = $false; why = ('-ApprovedBy must be the configured admin bh (' + $adminBh + ')') } }
   if(-not $MsgId){ return @{ ok = $false; why = '-AdminApproved requires -ApprovalMsgId <msgid>: the admin approval message in inbox' } }
-  $inbox = "$($cfg.paths.inbox)"; if(-not $inbox){ $inbox = Join-Path $scriptDir 'msgs-inbox.jsonl' }
+  $inbox = "$($cfg.paths.inbox)"; if(-not $inbox){ $inbox = Join-Path $stateDir 'msgs-inbox.jsonl' }
   if(-not (Test-Path $inbox)){ return @{ ok = $false; why = 'inbox not found: ' + $inbox } }
   $m = $null
   foreach($l in [IO.File]::ReadLines($inbox)){
@@ -100,7 +101,7 @@ function Read-Map(){
 
 # --- resolve 结果 TTL 缓存 (命中直接回放, 免 Ensure-Host + 四库扫描) ---
 # 防陈旧绑定: 缓存记录写入时的 map 文件时间戳, map 一变(新增/改绑定)全部失效 — 防 userid 回收再分配/绑定撤销后缓存仍放行
-$cacheFile = Join-Path $scriptDir 'erp-wecom-resolve-cache.json'
+$cacheFile = Join-Path $stateDir 'erp-wecom-resolve-cache.json'
 function Map-Stamp(){
   if(Test-Path $MapFile){ return (Get-Item $MapFile).LastWriteTime.ToString('s') }
   return 'none'
