@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -110,6 +111,13 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("prompts-dws", "prompts/host/dws/14-nuvo-erp-cg-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\14-nuvo-erp-cg-plan-draft.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/15-nuvo-dingtalk-office.md", r"D:\work\erp-pilot\prompts\dws\15-nuvo-dingtalk-office.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/16-nuvo-erp-mrp-compile.md", r"D:\work\erp-pilot\prompts\dws\16-nuvo-erp-mrp-compile.md"),
+    # other active host prompts (6 files)
+    DriftMapping("prompts-host-other", "prompts/host/aide_system.md", r"D:\work\erp-pilot\prompts\aide_system.md"),
+    DriftMapping("prompts-host-other", "prompts/host/daily_report_system.md", r"D:\work\erp-pilot\prompts\daily_report_system.md"),
+    DriftMapping("prompts-host-other", "prompts/host/engram-dreamer.md", r"D:\work\erp-pilot\prompts\engram-dreamer.md"),
+    DriftMapping("prompts-host-other", "prompts/host/meeting_system.md", r"D:\work\erp-pilot\prompts\meeting_system.md"),
+    DriftMapping("prompts-host-other", "prompts/host/jira/01-default.md", r"D:\work\erp-pilot\prompts\jira\01-default.md"),
+    DriftMapping("prompts-host-other", "prompts/host/ops/01-default.md", r"D:\work\erp-pilot\prompts\ops\01-default.md"),
     # deferred tool-group instructions (9 files)
     DriftMapping("prompts-groups", "prompts/groups/admin_access.md", r"D:\work\erp-pilot\prompts\groups\admin_access.md"),
     DriftMapping("prompts-groups", "prompts/groups/browser.md", r"D:\work\erp-pilot\prompts\groups\browser.md"),
@@ -326,13 +334,11 @@ class SshWindowsTarget:
         scp_proc = subprocess.run(scp_cmd, capture_output=True, timeout=self.timeout, check=False)
         if scp_proc.returncode != 0:
             err = scp_proc.stderr.decode("utf-8", errors="replace").strip()
-            try:
+            with contextlib.suppress(RuntimeError, subprocess.SubprocessError, OSError):
                 self._run_ps(
                     f"if (Test-Path -LiteralPath {_ps_quote(tmp_path)}) "
                     f"{{ Remove-Item -LiteralPath {_ps_quote(tmp_path)} -Force -ErrorAction SilentlyContinue }}"
                 )
-            except Exception:
-                pass
             raise RuntimeError(f"scp failed (rc={scp_proc.returncode}): {err}")
         swap_ps = (
             "$ErrorActionPreference = 'Stop'\n"
@@ -561,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
             rc, report = run_sync(repo_root, mappings, target, args.backup_tag)
         else:
             rc, report = run_check(repo_root, mappings, target)
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         else:

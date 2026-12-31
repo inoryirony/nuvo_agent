@@ -15,16 +15,13 @@ from typing import Any
 
 from adapters._common import decode_ps_bytes
 from adapters._identity import (
-    caller_identity as _id_caller_identity,
-    extract_db_bh_from_mapping as _extract_db_bh_from_mapping,
-    extract_wecom_map_bh as extract_wecom_map_bh,
-    lookup_erp_in_permissions,
+    extract_wecom_map_entry_bh,
+    resolve_erp_operator,
 )
 from adapters._two_phase import (
     AdapterError,
     TwoPhaseGuard,
     append_audit_jsonl,
-    load_json_dict,
     require_dm_only,
 )
 
@@ -84,139 +81,14 @@ def _extract_wecom_map_entry_bh(
     key: str,
     is_bridge_schema: bool = False,
 ) -> str:
-    if entry is None:
-        return ""
-    if isinstance(entry, dict):
-        if isinstance(entry.get("erp"), dict):
-            return _extract_db_bh_from_mapping(entry["erp"], database)
-        if is_bridge_schema and ("bh" in entry or "bh_by_db" in entry):
-            raw_by_db = entry.get("bh_by_db")
-            bh_val = ""
-            if isinstance(raw_by_db, dict):
-                norm_db = database.strip().lower()
-                for k, v in raw_by_db.items():
-                    if isinstance(k, str) and k.strip().lower() == norm_db and v is not None:
-                        if not isinstance(v, str):
-                            raise AdapterError(
-                                "INVALID_ERP_ACCOUNT",
-                                f"ERP wecom map bh_by_db[{k!r}] for {key!r} must be a string, got {type(v).__name__}.",
-                            )
-                        bh_val = v.strip()
-                        break
-            if not bh_val:
-                raw_bh = entry.get("bh")
-                if raw_bh is None:
-                    return ""
-                if not isinstance(raw_bh, str):
-                    raise AdapterError(
-                        "INVALID_ERP_ACCOUNT",
-                        f"ERP wecom map bh for {key!r} must be a string, got {type(raw_bh).__name__}.",
-                    )
-                bh_val = raw_bh.strip()
-            if not bh_val or bh_val.lower() == "ask":
-                raise AdapterError(
-                    "UNBOUND_ERP_ACCOUNT",
-                    f"ERP wecom binding for {key!r} requires manual admin approval.",
-                    details={"database": database, "principal": caller.get("principal")},
-                )
-            raw_dbs = entry.get("dbs")
-            if raw_dbs is None:
-                return bh_val if database in ALLOWED_DATABASES else ""
-            if not isinstance(raw_dbs, list) or not all(isinstance(d, str) for d in raw_dbs):
-                raise AdapterError(
-                    "INVALID_ERP_ACCOUNT",
-                    f"ERP wecom map dbs for {key!r} must be a list of strings.",
-                )
-            norm_dbs = {d.strip().lower() for d in raw_dbs if d.strip()}
-            if not norm_dbs:
-                return bh_val if database in ALLOWED_DATABASES else ""
-            return bh_val if database in norm_dbs else ""
-        return _extract_db_bh_from_mapping(entry, database)
-    if isinstance(entry, str):
-        stripped = entry.strip()
-        if not stripped:
-            return ""
-        if is_bridge_schema and stripped.lower() == "ask":
-            raise AdapterError(
-                "UNBOUND_ERP_ACCOUNT",
-                f"ERP wecom binding for {key!r} requires manual admin approval.",
-                details={"database": database, "principal": caller.get("principal")},
-            )
-        raise AdapterError(
-            "AMBIGUOUS_ACCOUNT_BINDING",
-            'ERP wecom map entry must be an explicit per-database object (e.g. {"newnuvo": "op"}).',
-            details={"database": database, "principal": caller.get("principal")},
-        )
-    raise AdapterError(
-        "INVALID_ERP_ACCOUNT",
-        f"ERP wecom map entry for {key!r} must be a database mapping object, got {type(entry).__name__}.",
+    return extract_wecom_map_entry_bh(
+        entry,
+        database,
+        caller,
+        key=key,
+        is_bridge_schema=is_bridge_schema,
+        allowed_databases=ALLOWED_DATABASES,
     )
-
-
-def _lookup_wecom_map_bh(
-    caller: dict[str, Any],
-    database: str,
-    *,
-    wecom_map_path: Path | None = None,
-) -> str:
-    if wecom_map_path is not None:
-        map_path = Path(wecom_map_path)
-    else:
-        env_path = str(os.environ.get("NUVO_ERP_WECOM_MAP") or "").strip()
-        map_path = Path(env_path) if env_path else (erp_root() / "erp-wecom-map.json")
-    if not map_path.is_file():
-        return ""
-    mapping = load_json_dict(map_path)
-    if not mapping:
-        return ""
-
-    # Exact channel-qualified identifiers only — NEVER strip arbitrary channel prefixes (avoids cross-channel collisions).
-    exact_candidates: list[str] = []
-    wecom_candidates: list[str] = []
-    for field in ("wecom_id", "principal", "contact_id"):
-        raw_val = caller.get(field)
-        if isinstance(raw_val, str) and raw_val.strip():
-            s = raw_val.strip()
-            exact_candidates.append(s)
-            if field == "wecom_id":
-                wecom_candidates.append(s)
-            elif s.lower().startswith("wecom:"):
-                wecom_candidates.append(s)
-                suffix = s.split(":", 1)[1].strip()
-                if suffix:
-                    wecom_candidates.append(suffix)
-
-    # 1) erp-bridge.ps1 schema: {"by_wecom_id": {"wob_...": {"bh": "...", "dbs": [...]}}}
-    by_wecom_id = mapping.get("by_wecom_id")
-    if isinstance(by_wecom_id, dict):
-        for key in dict.fromkeys(wecom_candidates):
-            if key not in by_wecom_id:
-                continue
-            bh = _extract_wecom_map_entry_bh(
-                by_wecom_id[key],
-                database,
-                caller,
-                key=key,
-                is_bridge_schema=True,
-            )
-            if bh:
-                return bh
-
-    # 2) Legacy flat schema: {"dws:uid": {"newnuvo": "op"}} (skipping bridge metadata keys)
-    meta_keys = {"_doc", "by_wecom_id", "by_wecom_name"}
-    for key in dict.fromkeys(exact_candidates):
-        if key in meta_keys or key not in mapping:
-            continue
-        bh = _extract_wecom_map_entry_bh(
-            mapping[key],
-            database,
-            caller,
-            key=key,
-            is_bridge_schema=False,
-        )
-        if bh:
-            return bh
-    return ""
 
 
 def resolve_erp_bh(
@@ -226,57 +98,14 @@ def resolve_erp_bh(
     wecom_map_path: Path | None = None,
 ) -> str:
     """Resolve the caller's ERP operator code for `database` strictly without `None -> "None"` bugs."""
-    has_gateway_accounts = "account" in caller or "accounts" in caller
-    account = caller.get("account")
-    if account is None and "accounts" in caller:
-        raw_accounts = caller.get("accounts")
-        if raw_accounts is not None and not isinstance(raw_accounts, dict):
-            raise AdapterError(
-                "INVALID_ERP_ACCOUNT",
-                f"Caller accounts claim must be an object, got {type(raw_accounts).__name__}.",
-            )
-        if isinstance(raw_accounts, dict):
-            account = raw_accounts.get("erp")
-
-    bh = ""
-    if isinstance(account, dict):
-        bh = _extract_db_bh_from_mapping(account, database)
-    elif isinstance(account, str):
-        if account.strip():
-            raise AdapterError(
-                "AMBIGUOUS_ACCOUNT_BINDING",
-                'ERP account binding must be an explicit per-database object (e.g. {"newnuvo": "op"}).',
-                details={"database": database, "principal": caller.get("principal")},
-            )
-    elif account is not None:
-        raise AdapterError(
-            "INVALID_ERP_ACCOUNT",
-            f"ERP account binding must be a database mapping object, got {type(account).__name__}.",
-        )
-
-    if not bh and not has_gateway_accounts:
-        _, raw_cid, bare_cid = _id_caller_identity(caller)
-        lookup_id = raw_cid or bare_cid
-        if lookup_id:
-            perm_hit = lookup_erp_in_permissions(
-                lookup_id,
-                database,
-                default_candidates=(erp_root().parent / "erp-pilot" / "permissions.json",),
-            )
-            if perm_hit is not None:
-                bh = perm_hit[0]
-    if not bh and not has_gateway_accounts:
-        bh = _lookup_wecom_map_bh(caller, database, wecom_map_path=wecom_map_path)
-
-    if not bh:
-        raise AdapterError(
-            "UNBOUND_ERP_ACCOUNT",
-            f"Current user ({caller.get('principal') or 'unknown'}) has no ERP operator bound for database {database!r}.",
-            details={"database": database, "principal": caller.get("principal")},
-        )
-    if not _SAFE_BH_RE.match(bh) or ".." in bh:
-        raise AdapterError("INVALID_ERP_ACCOUNT", f"Invalid bound ERP operator code {bh!r}")
-    return bh
+    return resolve_erp_operator(
+        caller,
+        database,
+        wecom_map_path=_resolve_wecom_map_path(wecom_map_path),
+        default_perm_candidates=(erp_root().parent / "erp-pilot" / "permissions.json",),
+        allowed_databases=ALLOWED_DATABASES,
+        bh_pattern=_SAFE_BH_RE,
+    )
 
 
 def check_cp936_bytes(name: str, text: str, max_bytes: int) -> str:

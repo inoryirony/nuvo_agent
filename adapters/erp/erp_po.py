@@ -33,8 +33,7 @@ from adapters._export_deliver import (  # noqa: E402
 )
 from adapters._identity import (  # noqa: E402
     caller_identity as _id_caller_identity,
-    lookup_erp_in_permissions,
-    map_candidates as _id_map_candidates,
+    resolve_erp_adapter_binding,
 )
 from adapters._two_phase import (  # noqa: E402
     AdapterError,
@@ -45,9 +44,7 @@ from adapters._two_phase import (  # noqa: E402
 )
 from adapters.erp._erp_cli import (  # noqa: E402
     ALLOWED_DATABASES,
-    extract_wecom_map_bh,
     powershell_bin,
-    resolve_erp_bh,
     run_tx_plan_via_ps,
 )
 from services.sksoft_erp.erp_sql import (  # noqa: E402
@@ -204,59 +201,17 @@ def _caller_identity(caller: dict[str, Any]) -> tuple[str, str, str]:
     return _id_caller_identity(caller)
 
 
-def _map_candidates(channel: str, raw_cid: str, bare_cid: str) -> list[str]:
-    return _id_map_candidates(channel, raw_cid, bare_cid)
-
-
 def _resolve_operator_bh(caller: dict[str, Any], cfg: PoConfig, db: str) -> str:
-    channel, raw_cid, bare_cid = _caller_identity(caller)
-    explicit = (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip()
-    map_path = Path(explicit) if explicit else (cfg.root_dir / "erp-wecom-map.json")
-    candidates = _map_candidates(channel, raw_cid, bare_cid)
-
-    lookup_id = f"{channel}:{bare_cid}" if bare_cid else raw_cid
-    if lookup_id:
-        perm_hit = lookup_erp_in_permissions(
-            lookup_id,
-            db,
-            default_candidates=(cfg.root_dir.parent / "erp-pilot" / "permissions.json",),
-        )
-        if perm_hit is not None:
-            bh = perm_hit[0]
-            if not _BH_RE.match(bh) or ".." in bh or bh.startswith("-"):
-                raise AdapterError("INVALID_ERP_ACCOUNT", "绑定的 ERP 操作员编号格式异常，已拒绝。")
-            return bh
-
-    if map_path.is_file() and candidates:
-        try:
-            parsed = json.loads(map_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            parsed = None
-        by_wecom = parsed.get("by_wecom_id") if isinstance(parsed, dict) else None
-        if isinstance(by_wecom, dict):
-            for key in candidates:
-                if key not in by_wecom:
-                    continue
-                ent = by_wecom[key]
-                bh = extract_wecom_map_bh(ent, db)
-                if not bh or bh.lower() == "ask":
-                    raise AdapterError("UNBOUND_ERP_ACCOUNT", "当前账号尚未完成 ERP 操作员绑定或待管理员审批。")
-                raw_dbs = ent.get("dbs") if isinstance(ent, dict) else None
-                if isinstance(raw_dbs, list):
-                    norm_dbs = {str(d).strip().lower() for d in raw_dbs if str(d).strip()}
-                    if norm_dbs and db not in norm_dbs:
-                        raise AdapterError("UNBOUND_ERP_ACCOUNT", f"当前账号未授权访问账套 {db!r}。")
-                if not _BH_RE.match(bh) or ".." in bh or bh.startswith("-"):
-                    raise AdapterError("INVALID_ERP_ACCOUNT", "绑定的 ERP 操作员编号格式异常，已拒绝。")
-                return bh
-
-    if "account" in caller or "accounts" in caller:
-        bh = resolve_erp_bh(caller, db)
-        if not _BH_RE.match(bh) or ".." in bh or bh.startswith("-"):
-            raise AdapterError("INVALID_ERP_ACCOUNT", "绑定的 ERP 操作员编号格式异常，已拒绝。")
-        return bh
-
-    raise AdapterError("UNBOUND_ERP_ACCOUNT", "当前账号尚未绑定 ERP 操作员，请先联系管理员完成绑定。")
+    _, bh = resolve_erp_adapter_binding(
+        caller,
+        db,
+        default_perm_candidates=(cfg.root_dir.parent / "erp-pilot" / "permissions.json",),
+        default_map_candidates=(cfg.root_dir / "erp-wecom-map.json",),
+        bh_pattern=_BH_RE,
+        unbound_message="当前账号尚未绑定 ERP 操作员，请先联系管理员完成绑定。",
+        invalid_bh_message="绑定的 ERP 操作员编号格式异常，已拒绝。",
+    )
+    return bh
 
 
 def _check_access(caller: dict[str, Any], db: str) -> tuple[PoConfig, str]:

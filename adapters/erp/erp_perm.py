@@ -30,8 +30,7 @@ from adapters._export_deliver import (  # noqa: E402
 )
 from adapters._identity import (  # noqa: E402
     caller_identity as _id_caller_identity,
-    lookup_erp_in_permissions,
-    map_candidates as _id_map_candidates,
+    resolve_erp_adapter_binding,
 )
 from adapters._two_phase import AdapterError, require_dm_only, run_exec_cli  # noqa: E402
 
@@ -107,10 +106,6 @@ def _caller_identity(caller: dict[str, Any]) -> tuple[str, str, str]:
     return _id_caller_identity(caller)
 
 
-def _map_candidates(channel: str, raw_cid: str, bare_cid: str) -> list[str]:
-    return _id_map_candidates(channel, raw_cid, bare_cid)
-
-
 def _wecom_map_path(script_path: Path) -> Path:
     explicit = (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip()
     if explicit:
@@ -120,39 +115,21 @@ def _wecom_map_path(script_path: Path) -> Path:
 
 def _resolve_effective_wecom_id(caller: dict[str, Any], script_path: Path) -> tuple[str, str]:
     """Return `(bare_contact_id, bound_bh)` from permissions.json SSOT with optional map fallback."""
-    channel, raw_cid, bare_cid = _caller_identity(caller)
-    if bare_cid and not is_bare_id_allowed_for_channel(channel, bare_cid):
+    channel, _, bare_cid = _caller_identity(caller)
+    if not bare_cid or not is_bare_id_allowed_for_channel(channel, bare_cid):
         return "", ""
-    if bare_cid:
-        try:
-            perm_hit = lookup_erp_in_permissions(
-                f"{channel}:{bare_cid}",
-                default_candidates=(script_path.resolve().parent.parent.parent / "erp-pilot" / "permissions.json",),
-            )
-        except AdapterError:
-            return bare_cid, ""
-        if perm_hit is not None:
-            bh = perm_hit[0]
-            if bh and bh.lower() != "ask" and _SAFE_BH_RE.match(bh) and ".." not in bh:
-                return bare_cid, bh
-            return bare_cid, ""
-    candidates = _map_candidates(channel, raw_cid, bare_cid)
-    map_path = _wecom_map_path(script_path)
-    if map_path.is_file() and candidates:
-        try:
-            data = json.loads(map_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            data = {}
-        by_wecom = data.get("by_wecom_id") if isinstance(data, dict) else None
-        if isinstance(by_wecom, dict):
-            for key in candidates:
-                if key in by_wecom:
-                    ent = by_wecom[key]
-                    bh = str(ent.get("bh") or "").strip() if isinstance(ent, dict) else ""
-                    if bh and bh.lower() != "ask" and _SAFE_BH_RE.match(bh) and ".." not in bh:
-                        return bare_cid, bh
-                    return bare_cid, ""
-    return bare_cid, ""
+    try:
+        _, bh = resolve_erp_adapter_binding(
+            caller,
+            None,
+            wecom_map_path=_wecom_map_path(script_path),
+            default_perm_candidates=(script_path.resolve().parent.parent.parent / "erp-pilot" / "permissions.json",),
+            bh_pattern=_SAFE_BH_RE,
+            allow_caller_claims_fallback=False,
+        )
+    except AdapterError:
+        return bare_cid, ""
+    return bare_cid, bh
 
 
 def _validate_opt_str(name: str, raw: Any) -> str | None:

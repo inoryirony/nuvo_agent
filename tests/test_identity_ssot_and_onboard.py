@@ -1020,3 +1020,295 @@ def test_shared_identity_ssot_python_and_engram_canonical_id(
         check=True,
     )
     assert json.loads(proc_fb.stdout) == {"map": "wob_maponly01", "wob": "wob_unlisted99"}
+
+
+def test_consolidated_erp_adapters_dbs_and_permissions_priority_consistency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all 7 ERP adapters share canonical dbs checks and permissions.json > wecom-map priority."""
+    from adapters import _identity as id_mod
+    from adapters._two_phase import AdapterError
+    from adapters.erp import (
+        _erp_cli as erp_cli,
+        erp_kit_check,
+        erp_perm,
+        erp_po,
+        erp_purchase_inbound,
+        erp_query,
+        erp_stock_pick,
+    )
+
+    perm_file = tmp_path / "permissions.json"
+    erp_map = tmp_path / "erp-wecom-map.json"
+    cfg_file = tmp_path / "erp-agent-config.json"
+    q_script = tmp_path / "erp_query.py"
+    q_script.write_text("# stub\n", encoding="utf-8")
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "features": {"write": True},
+                "admin": {"bh": "mll", "dingtalk_ids": [], "wecom_ids": []},
+                "paths": {"root": str(tmp_path)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "SSOT_USER": {
+                    "ids": ["dws:500001"],
+                    "accounts": {"erp": {"newnuvo": "ssot_nv", "hangka": "ssot_hk"}},
+                },
+                "SSOT_REVOKED": {
+                    "ids": ["dws:500002"],
+                    "accounts": {"erp": None},
+                },
+            }
+        },
+    )
+    _write_json(
+        erp_map,
+        {
+            "by_wecom_id": {
+                "dws:500001": {"bh": "stale_nv", "dbs": ["newnuvo"]},
+                "dws:500002": {"bh": "revoked_stale"},
+                "dws:500003": {"bh": "map_nv", "bh_by_db": {"hangka": "map_hk"}, "dbs": ["newnuvo", "hangka"]},
+                "dws:500004": {"bh": "bad_dbs_op", "dbs": "newnuvo"},
+            }
+        },
+    )
+
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("NUVO_ERP_WECOM_MAP", str(erp_map))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(erp_map))
+    monkeypatch.setenv("DWS_AGENT_CONFIG", str(cfg_file))
+    monkeypatch.delenv("DWS_ERP_QUERY_SCRIPT", raising=False)
+
+    po_cfg = erp_po._load_config()
+    in_cfg = erp_purchase_inbound._load_config()
+    sp_cfg = erp_stock_pick._load_config()
+    kit_cfg = erp_kit_check._load_config()
+    assert po_cfg is not None and in_cfg is not None and sp_cfg is not None
+
+    caller_ssot = {"contact_id": "dws:500001", "chat_type": "dm"}
+    caller_revoked = {"contact_id": "dws:500002", "chat_type": "dm"}
+    caller_map = {"contact_id": "dws:500003", "chat_type": "dm"}
+    caller_bad_dbs = {"contact_id": "dws:500004", "chat_type": "dm"}
+
+    # 1) permissions.json wins over stale wecom-map (even when stale map restricts dbs to newnuvo only).
+    assert id_mod.resolve_erp_operator(caller_ssot, "hangka") == "ssot_hk"
+    assert erp_cli.resolve_erp_bh(caller_ssot, "hangka") == "ssot_hk"
+    assert erp_po._resolve_operator_bh(caller_ssot, po_cfg, "hangka") == "ssot_hk"
+    assert erp_purchase_inbound._resolve_operator_bh(caller_ssot, in_cfg, "hangka") == "ssot_hk"
+    assert erp_stock_pick._resolve_operator_bh(caller_ssot, sp_cfg, "hangka") == "ssot_hk"
+    assert erp_kit_check._resolve_operator_bh(caller_ssot, kit_cfg, "hangka") == ("ssot_hk", False)
+    assert erp_query._resolve_query_identity(caller_ssot, q_script, "hangka") == ("dws:500001", "ssot_hk")
+    assert erp_perm._resolve_effective_wecom_id(caller_ssot, q_script) == ("500001", "ssot_nv")
+
+    # 2) Revoked SSOT identity fails closed everywhere (never resurrects stale map entry).
+    for fn in (
+        lambda: id_mod.resolve_erp_operator(caller_revoked, "newnuvo"),
+        lambda: erp_cli.resolve_erp_bh(caller_revoked, "newnuvo"),
+        lambda: erp_po._resolve_operator_bh(caller_revoked, po_cfg, "newnuvo"),
+        lambda: erp_purchase_inbound._resolve_operator_bh(caller_revoked, in_cfg, "newnuvo"),
+        lambda: erp_stock_pick._resolve_operator_bh(caller_revoked, sp_cfg, "newnuvo"),
+        lambda: erp_kit_check._resolve_operator_bh(caller_revoked, kit_cfg, "newnuvo"),
+        lambda: erp_query._resolve_query_identity(caller_revoked, q_script, "newnuvo"),
+    ):
+        with pytest.raises(AdapterError) as exc:
+            fn()
+        assert exc.value.code == "UNBOUND_ERP_ACCOUNT"
+    assert erp_perm._resolve_effective_wecom_id(caller_revoked, q_script) == ("500002", "")
+
+    # 3) Unenrolled user falls back to erp-wecom-map.json with consistent bh_by_db and dbs enforcement.
+    assert id_mod.resolve_erp_operator(caller_map, "newnuvo") == "map_nv"
+    assert id_mod.resolve_erp_operator(caller_map, "hangka") == "map_hk"
+    assert erp_cli.resolve_erp_bh(caller_map, "hangka") == "map_hk"
+    assert erp_po._resolve_operator_bh(caller_map, po_cfg, "hangka") == "map_hk"
+    assert erp_purchase_inbound._resolve_operator_bh(caller_map, in_cfg, "hangka") == "map_hk"
+    assert erp_stock_pick._resolve_operator_bh(caller_map, sp_cfg, "hangka") == "map_hk"
+    assert erp_kit_check._resolve_operator_bh(caller_map, kit_cfg, "hangka") == ("map_hk", False)
+    assert erp_query._resolve_query_identity(caller_map, q_script, "hangka") == ("dws:500003", "map_hk")
+    assert erp_query._resolve_query_identity(caller_map, q_script, None) == ("dws:500003", "map_nv")
+    assert erp_perm._resolve_effective_wecom_id(caller_map, q_script) == ("500003", "map_nv")
+
+    # Disallowed db ("maixu" not in dbs=["newnuvo", "hangka"]) fails closed with UNBOUND_ERP_ACCOUNT everywhere.
+    for fn in (
+        lambda: id_mod.resolve_erp_operator(caller_map, "maixu"),
+        lambda: erp_cli.resolve_erp_bh(caller_map, "maixu"),
+        lambda: erp_po._resolve_operator_bh(caller_map, po_cfg, "maixu"),
+        lambda: erp_purchase_inbound._resolve_operator_bh(caller_map, in_cfg, "maixu"),
+        lambda: erp_stock_pick._resolve_operator_bh(caller_map, sp_cfg, "maixu"),
+        lambda: erp_kit_check._resolve_operator_bh(caller_map, kit_cfg, "maixu"),
+        lambda: erp_query._resolve_query_identity(caller_map, q_script, "maixu"),
+    ):
+        with pytest.raises(AdapterError) as exc:
+            fn()
+        assert exc.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    # Malformed dbs field fails closed with INVALID_ERP_ACCOUNT.
+    with pytest.raises(AdapterError) as exc_bad:
+        erp_po._resolve_operator_bh(caller_bad_dbs, po_cfg, "newnuvo")
+    assert exc_bad.value.code == "INVALID_ERP_ACCOUNT"
+
+    # 4) Explicitly disabling SSOT via NUVO_PERMISSIONS_FILE="" falls back cleanly to wecom-map + dbs gate.
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", "")
+    assert erp_po._resolve_operator_bh(caller_ssot, po_cfg, "newnuvo") == "stale_nv"
+    with pytest.raises(AdapterError) as exc_fb_db:
+        erp_po._resolve_operator_bh(caller_ssot, po_cfg, "hangka")
+    assert exc_fb_db.value.code == "UNBOUND_ERP_ACCOUNT"
+
+
+def test_erp_identity_security_boundaries_empty_dbs_revoked_wecom_id_and_pending_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative regressions for P1/P2 findings:
+    - explicit empty `dbs: []` / `[""]` fails closed (vs missing `dbs` key allowed)
+    - revoked `wecom_id` fails closed in `resolve_erp_operator` and is ignored by the 6 adapters
+    - bridge entry `{"pending": True}` fails with `UNBOUND_ERP_ACCOUNT` (not `INVALID_ERP_ACCOUNT`)
+    """
+    from adapters import _identity as id_mod
+    from adapters._two_phase import AdapterError
+    from adapters.erp import (
+        _erp_cli as erp_cli,
+        erp_kit_check,
+        erp_perm,
+        erp_po,
+        erp_purchase_inbound,
+        erp_query,
+        erp_stock_pick,
+    )
+
+    perm_file = tmp_path / "permissions.json"
+    erp_map = tmp_path / "erp-wecom-map.json"
+    cfg_file = tmp_path / "erp-agent-config.json"
+    q_script = tmp_path / "erp_query.py"
+    q_script.write_text("# stub\n", encoding="utf-8")
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "features": {"write": True},
+                "admin": {"bh": "mll", "dingtalk_ids": [], "wecom_ids": []},
+                "paths": {"root": str(tmp_path)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _write_json(
+        perm_file,
+        {
+            "identities": {
+                "REVOKED_WECOM": {
+                    "ids": ["wecom:wc_revoked_01"],
+                    "accounts": {"erp": None},
+                },
+            }
+        },
+    )
+    _write_json(
+        erp_map,
+        {
+            "by_wecom_id": {
+                "dws:600001": {"bh": "empty_dbs_op", "dbs": []},
+                "dws:600002": {"bh": "blank_dbs_op", "dbs": ["", "   "]},
+                "dws:600003": {"bh": "nodbs_op"},
+                "dws:600004": {"pending": True},
+                "wc_revoked_01": {"bh": "stale_revoked_op"},
+                "wecom:wc_revoked_01": {"bh": "stale_revoked_op"},
+                "wc_only_map": {"bh": "map_wecom_op"},
+            }
+        },
+    )
+
+    monkeypatch.setenv("NUVO_PERMISSIONS_FILE", str(perm_file))
+    monkeypatch.setenv("NUVO_ERP_WECOM_MAP", str(erp_map))
+    monkeypatch.setenv("DWS_ERP_WECOM_MAP", str(erp_map))
+    monkeypatch.setenv("DWS_AGENT_CONFIG", str(cfg_file))
+    monkeypatch.delenv("DWS_ERP_QUERY_SCRIPT", raising=False)
+
+    po_cfg = erp_po._load_config()
+    in_cfg = erp_purchase_inbound._load_config()
+    sp_cfg = erp_stock_pick._load_config()
+    kit_cfg = erp_kit_check._load_config()
+    assert po_cfg is not None and in_cfg is not None and sp_cfg is not None
+
+    # 1) Explicit empty `dbs: []` and `[""]` MUST fail closed with UNBOUND_ERP_ACCOUNT,
+    #    whereas omitting `"dbs"` remains allowed for any valid database.
+    for cid in ("dws:600001", "dws:600002"):
+        caller_empty = {"contact_id": cid, "chat_type": "dm"}
+        for fn in (
+            lambda c=caller_empty: id_mod.resolve_erp_operator(c, "newnuvo"),
+            lambda c=caller_empty: erp_cli.resolve_erp_bh(c, "newnuvo"),
+            lambda c=caller_empty: erp_po._resolve_operator_bh(c, po_cfg, "newnuvo"),
+            lambda c=caller_empty: erp_purchase_inbound._resolve_operator_bh(c, in_cfg, "newnuvo"),
+            lambda c=caller_empty: erp_stock_pick._resolve_operator_bh(c, sp_cfg, "newnuvo"),
+            lambda c=caller_empty: erp_kit_check._resolve_operator_bh(c, kit_cfg, "newnuvo"),
+            lambda c=caller_empty: erp_query._resolve_query_identity(c, q_script, "newnuvo"),
+        ):
+            with pytest.raises(AdapterError) as exc:
+                fn()
+            assert exc.value.code == "UNBOUND_ERP_ACCOUNT"
+
+    caller_nodbs = {"contact_id": "dws:600003", "chat_type": "dm"}
+    assert id_mod.resolve_erp_operator(caller_nodbs, "hangka") == "nodbs_op"
+    assert erp_po._resolve_operator_bh(caller_nodbs, po_cfg, "hangka") == "nodbs_op"
+    assert erp_query._resolve_query_identity(caller_nodbs, q_script, "hangka") == ("dws:600003", "nodbs_op")
+
+    # 2) Revoked `wecom_id` MUST fail closed in resolve_erp_operator / _erp_cli (never leak to erp-wecom-map.json),
+    #    and the 6 ERP adapters MUST NOT accept `caller["wecom_id"]` at all (neither revoked nor active).
+    for caller_rev in (
+        {"wecom_id": "wc_revoked_01", "chat_type": "dm"},
+        {"wecom_id": "wecom:wc_revoked_01", "chat_type": "dm"},
+        {"contact_id": "dws:unenrolled_777", "wecom_id": "wc_revoked_01", "chat_type": "dm"},
+    ):
+        for fn in (
+            lambda c=caller_rev: id_mod.resolve_erp_operator(c, "newnuvo"),
+            lambda c=caller_rev: erp_cli.resolve_erp_bh(c, "newnuvo"),
+            lambda c=caller_rev: erp_po._resolve_operator_bh(c, po_cfg, "newnuvo"),
+            lambda c=caller_rev: erp_purchase_inbound._resolve_operator_bh(c, in_cfg, "newnuvo"),
+            lambda c=caller_rev: erp_stock_pick._resolve_operator_bh(c, sp_cfg, "newnuvo"),
+            lambda c=caller_rev: erp_kit_check._resolve_operator_bh(c, kit_cfg, "newnuvo"),
+            lambda c=caller_rev: erp_query._resolve_query_identity(c, q_script, "newnuvo"),
+        ):
+            with pytest.raises(AdapterError) as exc:
+                fn()
+            assert exc.value.code == "UNBOUND_ERP_ACCOUNT"
+        assert erp_perm._resolve_effective_wecom_id(caller_rev, q_script)[1] == ""
+
+    # Even an unenrolled active `wecom_id` in erp-wecom-map.json MUST NOT be picked up by the 6 adapters
+    # via `caller["wecom_id"]` (only resolve_erp_operator / _erp_cli honors legacy `caller["wecom_id"]`).
+    caller_wecom_only = {"contact_id": "dws:unenrolled_888", "wecom_id": "wc_only_map", "chat_type": "dm"}
+    assert id_mod.resolve_erp_operator(caller_wecom_only, "newnuvo") == "map_wecom_op"
+    for fn in (
+        lambda: erp_po._resolve_operator_bh(caller_wecom_only, po_cfg, "newnuvo"),
+        lambda: erp_purchase_inbound._resolve_operator_bh(caller_wecom_only, in_cfg, "newnuvo"),
+        lambda: erp_stock_pick._resolve_operator_bh(caller_wecom_only, sp_cfg, "newnuvo"),
+        lambda: erp_kit_check._resolve_operator_bh(caller_wecom_only, kit_cfg, "newnuvo"),
+        lambda: erp_query._resolve_query_identity(caller_wecom_only, q_script, "newnuvo"),
+    ):
+        with pytest.raises(AdapterError) as exc:
+            fn()
+        assert exc.value.code == "UNBOUND_ERP_ACCOUNT"
+    assert erp_perm._resolve_effective_wecom_id(caller_wecom_only, q_script) == ("unenrolled_888", "")
+
+    # 3) Bridge entry `{"pending": True}` (no bh/bh_by_db) MUST report UNBOUND_ERP_ACCOUNT, NOT INVALID_ERP_ACCOUNT.
+    caller_pending = {"contact_id": "dws:600004", "chat_type": "dm"}
+    for fn in (
+        lambda: id_mod.resolve_erp_operator(caller_pending, "newnuvo"),
+        lambda: erp_cli.resolve_erp_bh(caller_pending, "newnuvo"),
+        lambda: erp_po._resolve_operator_bh(caller_pending, po_cfg, "newnuvo"),
+        lambda: erp_purchase_inbound._resolve_operator_bh(caller_pending, in_cfg, "newnuvo"),
+        lambda: erp_stock_pick._resolve_operator_bh(caller_pending, sp_cfg, "newnuvo"),
+        lambda: erp_kit_check._resolve_operator_bh(caller_pending, kit_cfg, "newnuvo"),
+        lambda: erp_query._resolve_query_identity(caller_pending, q_script, "newnuvo"),
+    ):
+        with pytest.raises(AdapterError) as exc:
+            fn()
+        assert exc.value.code == "UNBOUND_ERP_ACCOUNT"
+    assert erp_perm._resolve_effective_wecom_id(caller_pending, q_script) == ("600004", "")

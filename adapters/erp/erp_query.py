@@ -29,16 +29,11 @@ from adapters._export_deliver import (  # noqa: E402
 )
 from adapters._identity import (  # noqa: E402
     caller_identity as _id_caller_identity,
-    lookup_erp_in_permissions,
-    map_candidates as _id_map_candidates,
+    resolve_erp_adapter_binding,
 )
 from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
-from adapters.erp._erp_cli import (  # noqa: E402
-    ALLOWED_DATABASES,
-    extract_wecom_map_bh,
-    resolve_erp_bh,
-)
+from adapters.erp._erp_cli import ALLOWED_DATABASES  # noqa: E402
 
 DEFAULT_CONFIG = r"D:\work\sksoft-erp\prompt\erp-agent-config.json"
 QUERY_TIMEOUT_S = 30.0
@@ -185,10 +180,6 @@ def _caller_identity(caller: dict[str, Any]) -> tuple[str, str, str]:
     return _id_caller_identity(caller)
 
 
-def _map_candidates(channel: str, raw_cid: str, bare_cid: str) -> list[str]:
-    return _id_map_candidates(channel, raw_cid, bare_cid)
-
-
 def _wecom_map_path(script_path: Path) -> Path:
     explicit = (os.environ.get("DWS_ERP_WECOM_MAP") or "").strip()
     if explicit:
@@ -201,55 +192,19 @@ def _resolve_query_identity(
     script_path: Path,
     db: str | None,
 ) -> tuple[str, str]:
-    """Resolve `(wecom_id_for_script, operator_bh)` from wecom-map or gateway `caller.accounts.erp`.
+    """Resolve `(wecom_id_for_script, operator_bh)` from permissions.json, wecom-map, or gateway `caller.accounts.erp`.
 
     Returns `("", bh)` when no wecom-map entry exists and the caller is bound via gateway
     `caller.account` / `caller.accounts.erp`. Fails closed with `UNBOUND_ERP_ACCOUNT` otherwise.
     """
-    channel, raw_cid, bare_cid = _caller_identity(caller)
-    map_path = _wecom_map_path(script_path)
-    candidates = _map_candidates(channel, raw_cid, bare_cid)
-
-    lookup_id = f"{channel}:{bare_cid}" if bare_cid else raw_cid
-    if lookup_id:
-        perm_hit = lookup_erp_in_permissions(
-            lookup_id,
-            db,
-            default_candidates=(script_path.resolve().parent.parent.parent / "erp-pilot" / "permissions.json",),
-        )
-        if perm_hit is not None:
-            return lookup_id, perm_hit[0]
-
-    if map_path.is_file() and candidates:
-        try:
-            data = json.loads(map_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as exc:
-            raise AdapterError("CONFIG_UNAVAILABLE", f"绑定表不可读：{exc}") from exc
-        by_wecom = data.get("by_wecom_id") if isinstance(data, dict) else None
-        if isinstance(by_wecom, dict):
-            for key in candidates:
-                if key not in by_wecom:
-                    continue
-                ent = by_wecom[key]
-                bh = extract_wecom_map_bh(ent, db)
-                if not bh or bh.lower() == "ask":
-                    raise AdapterError(
-                        "UNBOUND_ERP_ACCOUNT",
-                        "该用户的 ERP 绑定待管理员审批或未完成绑定。",
-                        details={"contact_id": bare_cid},
-                    )
-                if not _SAFE_BH_RE.match(bh) or ".." in bh or bh.startswith("-"):
-                    raise AdapterError("INVALID_ERP_ACCOUNT", f"绑定的 ERP 操作员编号格式无效：{bh!r}")
-                return key, bh
-
-    if "account" in caller or "accounts" in caller:
-        bh = resolve_erp_bh(caller, db or "newnuvo")
-        return "", bh
-
-    raise AdapterError(
-        "UNBOUND_ERP_ACCOUNT",
-        "当前账号尚未绑定 ERP 操作员，无法执行 ERP 查询。",
-        details={"contact_id": bare_cid or None},
+    return resolve_erp_adapter_binding(
+        caller,
+        db,
+        wecom_map_path=_wecom_map_path(script_path),
+        default_perm_candidates=(script_path.resolve().parent.parent.parent / "erp-pilot" / "permissions.json",),
+        bh_pattern=_SAFE_BH_RE,
+        strict_map_read=True,
+        unbound_message="当前账号尚未绑定 ERP 操作员，无法执行 ERP 查询。",
     )
 
 

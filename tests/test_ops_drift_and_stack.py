@@ -44,6 +44,49 @@ def test_all_skills_registered_in_prod_drift() -> None:
         assert mapping.prod_path == rf"D:\work\erp-pilot\agent-home\skills\{name}\SKILL.md"
 
 
+def test_all_host_prompts_groups_extensions_and_skills_registered_in_prod_drift() -> None:
+    by_rel = {m.repo_rel: m for m in check_prod_drift.DEFAULT_MAPPINGS}
+    assert len(by_rel) == len(check_prod_drift.DEFAULT_MAPPINGS), "duplicate repo_rel in DEFAULT_MAPPINGS"
+    assert len(check_prod_drift.DEFAULT_MAPPINGS) >= 86
+
+    skill_rels = {p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "skills").glob("*/SKILL.md")}
+    ext_rels = {
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "extensions").iterdir()
+        if p.is_file() and p.suffix in {".ts", ".py"}
+    }
+    group_rels = {p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "prompts" / "groups").glob("*.md")}
+    host_prompt_rels = {p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "prompts" / "host").rglob("*.md")}
+
+    expected_all = skill_rels | ext_rels | group_rels | host_prompt_rels
+    missing = sorted(expected_all - set(by_rel))
+    assert not missing, f"unregistered prod drift files: {missing}"
+
+    # Verify the 6 non-dws host prompts map to D:\work\erp-pilot\prompts\<subpath>
+    other_host_rels = {rel for rel in host_prompt_rels if not rel.startswith("prompts/host/dws/")}
+    assert len(other_host_rels) >= 6
+    for rel in sorted(other_host_rels):
+        mapping = by_rel[rel]
+        assert mapping.group == "prompts-host-other"
+        win_tail = rel.removeprefix("prompts/host/").replace("/", "\\")
+        assert mapping.prod_path == rf"D:\work\erp-pilot\prompts\{win_tail}"
+
+    # Repo-only reference prompt must stay excluded from prod drift mappings.
+    assert "prompts/erp-query-discipline.md" not in by_rel
+
+    # Every registered mapping must target a unique prod_path (case-insensitive for Windows).
+    prod_paths_lower = [m.prod_path.lower() for m in check_prod_drift.DEFAULT_MAPPINGS]
+    assert len(prod_paths_lower) == len(set(prod_paths_lower)), (
+        "duplicate prod_path targets in DEFAULT_MAPPINGS"
+    )
+
+    # Every registered mapping in covered groups must exist on disk.
+    covered_groups = {"skills", "extensions", "prompts-groups", "prompts-dws", "prompts-host-other"}
+    for m in check_prod_drift.DEFAULT_MAPPINGS:
+        if m.group in covered_groups:
+            assert (REPO_ROOT / m.repo_rel).is_file(), f"orphan prod drift mapping: {m.repo_rel}"
+
+
 def test_watched_tasks_example_schema() -> None:
     assert WATCHED_EXAMPLE.is_file()
     data = json.loads(WATCHED_EXAMPLE.read_text(encoding="utf-8"))
