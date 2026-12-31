@@ -1,21 +1,84 @@
 {
-  "comment": "Copy to D:/work/erp-pilot/watched-tasks.json (or point NUVO_WATCHED_TASKS_FILE at it). Inspected warn-only by scripts/ops/start-pulsar-stack.ps1; never fails the stack exit code.",
-  "schema_note": "Each task entry accepts: name (required Scheduled Task name), max_stale_hours (positive number; warn if LastRunTime is older or never ran), allowed_results (optional integer array; defaults to [0, 267009] where 267009=SCHED_S_TASK_RUNNING).",
+  "comment": "Copy to D:/work/erp-pilot/watched-tasks.json (or point NUVO_WATCHED_TASKS_FILE at it). Inspected by scripts/ops/start-pulsar-stack.ps1 (warn-only; never fails main stack exit code) and scripts/ops/check_watched_tasks.py (cooldown-guarded DingTalk alerting).",
+  "schema_note": "Top-level alert settings: cooldown_minutes (default 240), notify_on_recovery (default true), state_path (default D:/work/erp-state/watched-tasks-alert-state.json), alert_targets (DingTalk userIds or cid... group IDs; placeholder <...> entries are ignored and fallback to NUVO_WATCHED_TASKS_ALERT_TARGETS / NUVO_OA_APPROVAL_ADMIN_UIDS). Each task entry accepts: name (required Scheduled Task name), max_stale_hours / max_age_hours (positive number; warn if LastRunTime is older or never ran), allowed_results (optional integer array; defaults to [0, 267009] where 267009=0x41301=SCHED_S_TASK_RUNNING), optional (boolean; when true, missing task on host will not false-alarm).",
+  "cooldown_minutes": 240,
+  "notify_on_recovery": true,
+  "state_path": "D:\\work\\erp-state\\watched-tasks-alert-state.json",
+  "alert_targets": [
+    "<ADMIN_DINGTALK_UID>"
+  ],
   "tasks": [
     {
       "name": "NuVo-Arrival-Diff-Daily",
       "max_stale_hours": 36,
-      "allowed_results": [0, 267009]
+      "allowed_results": [0, 267009],
+      "optional": false,
+      "script": "scripts/ops/push_arrival_diff_daily.py",
+      "description": "核心必装：每日 09:00 SMT 到货差异日报导出与钉钉推送"
     },
     {
       "name": "NuVo-Access-Sync",
       "max_stale_hours": 36,
-      "allowed_results": [0, 267009]
+      "allowed_results": [0, 267009],
+      "optional": false,
+      "script": "scripts/ops/sync_access_approvals.py",
+      "description": "核心必装：黄档自助权限 OA 审批状态定时同步"
     },
     {
       "name": "NuVo-OA-Template-Sync",
       "max_stale_hours": 36,
-      "allowed_results": [0, 267009]
+      "allowed_results": [0, 267009],
+      "optional": false,
+      "script": "scripts/ops/sync_oa_template_approvals.py",
+      "description": "核心必装：OA 模板审批实例定时同步"
+    },
+    {
+      "name": "NuVo-ERP-Backup-Daily",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009],
+      "optional": true,
+      "script": "scripts/ops/erp-backup.ps1",
+      "description": "可选：夜间 ERP 四库与 Engram SQLite（scripts/ops/engram-backup.ps1）本地备份；主机装好后按实际计划任务名调整并可将 optional 改为 false"
+    },
+    {
+      "name": "NuVo-Engram-Dream-Nightly",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009],
+      "optional": true,
+      "script": "scripts/ops/engram_dream_helper.py",
+      "description": "可选：夜间 Engram 共享记忆整理与护栏检查"
+    },
+    {
+      "name": "NuVo-Ops-Briefing-Daily",
+      "max_stale_hours": 56,
+      "allowed_results": [0, 267009],
+      "optional": true,
+      "script": "scripts/ops_briefing_shadow.py",
+      "description": "可选：周一至周六 08:00 经营与质量每日简报（56h 覆盖周日空档）"
+    },
+    {
+      "name": "NuVo-LAN-Share-Mirror-Sync",
+      "max_stale_hours": 24,
+      "allowed_results": [0, 267009],
+      "optional": true,
+      "script": "services/lan_share/sync_mirrors.ps1",
+      "description": "可选：局域网共享目录单向只读镜像同步"
+    },
+    {
+      "name": "NuVo-Drive-Backup-Sync",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009],
+      "optional": true,
+      "script": "services/lan_share/sync_drive_backup.ps1",
+      "description": "可选：钉盘单向增量备份（基于 file-mirror 状态）"
+    },
+    {
+      "name": "NuVo-LAN-Share-Dept-Sync",
+      "max_stale_hours": 36,
+      "allowed_results": [0, 267009],
+      "optional": true,
+      "script": "services/lan_share/sync_depts.py",
+      "description": "可选：钉钉部门成员同步至 lan-shares.json"
     }
   ]
 }

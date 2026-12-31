@@ -1,7 +1,11 @@
 ﻿# Idempotent cutover stack starter: DingTalk robot Stream receiver -> Pulsar serve -> erp-exec -> Engram -> Tool Gateway -> Meeting Assistant -> Track A Browser -> SMT-PDA.
 # Run at logon and every 5 minutes by the Pulsar-Cutover-Stack scheduled task.
+# Pass -CheckTasksOnly to run only watched scheduled-task inspection & DingTalk alerting without touching services.
 # WeCom (aibot-recv.mjs + wecom_pulsar_bridge.py) was retired on 2026-12-05; any leftover
 # WeCom processes are stopped so they cannot keep consuming the old channel.
+param(
+    [switch]$CheckTasksOnly
+)
 $ErrorActionPreference = 'Stop'
 $root = if ($env:NUVO_ERP_PILOT_ROOT) { $env:NUVO_ERP_PILOT_ROOT } else { 'D:\work\erp-pilot' }
 $pulsarRoot = if ($env:PULSAR_ROOT) { $env:PULSAR_ROOT } else { 'D:\work\pulsar' }
@@ -213,7 +217,9 @@ function Test-WatchedScheduledTasks {
         Join-Path $root 'watched-tasks.json'
     }
     if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
-        return 'skipped'
+        Write-Alert -component 'watched-tasks' -level 'warn' -detail ("config_missing: {0} (not silently skipped; copy config/watched-tasks.example.json or set NUVO_WATCHED_TASKS_FILE)" -f $cfgPath)
+        Write-Log ("watched-tasks status=config_missing file={0}" -f $cfgPath)
+        return 'config_missing'
     }
     $cfg = $null
     try {
@@ -229,6 +235,7 @@ function Test-WatchedScheduledTasks {
     }
     $warnCount = 0
     $checkedCount = 0
+    $snapshots = New-Object System.Collections.Generic.List[object]
     foreach ($t in @($cfg.tasks)) {
         $taskName = if ($null -ne $t.name) { ([string]$t.name).Trim() } else { '' }
         if ([string]::IsNullOrWhiteSpace($taskName)) {
@@ -237,10 +244,12 @@ function Test-WatchedScheduledTasks {
             continue
         }
         $checkedCount++
+        $isOptional = [bool]$t.optional
         $maxStaleHours = 0.0
-        if ($null -ne $t.max_stale_hours) {
+        $rawMaxHours = if ($null -ne $t.max_age_hours) { $t.max_age_hours } else { $t.max_stale_hours }
+        if ($null -ne $rawMaxHours) {
             $parsedHours = 0.0
-            if ([double]::TryParse([string]$t.max_stale_hours, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedHours) -and $parsedHours -gt 0) {
+            if ([double]::TryParse([string]$rawMaxHours, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedHours) -and $parsedHours -gt 0) {
                 $maxStaleHours = $parsedHours
             }
         }
@@ -257,39 +266,211 @@ function Test-WatchedScheduledTasks {
                 $allowedResults = $parsedAllowed.ToArray()
             }
         }
+        $snap = [ordered]@{
+            name = $taskName
+            exists = $false
+            enabled = $null
+            state = $null
+            last_task_result = $null
+            last_run_time = $null
+            next_run_time = $null
+            query_error = $null
+        }
+        $taskObj = $null
+        $info = $null
         try {
-            $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+            $taskObj = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | Select-Object -First 1
+            $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue | Select-Object -First 1
         } catch {
+            $snap.query_error = $_.Exception.Message
+            $snapshots.Add($snap)
             $warnCount++
             Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task=$taskName query error: " + $_.Exception.Message)
             continue
         }
-        if ($null -eq $info) {
-            $warnCount++
-            Write-Alert -component 'watched-tasks' -level 'warn' -detail "task=$taskName not found"
+        if ($null -eq $taskObj -and $null -eq $info) {
+            $snapshots.Add($snap)
+            if (-not $isOptional) {
+                $warnCount++
+                Write-Alert -component 'watched-tasks' -level 'warn' -detail "task=$taskName not found"
+            }
             continue
         }
-        if ($maxStaleHours -gt 0) {
-            if ($null -eq $info.LastRunTime -or $info.LastRunTime -eq [DateTime]::MinValue -or $info.LastRunTime.Year -lt 2000) {
-                $warnCount++
-                Write-Alert -component 'watched-tasks' -level 'warn' -detail "task=$taskName has never run (max_stale_hours=$maxStaleHours)"
+        $snap.exists = $true
+        if ($null -ne $taskObj) {
+            $snap.state = [string]$taskObj.State
+            if ($null -ne $taskObj.Settings -and $null -ne $taskObj.Settings.Enabled) {
+                $snap.enabled = [bool]$taskObj.Settings.Enabled
             } else {
-                $ageHours = [Math]::Max(0.0, ([DateTime]::Now - $info.LastRunTime).TotalHours)
-                if ($ageHours -gt $maxStaleHours) {
+                $snap.enabled = ([string]$taskObj.State -ne 'Disabled')
+            }
+            if (($snap.enabled -eq $false) -or ($snap.state -eq 'Disabled')) {
+                $warnCount++
+                Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} disabled state={1}" -f $taskName, $snap.state)
+            }
+        }
+        if ($null -ne $info) {
+            $lastResult = [int64]$info.LastTaskResult
+            $snap.last_task_result = $lastResult
+            if ($null -ne $info.LastRunTime -and $info.LastRunTime -ne [DateTime]::MinValue -and $info.LastRunTime.Year -ge 2000) {
+                $snap.last_run_time = $info.LastRunTime.ToString('o')
+            }
+            if ($null -ne $info.NextRunTime -and $info.NextRunTime -ne [DateTime]::MinValue -and $info.NextRunTime.Year -ge 2000) {
+                $snap.next_run_time = $info.NextRunTime.ToString('o')
+            }
+            if ($maxStaleHours -gt 0) {
+                if ($null -eq $snap.last_run_time) {
                     $warnCount++
-                    Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} stale age_hours={1:N1} max_stale_hours={2} last_run={3}" -f $taskName, $ageHours, $maxStaleHours, $info.LastRunTime.ToString('o'))
+                    Write-Alert -component 'watched-tasks' -level 'warn' -detail "task=$taskName has never run (max_stale_hours=$maxStaleHours)"
+                } else {
+                    $ageHours = [Math]::Max(0.0, ([DateTime]::Now - $info.LastRunTime).TotalHours)
+                    if ($ageHours -gt $maxStaleHours) {
+                        $warnCount++
+                        Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} stale age_hours={1:N1} max_stale_hours={2} last_run={3}" -f $taskName, $ageHours, $maxStaleHours, $info.LastRunTime.ToString('o'))
+                    }
+                }
+            }
+            if ($allowedResults -notcontains $lastResult) {
+                $warnCount++
+                Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} unexpected LastTaskResult={1} allowed={2}" -f $taskName, $lastResult, ($allowedResults -join ','))
+            }
+        }
+        $snapshots.Add($snap)
+    }
+
+    $alertStatePath = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_WATCHED_TASKS_STATE_FILE)) {
+        $env:NUVO_WATCHED_TASKS_STATE_FILE.Trim()
+    } elseif ($null -ne $cfg.state_path -and -not [string]::IsNullOrWhiteSpace([string]$cfg.state_path)) {
+        ([string]$cfg.state_path).Trim()
+    } else {
+        'D:\work\erp-state\watched-tasks-alert-state.json'
+    }
+    $hasActiveAlerts = $false
+    if (($warnCount -eq 0) -and (-not $CheckTasksOnly) -and (Test-Path -LiteralPath $alertStatePath -PathType Leaf)) {
+        try {
+            $stateRaw = Get-Content -LiteralPath $alertStatePath -Raw -Encoding UTF8 -ErrorAction Stop
+            $stateObj = $stateRaw | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $stateObj -and $null -ne $stateObj.active_alerts) {
+                if (@($stateObj.active_alerts.PSObject.Properties).Count -gt 0) {
+                    $hasActiveAlerts = $true
+                }
+            }
+        } catch {
+            # Unreadable/corrupt state file: let check_watched_tasks.py inspect and report state_warning.
+            $hasActiveAlerts = $true
+        }
+    }
+    $shouldInvokeAlerter = ($warnCount -gt 0) -or $CheckTasksOnly -or $hasActiveAlerts
+    if ($shouldInvokeAlerter) {
+        $checkerCandidates = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:NUVO_WATCHED_TASKS_CHECKER)) {
+            $checkerCandidates += $env:NUVO_WATCHED_TASKS_CHECKER.Trim()
+        }
+        if ($PSScriptRoot) {
+            $checkerCandidates += (Join-Path $PSScriptRoot 'check_watched_tasks.py')
+        }
+        $nuvoRootCand = if (-not [string]::IsNullOrWhiteSpace($env:NUVO_AGENT_ROOT)) { $env:NUVO_AGENT_ROOT.Trim() } else { 'D:\work\nuvo_agent' }
+        $checkerCandidates += (Join-Path $nuvoRootCand 'scripts\ops\check_watched_tasks.py')
+        $checkerScript = $null
+        foreach ($cand in $checkerCandidates) {
+            if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+                $checkerScript = $cand
+                break
+            }
+        }
+        $alertPyCandidates = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:NUVO_WATCHED_TASKS_PYTHON)) {
+            $alertPyCandidates += $env:NUVO_WATCHED_TASKS_PYTHON.Trim()
+        }
+        $alertPyCandidates += @(
+            $py,
+            (Join-Path $nuvoRootCand '.venv\Scripts\python.exe'),
+            'C:\Users\pc\AppData\Local\Programs\Python\Python312\python.exe'
+        )
+        $alertPy = $null
+        foreach ($pc in $alertPyCandidates) {
+            if ($pc -and (Test-Path -LiteralPath $pc -PathType Leaf)) {
+                $alertPy = $pc
+                break
+            }
+        }
+        if (-not $alertPy) {
+            $pyCmd = Get-Command 'python.exe' -ErrorAction SilentlyContinue
+            if ($pyCmd) { $alertPy = $pyCmd.Source }
+        }
+        if (-not $checkerScript -or -not $alertPy) {
+            Write-Alert -component 'watched-tasks' -level 'warn' -detail ("dingtalk alerter unavailable: py={0} script={1}" -f ([string]$alertPy), ([string]$checkerScript))
+        } else {
+            $snapTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvo-watched-tasks-{0}.json" -f ([Guid]::NewGuid().ToString('N')))
+            $errTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvo-watched-tasks-{0}.err" -f ([Guid]::NewGuid().ToString('N')))
+            $pilotEnvPath = Join-Path $root 'pilot-env.json'
+            $prevEap = $ErrorActionPreference
+            $prevOutEnc = $null
+            $encChanged = $false
+            try {
+                $snapPayload = [ordered]@{ tasks = @($snapshots) } | ConvertTo-Json -Compress -Depth 5
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::WriteAllText($snapTmp, $snapPayload, $utf8NoBom)
+                try {
+                    $prevOutEnc = [Console]::OutputEncoding
+                    [Console]::OutputEncoding = $utf8NoBom
+                    $encChanged = $true
+                } catch { }
+                $ErrorActionPreference = 'Continue'
+                $pyOut = & $alertPy -X utf8 $checkerScript --config $cfgPath --input-json $snapTmp --state-file $alertStatePath --pilot-env $pilotEnvPath --json 2>$errTmp | ForEach-Object { "$_" }
+                $pyRc = $LASTEXITCODE
+                $ErrorActionPreference = $prevEap
+                $pyErrText = ''
+                if (Test-Path -LiteralPath $errTmp -PathType Leaf) {
+                    try {
+                        $rawErr = Get-Content -LiteralPath $errTmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                        if ($null -ne $rawErr) { $pyErrText = ([string]$rawErr).Trim() }
+                    } catch { }
+                }
+                $pyText = (@($pyOut) -join "`n").Trim()
+                if ($pyText) {
+                    try {
+                        $pyJson = $pyText | ConvertFrom-Json -ErrorAction Stop
+                        if ($pyJson.send_error) {
+                            Write-Alert -component 'watched-tasks' -level 'warn' -detail ("dingtalk alert send_error: " + [string]$pyJson.send_error)
+                        } else {
+                            Write-Log ("watched-tasks alerter rc={0} status={1} sent={2} alerts={3} suppressed={4} recoveries={5}" -f $pyRc, $pyJson.status, $pyJson.sent, @($pyJson.alerts_to_send).Count, @($pyJson.suppressed).Count, @($pyJson.recoveries).Count)
+                        }
+                    } catch {
+                        $errSuffix = if ($pyErrText) { ' stderr=' + $pyErrText.Substring(0, [Math]::Min(160, $pyErrText.Length)) } else { '' }
+                        Write-Alert -component 'watched-tasks' -level 'warn' -detail ("dingtalk alerter rc={0} unparseable output: {1}{2}" -f $pyRc, $pyText.Substring(0, [Math]::Min(240, $pyText.Length)), $errSuffix)
+                    }
+                } elseif ($pyRc -ne 0) {
+                    $errDetail = if ($pyErrText) { $pyErrText.Substring(0, [Math]::Min(240, $pyErrText.Length)) } else { 'empty output' }
+                    Write-Alert -component 'watched-tasks' -level 'warn' -detail ("dingtalk alerter returned rc={0}: {1}" -f $pyRc, $errDetail)
+                }
+            } catch {
+                Write-Alert -component 'watched-tasks' -level 'warn' -detail ("dingtalk alerter failed: " + $_.Exception.Message)
+            } finally {
+                if ($encChanged -and $null -ne $prevOutEnc) {
+                    try { [Console]::OutputEncoding = $prevOutEnc } catch { }
+                }
+                $ErrorActionPreference = $prevEap
+                if (Test-Path -LiteralPath $snapTmp -PathType Leaf) {
+                    Remove-Item -LiteralPath $snapTmp -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath $errTmp -PathType Leaf) {
+                    Remove-Item -LiteralPath $errTmp -Force -ErrorAction SilentlyContinue
                 }
             }
         }
-        $lastResult = [int64]$info.LastTaskResult
-        if ($allowedResults -notcontains $lastResult) {
-            $warnCount++
-            Write-Alert -component 'watched-tasks' -level 'warn' -detail ("task={0} unexpected LastTaskResult={1} allowed={2}" -f $taskName, $lastResult, ($allowedResults -join ','))
-        }
     }
+
     Write-Log ("watched-tasks checked={0} warns={1} file={2}" -f $checkedCount, $warnCount, $cfgPath)
     if ($warnCount -gt 0) { return 'warn' }
     return 'ok'
+}
+
+if ($CheckTasksOnly) {
+    $wtStatus = Test-WatchedScheduledTasks
+    Write-Log ("watched-tasks-only status={0}" -f $wtStatus)
+    if ($wtStatus -eq 'ok') { exit 0 }
+    exit 1
 }
 
 $mutex = New-Object System.Threading.Mutex($false, 'Global\PulsarCutoverStack')
@@ -859,7 +1040,11 @@ try {
     }
 
     # 9) External watched scheduled tasks health inspection (warn-only; never affects exit code)
-    $null = Test-WatchedScheduledTasks
+    try {
+        $null = Test-WatchedScheduledTasks
+    } catch {
+        Write-Alert -component 'watched-tasks' -level 'warn' -detail ('unexpected inspection error: ' + $_.Exception.Message)
+    }
 
     Write-Log ("status robot-receiver={0} pulsar={1} erp-exec={2} engram={3} tool-gateway={4} meeting-web={5} meeting-tunnel={6} track-a-browser={7} smt-pda={8} failures={9}" -f $robotOk, $pulsarHealth.Ok, $erpPipe.Ok, $engramHealth.Ok, $gwHealth.Ok, $meetingHealth.Ok, $meetingFunnelOk, $browserStatus, $smtStatus, $failures.Count)
     if ($failures.Count -gt 0) {

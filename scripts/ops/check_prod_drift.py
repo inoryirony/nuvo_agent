@@ -110,6 +110,16 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("prompts-dws", "prompts/host/dws/14-nuvo-erp-cg-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\14-nuvo-erp-cg-plan-draft.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/15-nuvo-dingtalk-office.md", r"D:\work\erp-pilot\prompts\dws\15-nuvo-dingtalk-office.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/16-nuvo-erp-mrp-compile.md", r"D:\work\erp-pilot\prompts\dws\16-nuvo-erp-mrp-compile.md"),
+    # deferred tool-group instructions (9 files)
+    DriftMapping("prompts-groups", "prompts/groups/admin_access.md", r"D:\work\erp-pilot\prompts\groups\admin_access.md"),
+    DriftMapping("prompts-groups", "prompts/groups/browser.md", r"D:\work\erp-pilot\prompts\groups\browser.md"),
+    DriftMapping("prompts-groups", "prompts/groups/dingtalk_office.md", r"D:\work\erp-pilot\prompts\groups\dingtalk_office.md"),
+    DriftMapping("prompts-groups", "prompts/groups/erp_write.md", r"D:\work\erp-pilot\prompts\groups\erp_write.md"),
+    DriftMapping("prompts-groups", "prompts/groups/hardware.md", r"D:\work\erp-pilot\prompts\groups\hardware.md"),
+    DriftMapping("prompts-groups", "prompts/groups/mail.md", r"D:\work\erp-pilot\prompts\groups\mail.md"),
+    DriftMapping("prompts-groups", "prompts/groups/oa_print.md", r"D:\work\erp-pilot\prompts\groups\oa_print.md"),
+    DriftMapping("prompts-groups", "prompts/groups/office.md", r"D:\work\erp-pilot\prompts\groups\office.md"),
+    DriftMapping("prompts-groups", "prompts/groups/qms_write.md", r"D:\work\erp-pilot\prompts\groups\qms_write.md"),
     # Pi on-demand skills (11 SKILL.md playbooks)
     DriftMapping("skills", "skills/blocked-query-fallback/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\blocked-query-fallback\SKILL.md"),
     DriftMapping("skills", "skills/computer-use-fallback/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\computer-use-fallback\SKILL.md"),

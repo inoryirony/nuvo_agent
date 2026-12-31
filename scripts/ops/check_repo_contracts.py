@@ -16,9 +16,13 @@ Verifies:
 5. `evals/cases/contract_guardrails.json` covers all 5 domains (`erp`, `qms`, `docs`,
    `hardware`, `office`).
 6. Every `.ps1` file in the repo has strict single UTF-8 BOM + CRLF newlines.
-7. Every `mcp__<svc>__<tool>` reference in `prompts/host/dws/*.md` and `skills/*/SKILL.md`
-   matches a real service and tool declared by `config/tool-gateway.example.json`.
+7. Every `mcp__<svc>__<tool>` reference in `prompts/host/dws/*.md`, `prompts/groups/*.md`,
+   and `skills/*/SKILL.md` matches a real service and tool declared by
+   `config/tool-gateway.example.json`.
 8. Every `prompts/host/dws/*.md` file is registered in `scripts/ops/check_prod_drift.py`.
+9. Every `group_instructions_file` in `config/tool-gateway.example.json` (and every file
+   under `prompts/groups/*.md`) exists, is valid UTF-8, `< 64KB`, declares only tools
+   present in that group's gateway manifest, and is covered by `check_prod_drift.py`.
 """
 
 from __future__ import annotations
@@ -381,7 +385,11 @@ def check_mcp_tool_references(root: Path) -> list[str]:
     service_tools, errors = _collect_gateway_service_tools(root)
     if not service_tools:
         return errors
-    doc_paths = sorted(list((root / "prompts" / "host" / "dws").glob("*.md")) + list((root / "skills").glob("*/SKILL.md")))
+    doc_paths = sorted(
+        list((root / "prompts" / "host" / "dws").glob("*.md"))
+        + list((root / "prompts" / "groups").glob("*.md"))
+        + list((root / "skills").glob("*/SKILL.md"))
+    )
     for path in doc_paths:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
@@ -419,6 +427,152 @@ def check_dws_prompts_drift_registered(root: Path) -> list[str]:
     return errors
 
 
+_MAX_GROUP_INSTRUCTIONS_BYTES = 64 * 1024
+_APPLICABLE_TOOLS_LINE_RE = re.compile(r"^>\s*适用工具[:：]\s*(.+)$")
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`\s]+)`")
+
+
+def _service_public_tools(svc_name: str, svc_cfg: dict[str, Any], raw_tools: set[str]) -> set[str]:
+    kind = str(svc_cfg.get("kind") or "http").strip().lower()
+    if kind == "mail":
+        prefix = f"{svc_name}_"
+        return {t if t.startswith(prefix) else f"{prefix}{t}" for t in raw_tools}
+    return set(raw_tools)
+
+
+def check_group_instructions_contract(root: Path) -> list[str]:
+    from scripts.ops import check_prod_drift
+
+    cfg_path = root / "config" / "tool-gateway.example.json"
+    if not cfg_path.is_file():
+        return [f"missing {cfg_path}"]
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    services = data.get("services")
+    if not isinstance(services, dict) or not services:
+        return ["tool-gateway.example.json has empty or invalid services map"]
+
+    service_tools, errors = _collect_gateway_service_tools(root)
+    if not service_tools:
+        return errors
+
+    root_resolved = root.resolve()
+    drift_by_rel = {m.repo_rel: m for m in check_prod_drift.DEFAULT_MAPPINGS}
+    group_deferred_manifest: dict[str, set[str]] = {}
+    referenced_rels: dict[str, set[str]] = {}
+
+    for svc_name, svc in sorted(services.items()):
+        if not isinstance(svc, dict):
+            continue
+        raw_tools = service_tools.get(svc_name, set())
+        pub_tools = _service_public_tools(svc_name, svc, raw_tools)
+        raw_direct = svc.get("direct_tools")
+        direct_set: set[str] = set()
+        if raw_direct is not None:
+            if not isinstance(raw_direct, list) or not all(isinstance(x, str) and x.strip() for x in raw_direct):
+                errors.append(f"service {svc_name!r} direct_tools must be a list of non-empty strings")
+            else:
+                for dt in raw_direct:
+                    dt_s = dt.strip()
+                    direct_set.add(dt_s)
+                    if dt_s not in raw_tools and dt_s not in pub_tools:
+                        errors.append(f"service {svc_name!r} direct_tool {dt_s!r} not in manifest")
+
+        raw_inline = svc.get("group_instructions")
+        raw_file = svc.get("group_instructions_file")
+        if raw_inline is not None and not isinstance(raw_inline, str):
+            errors.append(f"service {svc_name!r} group_instructions must be a string")
+        if raw_file is not None and not isinstance(raw_file, str):
+            errors.append(f"service {svc_name!r} group_instructions_file must be a string")
+        if raw_inline is not None and raw_file is not None:
+            errors.append(f"service {svc_name!r} cannot specify both group_instructions and group_instructions_file")
+
+        exposure = str(svc.get("exposure") or "direct").strip().lower()
+        group_name = str(svc.get("group") or "").strip() or svc_name
+        if exposure == "deferred":
+            deferred_pub = {t for t in pub_tools if t not in direct_set}
+            group_deferred_manifest.setdefault(group_name, set()).update(deferred_pub)
+            has_inline = isinstance(raw_inline, str) and bool(raw_inline.strip())
+            has_file = isinstance(raw_file, str) and bool(raw_file.strip())
+            if not has_inline and not has_file:
+                errors.append(
+                    f"deferred service {svc_name!r} (group={group_name!r}) missing group_instructions_file"
+                )
+
+        if isinstance(raw_file, str) and raw_file.strip():
+            spec = raw_file.strip()
+            p = Path(spec)
+            if p.is_absolute() or (len(spec) >= 2 and spec[1] == ":"):
+                errors.append(f"service {svc_name!r} group_instructions_file must be relative: {spec!r}")
+                continue
+            resolved = (root_resolved / p).resolve()
+            if not resolved.is_relative_to(root_resolved):
+                errors.append(f"service {svc_name!r} group_instructions_file escapes repo root: {spec!r}")
+                continue
+            rel = resolved.relative_to(root_resolved).as_posix()
+            referenced_rels.setdefault(rel, set()).add(group_name)
+            if not resolved.is_file():
+                errors.append(f"service {svc_name!r} group_instructions_file not found: {rel}")
+
+    for rel, grp_names in sorted(referenced_rels.items()):
+        path = root_resolved / rel
+        if not path.is_file():
+            continue
+        raw_bytes = path.read_bytes()
+        if not raw_bytes:
+            errors.append(f"group instructions file is empty: {rel}")
+            continue
+        if len(raw_bytes) >= _MAX_GROUP_INSTRUCTIONS_BYTES:
+            errors.append(
+                f"group instructions file size {len(raw_bytes)} >= {_MAX_GROUP_INSTRUCTIONS_BYTES} bytes: {rel}"
+            )
+        try:
+            text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            errors.append(f"group instructions file is not valid UTF-8 ({rel}): {exc}")
+            continue
+        if not text.strip():
+            errors.append(f"group instructions file contains only whitespace: {rel}")
+
+        declared_tools: list[str] = []
+        for line in text.splitlines():
+            m = _APPLICABLE_TOOLS_LINE_RE.match(line.strip())
+            if m:
+                declared_tools.extend(_BACKTICK_TOKEN_RE.findall(m.group(1)))
+        if not declared_tools:
+            errors.append(f"group instructions file missing '> 适用工具：...' declaration: {rel}")
+        else:
+            allowed_tools: set[str] = set()
+            for g in grp_names:
+                allowed_tools.update(group_deferred_manifest.get(g, set()))
+            for tname in declared_tools:
+                if tname not in allowed_tools:
+                    errors.append(
+                        f"group instructions file {rel} references tool {tname!r} not in manifest for group(s) {sorted(grp_names)}"
+                    )
+
+        mapping = drift_by_rel.get(rel)
+        if mapping is None:
+            errors.append(f"group instructions file not registered in check_prod_drift.py: {rel}")
+        elif mapping.group != "prompts-groups":
+            errors.append(
+                f"group instructions file {rel} registered under unexpected drift group {mapping.group!r}"
+            )
+
+    groups_dir = root_resolved / "prompts" / "groups"
+    if groups_dir.is_dir():
+        for path in sorted(groups_dir.glob("*.md")):
+            rel = path.relative_to(root_resolved).as_posix()
+            if rel not in referenced_rels:
+                errors.append(f"unreferenced prompts/groups file not linked in tool-gateway.example.json: {rel}")
+            if rel not in drift_by_rel:
+                errors.append(f"prompts/groups file not registered in check_prod_drift.py: {rel}")
+    for m in check_prod_drift.DEFAULT_MAPPINGS:
+        if m.group == "prompts-groups" and not (root_resolved / m.repo_rel).is_file():
+            errors.append(f"orphan prompts-groups mapping in check_prod_drift.py: {m.repo_rel}")
+
+    return errors
+
+
 def run_all_checks(root: Path = REPO_ROOT) -> dict[str, Any]:
     results: dict[str, list[str]] = {
         "directory_layout": check_directory_layout(root),
@@ -428,6 +582,7 @@ def run_all_checks(root: Path = REPO_ROOT) -> dict[str, Any]:
         "ps1_encoding": check_ps1_encoding(root),
         "mcp_tool_references": check_mcp_tool_references(root),
         "dws_prompts_drift_registered": check_dws_prompts_drift_registered(root),
+        "group_instructions_contract": check_group_instructions_contract(root),
     }
     schema_errors, tool_count = check_adapter_schemas()
     results["adapter_schemas"] = schema_errors
