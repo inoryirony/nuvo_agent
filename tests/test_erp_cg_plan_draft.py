@@ -38,6 +38,7 @@ class _FakeBackend:
         self.perms = perms if perms is not None else {"010701", "010611"}
         self.ensure_calls: list[tuple[str, str]] = []
         self.query_dbs: list[str] = []
+        self.query_sqls: list[str] = []
         self.exec_calls: list[tuple[str, list[str]]] = []
         self.items = {
             "H32083050011Q": ("5寸脚轮", "带刹", "只", "W", "22688", "柯尚水", "30"),
@@ -61,6 +62,7 @@ class _FakeBackend:
 
     def query(self, _sf: Path | None, db: str, sql: str) -> str:
         self.query_dbs.append(db)
+        self.query_sqls.append(sql)
         if "NUVO_CGPLAN_PERM~" in sql:
             lines = [f"NUVO_CGPLAN_PERM~{c}~END" for c in sorted(self.perms)]
             lines.append("NUVO_CGPLAN_PERM_DONE")
@@ -529,3 +531,63 @@ def test_permission_denied_when_missing_010701_and_010611(tmp_path: Path) -> Non
             guard=_guard(tmp_path),
         )
     assert exc_info.value.code == "ERP_PERMISSION_DENIED"
+
+
+def _has_top_level_order_by_before_union(sql: str) -> bool:
+    depth = 0
+    upper_chars: list[str] = []
+    for ch in sql.upper():
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            upper_chars.append(ch)
+    top_level = "".join(upper_chars)
+    return bool(re.search(r"\bORDER\s+BY\b.*\bUNION\b", top_level, flags=re.DOTALL))
+
+
+def test_sql_server_2000_no_order_by_before_union_and_deterministic_price_tie_break(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUVO_ERP_CG_PLAN_ALLOWED_DBS", "hangka,newnuvo")
+    fb = _FakeBackend()
+    mod.execute_cg_plan_draft(
+        {"database": "newnuvo", "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+        _caller(),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=_guard(tmp_path),
+        today=date(2026, 12, 31),
+    )
+    assert fb.query_sqls
+    for sql in fb.query_sqls:
+        assert not _has_top_level_order_by_before_union(sql), f"ORDER BY before UNION: {sql}"
+    exist_sql = next(s for s in fb.query_sqls if "NUVO_CGPLAN_EXIST~" in s)
+    assert exist_sql.startswith("SELECT line FROM (SELECT TOP 200 ")
+    assert ") AS t UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'" in exist_sql
+
+    # Deterministic tie-break on identical last_updatedate regardless of row order
+    def _q_asc(_sf: Path | None, _db: str, _sql: str) -> str:
+        return (
+            "NUVO_CGPLAN_PRICE~H1~S1~12.5000~2026-12-18 00:00:00~END\n"
+            "NUVO_CGPLAN_PRICE~H1~S1~11.8000~2026-12-18 00:00:00~END\n"
+            "NUVO_CGPLAN_PRICE~H1~S1~9.9000~2026-12-17 00:00:00~END\n"
+            "NUVO_CGPLAN_PRICE_DONE\n"
+        )
+
+    def _q_desc(_sf: Path | None, _db: str, _sql: str) -> str:
+        return (
+            "NUVO_CGPLAN_PRICE~H1~S1~11.8000~2026-12-18 00:00:00~END\n"
+            "NUVO_CGPLAN_PRICE~H1~S1~12.5000~2026-12-18 00:00:00~END\n"
+            "NUVO_CGPLAN_PRICE~H1~S1~9.9000~2026-12-17 00:00:00~END\n"
+            "NUVO_CGPLAN_PRICE_DONE\n"
+        )
+
+    assert mod._fetch_supplier_prices(Path("/tmp/s"), "newnuvo", [("H1", "S1")], _q_asc) == {
+        ("H1", "S1"): Decimal("11.8000")
+    }
+    assert mod._fetch_supplier_prices(Path("/tmp/s"), "newnuvo", [("H1", "S1")], _q_desc) == {
+        ("H1", "S1"): Decimal("11.8000")
+    }

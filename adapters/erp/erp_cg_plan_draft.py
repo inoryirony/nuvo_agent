@@ -555,7 +555,6 @@ def _fetch_supplier_prices(
         "+ CAST(CAST(ISNULL(price,0) AS decimal(18,4)) AS varchar(40)) + '~' "
         "+ ISNULL(CONVERT(varchar(19), last_updatedate, 120), '') + '~END' "
         f"FROM cg_supply_item_info WHERE {preds} "
-        "ORDER BY item_no, client_no, last_updatedate ASC, price ASC "
         "UNION ALL SELECT 'NUVO_CGPLAN_PRICE_DONE'"
     )
     rows = parse_sentinel_rows(
@@ -574,7 +573,7 @@ def _fetch_supplier_prices(
         if pval < 0:
             continue
         prev = best.get(key)
-        if prev is None or upd >= prev[0]:
+        if prev is None or upd > prev[0] or (upd == prev[0] and pval < prev[1]):
             best[key] = (upd, pval)
     return {k: v[1] for k, v in best.items()}
 
@@ -587,16 +586,17 @@ def _fetch_existing_plans(
 ) -> list[dict[str, str]]:
     in_list = ", ".join(sql_ascii_expr(ino) for ino in item_nos)
     sql = (
+        "SELECT line FROM ("
         "SELECT TOP 200 'NUVO_CGPLAN_EXIST~' + LTRIM(RTRIM(ISNULL(plan_no,''))) + '~' "
         "+ UPPER(LTRIM(RTRIM(ISNULL(item_no,'')))) + '~' "
         "+ CAST(ISNULL(jhsl,0) AS varchar(30)) + '~' "
         "+ ISNULL(CONVERT(varchar(10), bzrq, 120), '') + '~' "
         "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(state,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~' "
-        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(cgy,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~END' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(cgy,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~END' AS line "
         f"FROM cg_plan_account WHERE item_no IN ({in_list}) "
         f"AND (RTRIM(ISNULL(state,''))={sql_ascii_expr(_DRAFT_STATE)} OR bzrq >= DATEADD(day, -7, GETDATE())) "
-        "ORDER BY bzrq DESC, plan_no DESC "
-        "UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'"
+        "ORDER BY bzrq DESC, plan_no DESC"
+        ") AS t UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'"
     )
     rows = parse_sentinel_rows(
         query_fn(session_file, database, sql),
