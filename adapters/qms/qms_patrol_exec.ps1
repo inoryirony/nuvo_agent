@@ -186,13 +186,9 @@ function Write-PatrolXlsViaCom {
         $ws.Range("B2").Value2 = (Format-ExcelText $PatrolNo)
         $ws.Range("F2").Value2 = (Format-ExcelText $Inspector)
         $cellDate = $ws.Range("I2")
-        try {
-            $cellDate.Value2 = $PatrolDate.ToOADate()
-        } catch {
-            # Some legacy .xls templates reject numeric Value2 writes; fall back to text date
-            $cellDate.Value2 = $PatrolDate.ToString("yyyy年M月d日")
-        }
-        $cellDate.NumberFormat = 'yyyy"年"m"月"d"日"'
+        # Write as plain text so mobile DingTalk / WPS / Excel / LibreOffice all display YYYY年M月D日 (never 46387.0)
+        $cellDate.NumberFormat = "@"
+        $cellDate.Value2 = $PatrolDate.ToString("yyyy年M月d日")
         Release-ComObj $cellDate; $cellDate = $null
 
         # Row 6 (D6:G6): 4 time-slot models (cell-by-cell; legacy .xls template rejects 2D array Value2)
@@ -220,8 +216,8 @@ function Write-PatrolXlsViaCom {
         $ws.Range("B32").Value2 = (Format-ExcelText $DeptSigner)
         if ($null -ne $DeptSignDate) {
             $cellDate = $ws.Range("D32")
-            $cellDate.Value2 = $DeptSignDate.Value.ToOADate()
-            $cellDate.NumberFormat = 'yyyy"年"m"月"d"日"'
+            $cellDate.NumberFormat = "@"
+            $cellDate.Value2 = $DeptSignDate.Value.ToString("yyyy年M月d日")
             Release-ComObj $cellDate; $cellDate = $null
         } else {
             $ws.Range("D32").Value2 = "/"
@@ -229,8 +225,8 @@ function Write-PatrolXlsViaCom {
         $ws.Range("G32").Value2 = (Format-ExcelText $VerifySigner)
         if ($null -ne $VerifyDate) {
             $cellDate = $ws.Range("I32")
-            $cellDate.Value2 = $VerifyDate.Value.ToOADate()
-            $cellDate.NumberFormat = 'yyyy"年"m"月"d"日"'
+            $cellDate.NumberFormat = "@"
+            $cellDate.Value2 = $VerifyDate.Value.ToString("yyyy年M月d日")
             Release-ComObj $cellDate; $cellDate = $null
         } else {
             $ws.Range("I32").Value2 = "/"

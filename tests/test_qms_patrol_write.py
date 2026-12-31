@@ -68,7 +68,8 @@ def test_ps1_static_invariants() -> None:
     assert "[巡检日期] >= @patrolDate AND [巡检日期] < @patrolDateNext" in text
     # 6. Excel COM hardening + legacy-safe cell-by-cell write + hardened update_models
     assert "AutomationSecurity = 3" in text
-    assert "ToOADate()" in text
+    assert '$cellDate.NumberFormat = "@"' in text
+    assert 'ToString("yyyy年M月d日")' in text
     assert "$ws.Cells.Item(7 + $i, 4 + $s).Value2" in text
     assert 'if ($action -eq "update_models")' in text
     assert "UNSAFE_LINK_NAME" in text
@@ -611,5 +612,6 @@ def test_patrol_exec_ps1_uses_chinese_ymd_date_format() -> None:
     text = raw.decode("utf-8-sig")
     assert '"m/d/yy"' not in text
     assert 'ToString("M/d/yyyy")' not in text
-    assert text.count('$cellDate.NumberFormat = \'yyyy"年"m"月"d"日"\'') == 3
-    assert 'ToString("yyyy年M月d日")' in text
+    assert "ToOADate()" not in text
+    assert text.count('$cellDate.NumberFormat = "@"') == 3
+    assert text.count('ToString("yyyy年M月d日")') == 3
