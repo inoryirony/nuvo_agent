@@ -1211,18 +1211,64 @@ def test_write_db_allowlist_restricts_compile_and_reports_in_list(
     assert done_hk["ok"] is True
     assert done_hk["mode"] == "commit"
 
-    # Whitespace-separated empty comma list fails closed.
-    monkeypatch.setenv("NUVO_ERP_MRP_COMPILE_WRITE_DBS", ",")
-    with pytest.raises(AdapterError) as exc_closed:
-        mod.handle_mrp_compile(
-            {"db": "hangka", "items": hk_items, "commit": False},
-            caller_dry,
-            ensure_session_fn=backend.ensure_session,
-            query_fn=backend.query,
-            exec_fn=backend.exec,
-            now_ts=1_700_000_040,
-        )
-    assert exc_closed.value.code == "DB_WRITE_RESTRICTED"
+    # Whitespace/empty strings and comma-only allowlists all fail closed.
+    for empty_val in (",", "", "   "):
+        monkeypatch.setenv("NUVO_ERP_MRP_COMPILE_WRITE_DBS", empty_val)
+        with pytest.raises(AdapterError) as exc_closed:
+            mod.handle_mrp_compile(
+                {"db": "hangka", "items": hk_items, "commit": False},
+                caller_dry,
+                ensure_session_fn=backend.ensure_session,
+                query_fn=backend.query,
+                exec_fn=backend.exec,
+                now_ts=1_700_000_040,
+            )
+        assert exc_closed.value.code == "DB_WRITE_RESTRICTED"
+
+    # Allowing both hangka and newnuvo permits newnuvo & hangka full two-phase commit while rejecting nuvo/maixu.
+    monkeypatch.setenv("NUVO_ERP_MRP_COMPILE_WRITE_DBS", "hangka, newnuvo")
+    listed_both = mod.handle_mrp_compile_list({}, caller_dry, query_fn=backend.query)
+    assert listed_both["caller_permissions"] == {
+        "newnuvo": {"mrp_compile": True, "write_allowed": True},
+        "hangka": {"mrp_compile": True, "write_allowed": True},
+    }
+    pv_new_both = mod.handle_mrp_compile(
+        {"db": "newnuvo", "items": new_items, "commit": False},
+        caller_dry,
+        ensure_session_fn=backend.ensure_session,
+        query_fn=backend.query,
+        exec_fn=backend.exec,
+        now_ts=1_700_000_050,
+    )
+    assert pv_new_both["preview_token"].startswith("pmrp.")
+    done_new_both = mod.handle_mrp_compile(
+        {
+            "db": "newnuvo",
+            "items": new_items,
+            "commit": True,
+            "preview_token": pv_new_both["preview_token"],
+            "note": "翁杏娟确认编制新罗孚测试计划",
+        },
+        caller_commit,
+        ensure_session_fn=backend.ensure_session,
+        query_fn=backend.query,
+        exec_fn=backend.exec,
+        now_ts=1_700_000_055,
+    )
+    assert done_new_both["ok"] is True
+    assert done_new_both["mode"] == "commit"
+    assert done_new_both["database"] == "newnuvo"
+    for blocked in ("nuvo", "maixu"):
+        with pytest.raises(AdapterError) as exc_blk:
+            mod.handle_mrp_compile(
+                {"db": blocked, "items": [{"order_no": "O1", "item_no": "I1"}], "commit": False},
+                caller_dry,
+                ensure_session_fn=backend.ensure_session,
+                query_fn=backend.query,
+                exec_fn=backend.exec,
+                now_ts=1_700_000_060,
+            )
+        assert exc_blk.value.code == "DB_WRITE_RESTRICTED"
 
 
 def test_pseudo_order_filter_list_only_and_truncation_flag(env_setup: Path) -> None:

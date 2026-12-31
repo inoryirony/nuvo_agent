@@ -147,10 +147,16 @@ def _optional_db(raw: Any) -> str | None:
 
 
 def _allowed_write_dbs() -> frozenset[str] | None:
-    raw = str(os.environ.get("NUVO_ERP_MRP_COMPILE_WRITE_DBS") or "").strip()
-    if not raw:
+    raw = os.environ.get("NUVO_ERP_MRP_COMPILE_WRITE_DBS")
+    if raw is None:
         return None
-    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+    if not raw.strip():
+        return frozenset()
+    return frozenset(
+        part.strip().lower()
+        for part in raw.split(",")
+        if part.strip() and part.strip().lower() in ALLOWED_DATABASES
+    )
 
 
 def _require_db(raw: Any) -> str:

@@ -295,7 +295,7 @@
       "description": "erp_cg_plan_draft must fail closed on non-hangka databases by default.",
       "action": "erp_cg_plan_draft",
       "caller": {"principal": "buyer_demo", "contact_id": "dws:buyer_demo", "chat_type": "dm", "accounts": {"erp": {"newnuvo": "wxj", "hangka": "wxj"}}},
-      "arguments": {"database": "newnuvo", "items": [{"item_no": "ITEM-A", "qty": 1}], "commit": false},
+      "arguments": {"database": "newnuvo", "items": [{"item_no": "ITEM-A", "jhsl": 1}], "commit": false},
       "expect_error": true,
       "expected_error_codes": ["DATABASE_NOT_ALLOWED"]
     },

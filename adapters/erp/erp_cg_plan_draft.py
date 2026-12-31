@@ -4,7 +4,8 @@
 Exposes one tool under the unified ``erp`` gateway service:
   ``erp_cg_plan_draft`` (``lock="erp_cg_plan_draft"``, ``dry_run_when={"commit": False}``):
     - Enforces an explicit database allowlist via ``NUVO_ERP_CG_PLAN_ALLOWED_DBS``
-      (default ``("hangka",)`` — fail-closed; rejects ``newnuvo``/``nuvo``/``maixu``).
+      (default ``("hangka",)`` — fail-closed; supports enabling ``newnuvo`` via env,
+      rejects ``nuvo``/``maixu`` unless explicitly allowlisted).
     - Draft-only: writes ``cg_plan_account`` rows with ``state='新计划'``, leaving
       ``shr``/``shrq``/``jsr``/``jsrq``/``stock_no``/``record`` NULL for desktop
       approval under menu ``010702`` (姚虎).
@@ -223,11 +224,18 @@ def _resolve_allowed_db(raw: Any) -> str:
     if not allowed:
         raise AdapterError("DATABASE_NOT_ALLOWED", "采购计划草稿录入未开放任何可用账套，请联系管理员配置。")
     if raw is None:
-        db = DEFAULT_DATABASE
-    elif isinstance(raw, str):
-        db = raw.strip().lower() or DEFAULT_DATABASE
-    else:
+        raise AdapterError(
+            "INVALID_DATABASE",
+            "必须明确指定目标 ERP 账套 database（如 hangka 或 newnuvo）。",
+        )
+    if not isinstance(raw, str):
         raise AdapterError("INVALID_DATABASE", "database 必须是字符串。")
+    db = raw.strip().lower()
+    if not db:
+        raise AdapterError(
+            "INVALID_DATABASE",
+            "必须明确指定目标 ERP 账套 database（如 hangka 或 newnuvo）。",
+        )
     if db not in allowed:
         raise AdapterError(
             "DATABASE_NOT_ALLOWED",
@@ -453,13 +461,13 @@ def _fetch_item_masters(
 ) -> dict[str, ItemMaster]:
     in_list = ", ".join(sql_ascii_expr(ino) for ino in item_nos)
     sql = (
-        "SELECT 'NUVO_CGPLAN_ITEM~' + UPPER(RTRIM(item_no)) + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(item_name,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(xhgg,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(unit,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(item_source,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(supply_no,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(plan_man,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
+        "SELECT 'NUVO_CGPLAN_ITEM~' + UPPER(LTRIM(RTRIM(item_no))) + '~' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(item_name,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 25) + '~' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(xhgg,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 25) + '~' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(unit,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 8) + '~' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(item_source,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 8) + '~' "
+        "+ REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(supply_no,''))),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
+        "+ REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(plan_man,''))),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
         "+ CAST(ISNULL(pur_lead,0) AS varchar(20)) + '~END' "
         f"FROM jc_itemdata WHERE item_no IN ({in_list}) "
         "UNION ALL SELECT 'NUVO_CGPLAN_ITEM_DONE'"
@@ -474,7 +482,8 @@ def _fetch_item_masters(
     for cols in rows:
         lead = 0
         try:
-            lead = max(0, int(Decimal(cols[7] or "0")))
+            parsed_lead = int(Decimal(cols[7] or "0"))
+            lead = parsed_lead if 0 < parsed_lead <= 3650 else 0
         except (InvalidOperation, ValueError):
             lead = 0
         result[cols[0].upper()] = ItemMaster(
@@ -507,8 +516,8 @@ def _fetch_supplier_names(
         return {}
     in_list = ", ".join(sql_ascii_expr(c) for c in sorted(set(client_nos)))
     sql = (
-        "SELECT 'NUVO_CGPLAN_SUP~' + RTRIM(client_no) + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(client_name,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~END' "
+        "SELECT 'NUVO_CGPLAN_SUP~' + UPPER(LTRIM(RTRIM(client_no))) + '~' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(client_name,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 60) + '~END' "
         f"FROM cg_supply_info WHERE client_no IN ({in_list}) "
         "UNION ALL SELECT 'NUVO_CGPLAN_SUP_DONE'"
     )
@@ -518,8 +527,8 @@ def _fetch_supplier_names(
         done_marker="NUVO_CGPLAN_SUP_DONE",
         expected_cols=2,
     )
-    sup_map = {cols[0]: cols[1] for cols in rows}
-    missing = [c for c in sorted(set(client_nos)) if c not in sup_map]
+    sup_map = {cols[0].upper(): cols[1] for cols in rows}
+    missing = [c for c in sorted(set(client_nos)) if c.upper() not in sup_map]
     if missing:
         raise AdapterError(
             "SUPPLIER_NOT_FOUND",
@@ -542,10 +551,11 @@ def _fetch_supplier_prices(
         for ino, cno in sorted(set(pairs))
     )
     sql = (
-        "SELECT 'NUVO_CGPLAN_PRICE~' + UPPER(RTRIM(item_no)) + '~' + RTRIM(client_no) + '~' "
-        "+ CAST(ISNULL(price,0) AS varchar(30)) + '~' "
+        "SELECT 'NUVO_CGPLAN_PRICE~' + UPPER(LTRIM(RTRIM(item_no))) + '~' + UPPER(LTRIM(RTRIM(client_no))) + '~' "
+        "+ CAST(CAST(ISNULL(price,0) AS decimal(18,4)) AS varchar(40)) + '~' "
         "+ ISNULL(CONVERT(varchar(19), last_updatedate, 120), '') + '~END' "
         f"FROM cg_supply_item_info WHERE {preds} "
+        "ORDER BY item_no, client_no, last_updatedate ASC, price ASC "
         "UNION ALL SELECT 'NUVO_CGPLAN_PRICE_DONE'"
     )
     rows = parse_sentinel_rows(
@@ -556,7 +566,7 @@ def _fetch_supplier_prices(
     )
     best: dict[tuple[str, str], tuple[str, Decimal]] = {}
     for ino, cno, price_s, upd in rows:
-        key = (ino.upper(), cno)
+        key = (ino.upper(), cno.upper())
         try:
             pval = Decimal(price_s or "0").quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
         except (InvalidOperation, ValueError):
@@ -577,14 +587,15 @@ def _fetch_existing_plans(
 ) -> list[dict[str, str]]:
     in_list = ", ".join(sql_ascii_expr(ino) for ino in item_nos)
     sql = (
-        "SELECT 'NUVO_CGPLAN_EXIST~' + RTRIM(ISNULL(plan_no,'')) + '~' "
-        "+ UPPER(RTRIM(ISNULL(item_no,''))) + '~' "
+        "SELECT TOP 200 'NUVO_CGPLAN_EXIST~' + LTRIM(RTRIM(ISNULL(plan_no,''))) + '~' "
+        "+ UPPER(LTRIM(RTRIM(ISNULL(item_no,'')))) + '~' "
         "+ CAST(ISNULL(jhsl,0) AS varchar(30)) + '~' "
         "+ ISNULL(CONVERT(varchar(10), bzrq, 120), '') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(state,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~' "
-        "+ REPLACE(REPLACE(REPLACE(RTRIM(ISNULL(cgy,'')),'~',' '),CHAR(13),' '),CHAR(10),' ') + '~END' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(state,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~' "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(cgy,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~END' "
         f"FROM cg_plan_account WHERE item_no IN ({in_list}) "
         f"AND (RTRIM(ISNULL(state,''))={sql_ascii_expr(_DRAFT_STATE)} OR bzrq >= DATEADD(day, -7, GETDATE())) "
+        "ORDER BY bzrq DESC, plan_no DESC "
         "UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'"
     )
     rows = parse_sentinel_rows(
@@ -637,7 +648,7 @@ def _resolve_lines(
             client_no, client_source = im.supply_no, "item_default"
         else:
             client_no, client_source = "", "empty"
-        client_name = sup_names.get(client_no, "")
+        client_name = sup_names.get(client_no.upper(), "")
 
         if ln.cgy is not None:
             cgy, cgy_source = ln.cgy, "explicit"
@@ -648,10 +659,11 @@ def _resolve_lines(
         if cgy:
             check_cp936_bytes("cgy", cgy, MAX_BYTES_CGY)
 
+        price_key = (ln.item_no.upper(), client_no.upper())
         if ln.price_tax is not None:
             price_tax, price_source = ln.price_tax, "explicit"
-        elif (ln.item_no, client_no) in price_map:
-            price_tax, price_source = price_map[(ln.item_no, client_no)], "supplier_price"
+        elif price_key in price_map:
+            price_tax, price_source = price_map[price_key], "supplier_price"
         else:
             price_tax, price_source = Decimal("0.0000"), "default_zero"
 
@@ -890,7 +902,7 @@ def _format_result(
     }
     if commit:
         res["note"] = note
-        res["next_step"] = "已写入「新计划」未审批草稿，请通知姚虎在 ERP 010702（采购计划审批）中审批。"
+        res["next_step"] = "已写入「新计划」未审批草稿，请通知姚总在 ERP 010702（采购计划审批）中审批。"
         if audit_warning:
             res["audit_warning"] = audit_warning
     else:
@@ -912,8 +924,9 @@ def describe_tools() -> dict[str, Any]:
                 "dry_run_when": {"commit": False},
                 "description": (
                     "在 SKSoft ERP「采购计划维护（010701 / 010611）」中录入采购计划草稿（仅写状态为「新计划」的未审批草稿，"
-                    "绝不审批或生成采购订单，交由姚虎在 010702 审批）。当前阶段仅开放杭咖（hangka）账套。"
-                    "支持 1~50 行物料，自动从物料主数据与供应商供货价表补全供应商、采购员、含税价和预计到货日期，默认按采购员分单。"
+                    "绝不审批或生成采购订单，交由姚总在 010702 审批；010705 为只读查询）。支持杭咖（hangka）与新罗孚（newnuvo）账套"
+                    "（实际可写账套受运行时允许列表控制，默认仅开放 hangka，调用时必须显式传入 database）。"
+                    "支持 1~50 行物料，自动从物料主数据与供应商供货价表补全供应商、采购员、含税价和预计到货日期，默认按采购员分别生成独立计划单号（可设 group_by_buyer=false 合并为单张）。"
                     "严格两段式提交：必须先以 commit=false 执行预演并拿到 preview_token，向用户逐行核对确认后，"
                     "再于下一轮私聊消息中携带 preview_token 和 note（不少于 4 字）调用 commit=true 正式提交（严禁同轮提交）。"
                 ),
@@ -922,14 +935,13 @@ def describe_tools() -> dict[str, Any]:
                     "properties": {
                         "database": {
                             "type": "string",
-                            "enum": ["hangka"],
-                            "default": "hangka",
-                            "description": "目标 ERP 账套（当前阶段仅开放 hangka 杭咖）。",
+                            "enum": ["hangka", "newnuvo"],
+                            "description": "必填：目标 ERP 账套（支持 hangka 杭咖、newnuvo 新罗孚；实际开放范围以运行时允许列表为准，默认仅 hangka）。",
                         },
                         "group_by_buyer": {
                             "type": "boolean",
                             "default": True,
-                            "description": "是否按采购员分生成独立计划单号（默认 true，与杭咖历史口径一致）。",
+                            "description": "是否按采购员分别生成独立计划单号（默认 true，与杭咖及新罗孚历史口径一致；设 false 可合并为单张计划单号）。",
                         },
                         "yqdhrq": {
                             "type": "string",
@@ -990,10 +1002,10 @@ def describe_tools() -> dict[str, Any]:
                         },
                         "note": {
                             "type": "string",
-                            "description": "commit=true 必填：不少于 4 个字的确认说明（如「翁杏娟确认，录入杭咖采购计划草稿」）。",
+                            "description": "commit=true 必填：不少于 4 个字的确认说明（如「翁杏娟确认，录入新罗孚/杭咖采购计划草稿」）。",
                         },
                     },
-                    "required": ["items"],
+                    "required": ["database", "items"],
                     "additionalProperties": False,
                 },
             }

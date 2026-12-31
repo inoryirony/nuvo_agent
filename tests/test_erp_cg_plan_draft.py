@@ -36,25 +36,31 @@ def _caller(
 class _FakeBackend:
     def __init__(self, *, perms: set[str] | None = None) -> None:
         self.perms = perms if perms is not None else {"010701", "010611"}
+        self.ensure_calls: list[tuple[str, str]] = []
+        self.query_dbs: list[str] = []
         self.exec_calls: list[tuple[str, list[str]]] = []
         self.items = {
             "H32083050011Q": ("5寸脚轮", "带刹", "只", "W", "22688", "柯尚水", "30"),
             "H3215H701111Q": ("门密封条框", "HPC7011W", "件", "W", "22704", "杨建芳", "0"),
             "H_NO_DEFAULTS": ("无默认值料", "S1", "只", "W", "", "", "0"),
+            "H_MIX_CASE": ("大小写测试料", "M1", "只", "W", "s22691", "柯尚水", "9999999"),
         }
-        self.suppliers = {"22688": "脚轮厂", "22704": "密封条厂", "22691": "门板厂"}
+        self.suppliers = {"22688": "脚轮厂", "22704": "密封条厂", "S22691": "门板厂"}
         self.prices = {
             ("H32083050011Q", "22688"): ("20.42", "2026-12-17 00:00:00"),
             ("H3215H701111Q", "22704"): ("26", "2026-12-16 00:00:00"),
+            ("H_MIX_CASE", "S22691"): ("12.5", "2026-12-18 00:00:00"),
         }
         self.existing: list[tuple[str, str, str, str, str, str]] = [
             ("2026122001", "H32083050011Q", "5", "2026-12-20", "新计划", "柯尚水"),
         ]
 
     def ensure_session(self, bh: str, db: str) -> Path:
+        self.ensure_calls.append((bh, db))
         return Path(f"/tmp/fake-erp-{bh}-{db}.json")
 
-    def query(self, _sf: Path | None, _db: str, sql: str) -> str:
+    def query(self, _sf: Path | None, db: str, sql: str) -> str:
+        self.query_dbs.append(db)
         if "NUVO_CGPLAN_PERM~" in sql:
             lines = [f"NUVO_CGPLAN_PERM~{c}~END" for c in sorted(self.perms)]
             lines.append("NUVO_CGPLAN_PERM_DONE")
@@ -69,14 +75,16 @@ class _FakeBackend:
         if "NUVO_CGPLAN_SUP~" in sql:
             lines = []
             for cno, cname in self.suppliers.items():
-                if mod.sql_ascii_expr(cno) in sql:
+                if mod.sql_ascii_expr(cno) in sql or mod.sql_ascii_expr(cno.lower()) in sql:
                     lines.append(f"NUVO_CGPLAN_SUP~{cno}~{cname}~END")
             lines.append("NUVO_CGPLAN_SUP_DONE")
             return "\n".join(lines) + "\n"
         if "NUVO_CGPLAN_PRICE~" in sql:
             lines = []
             for (ino, cno), (prc, upd) in self.prices.items():
-                if mod.sql_ascii_expr(ino) in sql and mod.sql_ascii_expr(cno) in sql:
+                if mod.sql_ascii_expr(ino) in sql and (
+                    mod.sql_ascii_expr(cno) in sql or mod.sql_ascii_expr(cno.lower()) in sql
+                ):
                     lines.append(f"NUVO_CGPLAN_PRICE~{ino}~{cno}~{prc}~{upd}~END")
             lines.append("NUVO_CGPLAN_PRICE_DONE")
             return "\n".join(lines) + "\n"
@@ -159,6 +167,135 @@ def test_hangka_only_blocks_newnuvo(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             audit_log_path=tmp_path / "audit.jsonl",
         )
     assert exc_info.value.code == "DATABASE_NOT_ALLOWED"
+
+
+def test_newnuvo_allowlist_and_schema_enum_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = mod.describe_tools()["tools"][0]
+    db_schema = tool["inputSchema"]["properties"]["database"]
+    assert db_schema["enum"] == ["hangka", "newnuvo"]
+    assert "default" not in db_schema
+    assert tool["inputSchema"]["required"] == ["database", "items"]
+
+    monkeypatch.setenv("NUVO_ERP_CG_PLAN_ALLOWED_DBS", " hangka , newnuvo ")
+    fb = _FakeBackend()
+    guard = _guard(tmp_path)
+    audit = tmp_path / "audit-nn.jsonl"
+    fixed_today = date(2026, 12, 31)
+
+    # Omitting or passing empty database MUST fail instead of silently defaulting to hangka.
+    for bad_args in (
+        {"items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+        {"database": "", "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+        {"database": "   ", "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+    ):
+        with pytest.raises(AdapterError) as exc_miss:
+            mod.execute_cg_plan_draft(
+                bad_args,
+                _caller(run_id="miss-db"),
+                ensure_session_fn=fb.ensure_session,
+                query_fn=fb.query,
+                exec_fn=fb.exec,
+                guard=guard,
+            )
+        assert exc_miss.value.code == "INVALID_DATABASE"
+
+    dry = mod.execute_cg_plan_draft(
+        {"database": "newnuvo", "items": [{"item_no": "H32083050011Q", "jhsl": 6}]},
+        _caller(run_id="nn-1"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        audit_log_path=audit,
+        today=fixed_today,
+        now_ts=2000,
+    )
+    assert dry["mode"] == "dry_run"
+    assert dry["database"] == "newnuvo"
+    assert dry["state"] == "新计划"
+
+    done = mod.execute_cg_plan_draft(
+        {
+            "database": "newnuvo",
+            "items": [{"item_no": "H32083050011Q", "jhsl": 6}],
+            "commit": True,
+            "preview_token": dry["preview_token"],
+            "note": "翁杏娟确认，录入新罗孚采购计划草稿",
+        },
+        _caller(run_id="nn-2"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        audit_log_path=audit,
+        today=fixed_today,
+        now_ts=2020,
+    )
+    assert done["mode"] == "committed"
+    assert done["database"] == "newnuvo"
+    assert fb.ensure_calls == [("wxj", "newnuvo"), ("wxj", "newnuvo")]
+    assert set(fb.query_dbs) == {"newnuvo"}
+    assert len(fb.exec_calls) == 2
+    for _sub, argv in fb.exec_calls:
+        assert argv[argv.index("-Database") + 1] == "newnuvo"
+        assert argv[argv.index("-SessionFile") + 1].endswith("fake-erp-wxj-newnuvo.json")
+    rec = json.loads(audit.read_text(encoding="utf-8").strip())
+    assert rec["database"] == "newnuvo" and rec["operator_bh"] == "wxj"
+
+    # Mixed-case client_no matches supplier & price without silent default_zero, and insane pur_lead won't overflow.
+    mix = mod.execute_cg_plan_draft(
+        {"database": "newnuvo", "items": [{"item_no": "H_MIX_CASE", "jhsl": 2}]},
+        _caller(run_id="nn-mix"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        today=fixed_today,
+        now_ts=2030,
+    )
+    assert mix["items"][0]["client_name"] == "门板厂"
+    assert mix["items"][0]["price_tax"] == "12.5000"
+    assert mix["items"][0]["price_source"] == "supplier_price"
+    assert mix["items"][0]["yqdhrq"] == "2027-01-07"
+
+    # hangka still works while both are enabled.
+    hk = mod.execute_cg_plan_draft(
+        {"database": "hangka", "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+        _caller(run_id="hk-both"),
+        ensure_session_fn=fb.ensure_session,
+        query_fn=fb.query,
+        exec_fn=fb.exec,
+        guard=guard,
+        today=fixed_today,
+        now_ts=2040,
+    )
+    assert hk["database"] == "hangka" and hk["mode"] == "dry_run"
+
+    for blocked_db in ("nuvo", "maixu"):
+        with pytest.raises(AdapterError) as exc_blk:
+            mod.execute_cg_plan_draft(
+                {"database": blocked_db, "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+                _caller(),
+                ensure_session_fn=fb.ensure_session,
+                query_fn=fb.query,
+                exec_fn=fb.exec,
+                guard=guard,
+            )
+        assert exc_blk.value.code == "DATABASE_NOT_ALLOWED"
+
+    for empty_val in (" , ", "", "   "):
+        monkeypatch.setenv("NUVO_ERP_CG_PLAN_ALLOWED_DBS", empty_val)
+        for closed_db in ("hangka", "newnuvo"):
+            with pytest.raises(AdapterError) as exc_closed:
+                mod.execute_cg_plan_draft(
+                    {"database": closed_db, "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+                    _caller(),
+                    ensure_session_fn=fb.ensure_session,
+                    query_fn=fb.query,
+                    exec_fn=fb.exec,
+                    guard=guard,
+                )
+            assert exc_closed.value.code == "DATABASE_NOT_ALLOWED"
 
 
 def test_dryrun_autofill_group_by_buyer_and_two_phase_commit(tmp_path: Path) -> None:
@@ -256,6 +393,7 @@ def test_group_by_buyer_false_merges_single_plan_no(tmp_path: Path) -> None:
     fb = _FakeBackend()
     res = mod.execute_cg_plan_draft(
         {
+            "database": "hangka",
             "group_by_buyer": False,
             "items": [
                 {"item_no": "H32083050011Q", "jhsl": 5},
@@ -278,6 +416,7 @@ def test_group_chat_commit_blocked(tmp_path: Path) -> None:
     with pytest.raises(AdapterError) as exc_info:
         mod.execute_cg_plan_draft(
             {
+                "database": "hangka",
                 "items": [{"item_no": "H32083050011Q", "jhsl": 5}],
                 "commit": True,
                 "preview_token": "pcgp.fake.token",
@@ -299,6 +438,7 @@ def test_duplicate_item_and_cp936_length_and_price_drift_blocked(tmp_path: Path)
     with pytest.raises(AdapterError) as exc_dup:
         mod.execute_cg_plan_draft(
             {
+                "database": "hangka",
                 "items": [
                     {"item_no": "H32083050011Q", "jhsl": 1},
                     {"item_no": "h32083050011q", "jhsl": 2},
@@ -314,7 +454,7 @@ def test_duplicate_item_and_cp936_length_and_price_drift_blocked(tmp_path: Path)
 
     with pytest.raises(AdapterError) as exc_len:
         mod.execute_cg_plan_draft(
-            {"items": [{"item_no": "H32083050011Q", "jhsl": 1, "remark": "备" * 51}]},
+            {"database": "hangka", "items": [{"item_no": "H32083050011Q", "jhsl": 1, "remark": "备" * 51}]},
             _caller(),
             ensure_session_fn=fb.ensure_session,
             query_fn=fb.query,
@@ -324,7 +464,7 @@ def test_duplicate_item_and_cp936_length_and_price_drift_blocked(tmp_path: Path)
     assert exc_len.value.code == "FIELD_TOO_LONG"
 
     dry = mod.execute_cg_plan_draft(
-        {"items": [{"item_no": "H32083050011Q", "jhsl": 10}]},
+        {"database": "hangka", "items": [{"item_no": "H32083050011Q", "jhsl": 10}]},
         _caller(run_id="r1"),
         ensure_session_fn=fb.ensure_session,
         query_fn=fb.query,
@@ -338,6 +478,7 @@ def test_duplicate_item_and_cp936_length_and_price_drift_blocked(tmp_path: Path)
     with pytest.raises(AdapterError) as exc_drift:
         mod.execute_cg_plan_draft(
             {
+                "database": "hangka",
                 "items": [{"item_no": "H32083050011Q", "jhsl": 10}],
                 "commit": True,
                 "preview_token": dry["preview_token"],
@@ -357,7 +498,7 @@ def test_duplicate_item_and_cp936_length_and_price_drift_blocked(tmp_path: Path)
 def test_missing_buyer_and_zero_price_reported_and_verify_mismatch(tmp_path: Path) -> None:
     fb = _FakeBackend()
     res = mod.execute_cg_plan_draft(
-        {"items": [{"item_no": "H_NO_DEFAULTS", "jhsl": Decimal("3")}]},
+        {"database": "hangka", "items": [{"item_no": "H_NO_DEFAULTS", "jhsl": Decimal("3")}]},
         _caller(),
         ensure_session_fn=fb.ensure_session,
         query_fn=fb.query,
@@ -380,7 +521,7 @@ def test_permission_denied_when_missing_010701_and_010611(tmp_path: Path) -> Non
     fb = _FakeBackend(perms=set())
     with pytest.raises(AdapterError) as exc_info:
         mod.execute_cg_plan_draft(
-            {"items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
+            {"database": "hangka", "items": [{"item_no": "H32083050011Q", "jhsl": 1}]},
             _caller(),
             ensure_session_fn=fb.ensure_session,
             query_fn=fb.query,

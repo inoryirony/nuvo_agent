@@ -21,6 +21,8 @@
         "NUVO_POWERSHELL_BIN": "powershell.exe",
         "NUVO_PREVIEW_SECRET": "env:NUVO_PREVIEW_SECRET",
         "NUVO_ERP_ALLOWED_EVENTS": "1002,1003,1005,1013,2001,2002,2003,2005,2007,2009,2013",
+        "NUVO_ERP_MRP_COMPILE_WRITE_DBS": "hangka,newnuvo",
+        "NUVO_ERP_CG_PLAN_ALLOWED_DBS": "hangka,newnuvo",
         "DWS_AGENT_CONFIG": "D:/work/sksoft-erp/prompt/erp-agent-config.json",
         "NUVO_PERMISSIONS_FILE": "D:/work/erp-pilot/permissions.json",
         "DWS_ERP_WECOM_MAP": "D:/work/sksoft-erp/erp-wecom-map.json",
