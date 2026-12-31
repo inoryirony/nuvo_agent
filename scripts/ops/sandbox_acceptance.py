@@ -1,9 +1,10 @@
-"""NuVo sandbox & production acceptance suite (S01-S14).
+"""NuVo sandbox & production acceptance suite (S01-S14, SB01-SB04, LR01-LR06, PF01-PF06).
 
 Modes:
 - ``offline``: pure local unit/contract/static regressions using temp dirs (zero network, zero secrets, zero prod writes).
 - ``sandbox``: spins up an isolated temp ``tool-gateway`` on a free localhost port with a strict minimal env allowlist and temp empty dirs for all prod paths, verifying real HTTP MCP deferral, RO denial reason, and zero sentinel secret leaks.
 - ``live-ro``: read-only checks against running NuVo production services (``8700/8824/8826/8860/8891/18924``), live ``tool-gateway.json`` topology & ``tools/list`` budget, strict ``GROUP_NOT_FOUND_OR_LOCKED`` RO isolation, representative read-only calls, and ``check_prod_drift.py``.
+- ``preflight``: non-intrusive pre-release isolated verification gate (``PF01``-``PF06``) checking dual-repo cleanliness + drift allowlist, QMS Python ``pytds`` read-only smoke (with ``[ALERT:QMS_PS1_FALLBACK]`` redline), ERP ``newnuvo`` read-only smoke via canonical ``_erp_pipe``, isolated 4/4 sandbox gateway, ``check_watched_tasks.py --dry-run``, and zero-pollution snapshot of ``pilot_dir``.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import importlib.util
 import json
 import os
 import queue
+import re
 import secrets
 import subprocess
 import sys
@@ -24,12 +26,32 @@ import time
 import types
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PILOT_DIR = Path(r"D:\work\erp-pilot")
+DEFAULT_SANDBOX_DIR = (
+    Path(r"D:\work\erp-pilot-sandbox")
+    if os.name == "nt"
+    else Path(tempfile.gettempdir()) / "nuvo-erp-pilot-sandbox"
+)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+DEFAULT_QMS_MAX_MS = 2000
+DEFAULT_ERP_MAX_MS = 3000
+DEFAULT_ALLOWED_DRIFT_RELS: tuple[str, ...] = ("skills/project-follow-up/SKILL.md",)
+PREFLIGHT_SNAPSHOT_FILES: tuple[str, ...] = (
+    "permissions.json",
+    "tool-gateway.json",
+    "pilot-env.json",
+    "aide-settings.json",
+    "printer-routing.json",
+    "watched-tasks.json",
+    "bug-reports.jsonl",
+)
+QMS_PS1_FALLBACK_ALERT = "[ALERT:QMS_PS1_FALLBACK]"
 NUVO_HEALTH_PORTS = (8700, 8824, 8860, 8891, 18924)
 NUVO_OTHER_PORTS = (8826,)
 _SANDBOX_ENV_ALLOWLIST = (
@@ -103,7 +125,7 @@ def _run_case(case_id: str, title: str, mode: str, fn: Any) -> CaseResult:
     try:
         detail = str(fn() or "ok")
         return CaseResult(case_id, title, mode, True, detail, int((time.monotonic() - t0) * 1000))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — test harness intentionally captures any case failure
         return CaseResult(case_id, title, mode, False, f"{type(exc).__name__}: {exc}", int((time.monotonic() - t0) * 1000))
 
 
@@ -211,7 +233,7 @@ def _extract_tool_payload(resp: dict[str, Any]) -> dict[str, Any]:
         raise AssertionError(f"empty MCP content: {resp!r}")
     parsed = json.loads(content[0].get("text", "{}"))
     if not isinstance(parsed, dict):
-        raise AssertionError(f"unexpected MCP payload type: {type(parsed).__name__}")
+        raise TypeError(f"unexpected MCP payload type: {type(parsed).__name__}")
     return parsed
 
 
@@ -272,7 +294,7 @@ def _s01_b64_group_staging(pulsar_repo: Path | None) -> str:
     if pulsar_repo is None:
         raise RuntimeError("PULSAR_REPO not found")
     _attach_pulsar_paths(pulsar_repo)
-    from workflows.aide.runner_parts.lane_security import (
+    from workflows.aide.runner_parts.lane_security import (  # ty: ignore[import-not-found]
         rewrite_staged_paths,
         stage_attachments_to_lane,
     )
@@ -314,12 +336,14 @@ def _s02_mid_turn_steer_staging(pulsar_repo: Path | None) -> str:
     if pulsar_repo is None:
         raise RuntimeError("PULSAR_REPO not found")
     _attach_pulsar_paths(pulsar_repo)
-    from workflows.aide.harnesses.base import (
+    from workflows.aide.harnesses.base import (  # ty: ignore[import-not-found]
         SteerDrainOptions,
         build_req_steer_preparer,
         drain_steer_batch,
     )
-    from workflows.aide.runner_parts.lane_security import stage_history_rows_for_lane
+    from workflows.aide.runner_parts.lane_security import (  # ty: ignore[import-not-found]
+        stage_history_rows_for_lane,
+    )
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -392,10 +416,12 @@ def _s03_pi_session_rotation_and_recall(pulsar_repo: Path | None) -> str:
     if pulsar_repo is None:
         raise RuntimeError("PULSAR_REPO not found")
     _attach_pulsar_paths(pulsar_repo)
-    from workflows.aide.harnesses.pi import inspect_pi_session_state
-    from workflows.aide.lanes import resolve_lane
-    from workflows.aide.policy import load_policy_engine
-    from workflows.aide.runner_parts.chat_channel import build_contact_turn_prompt
+    from workflows.aide.harnesses.pi import inspect_pi_session_state  # ty: ignore[import-not-found]
+    from workflows.aide.lanes import resolve_lane  # ty: ignore[import-not-found]
+    from workflows.aide.policy import load_policy_engine  # ty: ignore[import-not-found]
+    from workflows.aide.runner_parts.chat_channel import (  # ty: ignore[import-not-found]
+        build_contact_turn_prompt,
+    )
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -496,7 +522,9 @@ def _s04_context_budget_and_deferral(pulsar_repo: Path | None) -> str:
     if pulsar_repo is None:
         raise RuntimeError("PULSAR_REPO not found")
     _attach_pulsar_paths(pulsar_repo)
-    from workflows.aide.runner_parts.lane_security import _render_prompts
+    from workflows.aide.runner_parts.lane_security import (  # ty: ignore[import-not-found]
+        _render_prompts,
+    )
 
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
@@ -688,7 +716,7 @@ def _s14_track_a_watchdog_parse() -> str:
 
     if importlib.util.find_spec("PIL") is None:
         fake_pil = _stub_mod("PIL")
-        fake_pil.Image = _stub_mod("PIL.Image")  # type: ignore[attr-defined]
+        fake_pil.Image = _stub_mod("PIL.Image")  # ty: ignore[missing-attribute]
     if importlib.util.find_spec("patchright") is None:
         _stub_mod("patchright")
         fake_sync = _stub_mod("patchright.sync_api")
@@ -712,9 +740,17 @@ def _s14_track_a_watchdog_parse() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _run_sandbox_suite(pulsar_repo: Path) -> list[CaseResult]:
+def _run_sandbox_suite(
+    pulsar_repo: Path,
+    *,
+    sandbox_root: Path | None = None,
+) -> list[CaseResult]:
     results: list[CaseResult] = []
-    with tempfile.TemporaryDirectory(prefix="nuvo-sandbox-") as td:
+    temp_dir_kwargs: dict[str, Any] = {"prefix": "nuvo-sandbox-"}
+    if sandbox_root is not None:
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        temp_dir_kwargs["dir"] = str(sandbox_root)
+    with tempfile.TemporaryDirectory(**temp_dir_kwargs) as td:
         sb = Path(td)
         empty_dir = sb / "empty"
         empty_dir.mkdir()
@@ -954,7 +990,425 @@ def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
     return results
 
 
-def run_acceptance(mode: str, *, pulsar_repo: str = "", pilot_dir: Path = DEFAULT_PILOT_DIR) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Preflight mode (non-intrusive pre-release isolated gate PF01-PF06)
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_pilot_files(
+    pilot_dir: Path,
+    filenames: Sequence[str] = PREFLIGHT_SNAPSHOT_FILES,
+) -> dict[str, dict[str, Any]]:
+    """Capture `(exists, size, mtime_ns, sha256)` for key files under `pilot_dir`."""
+    snap: dict[str, dict[str, Any]] = {}
+    for name in filenames:
+        path = pilot_dir / name
+        if path.is_file():
+            st = path.stat()
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            snap[name] = {
+                "exists": True,
+                "size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+                "sha256": h.hexdigest().upper(),
+            }
+        else:
+            snap[name] = {
+                "exists": False,
+                "size": 0,
+                "mtime_ns": 0,
+                "sha256": "",
+            }
+    return snap
+
+
+def _diff_pilot_snapshots(
+    before: dict[str, dict[str, Any]],
+    after: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return human-readable diff lines for any changed file between two snapshots."""
+    diffs: list[str] = []
+    for name in sorted(set(before) | set(after)):
+        b = before.get(name) or {}
+        a = after.get(name) or {}
+        changed_fields = [
+            key
+            for key in ("exists", "size", "mtime_ns", "sha256")
+            if b.get(key) != a.get(key)
+        ]
+        if changed_fields:
+            diffs.append(f"{name}({','.join(changed_fields)})")
+    return diffs
+
+
+def _default_git_status_porcelain(repo_dir: Path) -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()[:300]
+        raise RuntimeError(f"git status failed for {repo_dir} (rc={proc.returncode}): {err}")
+    return [ln.rstrip("\r\n") for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def _default_drift_check() -> dict[str, Any]:
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "ops" / "check_prod_drift.py"),
+        "--check",
+        "--json",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        err = (proc.stderr or "").strip()[:300]
+        raise RuntimeError(f"check_prod_drift produced empty stdout (rc={proc.returncode}): {err}")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise TypeError(f"unexpected check_prod_drift JSON type: {type(parsed).__name__}")
+    return parsed
+
+
+def _default_qms_backend() -> str:
+    _ensure_repo_imports()
+    from adapters.qms import _qms_sql
+
+    return str(_qms_sql.resolve_sql_backend(prefer_readonly=True))
+
+
+def _default_qms_probe() -> list[dict[str, Any]]:
+    _ensure_repo_imports()
+    from services.kustom_qms.qmsquery import qms_query
+
+    raw = qms_query.run_sql([("pf_qms", "SELECT TOP 1 1 AS ok")], max_rows=1, timeout=10)
+    if not isinstance(raw, list):
+        raise TypeError(f"unexpected qms_query.run_sql return type: {type(raw).__name__}")
+    return raw
+
+
+def _default_erp_probe() -> dict[str, Any]:
+    _ensure_repo_imports()
+    from adapters.erp._erp_pipe import default_pipe_query
+
+    return default_pipe_query(
+        "newnuvo",
+        "SELECT TOP 1 1 AS ok",
+        1,
+        req_id_prefix="pf",
+        timeout_s=10.0,
+    )
+
+
+def _default_watched_tasks_run(cfg_path: Path, state_path: Path) -> tuple[int, str, str]:
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "ops" / "check_watched_tasks.py"),
+        "--dry-run",
+        "--json",
+        "--config",
+        str(cfg_path),
+        "--state-file",
+        str(state_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _normalize_allowed_drift_rels(allow_drift_rel: Sequence[str] | None) -> frozenset[str]:
+    source = DEFAULT_ALLOWED_DRIFT_RELS if allow_drift_rel is None else allow_drift_rel
+    cleaned: set[str] = set()
+    for item in source:
+        norm = str(item).replace("\\", "/").strip().removeprefix("./")
+        if norm:
+            cleaned.add(norm)
+    return frozenset(cleaned)
+
+
+def _validate_sandbox_dir(sandbox_dir: Path | str) -> Path:
+    raw = str(sandbox_dir)
+    if os.name != "nt" and _WINDOWS_DRIVE_RE.match(raw):
+        raise ValueError(
+            f"refusing Windows drive-letter sandbox_dir on non-Windows host: {raw!r}"
+        )
+    return Path(raw)
+
+
+def _run_preflight_suite(
+    *,
+    pulsar_repo: Path | None,
+    pilot_dir: Path = DEFAULT_PILOT_DIR,
+    sandbox_dir: Path = DEFAULT_SANDBOX_DIR,
+    qms_max_ms: int = DEFAULT_QMS_MAX_MS,
+    erp_max_ms: int = DEFAULT_ERP_MAX_MS,
+    watched_tasks_config: Path | None = None,
+    allow_drift_rel: Sequence[str] | None = None,
+    git_status_fn: Callable[[Path], list[str]] | None = None,
+    drift_fn: Callable[[], dict[str, Any]] | None = None,
+    qms_backend_fn: Callable[[], str] | None = None,
+    qms_probe_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    erp_probe_fn: Callable[[], dict[str, Any]] | None = None,
+    sandbox_fn: Callable[[Path, Path], list[CaseResult]] | None = None,
+    watched_tasks_fn: Callable[[Path, Path], tuple[int, str, str]] | None = None,
+) -> list[CaseResult]:
+    sandbox_dir = _validate_sandbox_dir(sandbox_dir)
+    pre_snapshot = _snapshot_pilot_files(pilot_dir)
+    allowed_drifts = _normalize_allowed_drift_rels(allow_drift_rel)
+    git_check = git_status_fn or _default_git_status_porcelain
+    drift_check = drift_fn or _default_drift_check
+    qms_backend_check = qms_backend_fn or _default_qms_backend
+    qms_probe = qms_probe_fn or _default_qms_probe
+    erp_probe = erp_probe_fn or _default_erp_probe
+    wt_runner = watched_tasks_fn or _default_watched_tasks_run
+
+    def _pf01_repos_and_drift() -> str:
+        if pulsar_repo is None:
+            raise RuntimeError("PULSAR_REPO not found")
+        nuvo_dirty = git_check(REPO_ROOT)
+        pulsar_dirty = git_check(pulsar_repo)
+        dirty_errs: list[str] = []
+        if nuvo_dirty:
+            dirty_errs.append(f"nuvo_agent dirty({len(nuvo_dirty)}): {', '.join(nuvo_dirty[:5])}")
+        if pulsar_dirty:
+            dirty_errs.append(f"pulsar dirty({len(pulsar_dirty)}): {', '.join(pulsar_dirty[:5])}")
+
+        drift_report = drift_check()
+        if not isinstance(drift_report, dict):
+            raise TypeError(f"drift report must be dict, got {type(drift_report).__name__}")
+        raw_entries = drift_report.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            err_msg = drift_report.get("error") or "empty or missing drift entries"
+            raise RuntimeError(f"check_prod_drift failed: {err_msg}")
+
+        allowed_hits: list[str] = []
+        disallowed_hits: list[str] = []
+        ok_count = 0
+        for idx, entry in enumerate(raw_entries):
+            if not isinstance(entry, dict):
+                raise TypeError(
+                    f"drift entry[{idx}] must be dict, got {type(entry).__name__}"
+                )
+            status = str(entry.get("status") or "").strip()
+            rel = str(entry.get("repo_rel") or "").replace("\\", "/").strip().removeprefix("./")
+            if status == "ok":
+                ok_count += 1
+            elif status == "drifted" and rel in allowed_drifts:
+                allowed_hits.append(f"{rel}({status})")
+            else:
+                disallowed_hits.append(f"{rel or '<missing>'}({status or 'empty'})")
+
+        if disallowed_hits:
+            dirty_errs.append(
+                f"disallowed_drift({len(disallowed_hits)}): {', '.join(disallowed_hits[:8])}"
+            )
+        if dirty_errs:
+            raise AssertionError("; ".join(dirty_errs))
+        allowed_suffix = f" allowed_drift={allowed_hits}" if allowed_hits else " allowed_drift=[]"
+        return (
+            f"git_clean=2/2 drift_ok={ok_count}/{len(raw_entries)}"
+            f" non_ok_disallowed=0{allowed_suffix}"
+        )
+
+    def _pf02_qms_pytds_ro() -> str:
+        resolved = str(qms_backend_check()).strip().lower()
+        if resolved != "python":
+            raise RuntimeError(
+                f"{QMS_PS1_FALLBACK_ALERT} resolve_sql_backend(prefer_readonly=True)="
+                f"{resolved!r} (must be 'python'; refusing .ps1 fallback)"
+            )
+        t0 = time.monotonic()
+        rows = qms_probe()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            raise RuntimeError(f"QMS read-only probe returned invalid payload: {rows!r}")
+        first = rows[0]
+        backend = str(first.get("backend") or "").strip().lower()
+        if backend != "python":
+            raise RuntimeError(
+                f"{QMS_PS1_FALLBACK_ALERT} QMS run_sql executed with backend={backend!r} "
+                "(must be 'python'; .ps1 fallback is forbidden)"
+            )
+        if first.get("ok") is not True:
+            raise RuntimeError(f"QMS read-only smoke query failed: {first.get('error') or first}")
+        qms_rows = first.get("rows")
+        if (
+            not isinstance(qms_rows, list)
+            or not qms_rows
+            or not isinstance(qms_rows[0], (list, tuple))
+            or not qms_rows[0]
+        ):
+            raise RuntimeError(f"QMS read-only smoke returned empty rows: {first!r}")
+        qms_val = qms_rows[0][0]
+        if str(qms_val).strip() != "1":
+            raise RuntimeError(f"QMS read-only smoke unexpected value {qms_val!r}, expected 1")
+        reported_ms = first.get("ms")
+        if isinstance(reported_ms, (int, float)) and not isinstance(reported_ms, bool):
+            measured_ms = max(elapsed_ms, int(reported_ms))
+        else:
+            measured_ms = elapsed_ms
+        if measured_ms > qms_max_ms:
+            raise RuntimeError(f"QMS read-only latency {measured_ms}ms > limit {qms_max_ms}ms")
+        return f"backend=python ok=True val={qms_val} ms={measured_ms} limit={qms_max_ms}ms"
+
+    def _pf03_erp_ro_smoke() -> str:
+        t0 = time.monotonic()
+        res = erp_probe()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if not isinstance(res, dict):
+            raise TypeError(f"ERP probe returned non-dict: {type(res).__name__}")
+        if res.get("ok") is not True:
+            raise RuntimeError(f"ERP read-only smoke failed: {res.get('error') or res}")
+        rows = res.get("rows")
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], (list, tuple)) or not rows[0]:
+            raise RuntimeError(f"ERP read-only smoke returned empty rows: {res!r}")
+        val = rows[0][0]
+        if str(val).strip() != "1":
+            raise RuntimeError(f"ERP read-only smoke unexpected value {val!r}, expected 1")
+        reported_ms = res.get("ms")
+        if isinstance(reported_ms, (int, float)) and not isinstance(reported_ms, bool):
+            measured_ms = max(elapsed_ms, int(reported_ms))
+        else:
+            measured_ms = elapsed_ms
+        if measured_ms > erp_max_ms:
+            raise RuntimeError(f"ERP read-only latency {measured_ms}ms > limit {erp_max_ms}ms")
+        return f"db=newnuvo ok=True val={val} ms={measured_ms} limit={erp_max_ms}ms"
+
+    def _pf04_isolated_sandbox() -> str:
+        if pulsar_repo is None:
+            raise RuntimeError("PULSAR_REPO not found")
+        sandbox_dir.mkdir(parents=True, exist_ok=True)
+        if sandbox_fn is not None:
+            sb_cases = sandbox_fn(pulsar_repo, sandbox_dir)
+        else:
+            sb_cases = _run_sandbox_suite(pulsar_repo, sandbox_root=sandbox_dir)
+        passed_sb = sum(1 for c in sb_cases if c.ok)
+        failed_sb = [f"{c.case_id}:{c.detail}" for c in sb_cases if not c.ok]
+        if len(sb_cases) != 4 or failed_sb:
+            raise AssertionError(
+                f"sandbox gate {passed_sb}/{len(sb_cases)} failed: {'; '.join(failed_sb) or 'unexpected count'}"
+            )
+        return f"sandbox=4/4 sandbox_dir={sandbox_dir}"
+
+    def _pf05_watched_tasks_dry_run() -> str:
+        fallback_note = ""
+        if watched_tasks_config is not None:
+            cfg_path = watched_tasks_config
+        else:
+            prod_cfg = pilot_dir / "watched-tasks.json"
+            if prod_cfg.is_file():
+                cfg_path = prod_cfg
+            else:
+                cfg_path = REPO_ROOT / "config" / "watched-tasks.example.json"
+                fallback_note = " config_fallback=config/watched-tasks.example.json"
+
+        sandbox_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="preflight-wt-", dir=str(sandbox_dir)) as wt_tmp:
+            state_path = Path(wt_tmp) / "wt-state.json"
+            rc, stdout, stderr = wt_runner(cfg_path, state_path)
+            raw_out = (stdout or "").strip()
+            if not raw_out:
+                raise RuntimeError(
+                    f"check_watched_tasks produced empty stdout (rc={rc}): {(stderr or '').strip()[:250]}{fallback_note}"
+                )
+            try:
+                data = json.loads(raw_out)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"check_watched_tasks emitted invalid JSON (rc={rc}): {exc}{fallback_note}"
+                ) from exc
+            if not isinstance(data, dict):
+                raise TypeError(f"check_watched_tasks JSON root not object: {type(data).__name__}")
+            if data.get("dry_run") is not True:
+                raise AssertionError(f"expected dry_run=True, got {data.get('dry_run')!r}{fallback_note}")
+            if data.get("sent") is True or data.get("state_saved") is True or state_path.exists():
+                raise AssertionError(
+                    f"dry-run side-effect violation: sent={data.get('sent')} "
+                    f"state_saved={data.get('state_saved')} state_exists={state_path.exists()}{fallback_note}"
+                )
+            if rc == 2:
+                raise AssertionError(
+                    f"rc=2 status={data.get('status')} warning={data.get('warning')}{fallback_note}"
+                )
+            if rc == 1:
+                anomalies = [
+                    str(item.get("name") or "?")
+                    for item in (data.get("anomalies") or [])
+                    if isinstance(item, dict)
+                ]
+                send_err = data.get("send_error")
+                extra = f" send_error={send_err}" if send_err else ""
+                raise AssertionError(
+                    f"rc=1 faulty_tasks={anomalies}{extra}{fallback_note}"
+                )
+            if rc != 0:
+                raise AssertionError(f"unexpected rc={rc} status={data.get('status')}{fallback_note}")
+            if data.get("ok") is not True:
+                raise AssertionError(f"rc=0 but report.ok={data.get('ok')!r}{fallback_note}")
+            healthy_cnt = len(data.get("healthy") or [])
+            opt_cnt = len(data.get("optional_missing") or [])
+            return (
+                f"rc=0 dry_run=True checked={data.get('checked', 0)} "
+                f"healthy={healthy_cnt} optional_missing={opt_cnt} config={cfg_path.name}{fallback_note}"
+            )
+
+    def _pf06_pilot_zero_pollution() -> str:
+        post_snapshot = _snapshot_pilot_files(pilot_dir)
+        diffs = _diff_pilot_snapshots(pre_snapshot, post_snapshot)
+        if diffs:
+            raise AssertionError(f"pilot_dir mutated during preflight: {', '.join(diffs)}")
+        existing = sum(1 for meta in pre_snapshot.values() if meta["exists"])
+        return f"unchanged={len(pre_snapshot)}/{len(pre_snapshot)} existing={existing}"
+
+    return [
+        _run_case("PF01", "Dual-repo clean & prod drift allowlist", "preflight", _pf01_repos_and_drift),
+        _run_case("PF02", "QMS Python pytds RO smoke (no .ps1 fallback)", "preflight", _pf02_qms_pytds_ro),
+        _run_case("PF03", "ERP newnuvo RO smoke via canonical _erp_pipe", "preflight", _pf03_erp_ro_smoke),
+        _run_case("PF04", "Isolated sandbox gateway 4/4 safety gate", "preflight", _pf04_isolated_sandbox),
+        _run_case("PF05", "check_watched_tasks --dry-run smoke", "preflight", _pf05_watched_tasks_dry_run),
+        _run_case("PF06", "Production pilot_dir zero-pollution snapshot", "preflight", _pf06_pilot_zero_pollution),
+    ]
+
+
+def run_acceptance(
+    mode: str,
+    *,
+    pulsar_repo: str = "",
+    pilot_dir: Path = DEFAULT_PILOT_DIR,
+    sandbox_dir: Path = DEFAULT_SANDBOX_DIR,
+    qms_max_ms: int = DEFAULT_QMS_MAX_MS,
+    erp_max_ms: int = DEFAULT_ERP_MAX_MS,
+    watched_tasks_config: Path | None = None,
+    allow_drift_rel: Sequence[str] | None = None,
+) -> dict[str, Any]:
     pr = _find_pulsar_repo(pulsar_repo)
     if mode == "offline":
         cases = [
@@ -977,6 +1431,16 @@ def run_acceptance(mode: str, *, pulsar_repo: str = "", pilot_dir: Path = DEFAUL
         cases = _run_sandbox_suite(pr) if pr is not None else [CaseResult("SB00", "Locate Pulsar repo", "sandbox", False, "PULSAR_REPO not found")]
     elif mode == "live-ro":
         cases = _run_live_ro_suite(pilot_dir)
+    elif mode == "preflight":
+        cases = _run_preflight_suite(
+            pulsar_repo=pr,
+            pilot_dir=pilot_dir,
+            sandbox_dir=sandbox_dir,
+            qms_max_ms=qms_max_ms,
+            erp_max_ms=erp_max_ms,
+            watched_tasks_config=watched_tasks_config,
+            allow_drift_rel=allow_drift_rel,
+        )
     else:
         raise ValueError(f"unsupported mode: {mode}")
     passed = sum(1 for c in cases if c.ok)
@@ -984,19 +1448,53 @@ def run_acceptance(mode: str, *, pulsar_repo: str = "", pilot_dir: Path = DEFAUL
     return {"ok": failed == 0, "mode": mode, "passed": passed, "failed": failed, "total": len(cases), "pulsar_repo": str(pr) if pr else None, "cases": [asdict(c) for c in cases]}
 
 
+def _format_case_line(case: dict[str, Any]) -> str:
+    detail = str(case.get("detail") or "")
+    if case.get("ok"):
+        prefix = "[PASS]"
+    elif QMS_PS1_FALLBACK_ALERT in detail:
+        prefix = "[FAIL][RED-ALERT]"
+    else:
+        prefix = "[FAIL]"
+    return f"{prefix} {case['case_id']} {case['title']} ({case['ms']}ms) — {detail}"
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="NuVo sandbox & live acceptance suite (S01-S14)")
-    ap.add_argument("--mode", choices=("offline", "sandbox", "live-ro"), default="offline")
+    ap = argparse.ArgumentParser(description="NuVo sandbox, live-ro & preflight acceptance suite")
+    ap.add_argument("--mode", choices=("offline", "sandbox", "live-ro", "preflight"), default="offline")
     ap.add_argument("--pulsar-repo", default="", help="Path to pulsar repository checkout")
-    ap.add_argument("--pilot-dir", default=str(DEFAULT_PILOT_DIR), help="NuVo pilot dir (live-ro)")
+    ap.add_argument("--pilot-dir", default=str(DEFAULT_PILOT_DIR), help="NuVo pilot dir (live-ro / preflight)")
+    ap.add_argument("--sandbox-dir", default=str(DEFAULT_SANDBOX_DIR), help="Isolated sandbox dir (preflight)")
+    ap.add_argument("--qms-max-ms", type=int, default=DEFAULT_QMS_MAX_MS, help="Max QMS RO smoke latency in ms (preflight)")
+    ap.add_argument("--erp-max-ms", type=int, default=DEFAULT_ERP_MAX_MS, help="Max ERP RO smoke latency in ms (preflight)")
+    ap.add_argument(
+        "--watched-tasks-config",
+        default="",
+        help="Override watched-tasks.json path for PF05 (defaults to <pilot-dir>/watched-tasks.json then config/watched-tasks.example.json)",
+    )
+    ap.add_argument(
+        "--allow-drift-rel",
+        action="append",
+        default=None,
+        help="Repo-relative path allowed to drift in PF01 (repeatable; defaults to skills/project-follow-up/SKILL.md)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
-    report = run_acceptance(args.mode, pulsar_repo=args.pulsar_repo, pilot_dir=Path(args.pilot_dir))
+    report = run_acceptance(
+        args.mode,
+        pulsar_repo=args.pulsar_repo,
+        pilot_dir=Path(args.pilot_dir),
+        sandbox_dir=Path(args.sandbox_dir),
+        qms_max_ms=args.qms_max_ms,
+        erp_max_ms=args.erp_max_ms,
+        watched_tasks_config=Path(args.watched_tasks_config) if args.watched_tasks_config else None,
+        allow_drift_rel=args.allow_drift_rel,
+    )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         for c in report["cases"]:
-            print(f"[{'PASS' if c['ok'] else 'FAIL'}] {c['case_id']} {c['title']} ({c['ms']}ms) — {c['detail']}")
+            print(_format_case_line(c))
         print(f"Summary: mode={report['mode']} passed={report['passed']}/{report['total']} failed={report['failed']}")
     return 0 if report["ok"] else 1
 

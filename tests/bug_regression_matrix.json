@@ -1,0 +1,1001 @@
+{
+  "schema_version": 1,
+  "source": "D:\\work\\erp-pilot\\bug-reports.jsonl (anonymized, zero PII)",
+  "summary": {
+    "total_entries": 54,
+    "smoke_probes": 3,
+    "real_incidents": 51,
+    "real_by_status": {
+      "covered": 37,
+      "gap": 10,
+      "backlog": 4
+    },
+    "all_by_status": {
+      "covered": 40,
+      "gap": 10,
+      "backlog": 4
+    },
+    "coverage_rate_pct": 72.5
+  },
+  "entries": [
+    {
+      "line_no": 1,
+      "real_index": null,
+      "is_smoke_probe": true,
+      "date": "2026-12-16",
+      "category": "smoke_probe",
+      "summary": "上线验收 report_bug 端到端链路与脱敏探针",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_bug_report_and_write_scope.py",
+          "test": "test_bug_report_happy_path_redaction_dedup_and_rate_limit"
+        }
+      ],
+      "notes": "上线验收自动探针（SMOKE_TEST_OK）"
+    },
+    {
+      "line_no": 2,
+      "real_index": null,
+      "is_smoke_probe": true,
+      "date": "2026-12-16",
+      "category": "smoke_probe",
+      "summary": "沙箱 Pi 端到端 report_bug 网关上报验证",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_bug_report_and_write_scope.py",
+          "test": "test_tool_gateway_allows_report_bug_core_tool_end_to_end"
+        }
+      ],
+      "notes": "上线验收自动探针（SMOKE_TEST_OK）"
+    },
+    {
+      "line_no": 3,
+      "real_index": null,
+      "is_smoke_probe": true,
+      "date": "2026-12-16",
+      "category": "smoke_probe",
+      "summary": "沙箱 Pi report_bug 去重验证（#02 重复项）",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_bug_report_and_write_scope.py",
+          "test": "test_bug_report_happy_path_redaction_dedup_and_rate_limit"
+        }
+      ],
+      "notes": "上线验收自动探针（SMOKE_TEST_OK 去重验证）"
+    },
+    {
+      "line_no": 4,
+      "real_index": 1,
+      "is_smoke_probe": false,
+      "date": "2026-12-16",
+      "category": "shell_sandbox",
+      "summary": "bash 调用 .venv 解释器被 FORBIDDEN_PATH 误拦",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_shell_guard_and_context.py",
+          "test": "test_shell_guard_fail_closed_and_runtime"
+        },
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_sandbox_policy.py",
+          "test": "test_legitimate_patterns_allowed"
+        }
+      ],
+      "notes": "受控解释器路径与沙箱白名单已纳入离线回归"
+    },
+    {
+      "line_no": 5,
+      "real_index": 2,
+      "is_smoke_probe": false,
+      "date": "2026-12-16",
+      "category": "scheduler_board",
+      "summary": "已办结定时任务每 30 分钟重复唤醒且无法关闭",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "缺已办结/无权限跨 scope 任务自动止血与 task_write 返回 task_not_accessible 的专项回归"
+    },
+    {
+      "line_no": 6,
+      "real_index": 3,
+      "is_smoke_probe": false,
+      "date": "2026-12-17",
+      "category": "channel_media",
+      "summary": "钉钉图片附件下载报 SSL UNEXPECTED_EOF 失败",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_dws_ssl_upload_and_wake_hints.py",
+          "test": "test_make_ssl_context_sets_ignore_unexpected_eof_when_supported"
+        },
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_dws_ssl_upload_and_wake_hints.py",
+          "test": "test_robot_download_rejects_truncated_oss_body_and_falls_back_direct"
+        }
+      ],
+      "notes": "SSL UNEXPECTED_EOF 与截断 OSS 体直连回退均已单测"
+    },
+    {
+      "line_no": 7,
+      "real_index": 4,
+      "is_smoke_probe": false,
+      "date": "2026-12-17",
+      "category": "erp_write",
+      "summary": "stock_draft 2005 草稿桌面端库存显示 0、单位空白",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "erp_sql.py build_stock_new_plan 缺 2005 草稿桌面端库存/单位展示字段一致性回归"
+    },
+    {
+      "line_no": 8,
+      "real_index": 5,
+      "is_smoke_probe": false,
+      "date": "2026-12-18",
+      "category": "scheduler_quota",
+      "summary": "自定义定时工作流达全局 20 上限无法新建",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_custom_workflows.py",
+          "test": "test_handle_custom_rate_limit_precheck_and_failure_counting"
+        },
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_custom_workflows.py",
+          "test": "test_lock_escalation_frequency_and_trigger_guards"
+        }
+      ],
+      "notes": "max_workflows 配额上限可配置且边界已覆盖"
+    },
+    {
+      "line_no": 9,
+      "real_index": 6,
+      "is_smoke_probe": false,
+      "date": "2026-12-18",
+      "category": "erp_feature",
+      "summary": "缺少 ERP 采购收货财务审核含税价回写工具",
+      "status": "backlog",
+      "covered_by": [],
+      "notes": "业务新能力需求（adapters/erp/ 暂无财务审核含税价回写适配）"
+    },
+    {
+      "line_no": 10,
+      "real_index": 7,
+      "is_smoke_probe": false,
+      "date": "2026-12-19",
+      "category": "erp_auth",
+      "summary": "只读查询拒绝受保护操作员报 ERP_SESSION_ERROR",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_po_confirm.py",
+          "test": "test_p1_list_skips_ensure_session_for_protected_operator_while_confirm_keeps_guardrail"
+        }
+      ],
+      "notes": "列表只读路径跳过写会话登录，写路径仍严格拦截受保护操作员"
+    },
+    {
+      "line_no": 11,
+      "real_index": 8,
+      "is_smoke_probe": false,
+      "date": "2026-12-21",
+      "category": "channel_sandbox",
+      "summary": "知识库下载到共享目录的文件被沙箱拦截无法读",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_dws_ssl_upload_and_wake_hints.py",
+          "test": "test_workspace_invoke_action_download_file_uses_caller_lane_dir_and_roundtrips"
+        }
+      ],
+      "notes": "下载落点已收口至调用者 lane 目录并完成往返验证"
+    },
+    {
+      "line_no": 12,
+      "real_index": 9,
+      "is_smoke_probe": false,
+      "date": "2026-12-21",
+      "category": "approval_guard",
+      "summary": "OA 权限审批路由回申请人本人导致自批",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_approvals_and_attribution.py",
+          "test": "test_self_approval_guard_blocks_non_owner_and_allows_owner_or_opt_in"
+        }
+      ],
+      "notes": "自批防线默认拦截非 owner 自审"
+    },
+    {
+      "line_no": 13,
+      "real_index": 10,
+      "is_smoke_probe": false,
+      "date": "2026-12-22",
+      "category": "channel_group",
+      "summary": "新拉入群聊 @ 机器人后私聊会话不可见该群",
+      "status": "backlog",
+      "covered_by": [],
+      "notes": "群白名单准入与跨会话可见性（需运维配置群白名单，默认按隔离策略不可见）"
+    },
+    {
+      "line_no": 14,
+      "real_index": 11,
+      "is_smoke_probe": false,
+      "date": "2026-12-22",
+      "category": "erp_timeout",
+      "summary": "MRP 编制提交时网关连接中断（ECONNRESET）状态不明",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/check_repo_contracts.py",
+          "test": "check_gateway_example"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_mrp_compile.py",
+          "test": "test_compile_full_two_phase_lifecycle_and_native_parity"
+        }
+      ],
+      "notes": "网关 ERP 超时下限 300s 门禁与 MRP 两阶段核验回执均已覆盖"
+    },
+    {
+      "line_no": 15,
+      "real_index": 12,
+      "is_smoke_probe": false,
+      "date": "2026-12-22",
+      "category": "scheduler_lock",
+      "summary": "定时唤醒回合隐藏知识库工具致定时报表失败",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_scheduled_executability_and_scrub.py",
+          "test": "test_check_scheduled_executability_covers_all_tools_and_edge_cases"
+        },
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_dws_ssl_upload_and_wake_hints.py",
+          "test": "test_format_gateway_tools_prompt_hint_synthetic_hidden_locks"
+        }
+      ],
+      "notes": "定时可执行性预检与 synthetic 隐藏锁提示已覆盖"
+    },
+    {
+      "line_no": 16,
+      "real_index": 13,
+      "is_smoke_probe": false,
+      "date": "2026-12-23",
+      "category": "qms_template",
+      "summary": "质量跟踪单 PDF 模板 QA 签署栏位置与标题不符",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_tracking_write.py",
+          "test": "test_final_signoff_emits_hint_without_printing_and_lookup_renders_formal_pdf"
+        }
+      ],
+      "notes": "正式 PDF 渲染已断言质管部（QA）签署栏标题与标签"
+    },
+    {
+      "line_no": 17,
+      "real_index": 14,
+      "is_smoke_probe": false,
+      "date": "2026-12-23",
+      "category": "qms_db_config",
+      "summary": "跟踪单查询错误指向 KUSTOMSQL 报 INTERNAL_PS_ERROR",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_tracking_write.py",
+          "test": "test_qms_exec_common_defaults_to_nuvosql_ignoring_config_kustomsql"
+        }
+      ],
+      "notes": "已强制默认 NUVOSQL，忽略旧配置中的 KUSTOMSQL"
+    },
+    {
+      "line_no": 18,
+      "real_index": 15,
+      "is_smoke_probe": false,
+      "date": "2026-12-23",
+      "category": "erp_ps1",
+      "summary": "ERP 写库通道 File.Replace 参数空值报路径不合法",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_ops_hardening.py",
+          "test": "test_no_file_replace_with_bare_null_in_powershell"
+        }
+      ],
+      "notes": "静态门禁禁止 PowerShell File.Replace 传裸 $null"
+    },
+    {
+      "line_no": 19,
+      "real_index": 16,
+      "is_smoke_probe": false,
+      "date": "2026-12-23",
+      "category": "printer_acl",
+      "summary": "打印路由/ACL 校验失败拒打送货单",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_docs_legacy_adapters.py",
+          "test": "test_printer_routing_acl_sumatra_env_and_receipt"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_printer_route.py",
+          "test": "test_printer_allowed_contact_ids_whitelist_enforced_and_fail_closed"
+        }
+      ],
+      "notes": "PRINTER_ROUTE_CHECK_FAILED 与联系人白名单 fail-closed 均已覆盖"
+    },
+    {
+      "line_no": 20,
+      "real_index": 17,
+      "is_smoke_probe": false,
+      "date": "2026-12-23",
+      "category": "delivery_ledger",
+      "summary": "送货单号台账按会话隔离致多人开单重号",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_delivery_note_ledger.py",
+          "test": "test_concurrent_reserves_never_collide"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_delivery_note_ledger.py",
+          "test": "test_idempotency_key_reuses_same_numbers"
+        }
+      ],
+      "notes": "共享台账并发取号防重与幂等键复用均已单测"
+    },
+    {
+      "line_no": 21,
+      "real_index": 18,
+      "is_smoke_probe": false,
+      "date": "2026-12-24",
+      "category": "identity_ssot",
+      "summary": "多账套 ERP 操作员未按账套区分致登录失败",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_identity_ssot_and_onboard.py",
+          "test": "test_erp_query_prefers_permissions_ssot_and_handles_conflicts"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_two_phase.py",
+          "test": "test_erp_cli_resolve_erp_bh_strict_and_wecom_map"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s12_identity_ssot_and_binding"
+        }
+      ],
+      "notes": "按账套显式映射与 UNBOUND_ERP_ACCOUNT 拦截已全覆盖"
+    },
+    {
+      "line_no": 22,
+      "real_index": 19,
+      "is_smoke_probe": false,
+      "date": "2026-12-24",
+      "category": "qms_process",
+      "summary": "过程修理工具传空串无法清空已填物料型号",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_process_write.py",
+          "test": "test_repair_clear_material_model_with_empty_string"
+        }
+      ],
+      "notes": "支持空串显式清空已填物料型号字段"
+    },
+    {
+      "line_no": 23,
+      "real_index": 20,
+      "is_smoke_probe": false,
+      "date": "2026-12-24",
+      "category": "arrival_push",
+      "summary": "缺料到货自动提醒模板缺产品组件与月份工段",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "scripts/ops/push_arrival_diff_daily.py 缺输出列契约（组件/月份工段字段）单测"
+    },
+    {
+      "line_no": 24,
+      "real_index": 21,
+      "is_smoke_probe": false,
+      "date": "2026-12-24",
+      "category": "notification_dedup",
+      "summary": "同一条 IQC 合格通知卡片私聊重复推送",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "缺 IQC 合格通知幂等去重状态机/指纹持久化回归（与 #25/#32 连续复发）"
+    },
+    {
+      "line_no": 25,
+      "real_index": 22,
+      "is_smoke_probe": false,
+      "date": "2026-12-24",
+      "category": "notification_dedup",
+      "summary": "IQC 合格通知卡片重复推送扩大至多物料（接 #24）",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "同 #24，缺推送游标/指纹去重回归"
+    },
+    {
+      "line_no": 26,
+      "real_index": 23,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "qms_process",
+      "summary": "QMS 过程检验已保存记录无法补填「段落」栏",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_process_write.py",
+          "test": "test_repair_single_segment_only_and_validation"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_process_write.py",
+          "test": "test_repair_batch_segment_backfill_and_guards"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s11_qms_process_repair_segment"
+        }
+      ],
+      "notes": "单条/批量补填段落且不误置修理记录标记已单测与门禁覆盖"
+    },
+    {
+      "line_no": 27,
+      "real_index": 24,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "scheduler_lock",
+      "summary": "定时唤醒回合未挂载审批查询工具致状态核查失败",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_scheduled_executability_and_scrub.py",
+          "test": "test_check_scheduled_executability_covers_all_tools_and_edge_cases"
+        }
+      ],
+      "notes": "定时唤醒工具可用性边界已由可执行性守卫覆盖"
+    },
+    {
+      "line_no": 28,
+      "real_index": 25,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "erp_kit_check",
+      "summary": "齐套核算把外协加工入库批次误计为未过账到料",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_kit_check.py",
+          "test": "test_kit_check_dedups_qms_against_outsourcing_and_other_inbounds"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s06_erp_kit_check_dedup_and_guards"
+        }
+      ],
+      "notes": "入库去重事件集合已包含外协等 5 类入库事件（1001/1004/1005/1006/1012）"
+    },
+    {
+      "line_no": 29,
+      "real_index": 26,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "erp_kit_check",
+      "summary": "齐套核算因单号格式差异把已采购入库误报未过账",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_kit_check.py",
+          "test": "test_kit_check_dedups_qms_with_canonical_dj_no_and_30d_window"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s06_erp_kit_check_dedup_and_guards"
+        }
+      ],
+      "notes": "单号规范化去重键与 30 天回溯窗口已单测与门禁覆盖"
+    },
+    {
+      "line_no": 30,
+      "real_index": 27,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "qms_iqc",
+      "summary": "来料录入遇商品表供应商为空硬拦且无覆写参数",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_iqc_write.py",
+          "test": "QmsIqcWriteTest.test_cmd_create_supplier_override_and_conflict_guards"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_iqc_write.py",
+          "test": "QmsIqcWriteTest.test_lookup_allow_sku_fallback_and_create_allow_supplier_override"
+        }
+      ],
+      "notes": "已支持显式 supplier_override 与冲突保护"
+    },
+    {
+      "line_no": 31,
+      "real_index": 28,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "arrival_push",
+      "summary": "缺料到货仍实时单推未按口径切为每日定时汇总",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "缺工作流策略与推送脚本禁止实时单推的回归校验"
+    },
+    {
+      "line_no": 32,
+      "real_index": 29,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "notification_dedup",
+      "summary": "IQC 合格通知卡片第三次复发重复推送（接 #24/#25）",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "同 #24/#25，高频复发缺口，需补幂等去重状态机回归"
+    },
+    {
+      "line_no": 33,
+      "real_index": 30,
+      "is_smoke_probe": false,
+      "date": "2026-12-25",
+      "category": "erp_write_guard",
+      "summary": "ERP 授权命令 INSERT…SELECT 被写守卫误判多语句",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_sql.py",
+          "test": "test_build_grant_and_revoke_plans"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_sql.py",
+          "test": "test_erp_ps1_tx_plan_static_hardening_invariants"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s08_erp_tx_plan_sql_parity"
+        }
+      ],
+      "notes": "事务计划语句策略与授权/收回 SQL 计划已覆盖"
+    },
+    {
+      "line_no": 34,
+      "real_index": 31,
+      "is_smoke_probe": false,
+      "date": "2026-12-26",
+      "category": "printer_ops",
+      "summary": "审批通过的新打印机未及时同步进打印路由表",
+      "status": "backlog",
+      "covered_by": [],
+      "notes": "运维侧打印机注册与路由表落盘同步配置问题（代码侧路由校验已有单测）"
+    },
+    {
+      "line_no": 35,
+      "real_index": 32,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "identity_ssot",
+      "summary": "自助开通角色后未校验后端账号绑定致查询报未开通",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_access_self_service.py",
+          "test": "test_green_role_checks_backend_account_binding"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s12_identity_ssot_and_binding"
+        }
+      ],
+      "notes": "绿档角色自助开通前强制检查后端账号绑定"
+    },
+    {
+      "line_no": 36,
+      "real_index": 33,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "identity_ssot",
+      "summary": "ERP 账号映射口径不一致致已绑定用户报未绑定",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_identity_ssot_and_onboard.py",
+          "test": "test_bare_string_erp_rejected_upgraded_and_matches_erp_cli_contract"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_legacy_adapters.py",
+          "test": "test_bh_by_db_override_across_adapters_and_query_script"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s12_identity_ssot_and_binding"
+        }
+      ],
+      "notes": "全链路统一按账套字典口径并拒绝裸字符串 ERP 账号"
+    },
+    {
+      "line_no": 37,
+      "real_index": 34,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "printer_ops",
+      "summary": "同 #34：已安装打印机未入白名单报 PRINTER_NOT_REGISTERED",
+      "status": "backlog",
+      "covered_by": [],
+      "notes": "同 #34，待运维将已安装打印机写入主机打印路由白名单"
+    },
+    {
+      "line_no": 38,
+      "real_index": 35,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "runtime_resilience",
+      "summary": "私聊查询时钉钉侧偶发「系统异常/网络异常」提示",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "缺针对机器人回调与卡片回复超时降级「系统异常」的端到端诊断回归"
+    },
+    {
+      "line_no": 39,
+      "real_index": 36,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "runtime_resilience",
+      "summary": "同 #38 补充：查询库存偶发无返回/报系统异常",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "同 #38，缺回调超时降级可观测性回归"
+    },
+    {
+      "line_no": 40,
+      "real_index": 37,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "qms_qa",
+      "summary": "QA 录单工具不支持逐项缺陷说明与不良个数",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_qa_draft.py",
+          "test": "test_item_overrides_per_item_defects_and_note"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s09_qms_qa_defect_and_update"
+        }
+      ],
+      "notes": "item_overrides 逐项缺陷/备注与重轻缺陷不一致告警已覆盖"
+    },
+    {
+      "line_no": 41,
+      "real_index": 38,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "mail_imap",
+      "summary": "邮箱列表返回条数少于匹配总数、漏返回历史邮件",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_mail_helper_and_gateway.py",
+          "test": "test_search_messages_empty_server_search_falls_back_to_local_scan"
+        },
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_mail_helper_and_gateway.py",
+          "test": "test_list_and_search_report_skipped_unfetchable_uids"
+        }
+      ],
+      "notes": "服务端搜索空结果回退本地扫描与 skipped_unfetchable 计数已覆盖"
+    },
+    {
+      "line_no": 42,
+      "real_index": 39,
+      "is_smoke_probe": false,
+      "date": "2026-12-28",
+      "category": "identity_ssot",
+      "summary": "已绑定单库账号调 check_stock 报 AMBIGUOUS_ACCOUNT_BINDING",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_identity_ssot_and_onboard.py",
+          "test": "test_bare_string_erp_rejected_upgraded_and_matches_erp_cli_contract"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_two_phase.py",
+          "test": "test_erp_cli_resolve_erp_bh_strict_and_wecom_map"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s12_identity_ssot_and_binding"
+        }
+      ],
+      "notes": "跨模块账号绑定解析与单账套歧义拦截已覆盖"
+    },
+    {
+      "line_no": 43,
+      "real_index": 40,
+      "is_smoke_probe": false,
+      "date": "2026-12-29",
+      "category": "scheduler_lock",
+      "summary": "定时唤醒回合未挂载邮箱只读工具致定时巡检失败",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_mail_helper_and_gateway.py",
+          "test": "test_mail_read_lock_split_and_scoped_allow_synthetic"
+        }
+      ],
+      "notes": "拆分 mail_read 只读锁并按范围允许定时唤醒使用"
+    },
+    {
+      "line_no": 44,
+      "real_index": 41,
+      "is_smoke_probe": false,
+      "date": "2026-12-29",
+      "category": "erp_query",
+      "summary": "ERP 订单查询已授权但恒返回 0 行（未提示改查计划）",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_erp_legacy_adapters.py",
+          "test": "test_erp_query_so_schema_and_empty_hint"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s07_erp_so_to_plan_hint"
+        }
+      ],
+      "notes": "空销售订单输出自动识别并提示改查生产计划"
+    },
+    {
+      "line_no": 45,
+      "real_index": 42,
+      "is_smoke_probe": false,
+      "date": "2026-12-30",
+      "category": "browser_daemon",
+      "summary": "轨道 A 浏览器守护进程卡死报 DAEMON_UNREACHABLE",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_track_a_browser.py",
+          "test": "test_anti_hang_server_watchdog_dialog_sse_and_screenshot"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_ops_hardening.py",
+          "test": "test_start_pulsar_stack_self_heals_track_a_18924"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s14_track_a_watchdog_parse"
+        }
+      ],
+      "notes": "反卡死看门狗、重启自愈与非法超时参数拒收均已覆盖"
+    },
+    {
+      "line_no": 46,
+      "real_index": 43,
+      "is_smoke_probe": false,
+      "date": "2026-12-30",
+      "category": "lane_isolation",
+      "summary": "含斜杠的 Base64 群 ID 附件被隔离策略误判跨会话",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_runner_and_lanes.py",
+          "test": "test_stage_attachments_base64_group_id_end_to_end"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s01_b64_group_staging"
+        }
+      ],
+      "notes": "含斜杠 Base64 群 ID 安全映射与跨会话隔离已双仓回归"
+    },
+    {
+      "line_no": 47,
+      "real_index": 44,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "qms_patrol",
+      "summary": "巡检表模板「巡检日期」需统一中文年月日格式",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_patrol_write.py",
+          "test": "test_patrol_exec_ps1_uses_chinese_ymd_date_format"
+        }
+      ],
+      "notes": "巡检单日期输出格式已锁定为中文年月日"
+    },
+    {
+      "line_no": 48,
+      "real_index": 45,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "qms_patrol",
+      "summary": "巡检单写入错单号、需改写已有单异常与明细项",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_patrol_write.py",
+          "test": "test_update_models_extended_fields_token_binding_and_ps1_format"
+        }
+      ],
+      "notes": "支持两阶段安全更新已有巡检单异常字段与明细项"
+    },
+    {
+      "line_no": 49,
+      "real_index": 46,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "qms_patrol",
+      "summary": "已改主表但巡检明细表未同步更新（接 #48）",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_patrol_write.py",
+          "test": "test_update_models_extended_fields_token_binding_and_ps1_format"
+        }
+      ],
+      "notes": "item_overrides 主明细联动更新与 preview_token 绑定已覆盖"
+    },
+    {
+      "line_no": 50,
+      "real_index": 47,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "qms_patrol",
+      "summary": "已有巡检单无法补写「部门处理意见」栏",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_patrol_write.py",
+          "test": "test_update_models_extended_fields_token_binding_and_ps1_format"
+        }
+      ],
+      "notes": "支持 dept_opinion 单独两阶段补写与修订"
+    },
+    {
+      "line_no": 51,
+      "real_index": 48,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "qms_patrol",
+      "summary": "同 #50 巡检单部门处理意见二次修订",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_patrol_write.py",
+          "test": "test_update_models_extended_fields_token_binding_and_ps1_format"
+        }
+      ],
+      "notes": "同 #50，已验证部门处理意见字段令牌绑定与重复修订"
+    },
+    {
+      "line_no": 52,
+      "real_index": 49,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "lane_isolation",
+      "summary": "追问追加图片落在 robot-inbox 未转存被 FORBIDDEN_PATH 拦",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_runner_and_lanes.py",
+          "test": "test_mid_turn_steer_stages_own_conv_attachments_and_blocks_cross_conv"
+        },
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_runner_and_lanes.py",
+          "test": "test_pi_rpc_mid_turn_steer_stages_own_conv_attachments"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "scripts/ops/sandbox_acceptance.py",
+          "test": "_s02_mid_turn_steer_staging"
+        }
+      ],
+      "notes": "回合中追问附件转存与跨会话阻断已双仓覆盖"
+    },
+    {
+      "line_no": 53,
+      "real_index": 50,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "qms_iqc_seq",
+      "summary": "来料检验单序编号跨日期/草稿冲突复用同一序号",
+      "status": "gap",
+      "covered_by": [],
+      "notes": "根因已定位：services/kustom_qms/qms_iqc_write_exec.ps1 仅按检验人员与精确送货日期取最大序号，未按前缀全局防重，缺跨日期防重回归"
+    },
+    {
+      "line_no": 54,
+      "real_index": 51,
+      "is_smoke_probe": false,
+      "date": "2026-12-31",
+      "category": "scheduler_lock",
+      "summary": "定时唤醒回合隐藏 mail_read 锁致定时邮件检查失败",
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "pulsar",
+          "path": "workflows/aide/tests/test_mail_helper_and_gateway.py",
+          "test": "test_mail_read_lock_split_and_scoped_allow_synthetic"
+        }
+      ],
+      "notes": "mail_read 锁拆分与定时唤醒范围放行已覆盖"
+    }
+  ]
+}
