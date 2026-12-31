@@ -533,21 +533,12 @@ def test_permission_denied_when_missing_010701_and_010611(tmp_path: Path) -> Non
     assert exc_info.value.code == "ERP_PERMISSION_DENIED"
 
 
-def _has_top_level_order_by_before_union(sql: str) -> bool:
-    depth = 0
-    upper_chars: list[str] = []
-    for ch in sql.upper():
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            upper_chars.append(ch)
-    top_level = "".join(upper_chars)
-    return bool(re.search(r"\bORDER\s+BY\b.*\bUNION\b", top_level, flags=re.DOTALL))
+def _has_order_by_with_union(sql: str) -> bool:
+    upper = sql.upper()
+    return bool(re.search(r"\bUNION\b", upper) and re.search(r"\bORDER\s+BY\b", upper))
 
 
-def test_sql_server_2000_no_order_by_before_union_and_deterministic_price_tie_break(
+def test_sql_server_2000_no_order_by_with_union_and_deterministic_price_tie_break(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("NUVO_ERP_CG_PLAN_ALLOWED_DBS", "hangka,newnuvo")
@@ -563,10 +554,24 @@ def test_sql_server_2000_no_order_by_before_union_and_deterministic_price_tie_br
     )
     assert fb.query_sqls
     for sql in fb.query_sqls:
-        assert not _has_top_level_order_by_before_union(sql), f"ORDER BY before UNION: {sql}"
+        assert not _has_order_by_with_union(sql), f"ORDER BY combined with UNION: {sql}"
     exist_sql = next(s for s in fb.query_sqls if "NUVO_CGPLAN_EXIST~" in s)
-    assert exist_sql.startswith("SELECT line FROM (SELECT TOP 200 ")
-    assert ") AS t UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'" in exist_sql
+    assert exist_sql.startswith("SELECT TOP 500 'NUVO_CGPLAN_EXIST~'")
+    assert "UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'" in exist_sql
+
+    # Python-side desc sort and 200-row cap for _fetch_existing_plans
+    def _q_many(_sf: Path | None, _db: str, _sql: str) -> str:
+        lines = [
+            f"NUVO_CGPLAN_EXIST~202612{i:04d}~H1~1~2026-12-{(i % 28) + 1:02d}~新计划~柯~END"
+            for i in range(1, 215)
+        ]
+        lines.append("NUVO_CGPLAN_EXIST_DONE")
+        return "\n".join(lines) + "\n"
+
+    got_plans = mod._fetch_existing_plans(Path("/tmp/s"), "newnuvo", ["H1"], _q_many)
+    assert len(got_plans) == 200
+    assert (got_plans[0]["bzrq"], got_plans[0]["plan_no"]) >= (got_plans[1]["bzrq"], got_plans[1]["plan_no"])
+    assert (got_plans[-2]["bzrq"], got_plans[-2]["plan_no"]) >= (got_plans[-1]["bzrq"], got_plans[-1]["plan_no"])
 
     # Deterministic tie-break on identical last_updatedate regardless of row order
     def _q_asc(_sf: Path | None, _db: str, _sql: str) -> str:

@@ -586,17 +586,15 @@ def _fetch_existing_plans(
 ) -> list[dict[str, str]]:
     in_list = ", ".join(sql_ascii_expr(ino) for ino in item_nos)
     sql = (
-        "SELECT line FROM ("
-        "SELECT TOP 200 'NUVO_CGPLAN_EXIST~' + LTRIM(RTRIM(ISNULL(plan_no,''))) + '~' "
+        "SELECT TOP 500 'NUVO_CGPLAN_EXIST~' + LTRIM(RTRIM(ISNULL(plan_no,''))) + '~' "
         "+ UPPER(LTRIM(RTRIM(ISNULL(item_no,'')))) + '~' "
         "+ CAST(ISNULL(jhsl,0) AS varchar(30)) + '~' "
         "+ ISNULL(CONVERT(varchar(10), bzrq, 120), '') + '~' "
         "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(state,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~' "
-        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(cgy,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~END' AS line "
+        "+ LEFT(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(ISNULL(cgy,''))),'~',' '),CHAR(13),' '),CHAR(10),' '), 16) + '~END' "
         f"FROM cg_plan_account WHERE item_no IN ({in_list}) "
         f"AND (RTRIM(ISNULL(state,''))={sql_ascii_expr(_DRAFT_STATE)} OR bzrq >= DATEADD(day, -7, GETDATE())) "
-        "ORDER BY bzrq DESC, plan_no DESC"
-        ") AS t UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'"
+        "UNION ALL SELECT 'NUVO_CGPLAN_EXIST_DONE'"
     )
     rows = parse_sentinel_rows(
         query_fn(session_file, database, sql),
@@ -604,7 +602,7 @@ def _fetch_existing_plans(
         done_marker="NUVO_CGPLAN_EXIST_DONE",
         expected_cols=6,
     )
-    return [
+    items = [
         {
             "plan_no": c[0],
             "item_no": c[1],
@@ -615,6 +613,8 @@ def _fetch_existing_plans(
         }
         for c in rows
     ]
+    items.sort(key=lambda r: (r["bzrq"], r["plan_no"]), reverse=True)
+    return items[:200]
 
 
 def _resolve_lines(
