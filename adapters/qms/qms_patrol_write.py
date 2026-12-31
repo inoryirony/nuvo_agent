@@ -1178,31 +1178,119 @@ def describe_tools() -> dict[str, Any]:
                 "lock": "qms_patrol_write",
                 "dry_run_when": {"commit": False},
                 "description": (
-                    "修正已录入的 QMS 生产现场巡检记录机型（同步更新 NUVOSQL.dbo.质量巡检记录 的 机型1..4 "
-                    "与共享盘对应 .xls 的 D6:G6）。仅限私聊、两段式提交：先 commit=false 预演取 preview_token，"
-                    "再带 preview_token + note 调 commit=true 正式提交。"
+                    "修改已录入的 QMS 生产现场巡检记录（同步更新 NUVOSQL.dbo.质量巡检记录 与共享盘对应 .xls）："
+                    "支持按需局部修正 4 时段机型(D6:G6)、异常描述及处理意见、部门处理意见(A28)、责任部门签名(B32)/日期(D32)、"
+                    "验证结果(F28)、验证签名(G32)/日期(I32) 及 20 项巡检明细(D7:H26)。至少传一个待修改字段。"
+                    "仅限私聊、两段式提交：先 commit=false 预演取 preview_token（返回 DB 字段 changes 对比；item_overrides 会在 commit 写入前记录旧值进审计日志），"
+                    "向巡检员确认后再带 preview_token + note 调 commit=true 正式提交。"
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "patrol_no": {"type": "string", "description": "巡检单号名（如 XJ26120028），必填"},
                         "models": {
-                            "description": "新机型：传 1 个字符串（填满 4 个时段）或精确 4 元素数组",
+                            "description": "可选新机型：传 1 个字符串（填满 4 个时段）或精确 4 元素数组",
                             "oneOf": [
                                 {"type": "string"},
                                 {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4},
                             ],
                         },
+                        "anomaly_text": {"type": "string", "description": "可选：更新主表 异常描述及处理意见（传 \"\" 清空）"},
+                        "dept_opinion": {"type": "string", "description": "可选：更新部门处理意见（同步 .xls A28，传 \"\" 或 \"/\" 清空为 \"/\"）"},
+                        "dept_signer": {"type": "string", "description": "可选：更新责任部门签名（同步 .xls B32，传 \"\" 或 \"/\" 清空为 \"/\"）"},
+                        "dept_sign_date": {"type": "string", "description": "可选：更新责任部门签名日期 YYYY-MM-DD（同步 .xls D32 纯文本 yy/MM/dd；传 \"\" 清空为 NULL 与 \"/\"）"},
+                        "verify_result": {"type": "string", "description": "可选：更新验证结果（同步 .xls F28，传 \"\" 或 \"/\" 清空为 \"/\"）"},
+                        "verify_signer": {"type": "string", "description": "可选：更新验证签名（同步 .xls G32，传 \"\" 或 \"/\" 清空为 \" / \"）"},
+                        "verify_date": {"type": "string", "description": "可选：更新验证日期 YYYY-MM-DD（同步 .xls I32 纯文本 yy/MM/dd；传 \"\" 清空为 NULL 与 \"/\"）"},
+                        "item_overrides": {
+                            "type": "array",
+                            "description": "可选：局部修改 20 项标准巡检项（1..20）的结果或备注（只改传入的时段/备注，不覆盖未指定字段）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "item_index": {"type": "integer", "minimum": 1, "maximum": 20},
+                                    "status": {"type": "string", "enum": ["√", "×", "○"]},
+                                    "slots": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 4}, "minItems": 1},
+                                    "results": {"type": "array", "items": {"type": "string", "enum": ["√", "×", "○"]}, "minItems": 4, "maxItems": 4},
+                                    "note": {"type": "string"},
+                                },
+                                "required": ["item_index"],
+                                "additionalProperties": False,
+                            },
+                        },
                         "commit": {"type": "boolean", "description": "false=干跑预演（默认）；true=正式修改"},
                         "preview_token": {"type": "string", "description": "commit=true 必填：干跑预演返回的 ppat.* 一次性令牌"},
                         "note": {"type": "string", "description": "commit=true 必填：审计备注（4~200 字符）"},
                     },
-                    "required": ["patrol_no", "models"],
+                    "required": ["patrol_no"],
                     "additionalProperties": False,
                 },
             },
         ]
     }
+
+
+def _parse_update_item_overrides(raw_overrides: Any) -> list[dict[str, Any]]:
+    """Parse partial item_overrides for update_models without clobbering untouched slots/notes."""
+    if raw_overrides is None:
+        return []
+    if not isinstance(raw_overrides, list):
+        raise AdapterError("INVALID_ARG", "item_overrides must be an array of objects.")
+    parsed: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
+    for pos, ov in enumerate(raw_overrides):
+        if not isinstance(ov, dict):
+            raise AdapterError("INVALID_ARG", f"item_overrides[{pos}] must be an object.")
+        idx = _validate_int(f"item_overrides[{pos}].item_index", ov.get("item_index"), min_val=1, max_val=20)
+        if idx in seen_indices:
+            raise AdapterError("INVALID_ARG", f"Duplicate item_index {idx} in item_overrides.")
+        seen_indices.add(idx)
+
+        has_results = "results" in ov and ov["results"] is not None
+        has_status = "status" in ov and ov["status"] is not None
+        has_slots = "slots" in ov and ov["slots"] is not None
+        if has_results and has_status:
+            raise AdapterError("INVALID_ARG", f"item_overrides[{pos}] cannot specify both 'results' and 'status'.")
+        if has_slots and (not has_status or has_results):
+            raise AdapterError(
+                "INVALID_ARG",
+                f"item_overrides[{pos}].slots can only be used together with 'status' (not alone or with 'results').",
+            )
+        has_note = "note" in ov and ov["note"] is not None
+        if not has_results and not has_status and not has_note:
+            raise AdapterError(
+                "INVALID_ARG",
+                f"item_overrides[{pos}] must specify at least one of 'results', 'status', or 'note'.",
+            )
+
+        entry: dict[str, Any] = {"item_index": idx}
+        if has_results:
+            res_list = ov["results"]
+            if not isinstance(res_list, list) or len(res_list) != 4:
+                raise AdapterError("INVALID_ARG", f"item_overrides[{pos}].results must be a 4-element array.")
+            entry["results"] = [_normalize_mark(m) for m in res_list]
+        elif has_status:
+            mark = _normalize_mark(ov["status"])
+            if "slots" in ov and ov["slots"] is not None:
+                slots = ov["slots"]
+                if not isinstance(slots, list) or len(slots) == 0:
+                    raise AdapterError("INVALID_ARG", f"item_overrides[{pos}].slots must be a non-empty array of integers (1..4).")
+                slot_updates: dict[str, str] = {}
+                for s in slots:
+                    si = _validate_int(f"item_overrides[{pos}].slots", s, min_val=1, max_val=4)
+                    slot_updates[str(si)] = mark
+                entry["slot_updates"] = dict(sorted(slot_updates.items()))
+            else:
+                entry["results"] = [mark, mark, mark, mark]
+
+        if has_note:
+            entry["has_note"] = True
+            entry["note"] = (
+                _validate_clean_text(f"item_overrides[{pos}].note", ov["note"], required=False, max_len=500, default="/")
+                or "/"
+            )
+        parsed.append(entry)
+    return parsed
 
 
 def _resolve_action(req: dict[str, Any]) -> str:
@@ -1293,9 +1381,85 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         if not update_no or not re.fullmatch(r"XJ\d{8}", update_no, flags=re.IGNORECASE):
             raise AdapterError("INVALID_ARG", f"Invalid patrol_no {update_no!r}; expected XJ followed by 8 digits.")
         update_no = update_no.upper()
-        models = _normalize_models(args.get("models"))
-        if not models[0]:
-            raise AdapterError("INVALID_ARG", "models is required when correcting an existing patrol record.")
+
+        has_models = "models" in args and args.get("models") is not None
+        models: list[str] = []
+        if has_models:
+            models = _normalize_models(args.get("models"))
+            if not models[0]:
+                raise AdapterError("INVALID_ARG", "models cannot be empty when provided on qms_patrol_update_models.")
+
+        has_anomaly = "anomaly_text" in args and args.get("anomaly_text") is not None
+        anomaly_text = (
+            _validate_clean_text("anomaly_text", args.get("anomaly_text"), required=False, max_len=2000, default="")
+            if has_anomaly
+            else ""
+        )
+
+        has_dept_opinion = "dept_opinion" in args and args.get("dept_opinion") is not None
+        dept_opinion = (
+            _validate_clean_text("dept_opinion", args.get("dept_opinion"), required=False, max_len=500, default="/")
+            if has_dept_opinion
+            else "/"
+        )
+
+        has_dept_signer = "dept_signer" in args and args.get("dept_signer") is not None
+        dept_signer = (
+            _validate_clean_text("dept_signer", args.get("dept_signer"), required=False, max_len=50, default="/")
+            if has_dept_signer
+            else "/"
+        )
+
+        has_dept_sign_date = "dept_sign_date" in args and args.get("dept_sign_date") is not None
+        dept_sign_date = (
+            _validate_ymd("dept_sign_date", args.get("dept_sign_date"), required=False)
+            if has_dept_sign_date
+            else ""
+        )
+
+        has_verify_result = "verify_result" in args and args.get("verify_result") is not None
+        verify_result = (
+            _validate_clean_text("verify_result", args.get("verify_result"), required=False, max_len=500, default="/")
+            if has_verify_result
+            else "/"
+        )
+
+        has_verify_signer = "verify_signer" in args and args.get("verify_signer") is not None
+        if has_verify_signer:
+            raw_vs = args.get("verify_signer")
+            if raw_vs is None or str(raw_vs).strip() in {"", "/"}:
+                verify_signer = " / "
+            else:
+                verify_signer = _validate_clean_text("verify_signer", raw_vs, required=False, max_len=50, default=" / ")
+        else:
+            verify_signer = " / "
+
+        has_verify_date = "verify_date" in args and args.get("verify_date") is not None
+        verify_date = (
+            _validate_ymd("verify_date", args.get("verify_date"), required=False)
+            if has_verify_date
+            else ""
+        )
+
+        item_overrides = _parse_update_item_overrides(args.get("item_overrides"))
+
+        if not any((
+            has_models,
+            has_anomaly,
+            has_dept_opinion,
+            has_dept_signer,
+            has_dept_sign_date,
+            has_verify_result,
+            has_verify_signer,
+            has_verify_date,
+            bool(item_overrides),
+        )):
+            raise AdapterError(
+                "INVALID_ARG",
+                "qms_patrol_update_models requires at least one field to update "
+                "(models, anomaly_text, dept_opinion, dept_signer, dept_sign_date, verify_result, verify_signer, verify_date, or item_overrides).",
+            )
+
         commit = _validate_bool("commit", args.get("commit"), default=False)
         if commit:
             _shared_require_dm_only(
@@ -1310,20 +1474,67 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             note = _validate_clean_text("note", args.get("note"), max_len=200)
             token = ""
 
-        upd_token_payload = {
+        upd_token_payload: dict[str, Any] = {
             "op": "update_models",
             "patrol_no": update_no,
             "inspector": inspector,
-            "models": models,
         }
-        ps_upd_payload = {
+        ps_upd_payload: dict[str, Any] = {
             "action": "update_models",
             "patrol_no": update_no,
             "inspector": inspector,
-            "models": models,
+            "has_models": has_models,
             "commit": commit,
             "note": note,
         }
+        if has_models:
+            upd_token_payload["models"] = models
+            ps_upd_payload["models"] = models
+        if has_anomaly:
+            upd_token_payload["anomaly_text"] = anomaly_text
+            ps_upd_payload["has_anomaly"] = True
+            ps_upd_payload["anomaly_text"] = anomaly_text
+        if has_dept_opinion:
+            upd_token_payload["dept_opinion"] = dept_opinion
+            ps_upd_payload["has_dept_opinion"] = True
+            ps_upd_payload["dept_opinion"] = dept_opinion
+        if has_dept_signer:
+            upd_token_payload["dept_signer"] = dept_signer
+            ps_upd_payload["has_dept_signer"] = True
+            ps_upd_payload["dept_signer"] = dept_signer
+        if has_dept_sign_date:
+            upd_token_payload["dept_sign_date"] = dept_sign_date
+            ps_upd_payload["has_dept_sign_date"] = True
+            ps_upd_payload["dept_sign_date"] = dept_sign_date
+        if has_verify_result:
+            upd_token_payload["verify_result"] = verify_result
+            ps_upd_payload["has_verify_result"] = True
+            ps_upd_payload["verify_result"] = verify_result
+        if has_verify_signer:
+            upd_token_payload["verify_signer"] = verify_signer
+            ps_upd_payload["has_verify_signer"] = True
+            ps_upd_payload["verify_signer"] = verify_signer
+        if has_verify_date:
+            upd_token_payload["verify_date"] = verify_date
+            ps_upd_payload["has_verify_date"] = True
+            ps_upd_payload["verify_date"] = verify_date
+        if item_overrides:
+            upd_token_payload["item_overrides"] = item_overrides
+            ps_upd_payload["item_overrides"] = item_overrides
+
+        upd_warnings: list[str] = []
+        if item_overrides and not has_anomaly:
+            touches_ng_or_note = any(
+                bool(ov.get("has_note"))
+                or "×" in (ov.get("results") or ())
+                or "×" in (ov.get("slot_updates") or {}).values()
+                for ov in item_overrides
+            )
+            if touches_ng_or_note:
+                upd_warnings.append(
+                    "已修改巡检明细中的不合格标记或备注，但未同步更新主表 anomaly_text（异常描述及处理意见）；如需同步请一并传入 anomaly_text。"
+                )
+
         if not commit:
             dry_res = _invoke_ps(ps_upd_payload, timeout_sec=60.0)
             preview_token, exp_ts = _mint_preview_token(
@@ -1334,6 +1545,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             dry_res["inspector"] = inspector
             dry_res["preview_token"] = preview_token
             dry_res["preview_expires_at"] = exp_ts
+            if upd_warnings:
+                existing_w = dry_res.get("warnings")
+                merged_w = list(existing_w) if isinstance(existing_w, list) else []
+                dry_res["warnings"] = merged_w + upd_warnings
             return dry_res
 
         _verify_and_consume_preview_token(
@@ -1344,6 +1559,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         )
         res = _invoke_ps(ps_upd_payload, timeout_sec=120.0)
         res["inspector"] = inspector
+        if upd_warnings:
+            existing_w = res.get("warnings")
+            merged_w = list(existing_w) if isinstance(existing_w, list) else []
+            res["warnings"] = merged_w + upd_warnings
         return res
 
     if action == "create":

@@ -604,6 +604,166 @@ def test_caller_lane_inbox_source_file_security(tmp_path: Path, monkeypatch: pyt
     assert mod._caller_lane_inbox_dir({"lane_dir": r"D:\state\lanes\dm\user_a"}) is not None
 
 
+def test_update_models_extended_fields_token_binding_and_ps1_format(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("NUVO_QMS_PATROL_REPLAY_DB", str(tmp_path / "replay.sqlite3"))
+    monkeypatch.setenv("NUVO_QMS_PATROL_SECRET", "unit-test-secret-key")
+    monkeypatch.setenv("NUVO_QMS_PATROL_INSPECTORS", "庄海燕")
+
+    # Empty update must fail closed
+    with pytest.raises(mod.AdapterError) as ei_empty:
+        mod.handle_request({
+            "tool": "qms_patrol_update_models",
+            "arguments": {"patrol_no": "XJ26120052", "commit": False},
+            "caller": _zhy_caller("dm"),
+        })
+    assert ei_empty.value.code == "INVALID_ARG"
+
+    # Schema allows partial field edits with only patrol_no required
+    upd_schema = next(t for t in mod.describe_tools()["tools"] if t["name"] == "qms_patrol_update_models")["inputSchema"]
+    assert upd_schema["required"] == ["patrol_no"]
+    for key in ("anomaly_text", "dept_opinion", "dept_signer", "dept_sign_date", "verify_result", "verify_signer", "verify_date", "item_overrides"):
+        assert key in upd_schema["properties"]
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_invoke_ps(payload: dict[str, Any], *, timeout_sec: float = 90.0) -> dict[str, Any]:
+        calls.append(payload)
+        return {
+            "ok": True,
+            "action": "update_models",
+            "mode": "commit" if payload["commit"] else "dry_run",
+            "id": 5841,
+            "patrol_no": payload["patrol_no"],
+            "old_models": ["B52C主板"] * 4,
+            "new_models": payload.get("models", ["B52C主板"] * 4),
+            "changes": {"dept_opinion": {"old": "/", "new": payload.get("dept_opinion")}},
+            "updated_fields": ["dept_opinion"],
+            "link_name": "XJ26120052-三工段.xls",
+            "xls_exists": True,
+            "xls_updated": bool(payload["commit"]),
+        }
+
+    monkeypatch.setattr(mod, "_invoke_ps", fake_invoke_ps)
+
+    # 1) Single-field dept_opinion dry-run + tamper rejection + commit
+    dry = mod.handle_request({
+        "tool": "qms_patrol_update_models",
+        "arguments": {
+            "patrol_no": "XJ26120052",
+            "dept_opinion": "整板需特别注意插座偏位",
+            "commit": False,
+        },
+        "caller": _zhy_caller("dm"),
+    })
+    assert dry["ok"] is True
+    assert calls[-1]["has_models"] is False
+    assert calls[-1]["has_dept_opinion"] is True
+    assert calls[-1]["dept_opinion"] == "整板需特别注意插座偏位"
+    tok = dry["preview_token"]
+
+    with pytest.raises(mod.AdapterError) as ei_tamper:
+        mod.handle_request({
+            "tool": "qms_patrol_update_models",
+            "arguments": {
+                "patrol_no": "XJ26120052",
+                "dept_opinion": "被篡改意见",
+                "commit": True,
+                "preview_token": tok,
+                "note": "篡改意见测试",
+            },
+            "caller": _zhy_caller("dm"),
+        })
+    assert ei_tamper.value.code == "PREVIEW_MISMATCH"
+
+    committed = mod.handle_request({
+        "tool": "qms_patrol_update_models",
+        "arguments": {
+            "patrol_no": "XJ26120052",
+            "dept_opinion": "整板需特别注意插座偏位",
+            "commit": True,
+            "preview_token": tok,
+            "note": "庄海燕确认补写部门意见",
+        },
+        "caller": _zhy_caller("dm"),
+    })
+    assert committed["ok"] is True
+    assert committed["mode"] == "commit"
+
+    # 2) Full-field + partial slot item_overrides + date clearing with ""
+    dry_full = mod.handle_request({
+        "tool": "qms_patrol_update_models",
+        "arguments": {
+            "patrol_no": "XJ26120052",
+            "anomaly_text": "插座偏位",
+            "dept_opinion": "返工纠偏",
+            "dept_signer": "王文金",
+            "dept_sign_date": "",
+            "verify_result": "已安排重新目测，元器件的安装高度",
+            "verify_signer": "/",
+            "verify_date": "",
+            "item_overrides": [{"item_index": 6, "status": "×", "slots": [2, 4], "note": "插座偏位"}],
+            "commit": False,
+        },
+        "caller": _zhy_caller("dm"),
+    })
+    assert dry_full["ok"] is True
+    assert dry_full.get("warnings") is None  # anomaly_text explicitly supplied
+    p = calls[-1]
+    assert p["has_models"] is False
+    assert p["has_dept_sign_date"] is True and p["dept_sign_date"] == ""
+    assert p["has_verify_date"] is True and p["verify_date"] == ""
+    assert p["verify_signer"] == " / "
+    assert p["item_overrides"] == [
+        {"item_index": 6, "slot_updates": {"2": "×", "4": "×"}, "has_note": True, "note": "插座偏位"}
+    ]
+
+    # Updating NG mark / note without anomaly_text emits explicit warning
+    dry_warn = mod.handle_request({
+        "tool": "qms_patrol_update_models",
+        "arguments": {
+            "patrol_no": "XJ26120052",
+            "item_overrides": [{"item_index": 6, "status": "×", "slots": [2], "note": "插座偏位"}],
+            "commit": False,
+        },
+        "caller": _zhy_caller("dm"),
+    })
+    assert dry_warn.get("warnings")
+    assert "anomaly_text" in dry_warn["warnings"][0]
+
+    # Duplicate item_index, conflicting results+status, and misused slots rejected
+    for bad_ov in (
+        [{"item_index": 6, "status": "×"}, {"item_index": 6, "note": "dup"}],
+        [{"item_index": 6, "status": "×", "results": ["√", "√", "√", "√"]}],
+        [{"item_index": 6, "slots": [2], "note": "missing status"}],
+        [{"item_index": 6, "results": ["√", "×", "√", "√"], "slots": [2]}],
+        [{"item_index": 6}],
+    ):
+        with pytest.raises(mod.AdapterError) as ei_ov:
+            mod.handle_request({
+                "tool": "qms_patrol_update_models",
+                "arguments": {"patrol_no": "XJ26120052", "item_overrides": bad_ov, "commit": False},
+                "caller": _zhy_caller("dm"),
+            })
+        assert ei_ov.value.code == "INVALID_ARG"
+
+    # 3) Static PS1 check: UTF-8 BOM, pure CRLF, D32/I32 else branches, restore warning & old snapshot
+    ps1_bytes = (Path(__file__).resolve().parent.parent / "adapters" / "qms" / "qms_patrol_exec.ps1").read_bytes()
+    assert ps1_bytes.startswith(b"\xef\xbb\xbf")
+    ps1_text = ps1_bytes[3:].decode("utf-8")
+    assert "\n" not in ps1_text.replace("\r\n", "")
+    assert '$cellDate = $ws.Range("D32")\r\n            $cellDate.NumberFormat = "@"\r\n            $cellDate.Value2 = "/"' in ps1_text
+    assert '$cellDate = $ws.Range("I32")\r\n            $cellDate.NumberFormat = "@"\r\n            $cellDate.Value2 = "/"' in ps1_text
+    assert "slot_updates" in ps1_text
+    assert "has_dept_opinion" in ps1_text
+    assert "has_verify_result" in ps1_text
+    assert "xls_restore_failed" in ps1_text
+    assert "old_results" in ps1_text
+    assert "$sp.Name -notmatch '^[1-4]$'" in ps1_text
+
+
 def test_patrol_exec_ps1_uses_chinese_ymd_date_format() -> None:
     ps1_path = Path(__file__).resolve().parents[1] / "adapters" / "qms" / "qms_patrol_exec.ps1"
     raw = ps1_path.read_bytes()
@@ -613,5 +773,5 @@ def test_patrol_exec_ps1_uses_chinese_ymd_date_format() -> None:
     assert '"m/d/yy"' not in text
     assert 'ToString("M/d/yyyy")' not in text
     assert "ToOADate()" not in text
-    assert text.count('$cellDate.NumberFormat = "@"') == 3
-    assert text.count('ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)') == 3
+    assert text.count('$cellDate.NumberFormat = "@"') == 7
+    assert text.count('ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)') == 5

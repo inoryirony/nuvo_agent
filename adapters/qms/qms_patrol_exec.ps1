@@ -220,7 +220,10 @@ function Write-PatrolXlsViaCom {
             $cellDate.Value2 = $DeptSignDate.Value.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
             Release-ComObj $cellDate; $cellDate = $null
         } else {
-            $ws.Range("D32").Value2 = "/"
+            $cellDate = $ws.Range("D32")
+            $cellDate.NumberFormat = "@"
+            $cellDate.Value2 = "/"
+            Release-ComObj $cellDate; $cellDate = $null
         }
         $ws.Range("G32").Value2 = (Format-ExcelText $VerifySigner)
         if ($null -ne $VerifyDate) {
@@ -229,7 +232,10 @@ function Write-PatrolXlsViaCom {
             $cellDate.Value2 = $VerifyDate.Value.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
             Release-ComObj $cellDate; $cellDate = $null
         } else {
-            $ws.Range("I32").Value2 = "/"
+            $cellDate = $ws.Range("I32")
+            $cellDate.NumberFormat = "@"
+            $cellDate.Value2 = "/"
+            Release-ComObj $cellDate; $cellDate = $null
         }
 
         # 56 = xlExcel8 (BIFF8 .xls), 100% compatible with legacy VB6 QMS viewer
@@ -446,24 +452,104 @@ ORDER BY [ID] DESC
 }
 
 # ---------------------------------------------------------------------------
-# ACTION: update_models (correct 4-slot models on an existing patrol record + its shared .xls)
+# ACTION: update_models (correct models/opinions/signatures/verify/items on an existing patrol record + shared .xls)
 # ---------------------------------------------------------------------------
 if ($action -eq "update_models") {
     $patrolNo = ([string](Get-PropValue $req "patrol_no" "")).Trim().ToUpperInvariant()
-    $newModel = [string](Get-PropValue $req "model" "")
+    if ($patrolNo -notmatch '^XJ\d{8}$') {
+        Fail-Json -Code "INVALID_ARG" -Message "Valid patrol_no (XJYYYYMMDD-style 8 digits) is required."
+    }
+
     $rawNewModels = Get-PropValue $req "models" $null
+    $newModel = [string](Get-PropValue $req "model" "")
+    $hasModelsProp = $null -ne $req.PSObject.Properties["has_models"]
+    $hasModels = if ($hasModelsProp) {
+        [bool](Get-PropValue $req "has_models" $false)
+    } else {
+        ($null -ne $rawNewModels) -or (-not [string]::IsNullOrWhiteSpace($newModel))
+    }
     $newModels = @()
-    if ($null -ne $rawNewModels) {
-        $newModels = @($rawNewModels | ForEach-Object { [string]$_ })
+    if ($hasModels) {
+        if ($null -ne $rawNewModels) {
+            $newModels = @($rawNewModels | ForEach-Object { [string]$_ })
+        }
+        if ($newModels.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($newModel)) {
+            $newModels = @($newModel, $newModel, $newModel, $newModel)
+        }
+        if ($newModels.Count -eq 1) { $newModels = @($newModels[0], $newModels[0], $newModels[0], $newModels[0]) }
+        while ($newModels.Count -lt 4) { $newModels += "" }
+        if ($newModels.Count -ne 4) {
+            Fail-Json -Code "INVALID_ARG" -Message "models must resolve to exactly 4 slots."
+        }
     }
-    if ($newModels.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($newModel)) {
-        $newModels = @($newModel, $newModel, $newModel, $newModel)
+
+    $hasAnomaly = [bool](Get-PropValue $req "has_anomaly" $false)
+    $anomalyText = [string](Get-PropValue $req "anomaly_text" "")
+    $hasDeptOpinion = [bool](Get-PropValue $req "has_dept_opinion" $false)
+    $deptOpinion = [string](Get-PropValue $req "dept_opinion" "/")
+    $hasDeptSigner = [bool](Get-PropValue $req "has_dept_signer" $false)
+    $deptSigner = [string](Get-PropValue $req "dept_signer" "/")
+    $hasDeptSignDate = [bool](Get-PropValue $req "has_dept_sign_date" $false)
+    $deptSignDateStr = [string](Get-PropValue $req "dept_sign_date" "")
+    $hasVerifyResult = [bool](Get-PropValue $req "has_verify_result" $false)
+    $verifyResult = [string](Get-PropValue $req "verify_result" "/")
+    $hasVerifySigner = [bool](Get-PropValue $req "has_verify_signer" $false)
+    $verifySigner = [string](Get-PropValue $req "verify_signer" " / ")
+    $hasVerifyDate = [bool](Get-PropValue $req "has_verify_date" $false)
+    $verifyDateStr = [string](Get-PropValue $req "verify_date" "")
+
+    $rawItemOverrides = Get-PropValue $req "item_overrides" $null
+    $itemOverrides = if ($null -eq $rawItemOverrides) { @() } else { @($rawItemOverrides) }
+
+    $hasAnyUpdate = $hasModels -or $hasAnomaly -or $hasDeptOpinion -or $hasDeptSigner -or $hasDeptSignDate -or $hasVerifyResult -or $hasVerifySigner -or $hasVerifyDate -or ($itemOverrides.Count -gt 0)
+    if (-not $hasAnyUpdate) {
+        Fail-Json -Code "INVALID_ARG" -Message "At least one field to update is required."
     }
-    if ($newModels.Count -eq 1) { $newModels = @($newModels[0], $newModels[0], $newModels[0], $newModels[0]) }
-    while ($newModels.Count -lt 4) { $newModels += "" }
-    if ($newModels.Count -ne 4 -or ($patrolNo -notmatch '^XJ\d{8}$')) {
-        Fail-Json -Code "INVALID_ARG" -Message "Valid patrol_no (XJYYYYMMDD-style 8 digits) and 4-slot models are required."
+
+    $allowedMarks = @("√", "×", "○")
+    foreach ($ov in $itemOverrides) {
+        $idx = [int](Get-PropValue $ov "item_index" 0)
+        if ($idx -lt 1 -or $idx -gt 20) {
+            Fail-Json -Code "INVALID_ARG" -Message "item_index out of range (1..20): $idx"
+        }
+        $ovResults = Get-PropValue $ov "results" $null
+        $slotUpdates = Get-PropValue $ov "slot_updates" $null
+        if ($null -ne $ovResults) {
+            $resArr = @($ovResults | ForEach-Object { [string]$_ })
+            if ($resArr.Count -ne 4) {
+                Fail-Json -Code "INVALID_ARG" -Message "item_overrides results must have 4 elements for item $idx"
+            }
+            foreach ($mk in $resArr) {
+                if ($allowedMarks -notcontains $mk) {
+                    Fail-Json -Code "INVALID_ARG" -Message "Invalid patrol mark '$mk' for item $idx"
+                }
+            }
+        } elseif ($null -ne $slotUpdates) {
+            foreach ($sp in $slotUpdates.PSObject.Properties) {
+                if ($sp.Name -notmatch '^[1-4]$') {
+                    Fail-Json -Code "INVALID_ARG" -Message "Invalid slot key '$($sp.Name)' for item $idx (expected 1..4)"
+                }
+                $mk = [string]$sp.Value
+                if ($allowedMarks -notcontains $mk) {
+                    Fail-Json -Code "INVALID_ARG" -Message "Invalid patrol mark '$mk' for item $idx slot $($sp.Name)"
+                }
+            }
+        }
     }
+
+    $deptSignDt = $null
+    $verifyDt = $null
+    try {
+        if ($hasDeptSignDate -and -not [string]::IsNullOrWhiteSpace($deptSignDateStr)) {
+            $deptSignDt = Parse-YmdDateOrNull $deptSignDateStr
+        }
+        if ($hasVerifyDate -and -not [string]::IsNullOrWhiteSpace($verifyDateStr)) {
+            $verifyDt = Parse-YmdDateOrNull $verifyDateStr
+        }
+    } catch {
+        Fail-Json -Code "INVALID_ARG" -Message $_.Exception.Message
+    }
+
     $patrolDir = [string](Get-PropValue $req "patrol_dir" "\\ZLGL\N-质量管理\巡检记录")
     $auditLogPath = Resolve-QmsAuditLogPath -ExplicitPath ([string](Get-PropValue $req "audit_log_path" "")) -FileName "patrol-write-audit.jsonl"
     $inspector = [string](Get-PropValue $req "inspector" "")
@@ -486,14 +572,21 @@ if ($action -eq "update_models") {
             $tx = $conn.BeginTransaction([System.Data.IsolationLevel]::Serializable)
             $cmdQ = $conn.CreateCommand()
             $cmdQ.Transaction = $tx
-            $cmdQ.CommandText = "SELECT [ID],[单号名],[受检部门],[链接名],[机型1],[机型2],[机型3],[机型4] FROM dbo.[质量巡检记录] WITH (UPDLOCK, HOLDLOCK) WHERE [单号名]=@no"
+            $cmdQ.CommandText = "SELECT [ID],[单号名],[受检部门],[链接名],[机型1],[机型2],[机型3],[机型4],[异常描述及处理意见],[部门处理意见],[责任部门签名],[签名日期],[验证结果],[验证签名],[验证日期] FROM dbo.[质量巡检记录] WITH (UPDLOCK, HOLDLOCK) WHERE [单号名]=@no"
             [void](Add-SqlParam $cmdQ "@no" ([System.Data.SqlDbType]::NVarChar) $patrolNo 50)
             $rdr = $cmdQ.ExecuteReader()
             try {
-                if (-not $rdr.Read()) { Fail-Json -Code "PATROL_NOT_FOUND" -Message "巡检记录不存在: $patrolNo" }
+                if (-not $rdr.Read()) { try { $tx.Rollback() } catch {}; Fail-Json -Code "PATROL_NOT_FOUND" -Message "巡检记录不存在: $patrolNo" }
                 $recId = [int]$rdr["ID"]
                 $linkName = ([string]$rdr["链接名"]).Trim()
-                $oldModels = @([string]$rdr["机型1"], [string]$rdr["机型2"], [string]$rdr["机型3"], [string]$rdr["机型4"])
+                $oldModels = @((Format-SqlStr $rdr["机型1"]), (Format-SqlStr $rdr["机型2"]), (Format-SqlStr $rdr["机型3"]), (Format-SqlStr $rdr["机型4"]))
+                $oldAnomaly = Format-SqlStr $rdr["异常描述及处理意见"]
+                $oldDeptOpinion = Format-SqlStr $rdr["部门处理意见"]
+                $oldDeptSigner = Format-SqlStr $rdr["责任部门签名"]
+                $oldDeptSignDate = Format-SqlDateOrEmpty $rdr["签名日期"]
+                $oldVerifyResult = Format-SqlStr $rdr["验证结果"]
+                $oldVerifySigner = Format-SqlStr $rdr["验证签名"]
+                $oldVerifyDate = Format-SqlDateOrEmpty $rdr["验证日期"]
             } finally {
                 $rdr.Close()
                 $cmdQ.Dispose()
@@ -502,18 +595,63 @@ if ($action -eq "update_models") {
                 Fail-Json -Code "UNSAFE_LINK_NAME" -Message "Unsafe link_name in DB: $linkName"
             }
             $xlsPath = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir $linkName) -Label "link_name"
+
+            $changes = [ordered]@{}
+            $updatedFields = New-Object System.Collections.Generic.List[string]
+            if ($hasModels) {
+                $changes["models"] = [ordered]@{ old = $oldModels; new = $newModels }
+                $updatedFields.Add("models")
+            }
+            if ($hasAnomaly) {
+                $changes["anomaly_text"] = [ordered]@{ old = $oldAnomaly; new = $anomalyText }
+                $updatedFields.Add("anomaly_text")
+            }
+            if ($hasDeptOpinion) {
+                $changes["dept_opinion"] = [ordered]@{ old = $oldDeptOpinion; new = $deptOpinion }
+                $updatedFields.Add("dept_opinion")
+            }
+            if ($hasDeptSigner) {
+                $changes["dept_signer"] = [ordered]@{ old = $oldDeptSigner; new = $deptSigner }
+                $updatedFields.Add("dept_signer")
+            }
+            if ($hasDeptSignDate) {
+                $newDsdStr = if ($null -ne $deptSignDt) { $deptSignDt.ToString("yyyy-MM-dd") } else { "" }
+                $changes["dept_sign_date"] = [ordered]@{ old = $oldDeptSignDate; new = $newDsdStr }
+                $updatedFields.Add("dept_sign_date")
+            }
+            if ($hasVerifyResult) {
+                $changes["verify_result"] = [ordered]@{ old = $oldVerifyResult; new = $verifyResult }
+                $updatedFields.Add("verify_result")
+            }
+            if ($hasVerifySigner) {
+                $changes["verify_signer"] = [ordered]@{ old = $oldVerifySigner; new = $verifySigner }
+                $updatedFields.Add("verify_signer")
+            }
+            if ($hasVerifyDate) {
+                $newVdStr = if ($null -ne $verifyDt) { $verifyDt.ToString("yyyy-MM-dd") } else { "" }
+                $changes["verify_date"] = [ordered]@{ old = $oldVerifyDate; new = $newVdStr }
+                $updatedFields.Add("verify_date")
+            }
+            if ($itemOverrides.Count -gt 0) {
+                $changes["item_overrides"] = [ordered]@{ count = $itemOverrides.Count; items = $itemOverrides }
+                $updatedFields.Add("item_overrides")
+            }
+            $effectiveNewModels = if ($hasModels) { $newModels } else { $oldModels }
+
             if (-not $commit) {
                 try { $tx.Rollback() } catch {}
                 Write-FramedJson ([ordered]@{
-                    ok         = $true
-                    action     = "update_models"
-                    mode       = "dry_run"
-                    id         = $recId
-                    patrol_no  = $patrolNo
-                    old_models = $oldModels
-                    new_models = $newModels
-                    link_name  = $linkName
-                    xls_exists = (Test-Path -LiteralPath $xlsPath)
+                    ok             = $true
+                    action         = "update_models"
+                    mode           = "dry_run"
+                    id             = $recId
+                    patrol_no      = $patrolNo
+                    old_models     = $oldModels
+                    new_models     = $effectiveNewModels
+                    updated_fields = @($updatedFields.ToArray())
+                    changes        = $changes
+                    link_name      = $linkName
+                    xls_exists     = (Test-Path -LiteralPath $xlsPath)
                 })
                 exit 0
             }
@@ -525,84 +663,209 @@ if ($action -eq "update_models") {
             $localWorkXls = Join-Path ([System.IO.Path]::GetTempPath()) ("nuvo_patrol_upd_" + [guid]::NewGuid().ToString("N") + ".xls")
             [System.IO.File]::WriteAllBytes($localWorkXls, $origBytes)
 
+            $setClauses = New-Object System.Collections.Generic.List[string]
             $cmdU = $conn.CreateCommand()
             $cmdU.Transaction = $tx
-            $cmdU.CommandText = "UPDATE dbo.[质量巡检记录] SET [机型1]=@m1, [机型2]=@m2, [机型3]=@m3, [机型4]=@m4 WHERE [ID]=@id"
-            [void](Add-SqlParam $cmdU "@m1" ([System.Data.SqlDbType]::NVarChar) $newModels[0] 50)
-            [void](Add-SqlParam $cmdU "@m2" ([System.Data.SqlDbType]::NVarChar) $newModels[1] 50)
-            [void](Add-SqlParam $cmdU "@m3" ([System.Data.SqlDbType]::NVarChar) $newModels[2] 50)
-            [void](Add-SqlParam $cmdU "@m4" ([System.Data.SqlDbType]::NVarChar) $newModels[3] 50)
-            [void](Add-SqlParam $cmdU "@id" ([System.Data.SqlDbType]::Int) $recId)
+            if ($hasModels) {
+                $setClauses.Add("[机型1]=@m1, [机型2]=@m2, [机型3]=@m3, [机型4]=@m4")
+                [void](Add-SqlParam $cmdU "@m1" ([System.Data.SqlDbType]::NVarChar) $newModels[0] 50)
+                [void](Add-SqlParam $cmdU "@m2" ([System.Data.SqlDbType]::NVarChar) $newModels[1] 50)
+                [void](Add-SqlParam $cmdU "@m3" ([System.Data.SqlDbType]::NVarChar) $newModels[2] 50)
+                [void](Add-SqlParam $cmdU "@m4" ([System.Data.SqlDbType]::NVarChar) $newModels[3] 50)
+            }
+            if ($hasAnomaly) {
+                $setClauses.Add("[异常描述及处理意见]=@anom")
+                [void](Add-SqlParam $cmdU "@anom" ([System.Data.SqlDbType]::NVarChar) $anomalyText 2000)
+            }
+            if ($hasDeptOpinion) {
+                $setClauses.Add("[部门处理意见]=@deptOp")
+                [void](Add-SqlParam $cmdU "@deptOp" ([System.Data.SqlDbType]::NVarChar) $deptOpinion 500)
+            }
+            if ($hasDeptSigner) {
+                $setClauses.Add("[责任部门签名]=@deptSig")
+                [void](Add-SqlParam $cmdU "@deptSig" ([System.Data.SqlDbType]::NVarChar) $deptSigner 50)
+            }
+            if ($hasDeptSignDate) {
+                $setClauses.Add("[签名日期]=@deptSigDt")
+                [void](Add-SqlParam $cmdU "@deptSigDt" ([System.Data.SqlDbType]::DateTime) $deptSignDt)
+            }
+            if ($hasVerifyResult) {
+                $setClauses.Add("[验证结果]=@verRes")
+                [void](Add-SqlParam $cmdU "@verRes" ([System.Data.SqlDbType]::NVarChar) $verifyResult 500)
+            }
+            if ($hasVerifySigner) {
+                $setClauses.Add("[验证签名]=@verSig")
+                [void](Add-SqlParam $cmdU "@verSig" ([System.Data.SqlDbType]::NVarChar) $verifySigner 50)
+            }
+            if ($hasVerifyDate) {
+                $setClauses.Add("[验证日期]=@verDt")
+                [void](Add-SqlParam $cmdU "@verDt" ([System.Data.SqlDbType]::DateTime) $verifyDt)
+            }
+            $dbUpdated = $false
             try {
-                $rc = $cmdU.ExecuteNonQuery()
+                if ($setClauses.Count -gt 0) {
+                    $cmdU.CommandText = "UPDATE dbo.[质量巡检记录] SET " + ($setClauses -join ", ") + " WHERE [ID]=@id"
+                    [void](Add-SqlParam $cmdU "@id" ([System.Data.SqlDbType]::Int) $recId)
+                    $rc = $cmdU.ExecuteNonQuery()
+                    if ($rc -ne 1) { throw "ROWCOUNT_MISMATCH:UPDATE affected $rc rows" }
+                    $dbUpdated = $true
+                }
             } finally {
                 $cmdU.Dispose()
             }
-            if ($rc -ne 1) { throw "ROWCOUNT_MISMATCH:UPDATE affected $rc rows" }
 
-            $excel = $null
-            $workbooks = $null
-            $wb = $null
-            $worksheets = $null
-            $ws = $null
-            try {
-                $excel = New-Object -ComObject Excel.Application
-                $excel.Visible = $false
-                $excel.DisplayAlerts = $false
-                $excel.AskToUpdateLinks = $false
-                $excel.EnableEvents = $false
-                try { $excel.Interactive = $false } catch {}
-                try { $excel.AutomationSecurity = 3 } catch {}
-                $workbooks = $excel.Workbooks
-                $wb = $workbooks.Open($localWorkXls)
-                $worksheets = $wb.Worksheets
-                $ws = $worksheets.Item(1)
-                for ($s = 0; $s -lt 4; $s++) {
-                    $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $newModels[$s])
-                }
-                $wb.Save()
-                $wb.Close($false)
+            $needsXlsUpdate = $hasModels -or $hasDeptOpinion -or $hasDeptSigner -or $hasDeptSignDate -or $hasVerifyResult -or $hasVerifySigner -or $hasVerifyDate -or ($itemOverrides.Count -gt 0)
+            $xlsUpdated = $false
+            if ($needsXlsUpdate) {
+                $excel = $null
+                $workbooks = $null
                 $wb = $null
-            } finally {
-                Release-ComObj $ws
-                Release-ComObj $worksheets
-                if ($null -ne $wb) { try { $wb.Close($false) } catch {} }
-                Release-ComObj $wb
-                Release-ComObj $workbooks
-                if ($null -ne $excel) { try { $excel.Quit() } catch {} }
-                Release-ComObj $excel
-                [GC]::Collect()
-                [GC]::WaitForPendingFinalizers()
-            }
+                $worksheets = $null
+                $ws = $null
+                $cellDate = $null
+                try {
+                    $excel = New-Object -ComObject Excel.Application
+                    $excel.Visible = $false
+                    $excel.DisplayAlerts = $false
+                    $excel.AskToUpdateLinks = $false
+                    $excel.EnableEvents = $false
+                    try { $excel.Interactive = $false } catch {}
+                    try { $excel.AutomationSecurity = 3 } catch {}
+                    $workbooks = $excel.Workbooks
+                    $wb = $workbooks.Open($localWorkXls)
+                    $worksheets = $wb.Worksheets
+                    $ws = $worksheets.Item(1)
+                    if ($hasModels) {
+                        for ($s = 0; $s -lt 4; $s++) {
+                            $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $newModels[$s])
+                        }
+                    }
+                    if ($itemOverrides.Count -gt 0) {
+                        $ovAudit = New-Object System.Collections.Generic.List[object]
+                        foreach ($ov in $itemOverrides) {
+                            $idx = [int](Get-PropValue $ov "item_index" 0)
+                            $rowNum = 6 + $idx
+                            $oldMarks = @()
+                            for ($s = 0; $s -lt 4; $s++) {
+                                $oldMarks += [string]$ws.Cells.Item($rowNum, 4 + $s).Value2
+                            }
+                            $oldNoteVal = [string]$ws.Cells.Item($rowNum, 8).Value2
+                            $ovEntry = [ordered]@{
+                                item_index  = $idx
+                                old_results = $oldMarks
+                                old_note    = $oldNoteVal
+                            }
+                            $ovResults = Get-PropValue $ov "results" $null
+                            if ($null -ne $ovResults) {
+                                $resArr = @($ovResults | ForEach-Object { [string]$_ })
+                                for ($s = 0; $s -lt 4; $s++) {
+                                    $ws.Cells.Item($rowNum, 4 + $s).Value2 = $resArr[$s]
+                                }
+                                $ovEntry["new_results"] = $resArr
+                            } else {
+                                $slotUpdates = Get-PropValue $ov "slot_updates" $null
+                                if ($null -ne $slotUpdates) {
+                                    $suMap = [ordered]@{}
+                                    foreach ($sp in $slotUpdates.PSObject.Properties) {
+                                        $si = [int]$sp.Name
+                                        $mk = [string]$sp.Value
+                                        $ws.Cells.Item($rowNum, 3 + $si).Value2 = $mk
+                                        $suMap[$sp.Name] = $mk
+                                    }
+                                    $ovEntry["slot_updates"] = $suMap
+                                }
+                            }
+                            $hasOvNote = [bool](Get-PropValue $ov "has_note" $false)
+                            if ($hasOvNote) {
+                                $ovNote = [string](Get-PropValue $ov "note" "/")
+                                if ([string]::IsNullOrWhiteSpace($ovNote)) { $ovNote = "/" }
+                                $ws.Cells.Item($rowNum, 8).Value2 = (Format-ExcelText $ovNote)
+                                $ovEntry["new_note"] = $ovNote
+                            }
+                            $ovAudit.Add($ovEntry)
+                        }
+                        $changes["item_overrides"] = [ordered]@{ count = $ovAudit.Count; items = @($ovAudit.ToArray()) }
+                    }
+                    if ($hasDeptOpinion) {
+                        $ws.Range("A28").Value2 = (Format-ExcelText $deptOpinion)
+                    }
+                    if ($hasVerifyResult) {
+                        $ws.Range("F28").Value2 = (Format-ExcelText $verifyResult)
+                    }
+                    if ($hasDeptSigner) {
+                        $ws.Range("B32").Value2 = (Format-ExcelText $deptSigner)
+                    }
+                    if ($hasDeptSignDate) {
+                        $cellDate = $ws.Range("D32")
+                        $cellDate.NumberFormat = "@"
+                        if ($null -ne $deptSignDt) {
+                            $cellDate.Value2 = $deptSignDt.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
+                        } else {
+                            $cellDate.Value2 = "/"
+                        }
+                        Release-ComObj $cellDate; $cellDate = $null
+                    }
+                    if ($hasVerifySigner) {
+                        $ws.Range("G32").Value2 = (Format-ExcelText $verifySigner)
+                    }
+                    if ($hasVerifyDate) {
+                        $cellDate = $ws.Range("I32")
+                        $cellDate.NumberFormat = "@"
+                        if ($null -ne $verifyDt) {
+                            $cellDate.Value2 = $verifyDt.ToString("yy/MM/dd", [System.Globalization.CultureInfo]::InvariantCulture)
+                        } else {
+                            $cellDate.Value2 = "/"
+                        }
+                        Release-ComObj $cellDate; $cellDate = $null
+                    }
+                    $wb.Save()
+                    $wb.Close($false)
+                    $wb = $null
+                } finally {
+                    Release-ComObj $cellDate
+                    Release-ComObj $ws
+                    Release-ComObj $worksheets
+                    if ($null -ne $wb) { try { $wb.Close($false) } catch {} }
+                    Release-ComObj $wb
+                    Release-ComObj $workbooks
+                    if ($null -ne $excel) { try { $excel.Quit() } catch {} }
+                    Release-ComObj $excel
+                    [GC]::Collect()
+                    [GC]::WaitForPendingFinalizers()
+                }
 
-            $newBytes = [System.IO.File]::ReadAllBytes($localWorkXls)
-            if ($newBytes.Length -lt 4096) {
-                throw "XLS_CORRUPT:Updated .xls file is unexpectedly small ($($newBytes.Length) bytes)"
+                $newBytes = [System.IO.File]::ReadAllBytes($localWorkXls)
+                if ($newBytes.Length -lt 4096) {
+                    throw "XLS_CORRUPT:Updated .xls file is unexpectedly small ($($newBytes.Length) bytes)"
+                }
+                $uncTmp = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir ($linkName + ".tmp." + [guid]::NewGuid().ToString("N"))) -Label "link_tmp"
+                [System.IO.File]::WriteAllBytes($uncTmp, $newBytes)
+                try {
+                    [System.IO.File]::Replace($uncTmp, $xlsPath, [NullString]::Value, $true)
+                } catch {
+                    Move-Item -LiteralPath $uncTmp -Destination $xlsPath -Force -ErrorAction Stop
+                }
+                $uncTmp = ""
+                $xlsReplaced = $true
+                $xlsUpdated = $true
             }
-            $uncTmp = Assert-QmsPathContained -BaseDir $patrolDir -CandidatePath (Join-Path $patrolDir ($linkName + ".tmp." + [guid]::NewGuid().ToString("N"))) -Label "link_tmp"
-            [System.IO.File]::WriteAllBytes($uncTmp, $newBytes)
-            try {
-                [System.IO.File]::Replace($uncTmp, $xlsPath, [NullString]::Value, $true)
-            } catch {
-                Move-Item -LiteralPath $uncTmp -Destination $xlsPath -Force -ErrorAction Stop
-            }
-            $uncTmp = ""
-            $xlsReplaced = $true
 
             $tx.Commit()
             $committed = $true
             $xlsReplaced = $false
 
             $auditWarn = Append-AuditLog -AuditPath $auditLogPath -Record ([ordered]@{
-                ts         = (Get-Date).ToString("o")
-                action     = "update_models"
-                id         = $recId
-                patrol_no  = $patrolNo
-                inspector  = $inspector
-                old_models = $oldModels
-                new_models = $newModels
-                link_name  = $linkName
-                note       = $note
+                ts             = (Get-Date).ToString("o")
+                action         = "update_models"
+                id             = $recId
+                patrol_no      = $patrolNo
+                inspector      = $inspector
+                old_models     = $oldModels
+                new_models     = $effectiveNewModels
+                updated_fields = @($updatedFields.ToArray())
+                changes        = $changes
+                link_name      = $linkName
+                note           = $note
             })
             $outObj = [ordered]@{
                 ok                = $true
@@ -611,9 +874,12 @@ if ($action -eq "update_models") {
                 id                = $recId
                 patrol_no         = $patrolNo
                 old_models        = $oldModels
-                new_models        = $newModels
+                new_models        = $effectiveNewModels
+                updated_fields    = @($updatedFields.ToArray())
+                changes           = $changes
                 link_name         = $linkName
-                xls_updated       = $true
+                db_updated        = $dbUpdated
+                xls_updated       = $xlsUpdated
                 audit_log         = $auditLogPath
                 audit_log_written = [string]::IsNullOrWhiteSpace($auditWarn)
             }
@@ -626,16 +892,30 @@ if ($action -eq "update_models") {
             if (-not $committed -and $null -ne $tx -and $null -ne $tx.Connection) {
                 try { $tx.Rollback() } catch {}
             }
+            $restoreFailed = $false
+            $restoreErrMsg = ""
             if (-not $committed -and $xlsReplaced -and $null -ne $origBytes -and $xlsPath) {
-                try { Restore-PatrolXlsBytes -TargetPath $xlsPath -OriginalBytes $origBytes } catch {}
+                try {
+                    Restore-PatrolXlsBytes -TargetPath $xlsPath -OriginalBytes $origBytes
+                } catch {
+                    $restoreFailed = $true
+                    $restoreErrMsg = $_.Exception.Message
+                }
             }
             if ($uncTmp -and (Test-Path -LiteralPath $uncTmp)) {
                 Remove-Item -LiteralPath $uncTmp -Force -ErrorAction SilentlyContinue
             }
-            if (-not $committed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
+            if (-not $committed -and -not $restoreFailed -and $attempt -lt $maxDeadlockAttempts -and (Test-QmsSqlDeadlock $caughtErr)) {
                 $shouldRetry = $true
             } else {
-                Fail-Json -Code "QMS_PATROL_UPDATE_FAILED" -Message $caughtErr.Exception.Message -Details @{ attempts = $attempt }
+                $errMsg = $caughtErr.Exception.Message
+                $errDetails = @{ attempts = $attempt }
+                if ($restoreFailed) {
+                    $errMsg = "$errMsg | CRITICAL: XLS rollback failed ($restoreErrMsg); please verify $xlsPath manually."
+                    $errDetails["xls_restore_failed"] = $true
+                    $errDetails["xls_restore_error"] = $restoreErrMsg
+                }
+                Fail-Json -Code "QMS_PATROL_UPDATE_FAILED" -Message $errMsg -Details $errDetails
             }
         } finally {
             if ($localWorkXls -and (Test-Path -LiteralPath $localWorkXls)) {
