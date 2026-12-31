@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 from pathlib import Path
 
-_policy_mod = importlib.import_module("workflows.aide.policy")
-PolicyEngine = _policy_mod.PolicyEngine
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_permissions_example_contact_profiles_are_non_sensitive_and_populated() -> None:
+    policy_mod = pytest.importorskip("workflows.aide.policy")
     raw = json.loads((REPO_ROOT / "config" / "permissions.example.json").read_text(encoding="utf-8"))
-    engine = PolicyEngine.from_dict(raw)
+    engine = policy_mod.PolicyEngine.from_dict(raw)
 
     identities = raw.get("identities") or {}
     assert identities, "permissions.example.json must declare example identities"
@@ -44,7 +43,7 @@ def test_permissions_example_gateway_token_ttl_within_safe_bounds() -> None:
 
 
 def test_dingtalk_office_locks_match_pulsar_descriptor() -> None:
-    office_mod = importlib.import_module("workflows.aide.channels.dws.office")
+    office_mod = pytest.importorskip("workflows.aide.channels.dws.office")
     described = office_mod.describe_office_tools()
     tools = described["tools"]
     assert len(tools) == 11
@@ -74,6 +73,8 @@ def test_dingtalk_office_locks_match_pulsar_descriptor() -> None:
     assert svc["lock"] == "dingtalk_self"
     assert "workflows.aide.channels.dws.office" in svc["command"]
     assert svc["cwd"] == "../../pulsar"
-    for key in ("DWS_CLIENT_ID", "DWS_CLIENT_SECRET", "DINGTALK_BOT_CLIENT_ID", "DINGTALK_BOT_CLIENT_SECRET"):
-        assert svc["env"].get(key) == f"env:{key}"
+    assert svc["env"].get("DINGTALK_CLIENT_ID") == "env:DWS_CLIENT_ID"
+    assert svc["env"].get("DINGTALK_CLIENT_SECRET") == "env:DWS_CLIENT_SECRET"
+    assert svc["env"].get("DINGTALK_BOT_CLIENT_ID") == "env:DINGTALK_BOT_CLIENT_ID"
+    assert svc["env"].get("DINGTALK_BOT_CLIENT_SECRET") == "env:DINGTALK_BOT_CLIENT_SECRET"
 

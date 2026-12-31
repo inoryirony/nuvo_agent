@@ -2259,10 +2259,10 @@ def test_review_hardening_p0_p1_p2_invariants(tmp_path: Path, monkeypatch: pytes
     repo_root = Path(mod.__file__).resolve().parents[2]
     perms_cfg = json.loads((repo_root / "config" / "permissions.example.json").read_text(encoding="utf-8"))
     qa_write_tools = perms_cfg["locks"]["qms_qa_write"]["tools"]
-    assert "mcp__qms_qa__qms_qa_audit" in qa_write_tools
-    assert "mcp__qms_qa__qms_qa_update_draft" in qa_write_tools
+    assert "mcp__qms__qms_qa_audit" in qa_write_tools
+    assert "mcp__qms__qms_qa_update_draft" in qa_write_tools
     gw_cfg = json.loads((repo_root / "config" / "tool-gateway.example.json").read_text(encoding="utf-8"))
-    assert "NUVO_QMS_QA_AUDITORS" in gw_cfg["services"]["qms_qa"]["env"]
+    assert "NUVO_QMS_QA_AUDITORS" in gw_cfg["services"]["qms"]["env"]
 
 
 def test_qa_draft_aql4_official_priority_month_sync_and_timeout(

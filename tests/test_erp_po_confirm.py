@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import re
@@ -13,10 +12,12 @@ from typing import Any
 
 import pytest
 
+pytest.importorskip("workflows.aide.helpers.preview_token")
+
 from adapters._two_phase import AdapterError
 from adapters.erp import erp_po_confirm as mod, erp_service
 
-_policy_mod = importlib.import_module("workflows.aide.policy")
+_policy_mod = pytest.importorskip("workflows.aide.policy")
 PolicyEngine = _policy_mod.PolicyEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

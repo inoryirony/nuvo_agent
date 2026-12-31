@@ -221,10 +221,14 @@ def _check_allowlist(channel: str, bare_uid: str, map_file: Path) -> str:
         )
     ent = _lookup_map_entry(by_id, channel, bare_uid)
     if not isinstance(ent, dict):
-        raise AdapterError(
-            "NOT_AUTHORIZED",
-            f"你还没有开通云汉芯城查询。请告诉{admin}开通，开通后马上能用。",
-        )
+        if channel == "dws":
+            msg = (
+                '你还没有开通云汉芯城查询。可在私聊中调用 access_self_grant(kind="ickey", target="ickey") '
+                "自助即时开通（群聊请转私聊办理）；若无法自助开通，请通过钉钉自助申请流程或由IT管理员在后台核查。"
+            )
+        else:
+            msg = f"你还没有开通云汉芯城查询。请通过权限申请流程开通，或由{admin}在后台核查。"
+        raise AdapterError("NOT_AUTHORIZED", msg)
     if ent.get("disabled"):
         raise AdapterError(
             "ACCOUNT_DISABLED",

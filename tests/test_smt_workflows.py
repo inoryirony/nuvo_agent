@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 import tempfile
@@ -88,7 +89,7 @@ class TestSmtWorkflows(unittest.TestCase):
     def test_precheck_cache_and_reject_exception(self):
         qms_rej = {
             "qms_record_no": "JY20261209009", "item_no": "1S3MBFJ112AQ", "item_name": "贴片三极管",
-            "supplier_name": "立创", "delivery_no": "887766", "inspect_date": "2026-12-09",
+            "supplier_name": "立创", "delivery_no": "887766", "inspect_date": datetime.date.today().isoformat(),
             "qty": 1000, "pass_qty": 0, "reject_qty": 1000, "qc_result": "不合格", "handle_note": "退货",
             "inspector": "于小敏",
         }

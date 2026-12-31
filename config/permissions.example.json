@@ -205,11 +205,11 @@
     "qms_read": {
       "description": "Read-only QMS QA inspection, material tracking, and process inspection queries",
       "tools": [
-        "mcp__qms_qa__qms_qa_lookup",
-        "mcp__qms_tracking__qms_tracking_lookup",
-        "mcp__qms_tracking__qms_tracking_parse_oa",
-        "mcp__qms_process__qms_process_lookup",
-        "mcp__qms_patrol__qms_patrol_lookup"
+        "mcp__qms__qms_qa_lookup",
+        "mcp__qms__qms_tracking_lookup",
+        "mcp__qms__qms_tracking_parse_oa",
+        "mcp__qms__qms_process_lookup",
+        "mcp__qms__qms_patrol_lookup"
       ],
       "allow": [
         "owner",
@@ -226,10 +226,10 @@
     "qms_qa_write": {
       "description": "QMS QA final inspection draft, template import, unaudited draft update, and real-name audit (DM-only, two-phase preview_token)",
       "tools": [
-        "mcp__qms_qa__qms_qa_draft",
-        "mcp__qms_qa__qms_qa_import_template",
-        "mcp__qms_qa__qms_qa_update_draft",
-        "mcp__qms_qa__qms_qa_audit"
+        "mcp__qms__qms_qa_draft",
+        "mcp__qms__qms_qa_import_template",
+        "mcp__qms__qms_qa_update_draft",
+        "mcp__qms__qms_qa_audit"
       ],
       "confirm_tools": [],
       "allow": [
@@ -242,7 +242,7 @@
     "qms_tracking_write": {
       "description": "QMS material tracking form bottom-half section write (DM-only, oa_sync or self_sign, two-phase preview_token)",
       "tools": [
-        "mcp__qms_tracking__qms_tracking_write"
+        "mcp__qms__qms_tracking_write"
       ],
       "confirm_tools": [],
       "allow": [
@@ -255,8 +255,8 @@
     "qms_process_write": {
       "description": "QMS process inspection create + repair result write into NUVOSQL.dbo.过程失效 (DM-only, line-scoped, two-phase preview_token)",
       "tools": [
-        "mcp__qms_process__qms_process_create",
-        "mcp__qms_process__qms_process_repair"
+        "mcp__qms__qms_process_create",
+        "mcp__qms__qms_process_repair"
       ],
       "confirm_tools": [],
       "allow": [
@@ -269,8 +269,8 @@
     "qms_patrol_write": {
       "description": "QMS production patrol record create/update into NUVOSQL.dbo.质量巡检记录 + dbo.质量巡检清单 + \\\\ZLGL\\N-质量管理\\巡检记录\\*.xls (DM-only, two-phase preview_token)",
       "tools": [
-        "mcp__qms_patrol__qms_patrol_create",
-        "mcp__qms_patrol__qms_patrol_update_models"
+        "mcp__qms__qms_patrol_create",
+        "mcp__qms__qms_patrol_update_models"
       ],
       "confirm_tools": [],
       "allow": [

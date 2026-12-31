@@ -74,8 +74,7 @@ def load_map():
         raise Deny(f"云汉芯城查询还没有配置好（白名单文件缺失），请联系{_admin_contact()}。") from exc
 
 
-def session_contact():
-    """机器人会话注入的联系人 id（DWS_TASK_CONTEXT_FILE / DWS_TASK_CONTEXT 里的 contact_id）；管理员终端手工运行为 None。"""
+def _session_ctx_dict():
     raw = ""
     f = os.environ.get("DWS_TASK_CONTEXT_FILE")
     if f and os.path.exists(f):
@@ -83,9 +82,46 @@ def session_contact():
             raw = fh.read()
     raw = raw or os.environ.get("DWS_TASK_CONTEXT") or ""
     try:
-        return str((json.loads(raw) or {}).get("contact_id") or "").strip() or None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
     except ValueError:
-        return None
+        return {}
+
+
+def session_contact():
+    """机器人会话注入的联系人 id（DWS_TASK_CONTEXT_FILE / DWS_TASK_CONTEXT 里的 contact_id）；管理员终端手工运行为 None。"""
+    return str(_session_ctx_dict().get("contact_id") or "").strip() or None
+
+
+def _normalize_channel(raw: str) -> str:
+    ch = (raw or "").strip().lower()
+    if ch == "dingtalk":
+        return "dws"
+    return ch
+
+
+def _lookup_map_entry(by_id: dict, raw_id: str, session_channel: str = ""):
+    """对齐 ickey_adapter._lookup_map_entry 的前缀兼容与跨渠道防串号规则。"""
+    uid = (raw_id or "").strip()
+    if not uid or not isinstance(by_id, dict):
+        return None, ""
+    channel = _normalize_channel(session_channel)
+    bare_uid = uid
+    if ":" in uid:
+        prefix, rest = uid.split(":", 1)
+        pref_low = _normalize_channel(prefix)
+        if pref_low in ("dws", "wecom"):
+            channel = pref_low
+            bare_uid = rest.strip()
+    if channel in ("dws", "wecom"):
+        prefixed_key = f"{channel}:{bare_uid}"
+        if prefixed_key in by_id:
+            return by_id[prefixed_key], channel
+        bare_ok = (not bare_uid.startswith("wob_")) if channel == "dws" else bare_uid.startswith("wob_")
+        if bare_ok:
+            return by_id.get(bare_uid), channel
+        return None, channel
+    return by_id.get(uid), channel
 
 
 def resolve_identity(a):
@@ -115,9 +151,17 @@ def resolve_identity(a):
     else:
         raise Usage("需要 --wecom-id 或 --operator 指明是谁在查。")
 
-    ent = load_map().get("by_wecom_id", {}).get(target_id)
+    session_ch = _normalize_channel(str(_session_ctx_dict().get("channel") or "")) if contact else ""
+    ent, resolved_ch = _lookup_map_entry(load_map().get("by_wecom_id", {}), target_id, session_ch)
     if not ent:
-        raise Deny(f"你还没有开通云汉芯城查询。请告诉{_admin_contact()}开通，开通后马上能用。")
+        if resolved_ch == "dws":
+            raise Deny(
+                '你还没有开通云汉芯城查询。可在私聊中调用 access_self_grant(kind="ickey", target="ickey") '
+                "自助即时开通（群聊请转私聊办理）；若无法自助开通，请通过钉钉自助申请流程或由IT管理员在后台核查。"
+            )
+        raise Deny(
+            f"你还没有开通云汉芯城查询。请通过权限申请流程开通，或由{_admin_contact()}在后台核查。"
+        )
     if ent.get("disabled"):
         raise Deny(f"你的云汉芯城查询已经停用，有事请联系{_admin_contact()}。")
     return dict(via="wecom", wecom=target_id, name=ent.get("name") or target_id)
