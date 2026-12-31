@@ -32,11 +32,14 @@ from __future__ import annotations
 import html
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +59,7 @@ from adapters._two_phase import (  # noqa: E402
     TwoPhaseGuard,
     resolve_preview_store_path,
 )
+from adapters.qms import _qms_sql  # noqa: E402
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     resolve_qms_operator as _shared_resolve_qms_operator,
@@ -437,14 +441,16 @@ def _validate_tracking_no(raw: Any) -> str:
 def _validate_record_id(raw: Any) -> int | None:
     if raw is None or raw == "":
         return None
-    if isinstance(raw, bool):
+    if isinstance(raw, (bool, dict, list)):
         raise AdapterError("INVALID_ARG", "record_id must be a positive integer")
+    if isinstance(raw, str) and not re.match(r"^\d+$", raw):
+        raise AdapterError("INVALID_ARG", f"Invalid record_id: {raw!r}")
+    if isinstance(raw, float) and not raw.is_integer():
+        raise AdapterError("INVALID_ARG", f"record_id must be an integer, got {raw!r}")
     try:
         rec_id = int(raw)
     except (TypeError, ValueError) as exc:
         raise AdapterError("INVALID_ARG", f"Invalid record_id: {raw!r}") from exc
-    if isinstance(raw, float) and not raw.is_integer():
-        raise AdapterError("INVALID_ARG", f"record_id must be an integer, got {raw!r}")
     if rec_id <= 0:
         raise AdapterError("INVALID_ARG", f"record_id must be > 0, got {rec_id}")
     return rec_id
@@ -1398,7 +1404,524 @@ def parse_framed_ps_json(stdout: str, stderr: str, rc: int) -> dict[str, Any]:
     )
 
 
-def lookup_tracking_rows(tracking_no: str, *, record_id: int | None = None) -> list[dict[str, Any]]:
+_SQL_ALLOWED_WRITE_COLUMNS: dict[str, str] = {
+    "料单流水号": "nvarchar",
+    "实发数": "nvarchar",
+    "发料员": "nvarchar",
+    "仓库": "nvarchar",
+    "仓库日期": "nvarchar",
+    "跟踪日期": "datetime",
+    "跟踪数量": "nvarchar",
+    "不良数": "smallint",
+    "产品序号": "nvarchar",
+    "车间负责人": "nvarchar",
+    "制造部": "nvarchar",
+    "制造日期": "nvarchar",
+    "外包跟踪数量": "nvarchar",
+    "外包不良数": "smallint",
+    "外包流水号": "nvarchar",
+    "外包跟踪结果": "nvarchar",
+    "外包单位": "nvarchar",
+    "外包日期": "nvarchar",
+    "质管部意见": "nvarchar",
+    "使用订单号": "nvarchar",
+    "整机型号": "nvarchar",
+    "试用结果": "nvarchar",
+    "质管部": "nvarchar",
+    "质管日期": "nvarchar",
+    "部品审核": "nvarchar",
+    "部品部": "nvarchar",
+    "部品日期": "nvarchar",
+    "下批试用性质": "nvarchar",
+    "技术部意见": "nvarchar",
+    "技术部": "nvarchar",
+    "技术日期": "nvarchar",
+    "副总审批": "nvarchar",
+    "申请部门意见": "nvarchar",
+}
+
+_SQL_HEADER_COLUMNS: tuple[str, ...] = (
+    "ID", "跟踪单号", "供应商名称", "物料编码", "物料名称", "型号规格", "分类",
+    "计划用料", "计划员", "到货数量", "检验日期", "检验结果", "RoHS结论",
+    "上线意见", "部品意见", "跟踪要求", "部品经理", "检验员", "开单部门", "开单人",
+    "跟踪属性", "安全件确认", "备注",
+)
+
+_SQL_ALL_SELECT_COLUMNS: tuple[str, ...] = _SQL_HEADER_COLUMNS + tuple(_SQL_ALLOWED_WRITE_COLUMNS.keys())
+_SQL_SELECT_LIST = ", ".join(f"[{c}]" for c in _SQL_ALL_SELECT_COLUMNS)
+_SQL_MAX_DEADLOCK_ATTEMPTS = 4
+_SQL_RETRY_DELAYS_SEC: tuple[float, ...] = (0.2, 0.5, 1.1)
+
+
+def _convert_tracking_db_row(raw_row: Any, cols: list[str]) -> dict[str, Any]:
+    mapped = _qms_sql.row_to_dict(raw_row, cols)
+    row: dict[str, Any] = {}
+    bottom: dict[str, Any] = {}
+    filled: list[str] = []
+    for col in cols:
+        val = _qms_sql.serialize_sql_value(
+            mapped.get(col),
+            col_name=col,
+            date_fmt="%Y-%m-%d %H:%M:%S",
+            strip_str=True,
+            bool_as_int=False,
+        )
+        if col in _SQL_ALLOWED_WRITE_COLUMNS:
+            bottom[col] = val
+            if val is not None and str(val).strip() != "":
+                filled.append(col)
+        else:
+            row[col] = val
+    row["bottom_half"] = bottom
+    row["filled_columns"] = filled
+    return row
+
+
+def _normalize_compare_value(val: Any) -> str:
+    if val is None:
+        return ""
+    return str(val).strip()
+
+
+def _get_tracking_column_schema(cur: Any) -> dict[str, dict[str, Any]]:
+    cur.execute(
+        "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH "
+        "FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = N'dbo' AND TABLE_NAME = N'试用跟踪记录'"
+    )
+    schema: dict[str, dict[str, Any]] = {}
+    for raw in cur.fetchall():
+        if isinstance(raw, dict):
+            col = str(raw.get("COLUMN_NAME") or "").strip()
+            dtype = str(raw.get("DATA_TYPE") or "").strip().lower()
+            raw_len = raw.get("CHARACTER_MAXIMUM_LENGTH")
+        else:
+            col = str(raw[0] or "").strip()
+            dtype = str(raw[1] or "").strip().lower()
+            raw_len = raw[2]
+        max_len = int(raw_len) if raw_len is not None else 0
+        if col:
+            schema[col] = {"data_type": dtype, "max_length": max_len}
+    return schema
+
+
+def _coerce_tracking_sql_param(
+    col_type: str,
+    value: Any,
+    param_name: str,
+    *,
+    max_length: int = 0,
+) -> Any:
+    if value is None:
+        return None
+    dtype = col_type.strip().lower()
+    if dtype == "smallint":
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid smallint value {value!r} for parameter {param_name}")
+        text = str(value).strip()
+        if not re.match(r"^\d+$", text):
+            raise ValueError(f"Invalid smallint value {value!r} for parameter {param_name}")
+        parsed = int(text)
+        if parsed < 0 or parsed > 32767:
+            raise ValueError(f"Invalid smallint value {value!r} for parameter {param_name}")
+        return parsed
+    if dtype == "int":
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid int value {value!r} for parameter {param_name}")
+        text = str(value).strip()
+        if not re.match(r"^-?\d+$", text):
+            raise ValueError(f"Invalid int value {value!r} for parameter {param_name}")
+        return int(text)
+    if dtype == "tinyint":
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid tinyint value {value!r} for parameter {param_name}")
+        text = str(value).strip()
+        if not re.match(r"^\d+$", text):
+            raise ValueError(f"Invalid tinyint value {value!r} for parameter {param_name}")
+        parsed = int(text)
+        if parsed < 0 or parsed > 255:
+            raise ValueError(f"Invalid tinyint value {value!r} for parameter {param_name}")
+        return parsed
+    if dtype in ("datetime", "smalldatetime"):
+        return _qms_sql.parse_datetime_param(value, param_name)
+    text = str(value)
+    if max_length > 0 and len(text) > max_length:
+        raise ValueError(
+            f"VALUE_TOO_LONG:Parameter {param_name} exceeds column max length ({len(text)} > {max_length})"
+        )
+    return text
+
+
+def _read_tracking_row_sql(
+    cur: Any,
+    rec_id: int,
+    track_no: str,
+    *,
+    with_lock: bool = False,
+) -> dict[str, Any] | None:
+    lock_hint = " WITH (UPDLOCK, HOLDLOCK)" if with_lock else ""
+    cur.execute(
+        f"SELECT {_SQL_SELECT_LIST} FROM dbo.[试用跟踪记录]{lock_hint} "
+        "WHERE [ID] = %s AND [跟踪单号] = %s",
+        (int(rec_id), track_no),
+    )
+    cols = _qms_sql.cursor_columns(cur) or list(_SQL_ALL_SELECT_COLUMNS)
+    raw = cur.fetchone()
+    if raw is None:
+        return None
+    extra = cur.fetchone()
+    if extra is not None:
+        raise RuntimeError(f"Unexpected duplicate rows returned for ID={rec_id} and 跟踪单号={track_no}")
+    return _convert_tracking_db_row(raw, cols)
+
+
+def _resolve_tracking_pytds_config(db_config: Any) -> Any:
+    if db_config is not None:
+        return db_config
+    cfg_path = _qms_db_config_path()
+    try:
+        return _qms_sql.load_qms_db_config(
+            config_path=cfg_path,
+            default_database="NUVOSQL",
+            use_config_database=False,
+            prefer_readonly=False,
+            allowed_databases=("NUVOSQL",),
+            allow_env_fallback=True,
+        )
+    except ValueError as exc:
+        raise AdapterError("QMS_DB_UNCONFIGURED", str(exc)) from exc
+
+
+def _resolve_tracking_pytds_audit_path() -> str:
+    return _qms_sql.resolve_qms_audit_log_path(
+        "tracking-write-audit.jsonl",
+        explicit_path=_qms_audit_log_path(),
+        env_keys=("NUVO_QMS_TRACKING_AUDIT_LOG", "NUVO_QMS_AUDIT_LOG"),
+    )
+
+
+def _should_use_python_tracking_backend(connector: Callable[..., Any] | None) -> bool:
+    raw_backend = str(os.environ.get("NUVO_QMS_SQL_BACKEND") or "auto").strip().lower() or "auto"
+    if raw_backend not in _qms_sql.VALID_BACKENDS:
+        raise ValueError(
+            f"Invalid NUVO_QMS_SQL_BACKEND={raw_backend!r}; expected one of 'auto', 'python', 'ps1'."
+        )
+    custom_ps_script = str(os.environ.get("NUVO_QMS_EXEC_SCRIPT") or "").strip()
+    if not custom_ps_script or connector is not None or raw_backend == "python":
+        return _qms_sql.resolve_sql_backend(connector=connector) == "python"
+    return False
+
+
+def _invoke_sql_lookup_tracking(
+    cfg: Any,
+    tracking_no: str,
+    *,
+    record_id: int | None = None,
+    connector: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    track_clean = str(tracking_no or "").strip()
+    if not track_clean:
+        raise AdapterError("INVALID_ARG", "TrackingNo is required for lookup.")
+    sql = f"SELECT {_SQL_SELECT_LIST} FROM dbo.[试用跟踪记录] WHERE [跟踪单号] = %s"
+    params: list[Any] = [track_clean]
+    if record_id is not None:
+        if isinstance(record_id, float):
+            raise AdapterError("INVALID_ARG", f"record_id must be a positive integer, got {record_id!r}.")
+        validated_rec_id = _validate_record_id(record_id)
+        if validated_rec_id is not None:
+            sql += " AND [ID] = %s"
+            params.append(validated_rec_id)
+    sql += " ORDER BY [ID] ASC"
+
+    conn = _qms_sql.connect_qms_sql(
+        cfg,
+        readonly=True,
+        timeout=25,
+        login_timeout=10,
+        app_name="nuvo-qms-tracking",
+        connector=connector,
+    )
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, tuple(params))
+            cols = _qms_sql.cursor_columns(cur) or list(_SQL_ALL_SELECT_COLUMNS)
+            return [_convert_tracking_db_row(r, cols) for r in cur.fetchall()]
+        finally:
+            close_cur = getattr(cur, "close", None)
+            if callable(close_cur):
+                close_cur()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _invoke_sql_write_tracking(
+    cfg: Any,
+    payload: dict[str, Any],
+    *,
+    commit: bool,
+    audit_path: str,
+    connector: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    track_no = str(payload.get("tracking_no") or "")
+    raw_rec_id = payload.get("record_id")
+    if isinstance(raw_rec_id, float):
+        raise AdapterError("INVALID_ARG", f"record_id must be a positive integer, got {raw_rec_id!r}.")
+    rec_id = _validate_record_id(raw_rec_id) or 0
+    allow_overwrite = bool(payload.get("allow_overwrite", False))
+    mode = str(payload.get("mode") or "")
+    oa_instance_id = str(payload.get("oa_instance_id") or "")
+    operator = str(payload.get("operator") or "")
+    note = str(payload.get("note") or "")
+    overwrite_before_obj = payload.get("overwrite_before")
+
+    if not track_no.strip() or rec_id <= 0:
+        raise AdapterError(
+            "INVALID_ARG",
+            "Payload must specify non-empty tracking_no and positive integer record_id.",
+        )
+
+    update_pairs: dict[str, Any] = {}
+    raw_updates = payload.get("updates")
+    if isinstance(raw_updates, dict):
+        for col_name, col_val in raw_updates.items():
+            if col_name not in _SQL_ALLOWED_WRITE_COLUMNS:
+                raise AdapterError(
+                    "COLUMN_NOT_ALLOWED",
+                    f"Column {col_name!r} is not in the SQL write allowlist.",
+                    details={"column": col_name},
+                )
+            update_pairs[col_name] = col_val
+    if not update_pairs:
+        raise AdapterError(
+            "INVALID_ARG",
+            "Payload updates must contain at least one allowed bottom-half column.",
+        )
+
+    for attempt in range(1, _SQL_MAX_DEADLOCK_ATTEMPTS + 1):
+        conn = None
+        committed = False
+        should_retry = False
+        try:
+            conn = _qms_sql.connect_qms_sql(
+                cfg,
+                readonly=False,
+                timeout=25,
+                login_timeout=10,
+                app_name="nuvo-qms-tracking",
+                connector=connector,
+            )
+            cur = conn.cursor()
+            cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            before_row = _read_tracking_row_sql(cur, rec_id, track_no, with_lock=True)
+            if before_row is None:
+                raise AdapterError(
+                    "TRACKING_RECORD_NOT_FOUND",
+                    f"No row found in dbo.试用跟踪记录 for ID={rec_id} and 跟踪单号={track_no}.",
+                    details={"record_id": rec_id, "tracking_no": track_no},
+                )
+
+            bottom_before = before_row["bottom_half"]
+            if not allow_overwrite:
+                conflicts = [
+                    {"column": col_name, "existing": bottom_before.get(col_name), "proposed": col_val}
+                    for col_name, col_val in update_pairs.items()
+                    if bottom_before.get(col_name) is not None and str(bottom_before.get(col_name)).strip() != ""
+                ]
+                if conflicts:
+                    raise AdapterError(
+                        "COLUMN_ALREADY_FILLED",
+                        "Refusing to overwrite non-empty QMS tracking column(s) without allow_overwrite=true.",
+                        details={
+                            "record_id": rec_id,
+                            "tracking_no": track_no,
+                            "filled_columns": conflicts,
+                        },
+                    )
+            else:
+                mismatches: list[dict[str, Any]] = []
+                for col_name in update_pairs:
+                    actual_norm = _normalize_compare_value(bottom_before.get(col_name))
+                    if isinstance(overwrite_before_obj, dict) and col_name in overwrite_before_obj:
+                        expected_norm = _normalize_compare_value(overwrite_before_obj.get(col_name))
+                        if expected_norm != actual_norm:
+                            mismatches.append(
+                                {
+                                    "column": col_name,
+                                    "expected": overwrite_before_obj.get(col_name),
+                                    "actual": bottom_before.get(col_name),
+                                }
+                            )
+                    elif actual_norm:
+                        mismatches.append(
+                            {
+                                "column": col_name,
+                                "expected": None,
+                                "actual": bottom_before.get(col_name),
+                            }
+                        )
+                if mismatches:
+                    raise AdapterError(
+                        "OVERWRITE_CONFLICT",
+                        "Concurrent modification or missing overwrite_before snapshot detected under UPDLOCK; "
+                        "re-preview before overwriting.",
+                        details={
+                            "record_id": rec_id,
+                            "tracking_no": track_no,
+                            "mismatches": mismatches,
+                        },
+                    )
+
+            column_schema = _get_tracking_column_schema(cur)
+            set_clauses: list[str] = []
+            params: list[Any] = []
+            for idx, (col_name, col_val) in enumerate(update_pairs.items()):
+                if col_name not in _SQL_ALLOWED_WRITE_COLUMNS:
+                    raise AdapterError(
+                        "COLUMN_NOT_ALLOWED",
+                        f"Column {col_name!r} failed allowlist verification.",
+                    )
+                col_type = _SQL_ALLOWED_WRITE_COLUMNS[col_name]
+                col_max_len = 0
+                if col_name in column_schema:
+                    col_type = str(column_schema[col_name]["data_type"])
+                    col_max_len = int(column_schema[col_name]["max_length"])
+                set_clauses.append(f"[{col_name}] = %s")
+                params.append(
+                    _coerce_tracking_sql_param(col_type, col_val, f"@p{idx}", max_length=col_max_len)
+                )
+            params.extend([rec_id, track_no])
+            cur.execute(
+                f"UPDATE dbo.[试用跟踪记录] SET {', '.join(set_clauses)} "
+                "WHERE [ID] = %s AND [跟踪单号] = %s",
+                tuple(params),
+            )
+            affected = int(getattr(cur, "rowcount", -1))
+            if affected != 1:
+                raise AdapterError(
+                    "ROWCOUNT_MISMATCH",
+                    f"Expected @@ROWCOUNT = 1, got {affected}; transaction rolled back.",
+                    details={"record_id": rec_id, "tracking_no": track_no, "rowcount": affected},
+                )
+
+            after_row = _read_tracking_row_sql(cur, rec_id, track_no)
+            if after_row is None:
+                raise AdapterError(
+                    "POST_UPDATE_READ_FAILED",
+                    "Row disappeared after UPDATE; transaction rolled back.",
+                )
+
+            bottom_after = after_row["bottom_half"]
+            before_subset = {c: bottom_before.get(c) for c in update_pairs}
+            after_subset = {c: bottom_after.get(c) for c in update_pairs}
+            diff_list = [
+                {"column": c, "before": bottom_before.get(c), "after": bottom_after.get(c)}
+                for c in update_pairs
+            ]
+
+            audit_warning = ""
+            audit_written = False
+            if commit:
+                conn.commit()
+                committed = True
+                audit_res = _qms_sql.append_qms_audit_log(
+                    audit_path,
+                    {
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "action": "qms_tracking_write",
+                        "mode": mode,
+                        "oa_instance_id": oa_instance_id,
+                        "tracking_no": track_no,
+                        "record_id": rec_id,
+                        "operator": operator,
+                        "caller": payload.get("caller") or {},
+                        "note": note,
+                        "allow_overwrite": allow_overwrite,
+                        "sections": payload.get("sections") or [],
+                        "changed_columns": list(update_pairs.keys()),
+                        "before": before_subset,
+                        "after": after_subset,
+                    },
+                )
+                audit_written = bool(audit_res["written"])
+                if not audit_written:
+                    audit_warning = (
+                        f"Committed to NUVOSQL successfully, but failed to append audit log: {audit_res['warning']}"
+                    )
+            else:
+                conn.rollback()
+
+            out_payload: dict[str, Any] = {
+                "ok": True,
+                "action": "write",
+                "mode": "commit" if commit else "dry_run",
+                "committed": commit,
+                "audit_log_written": audit_written,
+                "tracking_no": track_no,
+                "record_id": rec_id,
+                "rowcount": affected,
+                "before": before_subset,
+                "after": after_subset,
+                "before_row": before_row,
+                "after_row": after_row,
+                "diff": diff_list,
+                "audit_log": audit_path if commit else "",
+            }
+            if attempt > 1:
+                out_payload["deadlock_retries"] = attempt - 1
+            if audit_warning:
+                out_payload["audit_warning"] = audit_warning
+            return out_payload
+        except AdapterError:
+            if not committed and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            if not committed and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if not committed and attempt < _SQL_MAX_DEADLOCK_ATTEMPTS and _qms_sql.is_sql_deadlock(exc):
+                should_retry = True
+            else:
+                raise AdapterError(
+                    "QMS_SQL_ERROR",
+                    str(exc),
+                    details={"attempts": attempt, "deadlock_retries": attempt - 1},
+                ) from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if should_retry:
+            time.sleep(_SQL_RETRY_DELAYS_SEC[attempt - 1] + random.uniform(0.0, 0.15))
+    raise AdapterError("QMS_SQL_ERROR", "Exhausted deadlock retry attempts during tracking write.")
+
+
+def lookup_tracking_rows(
+    tracking_no: str,
+    *,
+    record_id: int | None = None,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
+) -> list[dict[str, Any]]:
+    if _should_use_python_tracking_backend(connector):
+        cfg = _resolve_tracking_pytds_config(db_config)
+        return _invoke_sql_lookup_tracking(
+            cfg,
+            tracking_no,
+            record_id=record_id,
+            connector=connector,
+        )
     script = _ps_exec_script()
     if not script.exists():
         raise AdapterError("QMS_SCRIPT_MISSING", f"qms_tracking_exec.ps1 not found at {script}")
@@ -1430,11 +1953,9 @@ def execute_tracking_write(
     sections: list[dict[str, Any]],
     updates: dict[str, Any],
     commit: bool,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
 ) -> dict[str, Any]:
-    script = _ps_exec_script()
-    if not script.exists():
-        raise AdapterError("QMS_SCRIPT_MISSING", f"qms_tracking_exec.ps1 not found at {script}")
-
     payload: dict[str, Any] = {
         "tracking_no": tracking_no,
         "record_id": record_id,
@@ -1452,6 +1973,21 @@ def execute_tracking_write(
     }
     if allow_overwrite and overwrite_before is not None:
         payload["overwrite_before"] = overwrite_before
+
+    if _should_use_python_tracking_backend(connector):
+        cfg = _resolve_tracking_pytds_config(db_config)
+        audit_path = _resolve_tracking_pytds_audit_path()
+        return _invoke_sql_write_tracking(
+            cfg,
+            payload,
+            commit=commit,
+            audit_path=audit_path,
+            connector=connector,
+        )
+
+    script = _ps_exec_script()
+    if not script.exists():
+        raise AdapterError("QMS_SCRIPT_MISSING", f"qms_tracking_exec.ps1 not found at {script}")
 
     tmp_path: Path | None = None
     try:

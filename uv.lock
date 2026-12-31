@@ -736,6 +736,9 @@ pdf = [
 pulsar-compat = [
     { name = "httpx" },
 ]
+qms = [
+    { name = "python-tds" },
+]
 vision = [
     { name = "numpy" },
     { name = "opencv-python-headless" },
@@ -756,12 +759,13 @@ requires-dist = [
     { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=4.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "python-docx", marker = "extra == 'office'", specifier = ">=1.1" },
+    { name = "python-tds", marker = "extra == 'qms'", specifier = ">=1.15" },
     { name = "rembg", extras = ["cpu"], marker = "extra == 'vision'", specifier = ">=2.0,<2.0.95" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "ty", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "xlrd", marker = "extra == 'office'", specifier = ">=2.0" },
 ]
-provides-extras = ["dev", "pulsar-compat", "office", "pdf", "vision", "browser"]
+provides-extras = ["dev", "pulsar-compat", "office", "pdf", "vision", "browser", "qms"]
 
 [[package]]
 name = "onnxruntime"
@@ -1075,6 +1079,15 @@ dependencies = [
 sdist = { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/a9/f7/eddfe33871520adab45aaa1a71f0402a2252050c14c7e3009446c8f4701c/python_docx-1.2.0.tar.gz", hash = "sha256:7bc9d7b7d8a69c9c02ca09216118c86552704edc23bac179283f2e38f86220ce", size = 5723256, upload-time = "2025-06-16T20:46:27.921Z" }
 wheels = [
     { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl", hash = "sha256:3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7", size = 252987, upload-time = "2025-06-16T20:46:22.506Z" },
+]
+
+[[package]]
+name = "python-tds"
+version = "1.17.1"
+source = { registry = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple" }
+sdist = { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/ae/8a/cf778bd80d142d4b3c39f9879485e2e93e4ace2ae9aabae77e07e8117f41/python_tds-1.17.1.tar.gz", hash = "sha256:c97483a9adf1dcab8bee66e83429acc502753f389d134553edd818348b94ced0", size = 82208, upload-time = "2025-09-13T12:57:37.909Z" }
+wheels = [
+    { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/bf/8f/c7344075a9ea4458e5d52cf2e16dc7e70777807c96ba9d429f16f27b1acc/python_tds-1.17.1-py3-none-any.whl", hash = "sha256:35cb210b1a54e5ccc91570a83d4e9a2a16682cbeb00bede06fd6cdf9afa9762f", size = 86635, upload-time = "2025-09-13T12:57:36.877Z" },
 ]
 
 [[package]]

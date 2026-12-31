@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +50,7 @@ from adapters._two_phase import (  # noqa: E402
     TwoPhaseGuard,
     resolve_preview_store_path,
 )
+from adapters.qms import _qms_sql  # noqa: E402
 from adapters.qms._qms_common import (  # noqa: E402
     DEFAULT_QMS_SHORT_NAME_MAP,
     require_dm_only as _shared_require_dm_only,
@@ -1275,10 +1279,973 @@ def parse_framed_ps_json(stdout: str, stderr: str, rc: int) -> dict[str, Any]:
     )
 
 
-def _invoke_ps(payload: dict[str, Any]) -> dict[str, Any]:
-    script = _ps_exec_script()
-    if not script.exists():
-        raise AdapterError("QMS_SCRIPT_MISSING", f"qms_process_exec.ps1 not found at {script}")
+_SQL_ALLOWED_SELECT_COLUMNS: tuple[str, ...] = (
+    "过程ID", "生产日期", "年度", "月份", "班组", "生产工段", "失效类别", "产品型号",
+    "订单号", "订单数", "段落", "序列号", "生产数", "交检缺陷数", "合格数", "不合格数",
+    "总合格数", "合格率", "总合格率", "失效率", "故障现象", "检验员", "清坏机", "备注",
+    "客户名", "录入日期", "录入人",
+    "电性能", "外观", "耐压测试", "软件升级", "工艺检查", "产品老化", "更新软件", "修理记录",
+    "贴片厂", "基板人为", "装配人为", "原材料", "其它原因", "误判",
+    "测耐压", "外观检验", "烧程序", "老化", "查工艺", "电性能失效", "内贸返修", "基板返修", "软件", "机插检验",
+    "电性能不良率", "外观不良率", "耐压不良率", "升级程序不良率", "烧程序不良率", "软件失效率",
+    "贴片失效率", "基板人为失效率", "装配人为失效率", "原材料失效率", "原因不明率",
+    "电性能合格率", "外观合格率", "耐压测试合格率", "老化合格率", "工艺检查合格率", "基板返修合格率", "内贸返修合格率",
+    "机插检验合格率",
+    "修理结果", "修理员", "物料型号", "复检日期", "复检结果", "复检检验员",
+)
+
+_SQL_ALLOWED_SELECT_SET: frozenset[str] = frozenset(_SQL_ALLOWED_SELECT_COLUMNS)
+
+_SQL_ALLOWED_INSERT_COLUMNS: dict[str, str] = {
+    "生产日期": "datetime",
+    "年度": "int",
+    "月份": "int",
+    "班组": "nvarchar",
+    "生产工段": "nvarchar",
+    "失效类别": "nvarchar",
+    "产品型号": "nvarchar",
+    "订单号": "nvarchar",
+    "订单数": "int",
+    "段落": "nvarchar",
+    "序列号": "nvarchar",
+    "生产数": "int",
+    "交检缺陷数": "int",
+    "合格数": "int",
+    "不合格数": "int",
+    "总合格数": "int",
+    "合格率": "decimal",
+    "总合格率": "decimal",
+    "失效率": "decimal",
+    "故障现象": "nvarchar",
+    "检验员": "nvarchar",
+    "清坏机": "nvarchar",
+    "备注": "nvarchar",
+    "客户名": "nvarchar",
+    "录入人": "nvarchar",
+    "电性能": "bit",
+    "外观": "bit",
+    "耐压测试": "bit",
+    "软件升级": "bit",
+    "工艺检查": "bit",
+    "产品老化": "bit",
+    "更新软件": "bit",
+    "修理记录": "bit",
+    "贴片厂": "int",
+    "基板人为": "int",
+    "装配人为": "int",
+    "原材料": "int",
+    "其它原因": "int",
+    "误判": "int",
+    "测耐压": "int",
+    "外观检验": "int",
+    "烧程序": "int",
+    "老化": "int",
+    "查工艺": "int",
+    "电性能失效": "int",
+    "内贸返修": "int",
+    "基板返修": "int",
+    "软件": "int",
+    "机插检验": "int",
+    "电性能不良率": "decimal",
+    "外观不良率": "decimal",
+    "耐压不良率": "decimal",
+    "升级程序不良率": "decimal",
+    "烧程序不良率": "decimal",
+    "软件失效率": "decimal",
+    "贴片失效率": "decimal",
+    "基板人为失效率": "decimal",
+    "装配人为失效率": "decimal",
+    "原材料失效率": "decimal",
+    "原因不明率": "decimal",
+    "电性能合格率": "decimal",
+    "外观合格率": "decimal",
+    "耐压测试合格率": "decimal",
+    "老化合格率": "decimal",
+    "工艺检查合格率": "decimal",
+    "基板返修合格率": "decimal",
+    "内贸返修合格率": "decimal",
+    "机插检验合格率": "int",
+}
+
+_SQL_ALLOWED_REPAIR_COLUMNS: dict[str, str] = {
+    "段落": "nvarchar",
+    "修理记录": "bit",
+    "修理结果": "nvarchar",
+    "修理员": "nvarchar",
+    "物料型号": "nvarchar",
+    "复检日期": "datetime",
+    "复检结果": "nvarchar",
+    "复检检验员": "nvarchar",
+    "备注": "nvarchar",
+    "贴片厂": "int",
+    "原材料": "int",
+    "基板人为": "int",
+    "装配人为": "int",
+    "其它原因": "int",
+    "误判": "int",
+    "外观检验": "int",
+    "测耐压": "int",
+    "老化": "int",
+    "烧程序": "int",
+    "查工艺": "int",
+    "软件": "int",
+    "基板返修": "int",
+    "电性能失效": "int",
+    "内贸返修": "int",
+    "总合格数": "int",
+    "总合格率": "decimal",
+    "贴片失效率": "decimal",
+    "基板人为失效率": "decimal",
+    "装配人为失效率": "decimal",
+    "原材料失效率": "decimal",
+    "原因不明率": "decimal",
+    "电性能不良率": "decimal",
+    "电性能合格率": "decimal",
+    "外观不良率": "decimal",
+    "外观合格率": "decimal",
+    "耐压不良率": "decimal",
+    "耐压测试合格率": "decimal",
+    "老化合格率": "decimal",
+    "烧程序不良率": "decimal",
+    "升级程序不良率": "decimal",
+    "工艺检查合格率": "decimal",
+    "软件失效率": "decimal",
+    "基板返修合格率": "decimal",
+    "内贸返修合格率": "decimal",
+}
+
+_SQL_SNAPSHOT_INT_COLS: frozenset[str] = frozenset(
+    {
+        "生产数", "交检缺陷数", "不合格数", "总合格数",
+        "贴片厂", "原材料", "基板人为", "装配人为", "其它原因", "误判",
+        "外观检验", "测耐压", "老化", "烧程序", "查工艺", "软件", "基板返修", "电性能失效", "内贸返修",
+    }
+)
+_SQL_SNAPSHOT_RATE_COLS: frozenset[str] = frozenset(
+    {
+        "总合格率", "贴片失效率", "基板人为失效率", "装配人为失效率", "原材料失效率", "原因不明率",
+        "电性能不良率", "电性能合格率", "外观不良率", "外观合格率",
+        "耐压不良率", "耐压测试合格率", "老化合格率", "烧程序不良率", "升级程序不良率",
+        "工艺检查合格率", "软件失效率", "基板返修合格率", "内贸返修合格率",
+    }
+)
+_SQL_DATETIME_FULL_COLS: frozenset[str] = frozenset({"录入日期"})
+_SQL_SELECT_LIST = ", ".join(f"[{c}]" for c in _SQL_ALLOWED_SELECT_COLUMNS)
+_SQL_MAX_DEADLOCK_ATTEMPTS = 4
+_SQL_RETRY_DELAYS_SEC: tuple[float, ...] = (0.2, 0.5, 1.1)
+
+
+def _convert_process_db_row(raw_row: Any, cols: list[str]) -> dict[str, Any]:
+    mapped = _qms_sql.row_to_dict(raw_row, cols)
+    out: dict[str, Any] = {}
+    for col in cols:
+        out[col] = _qms_sql.serialize_sql_value(
+            mapped.get(col),
+            col_name=col,
+            date_fmt="%Y-%m-%d %H:%M:%S",
+            date_only_fmt="%Y-%m-%d",
+            datetime_full_cols=_SQL_DATETIME_FULL_COLS,
+            strip_str=True,
+            bool_as_int=True,
+        )
+    return out
+
+
+def _coerce_process_sql_param(col_type: str, value: Any, param_name: str) -> Any:
+    if value is None:
+        return None
+    if col_type == "int":
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid int value {value!r} for parameter {param_name}")
+        text = str(value).strip()
+        if not re.match(r"^-?\d+$", text):
+            raise ValueError(f"Invalid int value {value!r} for parameter {param_name}")
+        return int(text)
+    if col_type == "bit":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return value == 1
+        text = str(value).strip()
+        if text in ("0", "1"):
+            return text == "1"
+        raise ValueError(f"Invalid bit value {value!r} for parameter {param_name}")
+    if col_type == "decimal":
+        return _qms_sql.parse_decimal_param(value, param_name)
+    if col_type == "datetime":
+        return _qms_sql.parse_datetime_param(value, param_name)
+    return str(value)
+
+
+def _ps_normalize_snapshot_val(col_name: str, value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if col_name == "修理记录":
+        try:
+            return "1" if float(value) != 0 else "0"
+        except (TypeError, ValueError):
+            return "0"
+    if col_name in _SQL_SNAPSHOT_INT_COLS:
+        try:
+            return str(int(round(float(value))))
+        except (TypeError, ValueError):
+            return "0"
+    if col_name in _SQL_SNAPSHOT_RATE_COLS:
+        try:
+            return f"{round(float(value), 2):.2f}"
+        except (TypeError, ValueError):
+            return "0.00"
+    if col_name == "复检日期":
+        s = str(value).strip()
+        if not s:
+            return None
+        m = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
+        if m:
+            return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        return s
+    s = str(value).strip()
+    return s if s else None
+
+
+def _parse_single_positive_int_id(raw_item: Any, *, field_label: str) -> int:
+    if raw_item is None or isinstance(raw_item, (bool, float, dict, list)):
+        raise AdapterError("INVALID_ARG", f"{field_label} must be a positive integer.")
+    if isinstance(raw_item, str) and not re.match(r"^\d+$", raw_item):
+        raise AdapterError("INVALID_ARG", f"{field_label} must be a positive integer.")
+    try:
+        pid = int(raw_item)
+    except (TypeError, ValueError) as exc:
+        raise AdapterError("INVALID_ARG", f"{field_label} must be a positive integer.") from exc
+    if pid <= 0:
+        raise AdapterError("INVALID_ARG", f"{field_label} must be a positive integer.")
+    return pid
+
+
+def _parse_positive_int_id_list(raw_ids: Any, *, field_label: str) -> list[int]:
+    if not isinstance(raw_ids, list):
+        raise AdapterError("INVALID_ARG", f"{field_label} must contain positive integers.")
+    parsed_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_item in raw_ids:
+        try:
+            pid = _parse_single_positive_int_id(raw_item, field_label=field_label)
+        except AdapterError as exc:
+            raise AdapterError("INVALID_ARG", f"{field_label} must contain positive integers.") from exc
+        if pid not in seen:
+            seen.add(pid)
+            parsed_ids.append(pid)
+    return parsed_ids
+
+
+def _read_process_row_sql(cur: Any, process_id: int, *, with_lock: bool = False) -> dict[str, Any] | None:
+    lock_hint = " WITH (UPDLOCK, HOLDLOCK)" if with_lock else ""
+    cur.execute(
+        f"SELECT {_SQL_SELECT_LIST} FROM dbo.[过程失效]{lock_hint} WHERE [过程ID] = %s",
+        (int(process_id),),
+    )
+    cols = _qms_sql.cursor_columns(cur) or list(_SQL_ALLOWED_SELECT_COLUMNS)
+    raw = cur.fetchone()
+    if raw is None:
+        return None
+    extra = cur.fetchone()
+    if extra is not None:
+        raise RuntimeError(f"Unexpected duplicate rows returned for 过程ID={process_id}")
+    return _convert_process_db_row(raw, cols)
+
+
+def _verify_snapshot_match(
+    *,
+    process_id: int,
+    before_row: dict[str, Any],
+    expected_snapshot: dict[str, Any],
+) -> None:
+    if not expected_snapshot:
+        raise AdapterError("INVALID_ARG", f"Empty expected_before snapshot for 过程ID={process_id}.")
+    for snap_col, expected_val in expected_snapshot.items():
+        if snap_col not in _SQL_ALLOWED_SELECT_SET:
+            raise AdapterError(
+                "COLUMN_NOT_ALLOWED",
+                f"Snapshot column {snap_col!r} is not in the SQL SELECT allowlist.",
+            )
+        actual_norm = _ps_normalize_snapshot_val(snap_col, before_row.get(snap_col))
+        expected_norm = _ps_normalize_snapshot_val(snap_col, expected_val)
+        if actual_norm != expected_norm:
+            raise AdapterError(
+                "PREVIEW_MISMATCH",
+                f"Concurrent modification detected on 过程ID={process_id} column {snap_col!r}: "
+                "please re-run dry-run preview before committing.",
+                details={
+                    "process_id": process_id,
+                    "column": snap_col,
+                    "expected": expected_norm,
+                    "actual": actual_norm,
+                },
+            )
+
+
+def _resolve_pytds_config(payload: dict[str, Any], db_config: Any) -> Any:
+    if db_config is not None:
+        return db_config
+    cfg_override = str(payload.get("config") or "").strip()
+    try:
+        return _qms_sql.load_qms_db_config(
+            config_path=cfg_override,
+            default_database="NUVOSQL",
+            use_config_database=False,
+            prefer_readonly=False,
+            allowed_databases=("NUVOSQL",),
+            allow_env_fallback=True,
+        )
+    except ValueError as exc:
+        raise AdapterError("QMS_DB_UNCONFIGURED", str(exc)) from exc
+
+
+def _resolve_pytds_audit_path(payload: dict[str, Any]) -> str:
+    explicit = str(payload.get("audit_log_path") or "").strip()
+    return _qms_sql.resolve_qms_audit_log_path(
+        "process-write-audit.jsonl",
+        explicit_path=explicit,
+        env_keys=("NUVO_QMS_PROCESS_AUDIT_LOG", "NUVO_QMS_AUDIT_LOG"),
+    )
+
+
+def _invoke_sql_lookup_process(
+    cfg: Any,
+    payload: dict[str, Any],
+    *,
+    connector: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    process_id_val = payload.get("process_id")
+    process_ids_val = payload.get("process_ids")
+    date_from = str(payload.get("date_from") or "").strip()
+    date_to_next = str(payload.get("date_to_next") or "").strip()
+    line = str(payload.get("line") or "").strip()
+    model = str(payload.get("model") or "").strip()
+    category = str(payload.get("category") or "").strip()
+    unrepaired_only = bool(payload.get("unrepaired_only", False))
+    try:
+        limit = int(payload.get("limit", 20))
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(50, limit))
+
+    where_clauses = ["1 = 1"]
+    params: list[Any] = []
+    if process_id_val is not None:
+        lookup_pid = _parse_single_positive_int_id(process_id_val, field_label="process_id")
+        where_clauses.append("[过程ID] = %s")
+        params.append(lookup_pid)
+    if process_ids_val is not None:
+        lookup_ids = _parse_positive_int_id_list(process_ids_val, field_label="lookup process_ids")
+        if not lookup_ids or len(lookup_ids) > MAX_BATCH_ROWS:
+            raise AdapterError("INVALID_ARG", "lookup process_ids must contain 1 to 20 positive integers.")
+        placeholders = ", ".join("%s" for _ in lookup_ids)
+        where_clauses.append(f"[过程ID] IN ({placeholders})")
+        params.extend(lookup_ids)
+    if date_from:
+        where_clauses.append("[生产日期] >= %s")
+        params.append(_coerce_process_sql_param("datetime", date_from, "@dateFrom"))
+    if date_to_next:
+        where_clauses.append("[生产日期] < %s")
+        params.append(_coerce_process_sql_param("datetime", date_to_next, "@dateToNext"))
+    if line:
+        where_clauses.append("[班组] = %s")
+        params.append(line)
+    if model:
+        where_clauses.append("CHARINDEX(%s, [产品型号]) > 0")
+        params.append(model)
+    if category:
+        where_clauses.append("[失效类别] = %s")
+        params.append(category)
+    if unrepaired_only:
+        where_clauses.append("ISNULL([修理记录], 0) = 0 AND ISNULL([交检缺陷数], 0) > 0")
+
+    sql = (
+        f"SELECT TOP {limit} {_SQL_SELECT_LIST} FROM dbo.[过程失效] "
+        f"WHERE {' AND '.join(where_clauses)} ORDER BY [过程ID] DESC"
+    )
+    conn = _qms_sql.connect_qms_sql(
+        cfg,
+        readonly=True,
+        timeout=30,
+        login_timeout=10,
+        app_name="nuvo-qms-process",
+        connector=connector,
+    )
+    try:
+        cur = conn.cursor()
+        try:
+            if params:
+                cur.execute(sql, tuple(params))
+            else:
+                cur.execute(sql)
+            cols = _qms_sql.cursor_columns(cur) or list(_SQL_ALLOWED_SELECT_COLUMNS)
+            rows = [_convert_process_db_row(r, cols) for r in cur.fetchall()]
+        finally:
+            close_cur = getattr(cur, "close", None)
+            if callable(close_cur):
+                close_cur()
+        return {"ok": True, "action": "lookup", "count": len(rows), "rows": rows}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _invoke_sql_create_process(
+    cfg: Any,
+    payload: dict[str, Any],
+    audit_path: str,
+    *,
+    connector: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    do_commit = bool(payload.get("commit", False))
+    operator = str(payload.get("operator") or "")
+    note = str(payload.get("note") or "")
+    caller_obj = payload.get("caller") if isinstance(payload.get("caller"), dict) else {}
+    raw_rows = payload.get("rows")
+    if raw_rows is None or not isinstance(raw_rows, list):
+        raise AdapterError("INVALID_ARG", "Payload rows is required for create.")
+    if len(raw_rows) < 1 or len(raw_rows) > MAX_BATCH_ROWS:
+        raise AdapterError(
+            "INVALID_ARG",
+            f"Batch size must be between 1 and {MAX_BATCH_ROWS} rows, got {len(raw_rows)}.",
+        )
+
+    validated_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            raise AdapterError("INVALID_ARG", "Each row in create payload must be an object.")
+        col_map: dict[str, Any] = {}
+        for col_name, col_val in row.items():
+            if col_name not in _SQL_ALLOWED_INSERT_COLUMNS:
+                raise AdapterError(
+                    "COLUMN_NOT_ALLOWED",
+                    f"Column {col_name!r} is not in the SQL INSERT allowlist.",
+                    details={"column": col_name},
+                )
+            col_map[col_name] = col_val
+        if not col_map:
+            raise AdapterError("INVALID_ARG", "Each row in create payload must contain at least one allowed column.")
+        validated_rows.append(col_map)
+
+    for attempt in range(1, _SQL_MAX_DEADLOCK_ATTEMPTS + 1):
+        conn = None
+        committed = False
+        should_retry = False
+        try:
+            conn = _qms_sql.connect_qms_sql(
+                cfg,
+                readonly=False,
+                timeout=30,
+                login_timeout=10,
+                app_name="nuvo-qms-process",
+                connector=connector,
+            )
+            cur = conn.cursor()
+            cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            cur.execute("SELECT ISNULL(MAX([过程ID]), 0) + 1 FROM dbo.[过程失效] WITH (TABLOCKX, HOLDLOCK)")
+            scalar_row = cur.fetchone()
+            if scalar_row is None:
+                raise RuntimeError("Failed to allocate next 过程ID.")
+            next_id = int(next(iter(scalar_row.values())) if isinstance(scalar_row, dict) else scalar_row[0])
+
+            now_dt = datetime.now().replace(microsecond=0)  # noqa: DTZ005
+            inserted_ids: list[int] = []
+            inserted_rows: list[dict[str, Any]] = []
+
+            for col_map in validated_rows:
+                proc_id = next_id
+                next_id += 1
+                cols_sql = ["[过程ID]", "[录入日期]"]
+                params: list[Any] = [proc_id, now_dt]
+                for idx, (col_name, col_val) in enumerate(col_map.items()):
+                    if col_name not in _SQL_ALLOWED_INSERT_COLUMNS:
+                        raise AdapterError(
+                            "COLUMN_NOT_ALLOWED",
+                            f"Column {col_name!r} failed INSERT allowlist verification.",
+                        )
+                    cols_sql.append(f"[{col_name}]")
+                    params.append(
+                        _coerce_process_sql_param(_SQL_ALLOWED_INSERT_COLUMNS[col_name], col_val, f"@p{idx}")
+                    )
+                placeholders = ", ".join("%s" for _ in cols_sql)
+                cur.execute(
+                    f"INSERT INTO dbo.[过程失效] ({', '.join(cols_sql)}) VALUES ({placeholders})",
+                    tuple(params),
+                )
+                affected = int(getattr(cur, "rowcount", -1))
+                if affected != 1:
+                    raise AdapterError(
+                        "ROWCOUNT_MISMATCH",
+                        f"Expected INSERT @@ROWCOUNT = 1 for 过程ID={proc_id}, got {affected}.",
+                    )
+                read_back = _read_process_row_sql(cur, proc_id)
+                if read_back is None:
+                    raise AdapterError(
+                        "POST_INSERT_READ_FAILED",
+                        f"Inserted row 过程ID={proc_id} could not be read back.",
+                    )
+                inserted_ids.append(proc_id)
+                inserted_rows.append(read_back)
+
+            audit_warning = ""
+            audit_written = False
+            if do_commit:
+                conn.commit()
+                committed = True
+                audit_res = _qms_sql.append_qms_audit_log(
+                    audit_path,
+                    {
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "action": "qms_process_create",
+                        "operator": operator,
+                        "caller": caller_obj,
+                        "note": note,
+                        "process_ids": inserted_ids,
+                        "row_count": len(inserted_ids),
+                        "rows": inserted_rows,
+                    },
+                )
+                audit_written = bool(audit_res["written"])
+                if not audit_written:
+                    audit_warning = (
+                        f"Committed to NUVOSQL successfully, but failed to append audit log: {audit_res['warning']}"
+                    )
+            else:
+                conn.rollback()
+
+            out_payload: dict[str, Any] = {
+                "ok": True,
+                "action": "create",
+                "mode": "commit" if do_commit else "dry_run",
+                "committed": do_commit,
+                "audit_log_written": audit_written,
+                "process_ids": inserted_ids,
+                "row_count": len(inserted_ids),
+                "rows": inserted_rows,
+                "audit_log": audit_path if do_commit else "",
+            }
+            if attempt > 1:
+                out_payload["deadlock_retries"] = attempt - 1
+            if audit_warning:
+                out_payload["audit_warning"] = audit_warning
+            return out_payload
+        except AdapterError:
+            if not committed and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            if not committed and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if not committed and attempt < _SQL_MAX_DEADLOCK_ATTEMPTS and _qms_sql.is_sql_deadlock(exc):
+                should_retry = True
+            else:
+                raise AdapterError(
+                    "QMS_SQL_ERROR",
+                    str(exc),
+                    details={"attempts": attempt, "deadlock_retries": attempt - 1},
+                ) from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if should_retry:
+            time.sleep(_SQL_RETRY_DELAYS_SEC[attempt - 1] + random.uniform(0.0, 0.15))
+    raise AdapterError("QMS_SQL_ERROR", "Exhausted deadlock retry attempts during create.")
+
+
+def _invoke_sql_repair_process(
+    cfg: Any,
+    payload: dict[str, Any],
+    audit_path: str,
+    *,
+    connector: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    do_commit = bool(payload.get("commit", False))
+    process_id_val = payload.get("process_id")
+    process_ids_val = payload.get("process_ids")
+    operator = str(payload.get("operator") or "")
+    note = str(payload.get("note") or "")
+    caller_obj = payload.get("caller") if isinstance(payload.get("caller"), dict) else {}
+    updates_obj = payload.get("updates")
+    expected_before_obj = payload.get("expected_before")
+    expected_before_by_id_obj = payload.get("expected_before_by_id")
+
+    is_batch = process_ids_val is not None
+    if is_batch and process_id_val is not None:
+        raise AdapterError("INVALID_ARG", "Payload must specify either process_id or process_ids, not both.")
+
+    update_pairs: dict[str, Any] = {}
+    if isinstance(updates_obj, dict):
+        for col_name, col_val in updates_obj.items():
+            if col_name not in _SQL_ALLOWED_REPAIR_COLUMNS:
+                raise AdapterError(
+                    "COLUMN_NOT_ALLOWED",
+                    f"Column {col_name!r} is not in the SQL repair allowlist.",
+                    details={"column": col_name},
+                )
+            update_pairs[col_name] = col_val
+    if not update_pairs:
+        raise AdapterError("INVALID_ARG", "Payload updates must contain at least one allowed repair column.")
+
+    if is_batch:
+        batch_ids = _parse_positive_int_id_list(process_ids_val, field_label="process_ids")
+        if len(batch_ids) != len(process_ids_val):
+            raise AdapterError("INVALID_ARG", "Duplicate process_id in process_ids.")
+        if not batch_ids or len(batch_ids) > MAX_BATCH_ROWS:
+            raise AdapterError("INVALID_ARG", f"process_ids must contain 1 to {MAX_BATCH_ROWS} unique positive integers.")
+        batch_ids.sort()
+        if do_commit and not isinstance(expected_before_by_id_obj, dict):
+            raise AdapterError("INVALID_ARG", "Batch commit repair requires expected_before_by_id snapshot map.")
+
+        for attempt in range(1, _SQL_MAX_DEADLOCK_ATTEMPTS + 1):
+            conn = None
+            committed = False
+            should_retry = False
+            try:
+                conn = _qms_sql.connect_qms_sql(
+                    cfg,
+                    readonly=False,
+                    timeout=30,
+                    login_timeout=10,
+                    app_name="nuvo-qms-process",
+                    connector=connector,
+                )
+                cur = conn.cursor()
+                cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                before_by_id: dict[str, dict[str, Any]] = {}
+                after_by_id: dict[str, dict[str, Any]] = {}
+                rows_out: list[dict[str, Any]] = []
+
+                for pid_item in batch_ids:
+                    pid_str = str(pid_item)
+                    before_row = _read_process_row_sql(cur, pid_item, with_lock=True)
+                    if before_row is None:
+                        raise AdapterError(
+                            "PROCESS_RECORD_NOT_FOUND",
+                            f"No row found in dbo.[过程失效] for 过程ID={pid_item}.",
+                            details={"process_id": pid_item},
+                        )
+                    snap_for_id = expected_before_by_id_obj.get(pid_str) if isinstance(expected_before_by_id_obj, dict) else None
+                    if do_commit and not isinstance(snap_for_id, dict):
+                        raise AdapterError("INVALID_ARG", f"Missing expected_before_by_id entry for 过程ID={pid_item}.")
+                    if isinstance(snap_for_id, dict):
+                        _verify_snapshot_match(
+                            process_id=pid_item,
+                            before_row=before_row,
+                            expected_snapshot=snap_for_id,
+                        )
+
+                    set_clauses: list[str] = []
+                    params: list[Any] = []
+                    for idx, (col_name, col_val) in enumerate(update_pairs.items()):
+                        if col_name not in _SQL_ALLOWED_REPAIR_COLUMNS:
+                            raise AdapterError(
+                                "COLUMN_NOT_ALLOWED",
+                                f"Column {col_name!r} failed repair allowlist verification.",
+                            )
+                        set_clauses.append(f"[{col_name}] = %s")
+                        params.append(
+                            _coerce_process_sql_param(_SQL_ALLOWED_REPAIR_COLUMNS[col_name], col_val, f"@p{idx}")
+                        )
+                    params.append(pid_item)
+                    cur.execute(
+                        f"UPDATE dbo.[过程失效] SET {', '.join(set_clauses)} WHERE [过程ID] = %s",
+                        tuple(params),
+                    )
+                    affected = int(getattr(cur, "rowcount", -1))
+                    if affected != 1:
+                        raise AdapterError(
+                            "ROWCOUNT_MISMATCH",
+                            f"Expected UPDATE @@ROWCOUNT = 1 for 过程ID={pid_item}, got {affected}.",
+                            details={"process_id": pid_item, "rowcount": affected},
+                        )
+                    after_row = _read_process_row_sql(cur, pid_item)
+                    if after_row is None:
+                        raise AdapterError(
+                            "POST_UPDATE_READ_FAILED",
+                            f"Row 过程ID={pid_item} disappeared after UPDATE.",
+                        )
+                    before_subset = {c: before_row.get(c) for c in update_pairs}
+                    after_subset = {c: after_row.get(c) for c in update_pairs}
+                    diff_list = [
+                        {"column": c, "before": before_row.get(c), "after": after_row.get(c)}
+                        for c in update_pairs
+                    ]
+                    before_by_id[pid_str] = before_subset
+                    after_by_id[pid_str] = after_subset
+                    rows_out.append(
+                        {
+                            "process_id": pid_item,
+                            "rowcount": affected,
+                            "before": before_subset,
+                            "after": after_subset,
+                            "diff": diff_list,
+                        }
+                    )
+
+                audit_warning = ""
+                audit_written = False
+                if do_commit:
+                    conn.commit()
+                    committed = True
+                    audit_res = _qms_sql.append_qms_audit_log(
+                        audit_path,
+                        {
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "action": "qms_process_repair_batch",
+                            "process_ids": batch_ids,
+                            "operator": operator,
+                            "caller": caller_obj,
+                            "note": note,
+                            "changed_columns": list(update_pairs.keys()),
+                            "before_by_id": before_by_id,
+                            "after_by_id": after_by_id,
+                        },
+                    )
+                    audit_written = bool(audit_res["written"])
+                    if not audit_written:
+                        audit_warning = (
+                            f"Committed batch to NUVOSQL successfully, but failed to append audit log: {audit_res['warning']}"
+                        )
+                else:
+                    conn.rollback()
+
+                out_payload: dict[str, Any] = {
+                    "ok": True,
+                    "action": "repair",
+                    "mode": "commit" if do_commit else "dry_run",
+                    "committed": do_commit,
+                    "audit_log_written": audit_written,
+                    "process_ids": batch_ids,
+                    "row_count": len(batch_ids),
+                    "rows": rows_out,
+                    "audit_log": audit_path if do_commit else "",
+                }
+                if attempt > 1:
+                    out_payload["deadlock_retries"] = attempt - 1
+                if audit_warning:
+                    out_payload["audit_warning"] = audit_warning
+                return out_payload
+            except AdapterError:
+                if not committed and conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
+            except Exception as exc:
+                if not committed and conn is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                if not committed and attempt < _SQL_MAX_DEADLOCK_ATTEMPTS and _qms_sql.is_sql_deadlock(exc):
+                    should_retry = True
+                else:
+                    raise AdapterError(
+                        "QMS_SQL_ERROR",
+                        str(exc),
+                        details={"attempts": attempt, "deadlock_retries": attempt - 1},
+                    ) from exc
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            if should_retry:
+                time.sleep(_SQL_RETRY_DELAYS_SEC[attempt - 1] + random.uniform(0.0, 0.15))
+        raise AdapterError("QMS_SQL_ERROR", "Exhausted deadlock retry attempts during batch repair.")
+
+    proc_id = _parse_single_positive_int_id(process_id_val, field_label="process_id")
+    if do_commit and not isinstance(expected_before_obj, dict):
+        raise AdapterError(
+            "INVALID_ARG",
+            "Commit repair requires expected_before snapshot for in-transaction TOCTOU verification.",
+        )
+
+    for attempt in range(1, _SQL_MAX_DEADLOCK_ATTEMPTS + 1):
+        conn = None
+        committed = False
+        should_retry = False
+        try:
+            conn = _qms_sql.connect_qms_sql(
+                cfg,
+                readonly=False,
+                timeout=30,
+                login_timeout=10,
+                app_name="nuvo-qms-process",
+                connector=connector,
+            )
+            cur = conn.cursor()
+            cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            before_row = _read_process_row_sql(cur, proc_id, with_lock=True)
+            if before_row is None:
+                raise AdapterError(
+                    "PROCESS_RECORD_NOT_FOUND",
+                    f"No row found in dbo.[过程失效] for 过程ID={proc_id}.",
+                    details={"process_id": proc_id},
+                )
+            if isinstance(expected_before_obj, dict):
+                _verify_snapshot_match(
+                    process_id=proc_id,
+                    before_row=before_row,
+                    expected_snapshot=expected_before_obj,
+                )
+
+            set_clauses = []
+            params = []
+            for idx, (col_name, col_val) in enumerate(update_pairs.items()):
+                if col_name not in _SQL_ALLOWED_REPAIR_COLUMNS:
+                    raise AdapterError(
+                        "COLUMN_NOT_ALLOWED",
+                        f"Column {col_name!r} failed repair allowlist verification.",
+                    )
+                set_clauses.append(f"[{col_name}] = %s")
+                params.append(
+                    _coerce_process_sql_param(_SQL_ALLOWED_REPAIR_COLUMNS[col_name], col_val, f"@p{idx}")
+                )
+            params.append(proc_id)
+            cur.execute(
+                f"UPDATE dbo.[过程失效] SET {', '.join(set_clauses)} WHERE [过程ID] = %s",
+                tuple(params),
+            )
+            affected = int(getattr(cur, "rowcount", -1))
+            if affected != 1:
+                raise AdapterError(
+                    "ROWCOUNT_MISMATCH",
+                    f"Expected UPDATE @@ROWCOUNT = 1 for 过程ID={proc_id}, got {affected}.",
+                    details={"process_id": proc_id, "rowcount": affected},
+                )
+            after_row = _read_process_row_sql(cur, proc_id)
+            if after_row is None:
+                raise AdapterError(
+                    "POST_UPDATE_READ_FAILED",
+                    f"Row 过程ID={proc_id} disappeared after UPDATE.",
+                )
+
+            before_subset = {c: before_row.get(c) for c in update_pairs}
+            after_subset = {c: after_row.get(c) for c in update_pairs}
+            diff_list = [
+                {"column": c, "before": before_row.get(c), "after": after_row.get(c)}
+                for c in update_pairs
+            ]
+            audit_warning = ""
+            audit_written = False
+            if do_commit:
+                conn.commit()
+                committed = True
+                audit_res = _qms_sql.append_qms_audit_log(
+                    audit_path,
+                    {
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "action": "qms_process_repair",
+                        "process_id": proc_id,
+                        "operator": operator,
+                        "caller": caller_obj,
+                        "note": note,
+                        "changed_columns": list(update_pairs.keys()),
+                        "before": before_subset,
+                        "after": after_subset,
+                    },
+                )
+                audit_written = bool(audit_res["written"])
+                if not audit_written:
+                    audit_warning = (
+                        f"Committed to NUVOSQL successfully, but failed to append audit log: {audit_res['warning']}"
+                    )
+            else:
+                conn.rollback()
+
+            out_payload = {
+                "ok": True,
+                "action": "repair",
+                "mode": "commit" if do_commit else "dry_run",
+                "committed": do_commit,
+                "audit_log_written": audit_written,
+                "process_id": proc_id,
+                "rowcount": affected,
+                "before": before_subset,
+                "after": after_subset,
+                "before_row": before_row,
+                "after_row": after_row,
+                "diff": diff_list,
+                "audit_log": audit_path if do_commit else "",
+            }
+            if attempt > 1:
+                out_payload["deadlock_retries"] = attempt - 1
+            if audit_warning:
+                out_payload["audit_warning"] = audit_warning
+            return out_payload
+        except AdapterError:
+            if not committed and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            if not committed and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if not committed and attempt < _SQL_MAX_DEADLOCK_ATTEMPTS and _qms_sql.is_sql_deadlock(exc):
+                should_retry = True
+            else:
+                raise AdapterError(
+                    "QMS_SQL_ERROR",
+                    str(exc),
+                    details={"attempts": attempt, "deadlock_retries": attempt - 1},
+                ) from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if should_retry:
+            time.sleep(_SQL_RETRY_DELAYS_SEC[attempt - 1] + random.uniform(0.0, 0.15))
+    raise AdapterError("QMS_SQL_ERROR", "Exhausted deadlock retry attempts during repair.")
+
+
+def _invoke_python_sql(
+    payload: dict[str, Any],
+    *,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
+) -> dict[str, Any]:
+    cfg = _resolve_pytds_config(payload, db_config)
+    audit_path = _resolve_pytds_audit_path(payload)
+    action = str(payload.get("action") or "")
+    if action == "lookup":
+        return _invoke_sql_lookup_process(cfg, payload, connector=connector)
+    if action == "create":
+        return _invoke_sql_create_process(cfg, payload, audit_path, connector=connector)
+    if action == "repair":
+        return _invoke_sql_repair_process(cfg, payload, audit_path, connector=connector)
+    raise AdapterError("UNKNOWN_ACTION", f"Unsupported action {action!r}.")
+
+
+def _invoke_ps(
+    payload: dict[str, Any],
+    *,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
+) -> dict[str, Any]:
     req = dict(payload)
     cfg = _qms_db_config_path()
     if cfg and "config" not in req:
@@ -1286,6 +2253,21 @@ def _invoke_ps(payload: dict[str, Any]) -> dict[str, Any]:
     audit = _qms_audit_log_path()
     if audit and "audit_log_path" not in req:
         req["audit_log_path"] = audit
+
+    raw_backend = str(os.environ.get("NUVO_QMS_SQL_BACKEND") or "auto").strip().lower() or "auto"
+    if raw_backend not in _qms_sql.VALID_BACKENDS:
+        raise ValueError(
+            f"Invalid NUVO_QMS_SQL_BACKEND={raw_backend!r}; expected one of 'auto', 'python', 'ps1'."
+        )
+    custom_ps_script = str(os.environ.get("NUVO_QMS_PROCESS_EXEC_SCRIPT") or "").strip()
+    if not custom_ps_script or connector is not None or raw_backend == "python":
+        backend = _qms_sql.resolve_sql_backend(connector=connector)
+        if backend == "python":
+            return _invoke_python_sql(req, connector=connector, db_config=db_config)
+
+    script = _ps_exec_script()
+    if not script.exists():
+        raise AdapterError("QMS_SCRIPT_MISSING", f"qms_process_exec.ps1 not found at {script}")
     rc, out, err = run_powershell_stdin(script, req)
     return parse_framed_ps_json(out, err, rc)
 
@@ -1300,6 +2282,8 @@ def lookup_process_rows(
     category: str = "",
     unrepaired_only: bool = False,
     limit: int = 20,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
 ) -> list[dict[str, Any]]:
     date_to_next = ""
     if date_to:
@@ -1317,7 +2301,11 @@ def lookup_process_rows(
         "unrepaired_only": unrepaired_only,
         "limit": limit,
     }
-    res = _invoke_ps(payload)
+    res = (
+        _invoke_ps(payload)
+        if connector is None and db_config is None
+        else _invoke_ps(payload, connector=connector, db_config=db_config)
+    )
     rows = res.get("rows")
     if isinstance(rows, dict):
         rows = [rows]
@@ -1326,14 +2314,23 @@ def lookup_process_rows(
     return rows
 
 
-def lookup_process_rows_batch(process_ids: list[int]) -> list[dict[str, Any]]:
-    """Fetch up to 20 rows by exact 过程IDs in a single PowerShell/SQL roundtrip."""
+def lookup_process_rows_batch(
+    process_ids: list[int],
+    *,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
+) -> list[dict[str, Any]]:
+    """Fetch up to 20 rows by exact 过程IDs in a single SQL roundtrip."""
     payload: dict[str, Any] = {
         "action": "lookup",
         "process_ids": process_ids,
         "limit": max(1, min(MAX_BATCH_ROWS, len(process_ids))),
     }
-    res = _invoke_ps(payload)
+    res = (
+        _invoke_ps(payload)
+        if connector is None and db_config is None
+        else _invoke_ps(payload, connector=connector, db_config=db_config)
+    )
     rows = res.get("rows")
     if isinstance(rows, dict):
         rows = [rows]
@@ -1349,6 +2346,8 @@ def execute_process_create(
     caller: dict[str, Any],
     note: str,
     commit: bool,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
 ) -> dict[str, Any]:
     payload = {
         "action": "create",
@@ -1361,7 +2360,11 @@ def execute_process_create(
         "note": note,
         "rows": rows,
     }
-    return _invoke_ps(payload)
+    return (
+        _invoke_ps(payload)
+        if connector is None and db_config is None
+        else _invoke_ps(payload, connector=connector, db_config=db_config)
+    )
 
 
 def execute_process_repair(
@@ -1373,6 +2376,8 @@ def execute_process_repair(
     caller: dict[str, Any],
     note: str,
     commit: bool,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "action": "repair",
@@ -1388,7 +2393,11 @@ def execute_process_repair(
     }
     if expected_before is not None:
         payload["expected_before"] = expected_before
-    return _invoke_ps(payload)
+    return (
+        _invoke_ps(payload)
+        if connector is None and db_config is None
+        else _invoke_ps(payload, connector=connector, db_config=db_config)
+    )
 
 
 def execute_process_repair_batch(
@@ -1400,6 +2409,8 @@ def execute_process_repair_batch(
     caller: dict[str, Any],
     note: str,
     commit: bool,
+    connector: Callable[..., Any] | None = None,
+    db_config: Any = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "action": "repair",
@@ -1414,7 +2425,11 @@ def execute_process_repair_batch(
         "updates": updates,
         "expected_before_by_id": expected_before_by_id,
     }
-    return _invoke_ps(payload)
+    return (
+        _invoke_ps(payload)
+        if connector is None and db_config is None
+        else _invoke_ps(payload, connector=connector, db_config=db_config)
+    )
 
 
 def _resolve_action(req: dict[str, Any]) -> str:

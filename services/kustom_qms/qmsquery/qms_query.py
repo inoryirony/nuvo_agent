@@ -101,8 +101,144 @@ def _decode_ps_output(raw):
         return raw.decode("gbk", "replace")
 
 
-def run_sql(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90, exec_script=None):
+def _load_qms_sql_mod():
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+    if os.path.isdir(os.path.join(repo_root, "adapters", "qms")) and repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from adapters.qms import _qms_sql
+    except ImportError:
+        return None
+    return _qms_sql
+
+
+def _run_sql_python(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90, *, config_path=None, connector=None, db_config=None):
+    sql_mod = _load_qms_sql_mod()
+    if sql_mod is None:
+        raise RuntimeError("Python pytds backend helper adapters.qms._qms_sql is unavailable.")
+    if db_config is None:
+        cfg = sql_mod.load_qms_db_config(
+            config_path=str(config_path or ""),
+            prefer_readonly=True,
+            use_config_database=True,
+            allowed_databases=None,
+            allow_env_fallback=False,
+            allow_env_db_override=False,
+            default_config_path=resolve_qms_path("qms-db.json", prefer_parent_if_exists=True),
+        )
+    else:
+        cfg = db_config
+    conn = sql_mod.connect_qms_sql(
+        cfg,
+        readonly=True,
+        timeout=int(timeout),
+        login_timeout=8,
+        app_name="qms-query",
+        as_dict=False,
+        connector=connector,
+    )
+    results = []
+    limit = max(0, int(max_rows))
+    try:
+        for job_id, sql in jobs:
+            t0 = time.monotonic()
+            res = {"id": str(job_id), "ok": False}
+            cur = None
+            conn_broken = False
+            try:
+                sql_str = str(sql)
+                sql_mod.validate_readonly_sql(sql_str)
+                if conn is None:
+                    conn = sql_mod.connect_qms_sql(
+                        cfg,
+                        readonly=True,
+                        timeout=int(timeout),
+                        login_timeout=8,
+                        app_name="qms-query",
+                        as_dict=False,
+                        connector=connector,
+                    )
+                cur = conn.cursor()
+                cur.execute(sql_str)
+                cols = sql_mod.cursor_columns(cur)
+                rows = []
+                trunc = False
+                while True:
+                    raw_row = cur.fetchone()
+                    if raw_row is None:
+                        break
+                    if len(rows) >= limit:
+                        trunc = True
+                        cancel = getattr(cur, "cancel", None)
+                        if callable(cancel):
+                            try:
+                                cancel()
+                            except Exception:
+                                conn_broken = True
+                        break
+                    vals = sql_mod.row_to_list(raw_row, cols)
+                    rows.append([
+                        sql_mod.serialize_sql_value(
+                            v,
+                            date_fmt="%Y-%m-%d %H:%M:%S",
+                            strip_str=False,
+                            bool_as_int=False,
+                        )
+                        for v in vals
+                    ])
+                res["cols"] = cols
+                res["rows"] = rows
+                res["n"] = len(rows)
+                res["truncated"] = trunc
+                res["ok"] = True
+            except Exception as exc:
+                res["error"] = re.sub(r"[\r\n\t]+", " ", str(exc))
+            finally:
+                if cur is not None:
+                    close_cur = getattr(cur, "close", None)
+                    if callable(close_cur):
+                        try:
+                            close_cur()
+                        except Exception:
+                            pass
+                if conn_broken and conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+            res["ms"] = int((time.monotonic() - t0) * 1000)
+            results.append(res)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return results
+
+
+def run_sql(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90, exec_script=None, *, connector=None, config_path=None, db_config=None):
     """jobs = [(id, sql), ...] → [{id, ok, ms, cols, rows} | {id, ok: False, ms, error}]"""
+    raw_backend = (os.environ.get("NUVO_QMS_SQL_BACKEND") or "auto").strip().lower() or "auto"
+    sql_mod = _load_qms_sql_mod()
+    valid_backends = sql_mod.VALID_BACKENDS if sql_mod is not None else frozenset({"auto", "python", "ps1"})
+    if raw_backend not in valid_backends:
+        raise ValueError(f"Invalid NUVO_QMS_SQL_BACKEND={raw_backend!r}; expected 'auto', 'python', or 'ps1'.")
+    if exec_script is None or connector is not None or raw_backend == "python":
+        if sql_mod is not None:
+            backend = sql_mod.resolve_sql_backend(connector=connector, prefer_readonly=True)
+            if backend == "python":
+                return _run_sql_python(
+                    jobs,
+                    max_rows=max_rows,
+                    timeout=timeout,
+                    config_path=config_path,
+                    connector=connector,
+                    db_config=db_config,
+                )
+        elif raw_backend == "python":
+            raise RuntimeError("NUVO_QMS_SQL_BACKEND=python requires adapters.qms._qms_sql and python-tds (pytds).")
     script = str(EXEC if exec_script is None else exec_script)
     env = winps_env()
     if not any(k.lower() == "nuvo_qms_db_config" and (env.get(k) or "").strip() for k in env):
