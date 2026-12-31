@@ -29,7 +29,7 @@ if ([string]::IsNullOrWhiteSpace($funnelUrl)) {
 
 function Stop-MeetingWebIngest {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.Name -like 'python*' -and $_.CommandLine -like '*workflows.aide.meeting.web_ingest*'
+        $_.Name -like 'python*' -and ($_.CommandLine -like '*packages.meeting.web_ingest*' -or $_.CommandLine -like '*workflows.aide.meeting.web_ingest*')
     } | ForEach-Object {
         try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
     }
@@ -97,7 +97,7 @@ try {
         $webErr = Join-Path $logs 'meeting-web-ingest.err.log'
         Start-Process -FilePath $py `
             -ArgumentList @(
-                '-X', 'utf8', '-m', 'workflows.aide.meeting.web_ingest',
+                '-X', 'utf8', '-m', 'packages.meeting.web_ingest',
                 '--state-dir', $root,
                 '--models-dir', (Join-Path $root 'meeting-models'),
                 '--host', '127.0.0.1',
