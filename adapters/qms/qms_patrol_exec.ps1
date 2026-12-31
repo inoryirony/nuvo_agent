@@ -473,12 +473,12 @@ if ($action -eq "update_models") {
         if ($null -ne $rawNewModels) {
             $newModels = @($rawNewModels | ForEach-Object { [string]$_ })
         }
-        if ($newModels.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($newModel)) {
+        if (@($newModels).Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($newModel)) {
             $newModels = @($newModel, $newModel, $newModel, $newModel)
         }
-        if ($newModels.Count -eq 1) { $newModels = @($newModels[0], $newModels[0], $newModels[0], $newModels[0]) }
-        while ($newModels.Count -lt 4) { $newModels += "" }
-        if ($newModels.Count -ne 4) {
+        if (@($newModels).Count -eq 1) { $newModels = @($newModels[0], $newModels[0], $newModels[0], $newModels[0]) }
+        while (@($newModels).Count -lt 4) { $newModels += "" }
+        if (@($newModels).Count -ne 4) {
             Fail-Json -Code "INVALID_ARG" -Message "models must resolve to exactly 4 slots."
         }
     }
@@ -499,9 +499,10 @@ if ($action -eq "update_models") {
     $verifyDateStr = [string](Get-PropValue $req "verify_date" "")
 
     $rawItemOverrides = Get-PropValue $req "item_overrides" $null
-    $itemOverrides = if ($null -eq $rawItemOverrides) { @() } else { @($rawItemOverrides) }
+    $itemOverrides = @()
+    if ($null -ne $rawItemOverrides) { $itemOverrides = @($rawItemOverrides) }
 
-    $hasAnyUpdate = $hasModels -or $hasAnomaly -or $hasDeptOpinion -or $hasDeptSigner -or $hasDeptSignDate -or $hasVerifyResult -or $hasVerifySigner -or $hasVerifyDate -or ($itemOverrides.Count -gt 0)
+    $hasAnyUpdate = $hasModels -or $hasAnomaly -or $hasDeptOpinion -or $hasDeptSigner -or $hasDeptSignDate -or $hasVerifyResult -or $hasVerifySigner -or $hasVerifyDate -or (@($itemOverrides).Count -gt 0)
     if (-not $hasAnyUpdate) {
         Fail-Json -Code "INVALID_ARG" -Message "At least one field to update is required."
     }
@@ -632,8 +633,8 @@ if ($action -eq "update_models") {
                 $changes["verify_date"] = [ordered]@{ old = $oldVerifyDate; new = $newVdStr }
                 $updatedFields.Add("verify_date")
             }
-            if ($itemOverrides.Count -gt 0) {
-                $changes["item_overrides"] = [ordered]@{ count = $itemOverrides.Count; items = $itemOverrides }
+            if (@($itemOverrides).Count -gt 0) {
+                $changes["item_overrides"] = [ordered]@{ count = @($itemOverrides).Count; items = @($itemOverrides) }
                 $updatedFields.Add("item_overrides")
             }
             $effectiveNewModels = if ($hasModels) { $newModels } else { $oldModels }
@@ -714,7 +715,7 @@ if ($action -eq "update_models") {
                 $cmdU.Dispose()
             }
 
-            $needsXlsUpdate = $hasModels -or $hasDeptOpinion -or $hasDeptSigner -or $hasDeptSignDate -or $hasVerifyResult -or $hasVerifySigner -or $hasVerifyDate -or ($itemOverrides.Count -gt 0)
+            $needsXlsUpdate = $hasModels -or $hasDeptOpinion -or $hasDeptSigner -or $hasDeptSignDate -or $hasVerifyResult -or $hasVerifySigner -or $hasVerifyDate -or (@($itemOverrides).Count -gt 0)
             $xlsUpdated = $false
             if ($needsXlsUpdate) {
                 $excel = $null
@@ -740,7 +741,7 @@ if ($action -eq "update_models") {
                             $ws.Cells.Item(6, 4 + $s).Value2 = (Format-ExcelText $newModels[$s])
                         }
                     }
-                    if ($itemOverrides.Count -gt 0) {
+                    if (@($itemOverrides).Count -gt 0) {
                         $ovAudit = New-Object System.Collections.Generic.List[object]
                         foreach ($ov in $itemOverrides) {
                             $idx = [int](Get-PropValue $ov "item_index" 0)
@@ -956,11 +957,13 @@ if ($action -eq "create") {
     $auditLogPath = Resolve-QmsAuditLogPath -ExplicitPath ([string](Get-PropValue $req "audit_log_path" "")) -FileName "patrol-write-audit.jsonl"
 
     $rawModels = Get-PropValue $req "models" $null
-    $models = if ($null -eq $rawModels) { @() } else { @($rawModels | ForEach-Object { [string]$_ }) }
+    $models = @()
+    if ($null -ne $rawModels) { $models = @($rawModels | ForEach-Object { [string]$_ }) }
     while ($models.Count -lt 4) { $models += "" }
 
     $rawItems = Get-PropValue $req "items" $null
-    $items = if ($null -eq $rawItems) { @() } else { @($rawItems) }
+    $items = @()
+    if ($null -ne $rawItems) { $items = @($rawItems) }
     if ($items.Count -ne 20) {
         Fail-Json -Code "INVALID_ARG" -Message "Expected exactly 20 patrol items, got $($items.Count)."
     }

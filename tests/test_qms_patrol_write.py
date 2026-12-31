@@ -762,6 +762,8 @@ def test_update_models_extended_fields_token_binding_and_ps1_format(
     assert "xls_restore_failed" in ps1_text
     assert "old_results" in ps1_text
     assert "$sp.Name -notmatch '^[1-4]$'" in ps1_text
+    # Guard against PowerShell 5.1 `= if (...) { @() }` unwrapping empty/1-elem arrays to $null/scalar
+    assert not [ln for ln in ps1_text.splitlines() if "= if (" in ln and "{ @() }" in ln]
 
 
 def test_patrol_exec_ps1_uses_chinese_ymd_date_format() -> None:
