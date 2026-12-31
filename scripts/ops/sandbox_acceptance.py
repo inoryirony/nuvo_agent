@@ -527,17 +527,22 @@ def _s05_half_a4_invoice_stamp_bake() -> str:
         annot.update()
         doc.save(str(src))
         doc.close()
-        out_path, meta = ps._maybe_normalize_half_a4_pdf(str(src), print_settings="fit")
-        assert out_path != str(src) and meta.get("layout_normalized") == "half_a4_top_of_a4_portrait"
-        out_doc = pymupdf.open(out_path)
-        assert out_doc[0].rect.width < out_doc[0].rect.height
-        pix = out_doc[0].get_pixmap(dpi=72)
-        samples, n = pix.samples, pix.n
-        red_px = sum(1 for i in range(0, len(samples), n) if samples[i] > 180 and samples[i + 1] < 80 and samples[i + 2] < 80)
-        out_doc.close()
-        if Path(out_path).exists():
-            Path(out_path).unlink()
-        assert red_px > 50, f"red tax stamp lost after bake: red_px={red_px}"
+        out_path, rewritten_s, meta, norm_tmpdir = ps._maybe_normalize_half_a4_pdf(src, print_settings="fit")
+        try:
+            assert out_path != src and meta is not None and meta.get("layout_normalized") == "half_a4_top_of_a4_portrait"
+            assert rewritten_s and "portrait" in rewritten_s and "noscale" in rewritten_s
+            out_doc = pymupdf.open(str(out_path))
+            try:
+                assert out_doc[0].rect.width < out_doc[0].rect.height
+                pix = out_doc[0].get_pixmap(dpi=72)
+                samples, n = pix.samples, pix.n
+                red_px = sum(1 for i in range(0, len(samples), n) if samples[i] > 180 and samples[i + 1] < 80 and samples[i + 2] < 80)
+            finally:
+                out_doc.close()
+            assert red_px > 50, f"red tax stamp lost after bake: red_px={red_px}"
+        finally:
+            if norm_tmpdir is not None:
+                norm_tmpdir.cleanup()
         return f"settings={rewritten} red_stamp_px={red_px}"
 
 
@@ -864,8 +869,9 @@ def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
     def _ports() -> str:
         out: list[str] = []
         for port in NUVO_HEALTH_PORTS:
-            code, _ = _http_get_status(f"http://127.0.0.1:{port}/health", timeout=4.0)
-            assert code == 200, f"port {port} /health returned HTTP {code}"
+            health_path = "/" if port == 8824 else "/health"
+            code, _ = _http_get_status(f"http://127.0.0.1:{port}{health_path}", timeout=4.0)
+            assert code == 200, f"port {port} {health_path} returned HTTP {code}"
             out.append(f"{port}={code}")
         for port in NUVO_OTHER_PORTS:
             code, _ = _http_get_status(f"http://127.0.0.1:{port}/health", timeout=4.0)
