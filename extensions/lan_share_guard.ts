@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { readTaskContext as readSharedTaskContext } from "./_task_context";
 
 /**
  * Standalone fail-closed anti-bypass guard for LAN shared folders (`lan_share`).
@@ -95,25 +96,11 @@ function matchesAdmin(admins: string[], channel: string, bareId: string): boolea
 }
 
 function readTaskContext(): TaskCtx {
-	const ctxFile = (process.env.DWS_TASK_CONTEXT_FILE || "").trim();
-	let raw = "";
-	if (ctxFile && fs.existsSync(ctxFile)) {
-		try {
-			raw = fs.readFileSync(ctxFile, "utf8");
-		} catch {
-			raw = "";
-		}
-	}
-	if (!raw) raw = process.env.DWS_TASK_CONTEXT || "";
-	if (!raw) return { channel: "", bareId: "", ctxFile };
-	try {
-		const ctx = JSON.parse(raw);
-		const rawId = ctx?.contact_id || ctx?.sender_id || ctx?.speaker_id || "";
-		const { channel, bareId } = parseIdentity(rawId, ctx?.channel);
-		return { channel, bareId, ctxFile };
-	} catch {
-		return { channel: "", bareId: "", ctxFile };
-	}
+	const ctx = readSharedTaskContext();
+	if (!ctx.raw) return { channel: "", bareId: "", ctxFile: ctx.ctxFile };
+	const rawId = ctx.raw.contact_id || ctx.raw.sender_id || ctx.raw.speaker_id || "";
+	const { channel, bareId } = parseIdentity(rawId, ctx.raw.channel);
+	return { channel, bareId, ctxFile: ctx.ctxFile };
 }
 
 function loadGuardConfig(): GuardConfig {

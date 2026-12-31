@@ -472,7 +472,14 @@ def test_dingtalk_notifier_dynamic_buyer_routing():
         Path(ef).write_text(json.dumps({"DWS_CLIENT_ID": "cid", "DWS_CLIENT_SECRET": "sec"}), encoding="utf-8")
         notifier = DingTalkIqcNotifier(targets_file=tf, pilot_env_file=ef)
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        class _FakeOpener:
+            def open(self, req, timeout=8.0):
+                return _fake_urlopen(req, timeout=timeout)
+
+        from adapters import _dingtalk as _dt
+
+        _dt.clear_token_cache()
+        with patch("urllib.request.build_opener", return_value=_FakeOpener()):
             # 1. Warehouse receive -> fixed 6 + responsible buyer 杨建芳 = 7
             r1 = notifier.notify_receive({
                 "mode": "dry_run",
@@ -829,7 +836,14 @@ def test_notifier_declarative_rules_dispatch_and_example_config():
         Path(ef).write_text(json.dumps({"DWS_CLIENT_ID": "cid", "DWS_CLIENT_SECRET": "sec"}), encoding="utf-8")
         notifier = DingTalkIqcNotifier(targets_file=tf, pilot_env_file=ef)
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        class _FakeOpener:
+            def open(self, req, timeout=8.0):
+                return _fake_urlopen(req, timeout=timeout)
+
+        from adapters import _dingtalk as _dt
+
+        _dt.clear_token_cache()
+        with patch("urllib.request.build_opener", return_value=_FakeOpener()):
             r_recv = notifier.notify_receive({"mode": "dry_run", "item_no": "N1S2FR10700BQ", "buyer": "翁杏娟"})
             assert r_recv["sent"] is True
             assert r_recv["recipient_names"] == ["汪燕玲", "赵利燕", "翁杏娟"]
@@ -3675,6 +3689,86 @@ def test_push_arrival_diff_daily_skip_no_new(tmp_path: Path, monkeypatch, capsys
     payload_send = json.loads(capsys.readouterr().out)
     assert not payload_send.get("skipped")
     assert payload_send["summary"]["today_count"] == 1
+
+
+def test_dingtalk_notifier_group_send_and_pilot_env_bom(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from typing import Any
+    from unittest.mock import patch
+
+    from adapters import _dingtalk as _dt
+
+    _dt.clear_token_cache()
+    env_file = tmp_path / "pilot-env.json"
+    env_file.write_bytes(
+        json.dumps({"DWS_CLIENT_ID": "bom-cid", "DWS_CLIENT_SECRET": "bom-sec"}).encode("utf-8-sig")
+    )
+    monkeypatch.delenv("DWS_CLIENT_ID", raising=False)
+    monkeypatch.delenv("DWS_CLIENT_SECRET", raising=False)
+
+    notifier = _pda_server.DingTalkIqcNotifier(
+        targets_file=str(tmp_path / "missing-targets.json"),
+        pilot_env_file=str(env_file),
+    )
+    assert notifier._load_creds() == ("bom-cid", "bom-sec")
+
+    bad_env = tmp_path / "bad-env.json"
+    bad_env.write_text("{bad", encoding="utf-8")
+    bad_notifier = _pda_server.DingTalkIqcNotifier(
+        targets_file=str(tmp_path / "missing-targets.json"),
+        pilot_env_file=str(bad_env),
+    )
+    assert bad_notifier._load_creds() == ("", "")
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *a: object) -> bool:
+            return False
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float = 8.0) -> _FakeResp:
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            calls.append({"url": req.full_url, "body": body, "timeout": timeout})
+            if "accessToken" in req.full_url:
+                return _FakeResp({"accessToken": "tok-grp", "expireIn": 7200})
+            if body.get("openConversationId") == "cid-fail":
+                raise RuntimeError("boom secret=RAW_SEC")
+            return _FakeResp({"processQueryKey": f"pqk-{body.get('openConversationId')}"})
+
+    with patch("urllib.request.build_opener", return_value=_FakeOpener()):
+        res = notifier._send_group_markdown(
+            ["cid-1", "cid-1", "cid-fail"],
+            "群标题",
+            "群正文",
+            extra={"tag": "ok"},
+        )
+    assert res["sent"] is True
+    assert res["group_count"] == 1
+    assert res["groups"] == [{"openConversationId": "cid-1", "processQueryKey": "pqk-cid-1"}]
+    assert len(res["errors"]) == 1 and res["errors"][0]["openConversationId"] == "cid-fail"
+    assert "RAW_SEC" not in res["errors"][0]["error"]
+    assert "RAW_SEC" not in json.dumps(res)
+    assert res["tag"] == "ok"
+    assert [c["url"] for c in calls] == [
+        _dt.DINGTALK_TOKEN_URL,
+        _dt.DINGTALK_ROBOT_GROUP_URL,
+        _dt.DINGTALK_ROBOT_GROUP_URL,
+    ]
+    # Also verify env vars take precedence when both are set
+    monkeypatch.setenv("DWS_CLIENT_ID", "env-cid")
+    monkeypatch.setenv("DWS_CLIENT_SECRET", "env-sec")
+    assert bad_notifier._load_creds() == ("env-cid", "env-sec")
 
 
 

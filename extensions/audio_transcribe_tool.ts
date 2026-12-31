@@ -1,6 +1,6 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { readTaskContext as readSharedTaskContext } from "./_task_context";
 
 const DEFAULT_ASR_URL = "http://127.0.0.1:8826/api/local/transcribe";
 const TIMEOUT_MS = 125_000;
@@ -15,32 +15,19 @@ interface TaskCtx {
 }
 
 function readTaskContext(): TaskCtx {
-	let raw = "";
-	const ctxFile = (process.env.DWS_TASK_CONTEXT_FILE || "").trim();
-	if (ctxFile) {
-		try {
-			raw = readFileSync(ctxFile, "utf-8");
-		} catch {
-			raw = "";
-		}
-	}
-	if (!raw) raw = (process.env.DWS_TASK_CONTEXT || "").trim();
-	if (!raw) {
+	const parsed = readSharedTaskContext();
+	const obj = parsed.raw;
+	if (!obj) {
 		return { contactId: "", channel: "", laneDir: "", localAsrToken: "", localAsrKey: "", isOwner: false };
 	}
-	try {
-		const obj = JSON.parse(raw) as Record<string, unknown>;
-		const contactId = String(obj.conversation_id || obj.contact_id || obj.speaker_id || "").trim();
-		const channel = String(obj.channel || "").trim();
-		const laneDir = String(obj.lane_dir || "").trim();
-		const localAsrToken = String(obj.local_asr_token || "").trim();
-		const localAsrKey = String(obj.local_asr_key || "").trim();
-		const role = String(obj.speaker_role || "").trim().toLowerCase();
-		const isOwner = role === "owner" || obj.is_owner === true;
-		return { contactId, channel, laneDir, localAsrToken, localAsrKey, isOwner };
-	} catch {
-		return { contactId: "", channel: "", laneDir: "", localAsrToken: "", localAsrKey: "", isOwner: false };
-	}
+	const contactId = String(obj.conversation_id || obj.contact_id || obj.speaker_id || "").trim();
+	const channel = String(obj.channel || "").trim();
+	const laneDir = String(obj.lane_dir || "").trim();
+	const localAsrToken = String(obj.local_asr_token || "").trim();
+	const localAsrKey = String(obj.local_asr_key || "").trim();
+	const role = String(obj.speaker_role || "").trim().toLowerCase();
+	const isOwner = role === "owner" || obj.is_owner === true;
+	return { contactId, channel, laneDir, localAsrToken, localAsrKey, isOwner };
 }
 
 const audioTranscribe = defineTool({

@@ -22,11 +22,12 @@ nuvo_agent/
 │   └── drive-backup.example.json          # 内网共享盘到钉盘备份模板
 ├── prompts/
 │   ├── erp-query-discipline.md            # 通用只读问数纪律与现场口语词汇表
-│   ├── erp-stock-draft.md                 # ERP 通用单边出入库草稿 SOP 提示词
-│   ├── qms-qa-draft.md                    # QMS QA 成品最终检验单 SOP 提示词
-│   ├── qms-process-write.md               # QMS 过程检验录入与维修归因 SOP 提示词
-│   ├── qms-tracking-oa.md                 # QMS 原材料跟踪单 OA 同步与自签 SOP 提示词
-│   └── dws-workspace.md                   # 钉钉部门知识库 NuVo 叠加规范
+│   └── host/dws/                          # DWS 主机提示词（含 ERP/QMS/知识库/邮箱等 SOP，见 check_prod_drift.py）
+│       ├── 02-nuvo-erp-stock-draft.md     # ERP 通用单边出入库草稿 SOP 提示词
+│       ├── 03-nuvo-qms-qa-draft.md        # QMS QA 成品最终检验单 SOP 提示词
+│       ├── 04-nuvo-qms-tracking-oa.md     # QMS 原材料跟踪单 OA 同步与自签 SOP 提示词
+│       ├── 06-nuvo-qms-process-write.md   # QMS 过程检验录入与维修归因 SOP 提示词
+│       └── 08-nuvo-dws-workspace.md       # 钉钉部门知识库 NuVo 叠加规范
 ├── adapters/
 │   ├── _common.py                         # 共享解码 + 委托 Pulsar preview_token 辅助层
 │   ├── _two_phase.py                      # 统一两阶段干跑防重放框架

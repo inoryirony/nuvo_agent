@@ -5,11 +5,11 @@
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
-import { createConnection } from "node:net";
+import { readTaskContext as readSharedTaskContext, readUtf8NoBom } from "./_task_context";
+
+export { readUtf8NoBom };
 
 const DEFAULT_CONFIG = "D:/work/sksoft-erp/prompt/erp-agent-config.json";
-const DEFAULT_PIPE_PATH = "\\\\.\\pipe\\erp-exec";
-const DEFAULT_PIPE_TIMEOUT_MS = 12_000;
 let cache: { mtime: number; features: Record<string, boolean> } | undefined;
 
 export interface TaskContext {
@@ -38,27 +38,9 @@ export function feature(name: string): boolean {
 	return v === undefined ? true : v;
 }
 
-export function readUtf8NoBom(filePath: string): string {
-	try {
-		return readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-	} catch {
-		return "";
-	}
-}
-
 export function readTaskContext(): TaskContext {
-	const file = process.env.DWS_TASK_CONTEXT_FILE;
-	const raw = (file && readUtf8NoBom(file)) || (process.env.DWS_TASK_CONTEXT || "").replace(/^\uFEFF/, "");
-	if (!raw) return { contactId: "", chatType: "" };
-	try {
-		const parsed = JSON.parse(raw) as Record<string, unknown>;
-		let cid = String(parsed.contact_id || "").trim();
-		if (cid.includes(":")) cid = cid.split(":", 2)[1].trim();
-		const ct = String(parsed.chat_type || "").trim().toLowerCase();
-		return { contactId: cid, chatType: ct };
-	} catch {
-		return { contactId: "", chatType: "" };
-	}
+	const ctx = readSharedTaskContext();
+	return { contactId: ctx.bareContactId, chatType: ctx.chatType };
 }
 
 export function cleanErpChildEnv(): NodeJS.ProcessEnv {
@@ -120,85 +102,4 @@ export function runErpPs(scriptPath: string, args: string[], timeoutMs: number):
 	const combined = [out.trim(), err.trim()].filter(Boolean).join("\n");
 	if (res.error) return { status: -1, output: combined || String(res.error) };
 	return { status: typeof res.status === "number" ? res.status : 1, output: combined };
-}
-
-export function queryErpPipe(
-	db: string,
-	sql: string,
-	maxRows = 200,
-	pipePath = DEFAULT_PIPE_PATH,
-	timeoutMs = DEFAULT_PIPE_TIMEOUT_MS,
-): Promise<{ ok: boolean; cols: string[]; rows: string[][]; error?: string }> {
-	const payload =
-		JSON.stringify({
-			id: `pi-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-			jobs: [{ id: "j1", db, sql, max_rows: maxRows }],
-		}) + "\n";
-
-	const tryOnce = (): Promise<string> =>
-		new Promise((resolve, reject) => {
-			let settled = false;
-			let buf = "";
-			const sock = createConnection(pipePath);
-			const timer = setTimeout(() => {
-				if (!settled) {
-					settled = true;
-					sock.destroy();
-					reject(new Error("ERP 查询通道超时"));
-				}
-			}, timeoutMs);
-
-			sock.on("connect", () => sock.write(payload, "utf8"));
-			sock.on("data", (chunk) => {
-				buf += chunk.toString("utf8");
-				const nl = buf.indexOf("\n");
-				if (nl >= 0 && !settled) {
-					settled = true;
-					clearTimeout(timer);
-					sock.end();
-					resolve(buf.slice(0, nl));
-				}
-			});
-			sock.on("error", (err) => {
-				if (!settled) {
-					settled = true;
-					clearTimeout(timer);
-					reject(err);
-				}
-			});
-			sock.on("end", () => {
-				if (!settled) {
-					settled = true;
-					clearTimeout(timer);
-					if (buf.trim()) resolve(buf.trim());
-					else reject(new Error("ERP 查询通道提前断开"));
-				}
-			});
-		});
-
-	return (async () => {
-		let lastErr: unknown;
-		for (let attempt = 0; attempt < 12; attempt++) {
-			try {
-				const raw = await tryOnce();
-				const resp = JSON.parse(raw.replace(/^\uFEFF/, "")) as {
-					ok?: boolean;
-					error?: string;
-					results?: Array<{ ok?: boolean; cols?: string[]; rows?: string[][]; error?: string }>;
-				};
-				const first = resp?.results?.[0];
-				if (!first) return { ok: false, cols: [], rows: [], error: resp?.error || "空响应" };
-				return {
-					ok: first.ok === true,
-					cols: Array.isArray(first.cols) ? first.cols : [],
-					rows: Array.isArray(first.rows) ? first.rows : [],
-					error: first.error,
-				};
-			} catch (err) {
-				lastErr = err;
-				await new Promise((r) => setTimeout(r, 80));
-			}
-		}
-		return { ok: false, cols: [], rows: [], error: sanitizeErpOutput(String(lastErr || "ERP 查询通道暂不可用")) };
-	})();
 }

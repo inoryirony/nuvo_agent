@@ -10,8 +10,6 @@ are no `pending_approval`, unnotified terminal, or pending `wiki_sync` requests.
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,10 +18,10 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from adapters._two_phase import AdapterError  # noqa: E402
 from adapters.docs import access_self_service as svc  # noqa: E402
+from scripts.ops import _oa_sync_common as common  # noqa: E402
 
-_DEFAULT_ENV_FILE = Path(r"D:\work\erp-pilot\pilot-env.json")
+_DEFAULT_ENV_FILE = common.DEFAULT_ENV_FILE
 _PILOT_ENV_KEYS = (
     "DWS_CLIENT_ID",
     "DWS_CLIENT_SECRET",
@@ -53,19 +51,25 @@ _PILOT_ENV_KEYS = (
 
 
 def load_env_file(env_file: Path, *, explicit: bool = False) -> None:
-    if not env_file.is_file():
-        if explicit:
-            raise FileNotFoundError(f"env file not found: {env_file}")
-        return
-    raw = json.loads(env_file.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw, dict):
-        if explicit:
-            raise ValueError(f"env file root must be a JSON object: {env_file}")
-        return
-    for key in _PILOT_ENV_KEYS:
-        val = raw.get(key)
-        if isinstance(val, str) and val.strip() and not os.environ.get(key):
-            os.environ[key] = os.path.expandvars(val.strip())
+    common.load_env_file(env_file, _PILOT_ENV_KEYS, explicit=explicit)
+
+
+def _is_actionable(rec: dict[str, Any], notify: bool) -> bool:
+    status = str(rec.get("status") or "").strip()
+    return (
+        status == "pending_approval"
+        or (
+            status == "applied"
+            and (rec.get("spec") or {}).get("kind") == "workspace"
+            and rec.get("wiki_synced") is False
+        )
+        or (
+            notify
+            and status in ("applied", "rejected", "canceled")
+            and not rec.get("notified")
+            and rec.get("wiki_synced") is not False
+        )
+    )
 
 
 def run_sync(
@@ -78,33 +82,8 @@ def run_sync(
 ) -> dict[str, Any]:
     paths = svc.resolve_paths(deps)
     eff_state_dir = state_dir if state_dir is not None else paths.state_dir
-    if not eff_state_dir.is_dir():
-        msg = f"state_dir does not exist: {eff_state_dir}"
-        if allow_missing:
-            return {
-                "ok": True,
-                "state_dir": str(eff_state_dir),
-                "checked": 0,
-                "applied": [],
-                "rejected": [],
-                "canceled": [],
-                "notified": [],
-                "errors": [],
-                "warning": msg,
-            }
-        return {
-            "ok": False,
-            "state_dir": str(eff_state_dir),
-            "checked": 0,
-            "applied": [],
-            "rejected": [],
-            "canceled": [],
-            "notified": [],
-            "errors": [{"request_id": "", "error": f"STATE_DIR_MISSING: {msg}"}],
-        }
-
     eff_deps = deps
-    if state_dir is not None:
+    if state_dir is not None and eff_state_dir.is_dir():
         eff_paths = svc.AccessConfigPaths(
             state_dir=eff_state_dir,
             permissions_file=paths.permissions_file,
@@ -127,108 +106,40 @@ def run_sync(
             send_dm_notification=deps.send_dm_notification if deps else None,
             now_utc=deps.now_utc if deps else None,
         )
-
-    records = svc._iter_requests(eff_state_dir)
-    actionable = [
-        rec
-        for rec in records
-        if str(rec.get("status") or "").strip() == "pending_approval"
-        or (
-            str(rec.get("status") or "").strip() == "applied"
-            and (rec.get("spec") or {}).get("kind") == "workspace"
-            and rec.get("wiki_synced") is False
-        )
-        or (
-            notify
-            and str(rec.get("status") or "").strip() in ("applied", "rejected", "canceled")
-            and not rec.get("notified")
-            and rec.get("wiki_synced") is not False
-        )
-    ]
-    if not actionable:
-        return {
-            "ok": True,
-            "state_dir": str(eff_state_dir),
-            "checked": 0,
-            "applied": [],
-            "rejected": [],
-            "canceled": [],
-            "notified": [],
-            "errors": [],
-        }
-
-    applied: list[str] = []
-    rejected: list[str] = []
-    canceled: list[str] = []
-    notified: list[str] = []
-    errors: list[dict[str, str]] = []
-
-    for rec in actionable:
-        req_id = str(rec.get("request_id") or "")
-        try:
-            res = svc.sync_request(req_id, deps=eff_deps, notify=notify, dry_run=dry_run)
-        except AdapterError as exc:
-            errors.append({"request_id": req_id, "error": str(exc)})
-            continue
-        except Exception as exc:  # pragma: no cover
-            errors.append({"request_id": req_id, "error": f"{type(exc).__name__}: {exc}"})
-            continue
-
-        action = str(res.get("action") or "")
-        if action == "error":
-            errors.append({"request_id": req_id, "error": str(res.get("error") or "unknown error")})
-        elif action in ("applied", "wiki_synced"):
-            applied.append(req_id)
-        elif action == "rejected":
-            rejected.append(req_id)
-        elif action == "canceled":
-            canceled.append(req_id)
-        if res.get("notified") is True:
-            notified.append(req_id)
-        elif res.get("notify_error"):
-            errors.append({"request_id": req_id, "error": f"NOTIFY_FAILED: {res['notify_error']}"})
-
-    return {
-        "ok": not errors,
-        "state_dir": str(eff_state_dir),
-        "checked": len(actionable),
-        "applied": applied,
-        "rejected": rejected,
-        "canceled": canceled,
-        "notified": notified,
-        "errors": errors,
-    }
+    return common.run_oa_sync(
+        eff_state_dir,
+        id_key="request_id",
+        applied_key="applied",
+        applied_actions=("applied", "wiki_synced"),
+        missing_msg=f"state_dir does not exist: {eff_state_dir}",
+        iter_records=svc._iter_requests,
+        is_actionable=_is_actionable,
+        sync_one=lambda _root, req_id, do_notify, is_dry: svc.sync_request(
+            req_id, deps=eff_deps, notify=do_notify, dry_run=is_dry
+        ),
+        dry_run=dry_run,
+        notify=notify,
+        allow_missing=allow_missing,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Sync pending yellow-tier self-service OA access requests.")
-    p.add_argument("--state-dir", help="Override NUVO_ACCESS_STATE_DIR.")
-    p.add_argument(
-        "--env-file",
-        help="Optional JSON env file (defaults to D:\\work\\erp-pilot\\pilot-env.json on Windows if present).",
+    return common.build_sync_parser(
+        description="Sync pending yellow-tier self-service OA access requests.",
+        state_dir_help="Override NUVO_ACCESS_STATE_DIR.",
+        allow_missing_help="Exit 0 if state dir is missing.",
+        dry_run_help="Inspect without applying or notifying.",
     )
-    p.add_argument("--allow-missing", action="store_true", help="Exit 0 if state dir is missing.")
-    p.add_argument("--dry-run", action="store_true", help="Inspect without applying or notifying.")
-    p.add_argument("--no-notify", action="store_true", help="Do not send DingTalk DM notifications.")
-    p.add_argument("--json", action="store_true", help="Print JSON summary (default output format).")
-    return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.env_file:
-        load_env_file(Path(args.env_file), explicit=True)
-    elif sys.platform == "win32" and _DEFAULT_ENV_FILE.is_file():
-        load_env_file(_DEFAULT_ENV_FILE)
-    state_dir = Path(args.state_dir) if args.state_dir else None
-    report = run_sync(
-        state_dir,
-        dry_run=bool(args.dry_run),
-        notify=not bool(args.no_notify),
-        allow_missing=bool(args.allow_missing),
+    return common.run_sync_cli(
+        argv,
+        parser=build_parser(),
+        load_env=load_env_file,
+        run_fn=run_sync,
+        default_env_file=_DEFAULT_ENV_FILE,
     )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report.get("ok") else 1
 
 
 if __name__ == "__main__":

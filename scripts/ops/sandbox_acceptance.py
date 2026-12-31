@@ -858,10 +858,13 @@ def _run_sandbox_suite(pulsar_repo: Path) -> list[CaseResult]:
 
 
 def _run_live_ro_suite(pilot_dir: Path) -> list[CaseResult]:
+    _ensure_repo_imports()
+    from adapters._pilot_env import load_pilot_env
+
     results: list[CaseResult] = []
     env_path = pilot_dir / "pilot-env.json"
     gw_path = pilot_dir / "tool-gateway.json"
-    env_data = json.loads(env_path.read_text(encoding="utf-8-sig")) if env_path.is_file() else {}
+    env_data = load_pilot_env(env_path, default={})
     signing_key = env_data.get("PULSAR_GATEWAY_SIGNING_KEY") or os.environ.get("PULSAR_GATEWAY_SIGNING_KEY", "")
     principal, contact_id = _resolve_live_principal(pilot_dir)
     base_url = "http://127.0.0.1:8891"

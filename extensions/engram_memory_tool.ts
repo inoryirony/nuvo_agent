@@ -19,7 +19,8 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readTaskContext } from "./_task_context";
 import { feature } from "./agent_features";
 
 /** 记忆服务每次调用要过 resolve（PowerShell）和 core 检索，正常 1–3 s；给到 30 s 防止服务卡住拖死整轮。 */
@@ -27,22 +28,7 @@ const MEMORY_TIMEOUT_MS = 30_000;
 const ACTIONS = ["search", "follow", "remember"] as const;
 
 function contactId(): string {
-	const file = process.env.DWS_TASK_CONTEXT_FILE;
-	const raw = (file && safeRead(file)) || process.env.DWS_TASK_CONTEXT || "";
-	if (!raw) return "";
-	try {
-		return String(JSON.parse(raw).contact_id || "");
-	} catch {
-		return "";
-	}
-}
-
-function safeRead(path: string): string {
-	try {
-		return readFileSync(path, "utf8");
-	} catch {
-		return "";
-	}
+	return readTaskContext().rawContactId;
 }
 
 /** 调记忆服务：身份只走环境变量；空值参数不传，交给服务端取缺省。 */

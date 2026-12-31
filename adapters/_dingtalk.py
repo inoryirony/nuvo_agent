@@ -225,6 +225,32 @@ def send_robot_dm(
     )
 
 
+def send_robot_group(
+    token: str,
+    robot_code: str,
+    open_conversation_id: str,
+    msg_key: str,
+    msg_param: Mapping[str, Any],
+    *,
+    timeout_s: float = 15.0,
+    error_body_limit: int = 240,
+) -> dict[str, Any]:
+    """Send a DingTalk robot group message via `/v1.0/robot/groupMessages/send`."""
+    return http_json(
+        "POST",
+        DINGTALK_ROBOT_GROUP_URL,
+        headers={"x-acs-dingtalk-access-token": token},
+        body={
+            "robotCode": robot_code,
+            "openConversationId": open_conversation_id,
+            "msgKey": msg_key,
+            "msgParam": json.dumps(dict(msg_param), ensure_ascii=False),
+        },
+        timeout_s=timeout_s,
+        error_body_limit=error_body_limit,
+    )
+
+
 __all__ = [
     "DINGTALK_API_BASE",
     "DINGTALK_MEDIA_UPLOAD_URL",
@@ -238,4 +264,5 @@ __all__ = [
     "http_json",
     "redact_dingtalk_text",
     "send_robot_dm",
+    "send_robot_group",
 ]

@@ -257,3 +257,51 @@ def test_send_robot_dm_payload_and_headers(monkeypatch: pytest.MonkeyPatch) -> N
     assert captured["body"]["msgKey"] == "sampleText"
     assert json.loads(captured["body"]["msgParam"]) == {"content": "你好"}
     assert captured["timeout"] == 9.0
+
+
+def test_send_robot_group_payload_headers_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def _handler(req: urllib.request.Request, timeout: float) -> _FakeResp:
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        captured["body"] = json.loads((req.data or b"{}").decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeResp(json.dumps({"processQueryKey": "pqk-grp-1"}))
+
+    seen = _install_fake_opener(monkeypatch, _handler)
+    resp = dt.send_robot_group(
+        "tok-grp",
+        "robot-grp",
+        "cidOpenGroup==",
+        "sampleMarkdown",
+        {"title": "标题", "text": "正文"},
+        timeout_s=7.5,
+    )
+    assert resp == {"processQueryKey": "pqk-grp-1"}
+    assert isinstance(seen[0][0], NoRedirectHandler)
+    assert captured["url"] == dt.DINGTALK_ROBOT_GROUP_URL
+    assert captured["headers"]["X-acs-dingtalk-access-token"] == "tok-grp"
+    assert captured["headers"]["Content-type"] == "application/json; charset=utf-8"
+    assert captured["body"]["robotCode"] == "robot-grp"
+    assert captured["body"]["openConversationId"] == "cidOpenGroup=="
+    assert "userIds" not in captured["body"]
+    assert captured["body"]["msgKey"] == "sampleMarkdown"
+    assert json.loads(captured["body"]["msgParam"]) == {"title": "标题", "text": "正文"}
+    assert captured["timeout"] == 7.5
+
+    def _err_handler(req: urllib.request.Request, timeout: float) -> _FakeResp:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b'{"accessToken":"GRP_SECRET","message":"denied"}'),
+        )
+
+    _install_fake_opener(monkeypatch, _err_handler)
+    with pytest.raises(dt.DingTalkError) as exc_info:
+        dt.send_robot_group("tok-grp", "robot-grp", "cidOpenGroup==", "sampleMarkdown", {"title": "t", "text": "x"})
+    assert exc_info.value.status == 403
+    assert "GRP_SECRET" not in exc_info.value.message
+    assert "<REDACTED>" in exc_info.value.message

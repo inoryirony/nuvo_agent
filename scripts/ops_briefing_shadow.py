@@ -25,6 +25,7 @@ import html
 import http.client
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -37,6 +38,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from adapters._pilot_env import load_pilot_env  # noqa: E402
+
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "ops-briefing.example.json"
 DEFAULT_TZ = "Asia/Shanghai"
 DEFAULT_REPORT_VARIANT = "ops-briefing-shadow"
@@ -985,10 +991,9 @@ def _read_signing_key(signing_env: str, env_file: Path | None) -> str:
     direct = os.environ.get(signing_env, "").strip()
     if direct:
         return direct
-    if env_file is not None and env_file.is_file():
-        loaded = json.loads(env_file.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            return str(loaded.get(signing_env) or "").strip()
+    loaded = load_pilot_env(env_file, default={})
+    if loaded:
+        return str(loaded.get(signing_env) or "").strip()
     return ""
 
 

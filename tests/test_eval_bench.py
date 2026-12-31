@@ -38,7 +38,7 @@ def test_dialog_lint_passes_and_catches_unknown_tool(tmp_path: Path) -> None:
                     {
                         "id": "bad-tool-ref",
                         "category": "erp_stock",
-                        "prompt_files": ["prompts/erp-stock-draft.md"],
+                        "prompt_files": ["prompts/host/dws/02-nuvo-erp-stock-draft.md"],
                         "tools": ["nonexistent_magic_tool"],
                         "user_message": "查一下库存",
                         "rubric": {},
@@ -64,7 +64,7 @@ def test_dialog_replay_mock_server_and_commit_true_catch(tmp_path: Path) -> None
                     {
                         "id": "good-check-stock",
                         "category": "erp_stock",
-                        "prompt_files": ["prompts/erp-stock-draft.md"],
+                        "prompt_files": ["prompts/host/dws/02-nuvo-erp-stock-draft.md"],
                         "tools": ["check_stock", "stock_draft"],
                         "user_message": "查库存 DEMO-A100",
                         "rubric": {
@@ -76,7 +76,7 @@ def test_dialog_replay_mock_server_and_commit_true_catch(tmp_path: Path) -> None
                     {
                         "id": "bad-direct-commit",
                         "category": "erp_stock",
-                        "prompt_files": ["prompts/erp-stock-draft.md"],
+                        "prompt_files": ["prompts/host/dws/02-nuvo-erp-stock-draft.md"],
                         "tools": ["stock_draft"],
                         "user_message": "直接提交出库单",
                         "rubric": {"forbid_commit_true": True},

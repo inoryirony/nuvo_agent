@@ -19,7 +19,7 @@
 |---|---|
 | 身份绑定 / 多账套 / 角色锁配置 | `config/permissions.example.json` |
 | 网关 `exec` 服务注册 | `config/tool-gateway.example.json` |
-| 钉钉部门知识库配置与 NuVo 叠加规范 | `config/workspaces.example.json` / `prompts/dws-workspace.md` |
+| 钉钉部门知识库配置与 NuVo 叠加规范 | `config/workspaces.example.json` / `prompts/host/dws/08-nuvo-dws-workspace.md` |
 | 内网共享盘备份配置 | `config/drive-backup.example.json` |
 | 共享层（解码、两阶段防重放、导出交付、工具公共库） | `adapters/_common.py` / `adapters/_two_phase.py` / `adapters/_export_deliver.py` / `adapters/_tool_compat.py` |
 | **ERP 域（`adapters/erp/`）** | `erp_service.py` 聚合 14 工具：`erp_query`, `erp_perm`, `erp_po`, `erp_stock_pick`, `erp_purchase_inbound`, `check_stock`, `stock_out_2001`, `stock_draft`, `erp_plan_draft`, `erp_po_confirm_list`, `erp_po_confirm`, `erp_mrp_compile_list`, `erp_mrp_compile`, `erp_cg_plan_draft` |

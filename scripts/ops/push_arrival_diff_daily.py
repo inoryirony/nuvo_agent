@@ -41,6 +41,7 @@ from integration.smt_store import (  # noqa: E402  # ty: ignore[import-not-found
 )
 
 from adapters import _dingtalk  # noqa: E402
+from adapters._pilot_env import load_pilot_env  # noqa: E402
 
 DEFAULT_RECIPIENT_ID = "015362621635481857"
 DEFAULT_RECIPIENT_NAME = "赵利燕"
@@ -102,15 +103,12 @@ def _load_robot_creds(pilot_env_file: str) -> tuple[str, str]:
     csec = os.environ.get("DWS_CLIENT_SECRET", "").strip()
     if cid and csec:
         return cid, csec
-    env_path = (pilot_env_file or "").strip()
-    if env_path and os.path.isfile(env_path):
-        with open(env_path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            return (
-                cid or str(data.get("DWS_CLIENT_ID") or "").strip(),
-                csec or str(data.get("DWS_CLIENT_SECRET") or "").strip(),
-            )
+    data = load_pilot_env(pilot_env_file, default={})
+    if data:
+        return (
+            cid or str(data.get("DWS_CLIENT_ID") or "").strip(),
+            csec or str(data.get("DWS_CLIENT_SECRET") or "").strip(),
+        )
     return cid, csec
 
 
@@ -377,16 +375,12 @@ def _robot_send_group(
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     try:
-        resp_data = _dingtalk.http_json(
-            "POST",
-            _dingtalk.DINGTALK_ROBOT_GROUP_URL,
-            headers={"x-acs-dingtalk-access-token": token},
-            body={
-                "robotCode": robot_code,
-                "openConversationId": open_cid,
-                "msgKey": msg_key,
-                "msgParam": json.dumps(msg_param, ensure_ascii=False),
-            },
+        resp_data = _dingtalk.send_robot_group(
+            token,
+            robot_code,
+            open_cid,
+            msg_key,
+            msg_param,
             timeout_s=timeout_s,
             error_body_limit=300,
         )

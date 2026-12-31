@@ -16,8 +16,9 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readTaskContext, readUtf8NoBom } from "./_task_context";
 import computerUseExtension from "../vendor/pi-agent-computer-use/src/index.ts";
 import { createToolSearchToolDefinition } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/tool-search/tool.js";
 
@@ -26,26 +27,8 @@ const DOWNLOADS_DIR =
 const DEFAULT_ERP_CONFIG = "D:/work/sksoft-erp/prompt/erp-agent-config.json";
 const DEFAULT_AIDE_SETTINGS = "D:/work/erp-pilot/aide-settings.json";
 
-function readUtf8NoBom(filePath: string): string {
-	try {
-		return readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-	} catch {
-		return "";
-	}
-}
-
 function readContactId(): string {
-	const file = process.env.DWS_TASK_CONTEXT_FILE;
-	const raw = (file && readUtf8NoBom(file)) || (process.env.DWS_TASK_CONTEXT || "").replace(/^\uFEFF/, "");
-	if (!raw) return "";
-	try {
-		const parsed = JSON.parse(raw) as Record<string, unknown>;
-		let cid = String(parsed.contact_id || "").trim();
-		if (cid.includes(":")) cid = cid.split(":", 2)[1].trim();
-		return cid;
-	} catch {
-		return "";
-	}
+	return readTaskContext().bareContactId;
 }
 
 function loadAdminIds(): Set<string> {

@@ -50,6 +50,9 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/erp_query.py", r"D:\work\sksoft-erp\erpquery\erp_query.py"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/perm_flow.py", r"D:\work\sksoft-erp\erpquery\perm_flow.py"),
     DriftMapping("sksoft-erp", "services/sksoft_erp/erpquery/export_deliver.mjs", r"D:\work\sksoft-erp\erpquery\export_deliver.mjs"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/prompt/guard-command.mjs", r"D:\work\sksoft-erp\prompt\guard-command.mjs"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/engram-erp-mcp.mjs", r"D:\work\sksoft-erp\engram-erp-mcp.mjs"),
+    DriftMapping("sksoft-erp", "services/sksoft_erp/engram-erp-lib.mjs", r"D:\work\sksoft-erp\engram-erp-lib.mjs"),
     DriftMapping("sksoft-erp", "scripts/ops/erp-backup.ps1", r"D:\work\sksoft-erp\erp-backup.ps1"),
     DriftMapping("sksoft-erp", "scripts/ops/engram-backup.ps1", r"D:\work\sksoft-erp\engram-backup.ps1"),
     # policy, printing & ickey
@@ -75,7 +78,8 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("erp-pilot", "scripts/ops/start_dws_robot_receiver.py", r"D:\work\erp-pilot\scripts\start_dws_robot_receiver.py"),
     DriftMapping("erp-pilot", "scripts/ops/start_tool_gateway.py", r"D:\work\erp-pilot\scripts\start_tool_gateway.py"),
     DriftMapping("erp-pilot", "scripts/ops/engram_dream_helper.py", r"D:\work\erp-pilot\scripts\engram_dream_helper.py"),
-    # kept Pi runtime extensions + Track A daemon (10 files incl. lan_share_guard.ts & track_a_daemon.py; 11 legacy business .ts migrated to 8891 Python adapters)
+    # kept Pi runtime extensions + Track A daemon (11 files incl. _task_context.ts, lan_share_guard.ts & track_a_daemon.py; 11 legacy business .ts migrated to 8891 Python adapters)
+    DriftMapping("extensions", "extensions/_task_context.ts", r"D:\work\erp-pilot\agent-home\extensions\_task_context.ts"),
     DriftMapping("extensions", "extensions/agent_features.ts", r"D:\work\erp-pilot\agent-home\extensions\agent_features.ts"),
     DriftMapping("extensions", "extensions/audio_transcribe_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\audio_transcribe_tool.ts"),
     DriftMapping("extensions", "extensions/browser_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\browser_tool.ts"),

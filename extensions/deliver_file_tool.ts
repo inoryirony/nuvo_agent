@@ -22,16 +22,10 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { readTaskContext } from "./_task_context";
 
 function contactId(): string {
-	const file = process.env.DWS_TASK_CONTEXT_FILE;
-	const raw = (file && safeRead(file)) || process.env.DWS_TASK_CONTEXT || "";
-	if (!raw) return "";
-	try {
-		return String(JSON.parse(raw).contact_id || "");
-	} catch {
-		return "";
-	}
+	return readTaskContext().rawContactId;
 }
 
 function safeRead(path: string): string {

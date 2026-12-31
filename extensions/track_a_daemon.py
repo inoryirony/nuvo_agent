@@ -913,8 +913,6 @@ def _strip_url_query(url: str) -> str:
 
 class TrackABrowserManager:
     def __init__(self) -> None:
-        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
         self._pw = None
         self._context: BrowserContext | None = None
         self._profile: str = "default"
@@ -1084,6 +1082,7 @@ class TrackABrowserManager:
 
         user_data_dir = PROFILES_DIR / target_profile
         user_data_dir.mkdir(parents=True, exist_ok=True)
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
         launch_kwargs: dict[str, Any] = {
             "user_data_dir": str(user_data_dir),
@@ -2217,6 +2216,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     server = _TrackAHTTPServer((HOST, PORT), Handler)
     STATE_FILE.write_text(
         json.dumps({"pid": os.getpid(), "host": HOST, "port": PORT, "started_at": datetime.now().isoformat()}, indent=2),

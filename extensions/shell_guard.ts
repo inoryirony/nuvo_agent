@@ -9,7 +9,7 @@
  *   3. ERP 命令硬限制。规则不在本文件，在 D:/work/sksoft-erp/prompt/guard-command.mjs（读同一目录的
  *      erp-agent-config.json），与桌面会话的 PreToolUse 钩子是同一套：禁 exec/login/grant 等动词、禁 ERP_* 环境变量、
  *      禁点保护操作员的会话、命令里的 --wecom-id / -WecomId / -SessionFile / 收件人必须就是当前联系人
- *      （联系人来自服务注入的 DWS_TASK_CONTEXT，LLM 改不了）。规则文件不存在时这一道不生效。
+ *      （联系人来自服务注入的 DWS_TASK_CONTEXT，LLM 改不了）。规则文件缺失时 fail-closed 拒绝执行命令。
  *
  * 挂载：config.json 里 agents.pi-worker.options.extensions 加上本文件绝对路径。
  * 环境变量：
@@ -20,6 +20,7 @@ import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-codin
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readTaskContext } from "./_task_context";
 
 const DEFAULT_TIMEOUT = seconds("DWS_SHELL_DEFAULT_TIMEOUT", 180);
 const MAX_TIMEOUT = seconds("DWS_SHELL_MAX_TIMEOUT", 600);
@@ -124,17 +125,7 @@ function safeRead(path: string): string {
 /** 当前联系人的聊天账号 userid（服务注入的会话上下文，LLM 改不了）→ 绑定表里对应的 ERP 操作员编号；
  *  conversation_id（钉钉会话）给 guard-command 的群消息收件人核对用 */
 function sessionIdentity(): { wecom_id: string; bh: string; conversation_id?: string } | null {
-	const file = process.env.DWS_TASK_CONTEXT_FILE;
-	const raw = (file && safeRead(file)) || process.env.DWS_TASK_CONTEXT || "";
-	let wecomId = "";
-	let conversationId = "";
-	try {
-		const ctx = JSON.parse(raw);
-		wecomId = String(ctx.contact_id || "");
-		conversationId = String(ctx.conversation_id || "");
-	} catch {
-		/* 没有会话上下文（本地调试）→ 只做不依赖身份的规则 */
-	}
+	const { rawContactId: wecomId, conversationId } = readTaskContext();
 	if (!wecomId) return null;
 	let bh = "";
 	try {
@@ -145,9 +136,12 @@ function sessionIdentity(): { wecom_id: string; bh: string; conversation_id?: st
 	return conversationId ? { wecom_id: wecomId, bh, conversation_id: conversationId } : { wecom_id: wecomId, bh };
 }
 
-/** ERP 命令硬限制：返回命中的说明；放行或规则文件不在时返回空串 */
+/** ERP 命令硬限制：返回命中的说明；仅规则校验通过时返回空串，规则脚本缺失或异常时 fail-closed 拒绝执行 */
 function erpGuard(command: string): string {
-	if (!existsSync(GUARD_SCRIPT)) return "";
+	if (!existsSync(GUARD_SCRIPT)) {
+		note(`erp guard missing: ${GUARD_SCRIPT}`);
+		return `安全守卫脚本缺失（${GUARD_SCRIPT}），已拒绝执行该命令`;
+	}
 	const r = spawnSync(process.execPath, [GUARD_SCRIPT], {
 		input: JSON.stringify({ command, identity: sessionIdentity() }),
 		encoding: "utf8",
@@ -159,7 +153,7 @@ function erpGuard(command: string): string {
 	}
 	try {
 		const out = JSON.parse(r.stdout) as { ok?: boolean; reason?: string };
-		return out.ok ? "" : String(out.reason || "不在机器人可执行的命令范围内");
+		return out && typeof out === "object" && out.ok === true ? "" : String(out?.reason || "不在机器人可执行的命令范围内");
 	} catch {
 		note(`erp guard invalid json stdout=${String(r.stdout || "").slice(0, 120)}`);
 		return "安全守卫返回格式异常，已拒绝执行该命令";

@@ -19,7 +19,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -29,11 +28,18 @@ from typing import Any
 
 _log = logging.getLogger(__name__)
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[4])
 _ERP_PLATFORM_ROOT = str(Path(__file__).resolve().parents[2])
+# Append rather than insert(0) so `services/erp_platform/workflows` never shadows Pulsar's `workflows`.
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
 if _ERP_PLATFORM_ROOT not in sys.path:
-    sys.path.insert(0, _ERP_PLATFORM_ROOT)
+    sys.path.append(_ERP_PLATFORM_ROOT)
 from integration.sksoft.smt_ops import SmtErpOps, SmtOpsError  # noqa: E402
 from integration.smt_store import EXCEPTION_TYPES, SmtStore  # noqa: E402
+
+from adapters import _dingtalk  # noqa: E402
+from adapters._pilot_env import load_pilot_env  # noqa: E402
 
 STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -910,9 +916,9 @@ def resolve_notify_targets(
 class DingTalkIqcNotifier:
     """Pushes IQC/receive DingTalk notifications via NuVo robot (oToMessages/batchSend)."""
 
-    TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
-    BATCH_DM_URL = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
-    GROUP_SEND_URL = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+    TOKEN_URL = _dingtalk.DINGTALK_TOKEN_URL
+    BATCH_DM_URL = _dingtalk.DINGTALK_ROBOT_DM_URL
+    GROUP_SEND_URL = _dingtalk.DINGTALK_ROBOT_GROUP_URL
 
     def __init__(
         self,
@@ -923,9 +929,6 @@ class DingTalkIqcNotifier:
         self.targets_file = targets_file
         self.pilot_env_file = pilot_env_file
         self.timeout_s = timeout_s
-        self._lock = threading.Lock()
-        self._token = ""
-        self._token_exp = 0.0
 
     def load_targets(self) -> dict[str, Any]:
         if not os.path.isfile(self.targets_file):
@@ -944,35 +947,11 @@ class DingTalkIqcNotifier:
         csec = os.environ.get("DWS_CLIENT_SECRET", "").strip()
         if cid and csec:
             return cid, csec
-        try:
-            with open(self.pilot_env_file, encoding="utf-8") as fh:
-                env = json.load(fh)
-            return str(env.get("DWS_CLIENT_ID") or "").strip(), str(env.get("DWS_CLIENT_SECRET") or "").strip()
-        except Exception:
-            return "", ""
+        env = load_pilot_env(self.pilot_env_file, default={}, ignore_errors=True)
+        return str(env.get("DWS_CLIENT_ID") or "").strip(), str(env.get("DWS_CLIENT_SECRET") or "").strip()
 
     def _get_token(self, cid: str, csec: str) -> str:
-        now = time.time()
-        with self._lock:
-            if self._token and now < self._token_exp - 60:
-                return self._token
-        req = urllib.request.Request(
-            self.TOKEN_URL,
-            data=json.dumps({"appKey": cid, "appSecret": csec}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        tok = str(data.get("accessToken") or "").strip()
-        if not tok:
-            raise RuntimeError(f"DingTalk token missing: {data}")
-        exp = time.time() + float(data.get("expireIn") or 7200)
-        with self._lock:
-            if not self._token or exp >= self._token_exp:
-                self._token = tok
-                self._token_exp = exp
-            return self._token
+        return _dingtalk.get_access_token(cid, csec, use_cache=True, timeout_s=self.timeout_s)
 
     def _send_markdown(
         self,
@@ -994,23 +973,14 @@ class DingTalkIqcNotifier:
             sent_chunks = []
             for i in range(0, len(user_ids), 20):
                 chunk = user_ids[i:i + 20]
-                body = {
-                    "robotCode": cid,
-                    "userIds": chunk,
-                    "msgKey": "sampleMarkdown",
-                    "msgParam": json.dumps({"title": title, "text": text}, ensure_ascii=False),
-                }
-                req = urllib.request.Request(
-                    self.BATCH_DM_URL,
-                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-acs-dingtalk-access-token": tok,
-                    },
-                    method="POST",
+                resp_data = _dingtalk.send_robot_dm(
+                    tok,
+                    cid,
+                    chunk,
+                    "sampleMarkdown",
+                    {"title": title, "text": text},
+                    timeout_s=self.timeout_s,
                 )
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                    resp_data = json.loads(resp.read().decode("utf-8"))
                 sent_chunks.append({
                     "count": len(chunk),
                     "processQueryKey": resp_data.get("processQueryKey", ""),
@@ -1027,7 +997,7 @@ class DingTalkIqcNotifier:
         except Exception as exc:
             return {
                 "sent": False,
-                "error": str(exc),
+                "error": _dingtalk.redact_dingtalk_text(exc),
                 "recipient_count": len(user_ids),
                 "buyer": buyer_name,
                 "buyer_matched": buyer_matched,
@@ -1237,30 +1207,21 @@ class DingTalkIqcNotifier:
             sent_groups: list[dict[str, Any]] = []
             errors: list[dict[str, str]] = []
             for open_cid in deduped:
-                body = {
-                    "robotCode": cid,
-                    "openConversationId": open_cid,
-                    "msgKey": "sampleMarkdown",
-                    "msgParam": json.dumps({"title": title, "text": text}, ensure_ascii=False),
-                }
-                req = urllib.request.Request(
-                    self.GROUP_SEND_URL,
-                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-acs-dingtalk-access-token": tok,
-                    },
-                    method="POST",
-                )
                 try:
-                    with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                        resp_data = json.loads(resp.read().decode("utf-8"))
+                    resp_data = _dingtalk.send_robot_group(
+                        tok,
+                        cid,
+                        open_cid,
+                        "sampleMarkdown",
+                        {"title": title, "text": text},
+                        timeout_s=self.timeout_s,
+                    )
                     sent_groups.append({
                         "openConversationId": open_cid,
                         "processQueryKey": resp_data.get("processQueryKey", ""),
                     })
                 except Exception as exc:
-                    errors.append({"openConversationId": open_cid, "error": str(exc)})
+                    errors.append({"openConversationId": open_cid, "error": _dingtalk.redact_dingtalk_text(exc)})
             out = {
                 "sent": bool(sent_groups),
                 "group_count": len(sent_groups),
@@ -1272,7 +1233,7 @@ class DingTalkIqcNotifier:
                 out.update(extra)
             return out
         except Exception as exc:
-            out = {"sent": False, "error": str(exc), "group_count": len(deduped)}
+            out = {"sent": False, "error": _dingtalk.redact_dingtalk_text(exc), "group_count": len(deduped)}
             if extra:
                 out.update(extra)
             return out
