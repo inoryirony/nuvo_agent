@@ -194,18 +194,17 @@ def test_winps_env_and_run_sql_exec_script(monkeypatch, tmp_path):
     import os
     import types
 
-    sys_mod = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+    sys_mod = r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
     with monkeypatch.context() as mp:
         mp.setattr(os, "name", "nt")
         mp.delenv("PSModulePath", raising=False)
-        mp.setenv("PSMODULEPATH", r"D:\custom\mods")
+        mp.setenv("PSMODULEPATH", r"C:\Program Files\PowerShell\7\Modules;D:\custom\mods")
         repaired_env = M.winps_env()
-        assert "PSModulePath" not in repaired_env
-        repaired = repaired_env["PSMODULEPATH"]
-        assert repaired == f"{sys_mod};" + r"D:\custom\mods"
+        assert "PSMODULEPATH" not in repaired_env
+        assert repaired_env["PSModulePath"] == sys_mod
 
-        mp.setenv("PSMODULEPATH", repaired)
-        assert M.winps_env()["PSMODULEPATH"] == repaired
+        mp.setenv("PSModulePath", sys_mod)
+        assert M.winps_env()["PSModulePath"] == sys_mod
 
     seen_cmd = []
     seen_env = {}
@@ -228,7 +227,7 @@ def test_winps_env_and_run_sql_exec_script(monkeypatch, tmp_path):
     res = M.run_sql([("q1", "SELECT 1")], max_rows=10, timeout=15, exec_script="/custom/qms_exec.ps1")
     assert seen_cmd[seen_cmd.index("-File") + 1] == "/custom/qms_exec.ps1"
     assert seen_env.get("NUVO_QMS_DB_CONFIG") == str(db_cfg)
-    assert res == [{"id": "q1", "ok": True, "cols": ["a"], "rows": [[1]]}]
+    assert res == [{"id": "q1", "ok": True, "cols": ["a"], "rows": [[1]], "backend": "ps1"}]
 
     # Whitespace stderr falls back to UTF-8 stdout error without mojibake
     monkeypatch.setattr(

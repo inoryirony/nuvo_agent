@@ -185,11 +185,13 @@ _winps_env = _qms_query.winps_env
 
 def run_qms_readonly_sql(sql: str) -> list[dict[str, Any]]:
     """Run read-only SELECT against NUVOSQL via shared qms_query.run_sql."""
+    default_exec = Path(_qms_query.EXEC)
+    exec_script = None if default_exec == QMS_EXEC_PS1 else QMS_EXEC_PS1
     res_list = _qms_query.run_sql(
         [("q1", sql)],
         max_rows=50,
         timeout=20,
-        exec_script=QMS_EXEC_PS1,
+        exec_script=exec_script,
     )
     if not res_list:
         return []

@@ -64,6 +64,8 @@ _ALLOWED_ENV_KEYS: tuple[str, ...] = (
     "NUVO_QMS_RO_DB_CONFIG",
     "DWS_QMS_QUERY_SCRIPT",
     "NUVO_ADMIN_CONTACT",
+    "PYTHONPATH",
+    "NUVO_QMS_SQL_BACKEND",
 )
 
 _ALLOWED_ARGS = frozenset({
@@ -206,6 +208,26 @@ def _load_pilot_inspectors(pilot_path: Path) -> dict[str, dict[str, Any]]:
     }
 
 
+def _prepend_pythonpath(existing: str, repo_root: str) -> str:
+    def _key(p: str) -> str:
+        norm = os.path.normpath(p)
+        return norm.lower() if os.name == "nt" else norm
+
+    root_key = _key(repo_root)
+    parts = [repo_root]
+    seen = {root_key}
+    for raw in (existing or "").split(os.pathsep):
+        item = raw.strip()
+        if not item:
+            continue
+        item_key = _key(item)
+        if item_key in seen:
+            continue
+        seen.add(item_key)
+        parts.append(item)
+    return os.pathsep.join(parts)
+
+
 def _build_child_env(caller: dict[str, Any], pilot_path: Path) -> dict[str, str]:
     task_ctx = build_task_context(caller)
     task_ctx["chat_type"] = normalize_chat_type(caller.get("chat_type"))
@@ -217,6 +239,12 @@ def _build_child_env(caller: dict[str, Any], pilot_path: Path) -> dict[str, str]
             "DWS_TASK_CONTEXT": json.dumps(task_ctx, ensure_ascii=False),
         },
     )
+    existing_pp = ""
+    for k in [k for k in env if k.lower() == "pythonpath"]:
+        val = env.pop(k, "")
+        if val:
+            existing_pp = f"{existing_pp}{os.pathsep}{val}" if existing_pp else val
+    env["PYTHONPATH"] = _prepend_pythonpath(existing_pp, str(_REPO_ROOT))
     env.pop("DWS_TASK_CONTEXT_FILE", None)
     return env
 

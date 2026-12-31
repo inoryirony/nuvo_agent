@@ -82,15 +82,16 @@ class Usage(Exception):
 
 
 # ---------------------------------------------------------------- 执行 SQL
+WIN_PS51_MODULE_PATH = r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
+
+
 def winps_env():
-    """Ensure WindowsPowerShell 5.1 modules are discoverable even from stripped Worker/SSH env."""
+    """Pin PSModulePath to WindowsPowerShell 5.1 modules even from pwsh 7 / SSH env."""
     env = os.environ.copy()
     if os.name == "nt":
-        sys_mod = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
-        mp_key = next((k for k in env if k.lower() == "psmodulepath"), "PSModulePath")
-        cur_mp = env.get(mp_key, "")
-        if sys_mod.lower() not in cur_mp.lower():
-            env[mp_key] = f"{sys_mod};{cur_mp}" if cur_mp else sys_mod
+        for k in [k for k in env if k.lower() == "psmodulepath"]:
+            env.pop(k, None)
+        env["PSModulePath"] = WIN_PS51_MODULE_PATH
     return env
 
 
@@ -142,7 +143,7 @@ def _run_sql_python(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90, *, config_path
     try:
         for job_id, sql in jobs:
             t0 = time.monotonic()
-            res = {"id": str(job_id), "ok": False}
+            res = {"id": str(job_id), "ok": False, "backend": "python"}
             cur = None
             conn_broken = False
             try:
@@ -271,14 +272,20 @@ def run_sql(jobs, max_rows=DEFAULT_LIMIT + 1, timeout=90, exec_script=None, *, c
             data = [data]
         if not isinstance(data, list):
             raise RuntimeError(f"查询程序返回了无效 JSON 类型：{type(data).__name__}")
+        for item in data:
+            if isinstance(item, dict):
+                item["backend"] = "ps1"
         return data
 
 
 def fetch(sql, n, rec=None):
     """一条查询 → (cols, rows)；出错抛 RuntimeError"""
     r = run_sql([("q", sql)], n, 240 if n > MAX_LIMIT else 90)[0]
-    if rec is not None and r.get("ms") is not None:
-        rec["ms"] = max(rec.get("ms") or 0, r["ms"])
+    if rec is not None:
+        if r.get("ms") is not None:
+            rec["ms"] = max(rec.get("ms") or 0, r["ms"])
+        if r.get("backend"):
+            rec["backend"] = r["backend"]
     if not r.get("ok"):
         raise RuntimeError(r.get("error") or "未知的查询错误")
     return r["cols"], r["rows"]
@@ -694,6 +701,8 @@ def handle_query(a, d, who, rec):
             txt += "\n这个模块已经停止登记%s，只能查以前的数据。" % ("（最后一笔在 %s）" % d["stopped"] if re.search(r"\d", d["stopped"] or "") else "")
         elif d.get("table") and d.get("date_col"):
             r = run_sql([("t", "SELECT CONVERT(varchar(10), MAX(%s), 120) FROM %s WITH (NOLOCK)" % (d["date_col"], d["table"]))], 5, 60)[0]
+            if rec is not None and r.get("backend"):
+                rec["backend"] = r["backend"]
             if r.get("ok") and r["rows"] and r["rows"][0][0]:
                 txt += "\n这项数据最新一条记录的日期是 %s。" % r["rows"][0][0]
         return txt
@@ -922,7 +931,13 @@ def tpl_show(a, who, rec):
     if item:
         jobs.append(("mat", "SELECT TOP 5 物料编码, 物料名称, 型号规格, 分类, 类别名称 FROM %s商品表 WITH (NOLOCK) WHERE 物料编码 LIKE %s "
                            "ORDER BY CASE WHEN 物料编码 = %s THEN 0 ELSE 1 END, 物料编码" % (Q.NUVO, Q.esc(item + "%"), Q.esc(item))))
-    res = {r["id"]: r for r in run_sql(jobs, 500, 60)}
+    raw_res = run_sql(jobs, 500, 60)
+    if rec is not None:
+        for row_res in raw_res:
+            if isinstance(row_res, dict) and row_res.get("backend"):
+                rec["backend"] = row_res["backend"]
+                break
+    res = {r["id"]: r for r in raw_res}
     for job_id, _ in jobs:
         r = res.get(job_id)
         if not r or not r.get("ok"):

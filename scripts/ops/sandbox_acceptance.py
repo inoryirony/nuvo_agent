@@ -77,6 +77,15 @@ def _find_pulsar_repo(explicit: str = "") -> Path | None:
     return None
 
 
+def _resolve_pulsar_python(pulsar_repo: Path) -> str:
+    """Prefer Pulsar repo's own .venv interpreter so gateway deps match production."""
+    parts = (".venv", "Scripts", "python.exe") if os.name == "nt" else (".venv", "bin", "python")
+    candidate = pulsar_repo.joinpath(*parts)
+    if candidate.is_file():
+        return str(candidate)
+    return sys.executable
+
+
 def _attach_pulsar_paths(pulsar_repo: Path) -> None:
     pr_s = str(pulsar_repo)
     if pr_s not in sys.path:
@@ -774,7 +783,7 @@ def _run_sandbox_suite(pulsar_repo: Path) -> list[CaseResult]:
         env["PULSAR_GATEWAY_SIGNING_KEY"] = signing_key
         env["JLC_SECRET_KEY"] = sentinel
         proc = subprocess.Popen(
-            [sys.executable, "-m", "workflows.aide.tool_gateway", "--config", str(cfg_path)],
+            [_resolve_pulsar_python(pulsar_repo), "-m", "workflows.aide.tool_gateway", "--config", str(cfg_path)],
             cwd=str(pulsar_repo),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

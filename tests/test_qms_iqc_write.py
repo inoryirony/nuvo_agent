@@ -203,7 +203,7 @@ class QmsIqcWriteTest(unittest.TestCase):
         self.assertEqual(captured["jobs"], [("q1", "SELECT 1")])
         self.assertEqual(captured["max_rows"], 50)
         self.assertEqual(captured["timeout"], 20)
-        self.assertEqual(captured["exec_script"], q.QMS_EXEC_PS1)
+        self.assertIsNone(captured["exec_script"])
 
         with mock.patch.object(q._qms_query, "run_sql", return_value=[{"id": "q1", "ok": False, "error": "boom"}]):
             with self.assertRaisesRegex(RuntimeError, "qms_exec.ps1 SQL error: boom"):

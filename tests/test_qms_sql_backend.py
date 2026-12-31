@@ -1119,3 +1119,192 @@ def test_qms_tracking_python_lookup_overwrite_guards_schema_and_commit(
             db_config=cfg,
         )
     assert exc_hdr.value.code == "COLUMN_NOT_ALLOWED"
+
+
+# ------------------------------------------------------------------ env / winps / backend logging / acceptance regressions
+def test_qms_adapters_build_child_env_prepends_repo_root_and_forwards_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from adapters.qms import qms_iqc_adapter, qms_query_adapter
+
+    caller = {"channel": "dws", "chat_type": "dm", "conversation_id": "c1", "contact_id": "u1", "principal": "dws:u1"}
+    existing_other = str(tmp_path / "other_pkg")
+    existing_extra = str(tmp_path / "extra_pkg")
+    repo_root = str(REPO_ROOT)
+
+    # POSIX: repo root prepended, duplicate dropped, existing entries preserved in order
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.delenv("pythonpath", raising=False)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([existing_other, repo_root, existing_extra, existing_other]))
+    monkeypatch.setenv("NUVO_QMS_SQL_BACKEND", "python")
+
+    q_env = qms_query_adapter._build_child_env(caller, tmp_path / "exports")
+    i_env = qms_iqc_adapter._build_child_env(caller, tmp_path / "pilot.json")
+    for env in (q_env, i_env):
+        assert env["NUVO_QMS_SQL_BACKEND"] == "python"
+        assert env["PYTHONPATH"].split(os.pathsep) == [repo_root, existing_other, existing_extra]
+        assert [k for k in env if k.lower() == "pythonpath"] == ["PYTHONPATH"]
+
+    # Windows: case-insensitive dedup against mixed-case repo root and case-variant env key
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("pythonpath", os.pathsep.join([repo_root.upper(), existing_other]))
+    q_env_nt = qms_query_adapter._build_child_env(caller, tmp_path / "exports")
+    i_env_nt = qms_iqc_adapter._build_child_env(caller, tmp_path / "pilot.json")
+    for env in (q_env_nt, i_env_nt):
+        assert env["PYTHONPATH"].split(os.pathsep) == [repo_root, existing_other]
+        assert [k for k in env if k.lower() == "pythonpath"] == ["PYTHONPATH"]
+
+
+def test_qms_query_winps_env_pins_ps51_and_clears_case_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    expected = r"C:\Windows\system32\WindowsPowerShell\v1.0\Modules"
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.delenv("PSModulePath", raising=False)
+    monkeypatch.setenv("PSMODULEPATH", r"C:\Program Files\PowerShell\7\Modules;C:\custom\mod")
+    monkeypatch.setenv("psmodulepath", r"D:\pwsh7\modules")
+
+    env = QMOD.winps_env()
+    assert env["PSModulePath"] == expected
+    assert [k for k in env if k.lower() == "psmodulepath"] == ["PSModulePath"]
+    assert "PowerShell\\7" not in env["PSModulePath"]
+
+
+def test_qms_query_records_backend_in_results_and_fetch_rec(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import types
+
+    # Python backend result dict (both ok and error) + fetch(rec=...)
+    def _handler(sql: str, params: tuple[Any, ...] | None, cur: _FakeCursor) -> list[tuple[Any, ...]]:
+        cur.description = [("v",)]
+        return [(42,)]
+
+    monkeypatch.setenv("NUVO_QMS_SQL_BACKEND", "python")
+    py_results = QMOD.run_sql(
+        [("ok", "SELECT 42 AS v"), ("bad", "DELETE FROM dbo.T")],
+        connector=lambda **_: _FakeConnection(_handler),
+        db_config=_sample_cfg(),
+    )
+    assert py_results[0]["backend"] == "python" and py_results[0]["ok"] is True
+    assert py_results[1]["backend"] == "python" and py_results[1]["ok"] is False
+
+    rec_py: dict[str, Any] = {}
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            QMOD,
+            "run_sql",
+            lambda jobs, max_rows=201, timeout=90: [{"id": "q", "ok": True, "cols": ["v"], "rows": [[1]], "ms": 7, "backend": "python"}],
+        )
+        cols, rows = QMOD.fetch("SELECT 1", 10, rec=rec_py)
+    assert (cols, rows) == (["v"], [[1]])
+    assert rec_py["backend"] == "python"
+    assert rec_py["ms"] == 7
+
+    # PS1 backend result dict + fetch(rec=...)
+    def _fake_ps_run(cmd: list[str], **kwargs: Any) -> Any:
+        out_path = cmd[cmd.index("-Out") + 1]
+        Path(out_path).write_text(
+            json.dumps({"id": "q1", "ok": True, "cols": ["a"], "rows": [[1]], "ms": 11}),
+            encoding="utf-8",
+        )
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setenv("NUVO_QMS_SQL_BACKEND", "ps1")
+    monkeypatch.setattr(QMOD.subprocess, "run", _fake_ps_run)
+    ps_results = QMOD.run_sql([("q1", "SELECT 1")], exec_script=str(tmp_path / "custom.ps1"))
+    assert ps_results == [{"id": "q1", "ok": True, "cols": ["a"], "rows": [[1]], "ms": 11, "backend": "ps1"}]
+
+    rec_ps: dict[str, Any] = {}
+    QMOD.fetch("SELECT 1", 10, rec=rec_ps)
+    assert rec_ps["backend"] == "ps1"
+    assert rec_ps["ms"] == 11
+
+
+def test_qms_query_tpl_show_records_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    monkeypatch.setattr(
+        QMOD,
+        "run_sql",
+        lambda jobs, max_rows=500, timeout=60: [
+            {"id": "dic", "ok": True, "rows": [["电阻", "电子", "W01"]], "backend": "python"},
+            {"id": "cnt", "ok": True, "rows": [["电阻", 10]], "backend": "python"},
+        ],
+    )
+    monkeypatch.setattr(QMOD, "_tpl_index", dict)
+    rec: dict[str, Any] = {}
+    args = argparse.Namespace(kw="电阻", item=None, out=None)
+    who = {"account": "tester"}
+    txt = QMOD.tpl_show(args, who, rec)
+    assert "电阻" in txt
+    assert rec["backend"] == "python"
+    assert "电阻" in QMOD.tpl_show(args, who, None)
+
+
+def test_qms_iqc_write_readonly_sql_defaults_to_none_and_honors_override(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from services.kustom_qms import qms_iqc_write as qiw
+
+    seen: list[Any] = []
+
+    def _fake_run_sql(jobs: Any, max_rows: int = 50, timeout: int = 20, exec_script: Any = None) -> list[dict[str, Any]]:
+        seen.append(exec_script)
+        return [{"id": "q1", "ok": True, "cols": ["x"], "rows": [[1]], "backend": "python"}]
+
+    monkeypatch.setattr(qiw._qms_query, "run_sql", _fake_run_sql)
+    assert qiw.run_qms_readonly_sql("SELECT 1") == [{"x": 1}]
+    assert seen[-1] is None
+
+    custom_ps1 = tmp_path / "custom_qms_exec.ps1"
+    monkeypatch.setattr(qiw, "QMS_EXEC_PS1", custom_ps1)
+    assert qiw.run_qms_readonly_sql("SELECT 1") == [{"x": 1}]
+    assert seen[-1] == custom_ps1
+
+
+def test_sandbox_acceptance_resolve_pulsar_python(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import os
+
+    from scripts.ops import sandbox_acceptance as sa
+
+    repo = tmp_path / "pulsar"
+    repo.mkdir()
+
+    # Fallback when neither venv interpreter exists
+    monkeypatch.setattr(os, "name", "posix")
+    assert sa._resolve_pulsar_python(repo) == sys.executable
+    monkeypatch.setattr(os, "name", "nt")
+    assert sa._resolve_pulsar_python(repo) == sys.executable
+
+    posix_py = repo / ".venv" / "bin" / "python"
+    posix_py.parent.mkdir(parents=True)
+    posix_py.write_text("", encoding="utf-8")
+    # Only bin/python exists: nt must NOT pick it and falls back to sys.executable
+    monkeypatch.setattr(os, "name", "posix")
+    assert sa._resolve_pulsar_python(repo) == str(posix_py)
+    monkeypatch.setattr(os, "name", "nt")
+    assert sa._resolve_pulsar_python(repo) == sys.executable
+
+    win_py = repo / ".venv" / "Scripts" / "python.exe"
+    win_py.parent.mkdir(parents=True)
+    win_py.write_text("", encoding="utf-8")
+
+    # Both interpreters present: select strictly by os.name
+    monkeypatch.setattr(os, "name", "posix")
+    assert sa._resolve_pulsar_python(repo) == str(posix_py)
+    monkeypatch.setattr(os, "name", "nt")
+    assert sa._resolve_pulsar_python(repo) == str(win_py)
+
+    # Only Scripts/python.exe exists: posix must NOT pick it and falls back to sys.executable
+    posix_py.unlink()
+    monkeypatch.setattr(os, "name", "posix")
+    assert sa._resolve_pulsar_python(repo) == sys.executable
+    monkeypatch.setattr(os, "name", "nt")
+    assert sa._resolve_pulsar_python(repo) == str(win_py)
