@@ -16,12 +16,18 @@ Verifies:
 5. `evals/cases/contract_guardrails.json` covers all 5 domains (`erp`, `qms`, `docs`,
    `hardware`, `office`).
 6. Every `.ps1` file in the repo has strict single UTF-8 BOM + CRLF newlines.
+7. Every `mcp__<svc>__<tool>` reference in `prompts/host/dws/*.md` and `skills/*/SKILL.md`
+   matches a real service and tool declared by `config/tool-gateway.example.json`.
+8. Every `prompts/host/dws/*.md` file is registered in `scripts/ops/check_prod_drift.py`.
 """
 
 from __future__ import annotations
 
+import ast
+import fnmatch
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -128,9 +134,9 @@ def check_gateway_example(root: Path) -> list[str]:
             for token in cmd:
                 if not isinstance(token, str):
                     continue
-                if "nuvo_agent/" in token.replace("\\", "/"):
-                    norm = token.replace("\\", "/")
-                    rel = norm.split("nuvo_agent/", 1)[1]
+                norm = token.replace("\\", "/")
+                if _NUVO_AGENT_DIR_RE.search(norm):
+                    rel = _NUVO_AGENT_DIR_RE.split(norm)[-1]
                     if not (root / rel).is_file():
                         errors.append(f"service {svc_name!r} entry script missing: {rel}")
     return errors
@@ -256,6 +262,159 @@ def check_ps1_encoding(root: Path) -> list[str]:
     return errors
 
 
+_NUVO_AGENT_DIR_RE = re.compile(r"nuvo_agent/", re.IGNORECASE)
+_MCP_REF_RE = re.compile(r"\bmcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_*.-]+)")
+
+
+def _find_module_source(module_name: str, search_roots: list[Path]) -> Path | None:
+    rel = Path(*module_name.split("."))
+    for base in search_roots:
+        for cand in (base / rel.with_suffix(".py"), base / rel / "__init__.py"):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _extract_tool_names_ast(py_path: Path) -> set[str]:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    names: set[str] = set()
+    for node in tree.body:
+        target_name = ""
+        value: ast.AST | None = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name, value = node.target.id, node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name, value = node.targets[0].id, node.value
+        if not target_name.endswith("_TOOLS") or not isinstance(value, (ast.Tuple, ast.List)):
+            continue
+        for elt in value.elts:
+            if not isinstance(elt, ast.Dict):
+                continue
+            for k, v in zip(elt.keys, elt.values, strict=False):
+                if isinstance(k, ast.Constant) and k.value == "name" and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                    names.add(v.value.strip())
+    return names
+
+
+def _collect_gateway_service_tools(root: Path) -> tuple[dict[str, set[str]], list[str]]:
+    errors: list[str] = []
+    cfg_path = root / "config" / "tool-gateway.example.json"
+    if not cfg_path.is_file():
+        return {}, [f"missing {cfg_path}"]
+    services = json.loads(cfg_path.read_text(encoding="utf-8")).get("services")
+    if not isinstance(services, dict) or not services:
+        return {}, ["tool-gateway.example.json has empty or invalid services map"]
+
+    search_roots = [root, *(Path(p) for p in sys.path if p)]
+    service_tools: dict[str, set[str]] = {}
+    for svc_name, svc in sorted(services.items()):
+        if not isinstance(svc, dict):
+            continue
+        kind = svc.get("kind")
+        if kind == "mail":
+            enabled = svc.get("enabled_tools")
+            if isinstance(enabled, list):
+                service_tools[svc_name] = {str(t).strip() for t in enabled if str(t).strip()}
+            else:
+                errors.append(f"mail service {svc_name!r} missing enabled_tools list")
+            continue
+        if kind != "exec":
+            continue
+        cmd = svc.get("command") or []
+        mod_name = ""
+        for token in cmd:
+            if not isinstance(token, str):
+                continue
+            norm = token.replace("\\", "/")
+            if _NUVO_AGENT_DIR_RE.search(norm) and norm.endswith(".py"):
+                mod_name = _NUVO_AGENT_DIR_RE.split(norm)[-1][:-3].replace("/", ".")
+                break
+        if not mod_name and "-m" in cmd:
+            idx = cmd.index("-m")
+            if idx + 1 < len(cmd) and isinstance(cmd[idx + 1], str):
+                mod_name = cmd[idx + 1].strip()
+        if not mod_name:
+            errors.append(f"exec service {svc_name!r} has unresolvable command: {cmd!r}")
+            continue
+        names: set[str] = set()
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as exc:
+            src = _find_module_source(mod_name, search_roots)
+            if src is not None:
+                names = _extract_tool_names_ast(src)
+            if not names:
+                errors.append(
+                    f"failed to resolve tools for service {svc_name!r} ({mod_name}): {type(exc).__name__}: {exc}"
+                )
+                continue
+        except Exception as exc:
+            errors.append(
+                f"failed to import service {svc_name!r} ({mod_name}): {type(exc).__name__}: {exc}"
+            )
+            continue
+        else:
+            desc_fn = getattr(mod, "describe_tools", None) or getattr(mod, "describe_office_tools", None)
+            if callable(desc_fn):
+                try:
+                    desc = desc_fn() or {}
+                except Exception as exc:
+                    errors.append(
+                        f"service {svc_name!r} ({mod_name}) describe failed: {type(exc).__name__}: {exc}"
+                    )
+                    continue
+                for t in desc.get("tools") or []:
+                    if isinstance(t, dict) and str(t.get("name") or "").strip():
+                        names.add(str(t["name"]).strip())
+        if not names:
+            errors.append(f"service {svc_name!r} ({mod_name}) exposed zero tools")
+            continue
+        service_tools[svc_name] = names
+    return service_tools, errors
+
+
+def check_mcp_tool_references(root: Path) -> list[str]:
+    service_tools, errors = _collect_gateway_service_tools(root)
+    if not service_tools:
+        return errors
+    doc_paths = sorted(list((root / "prompts" / "host" / "dws").glob("*.md")) + list((root / "skills").glob("*/SKILL.md")))
+    for path in doc_paths:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in _MCP_REF_RE.finditer(line):
+                svc, tool = match.group(1), match.group(2)
+                full = match.group(0)
+                if svc not in service_tools:
+                    errors.append(f"{rel}:{lineno}: unknown gateway service {svc!r} in {full}")
+                elif tool == "*":
+                    continue
+                elif "*" in tool:
+                    if not any(fnmatch.fnmatchcase(t, tool) for t in service_tools[svc]):
+                        errors.append(f"{rel}:{lineno}: wildcard tool {tool!r} matches nothing on service {svc!r} ({full})")
+                elif tool not in service_tools[svc]:
+                    errors.append(f"{rel}:{lineno}: unknown tool {tool!r} on service {svc!r} in {full}")
+    return errors
+
+
+def check_dws_prompts_drift_registered(root: Path) -> list[str]:
+    from scripts.ops import check_prod_drift
+
+    registered = {m.repo_rel for m in check_prod_drift.DEFAULT_MAPPINGS}
+    dws_dir = root / "prompts" / "host" / "dws"
+    if not dws_dir.is_dir():
+        return ["missing prompts/host/dws directory"]
+    errors: list[str] = []
+    for path in sorted(dws_dir.glob("*.md")):
+        rel = path.relative_to(root).as_posix()
+        if rel not in registered:
+            errors.append(f"prompt not registered in check_prod_drift.py: {rel}")
+    for m in check_prod_drift.DEFAULT_MAPPINGS:
+        if m.group == "prompts-dws" and not (root / m.repo_rel).is_file():
+            errors.append(f"orphan prompts-dws mapping in check_prod_drift.py: {m.repo_rel}")
+    return errors
+
+
 def run_all_checks(root: Path = REPO_ROOT) -> dict[str, Any]:
     results: dict[str, list[str]] = {
         "directory_layout": check_directory_layout(root),
@@ -263,6 +422,8 @@ def run_all_checks(root: Path = REPO_ROOT) -> dict[str, Any]:
         "guardrail_coverage": check_guardrail_coverage(root),
         "templates": check_templates(root),
         "ps1_encoding": check_ps1_encoding(root),
+        "mcp_tool_references": check_mcp_tool_references(root),
+        "dws_prompts_drift_registered": check_dws_prompts_drift_registered(root),
     }
     schema_errors, tool_count = check_adapter_schemas()
     results["adapter_schemas"] = schema_errors

@@ -1921,7 +1921,7 @@ def test_dws_prompts_static_placeholders_eol_and_require_locks() -> None:
 
     dws_dir = Path(__file__).resolve().parents[1] / "prompts" / "host" / "dws"
     files = sorted(dws_dir.glob("*.md"))
-    assert len(files) == 16
+    assert len(files) == 17
     req_re = re.compile(r"^<!--\s*require_locks\s*:([^\r\n]*?)-->\r?\n", re.IGNORECASE)
     lock_name_re = re.compile(r"^[A-Za-z0-9_.:-]+$")
     expected_gated = {
@@ -1936,6 +1936,7 @@ def test_dws_prompts_static_placeholders_eol_and_require_locks() -> None:
         "13-nuvo-erp-po-confirm.md",
         "14-nuvo-erp-cg-plan-draft.md",
         "15-nuvo-dingtalk-office.md",
+        "16-nuvo-erp-mrp-compile.md",
     }
     found_gated: set[str] = set()
     for p in files:

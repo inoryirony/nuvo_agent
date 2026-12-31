@@ -255,7 +255,7 @@ def test_relay_status_ignores_vb6_prefilled_defaults_and_tracks_next_signer() ->
 
 def test_lookup_and_multi_row_record_id_enforcement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-qms-secret-999")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_PREVIEW_STORE", str(tmp_path / "used.json"))
 
     three_rows = [
         _make_row(1315, "NG20260904", "01MAT001", "CAP-10uF"),
@@ -407,7 +407,7 @@ def test_overwrite_protection_and_two_phase_preview_token_closure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-qms-secret-123")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_PREVIEW_STORE", str(tmp_path / "used.json"))
 
     row_filled = _make_row(1316, "NG20260904", "01MAT002", "RES-10K", 副总审批="旧意见 蔡谓明 2026.11.01")
     row_empty = _make_row(1315, "NG20260904", "01MAT001", "CAP-10uF")
@@ -568,7 +568,7 @@ def test_final_signoff_emits_hint_without_printing_and_lookup_renders_formal_pdf
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-arch-secret")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_PREVIEW_STORE", str(tmp_path / "used.json"))
     monkeypatch.setenv("NUVO_QMS_TRACKING_ARCHIVE_DIR", str(tmp_path / "archive"))
 
     # Schema invariant: write tool is single-action DB write (no hard-coded printer params)
@@ -735,7 +735,7 @@ def test_preview_token_expiry_bad_sig_oa_id_required_and_cli_stdin_protocol(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-qms-secret-123")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_PREVIEW_STORE", str(tmp_path / "used.json"))
 
     caller = {"principal": "qa1", "contact_id": "dws:uid_zhy", "account": "庄海燕"}
     row = _make_row(2001, "NG20261212", "01MAT999", "SPEC-X")
@@ -844,7 +844,7 @@ def test_oa_sync_operator_isolation_signer_col_mismatch_and_short_qms_code(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-sec-p0-3")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_PREVIEW_STORE", str(tmp_path / "used.json"))
     row = _make_row(2001, "NG20261212", "01MAT999", "SPEC-X")
     monkeypatch.setattr(mod, "lookup_tracking_rows", lambda tracking_no, record_id=None: [row])
 
@@ -921,7 +921,7 @@ def test_no_duplicate_archive_hint_after_final_signoff_and_toctou_binding(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-p0-reprint")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_QMS_TRACKING_PREVIEW_STORE", str(tmp_path / "used.json"))
 
     # Row ALREADY has all 6 required sections signed (signer + date)
     row_done = _make_row(

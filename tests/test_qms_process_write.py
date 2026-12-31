@@ -41,7 +41,7 @@ CALLER_OTHER: dict[str, Any] = {
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-process-secret-xyz")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used-process-tokens.json"))
+    monkeypatch.setenv("NUVO_QMS_PROCESS_PREVIEW_STORE", str(tmp_path / "used-process-tokens.json"))
     monkeypatch.delenv("NUVO_QMS_PROCESS_LINES", raising=False)
 
 

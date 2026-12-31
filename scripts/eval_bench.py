@@ -133,7 +133,7 @@ def _isolated_adapter_env(base_dir: Path) -> Generator[None, None, None]:
     overrides: dict[str, str | None] = {
         "NUVO_ERP_ROOT": str(erp_root),
         "NUVO_PREVIEW_SECRET": "eval-bench-ephemeral-secret",
-        "NUVO_PREVIEW_STORE": str(base_dir / ".stock_draft_used.json"),
+        "NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE": str(base_dir / ".stock_draft_used.json"),
         "NUVO_ERP_ALLOWED_EVENTS": None,
         "DWS_AGENT_CONFIG": str(fake_agent_cfg),
         "DWS_ERP_WECOM_MAP": str(fake_wecom_map),
@@ -144,6 +144,8 @@ def _isolated_adapter_env(base_dir: Path) -> Generator[None, None, None]:
         "NUVO_QMS_RO_DB_CONFIG": str(fake_qms_ro),
         "NUVO_PRINTER_ROUTING_CONFIG": str(fake_printer_routing),
         "NUVO_QMS_QA_PREVIEW_STORE": str(base_dir / ".qms_qa_draft_used.json"),
+        "NUVO_QMS_PROCESS_PREVIEW_STORE": str(base_dir / ".qms_process_write_used.json"),
+        "NUVO_QMS_TRACKING_PREVIEW_STORE": str(base_dir / ".qms_tracking_write_used.json"),
         "NUVO_QMS_QA_TXT_DIR": str(qms_txt),
         "NUVO_QMS_QA_TEMPLATE_DIR": str(qms_tpl),
         "NUVO_QMS_OFFICIAL_TEMPLATE_DIR": str(qms_official),

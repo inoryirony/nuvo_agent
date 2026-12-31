@@ -86,7 +86,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("extensions", "extensions/shell_guard.ts", r"D:\work\erp-pilot\agent-home\extensions\shell_guard.ts"),
     DriftMapping("extensions", "extensions/track_a_daemon.py", r"D:\work\erp-pilot\browser\track_a_daemon.py"),
     DriftMapping("extensions", "extensions/web_search_tool.ts", r"D:\work\erp-pilot\agent-home\extensions\web_search_tool.ts"),
-    # active host DWS prompts (15 files)
+    # active host DWS prompts (17 files)
     DriftMapping("prompts-dws", "prompts/host/dws/00-shared.md", r"D:\work\erp-pilot\prompts\dws\00-shared.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/01-default.md", r"D:\work\erp-pilot\prompts\dws\01-default.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/02-nuvo-erp-stock-draft.md", r"D:\work\erp-pilot\prompts\dws\02-nuvo-erp-stock-draft.md"),
@@ -103,6 +103,7 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("prompts-dws", "prompts/host/dws/13-nuvo-erp-po-confirm.md", r"D:\work\erp-pilot\prompts\dws\13-nuvo-erp-po-confirm.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/14-nuvo-erp-cg-plan-draft.md", r"D:\work\erp-pilot\prompts\dws\14-nuvo-erp-cg-plan-draft.md"),
     DriftMapping("prompts-dws", "prompts/host/dws/15-nuvo-dingtalk-office.md", r"D:\work\erp-pilot\prompts\dws\15-nuvo-dingtalk-office.md"),
+    DriftMapping("prompts-dws", "prompts/host/dws/16-nuvo-erp-mrp-compile.md", r"D:\work\erp-pilot\prompts\dws\16-nuvo-erp-mrp-compile.md"),
 )
 
 

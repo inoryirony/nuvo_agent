@@ -29,7 +29,7 @@ def _setup_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     fake_session = tmp_path / "erp-zly-newnuvo.json"
     fake_session.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("NUVO_PREVIEW_SECRET", "test-draft-secret-456")
-    monkeypatch.setenv("NUVO_PREVIEW_STORE", str(tmp_path / "used.json"))
+    monkeypatch.setenv("NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE", str(tmp_path / "used.json"))
     monkeypatch.delenv("NUVO_ERP_ALLOWED_EVENTS", raising=False)
     monkeypatch.setattr(mod, "ensure_session", lambda bh, db: fake_session)
     # duplicate-draft guard queries the ledger; default to "no earlier draft" unless a test overrides

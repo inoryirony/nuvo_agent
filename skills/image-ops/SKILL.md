@@ -5,17 +5,17 @@ description: 需要对图片做本地确定性处理——抠图去背景/换白
 
 # image-ops — 本地确定性图像处理
 
-优先使用网关工具 `mcp__image_ops__image_cutout`、`mcp__image_ops__image_clean_scan`、`mcp__image_ops__image_grid_crop`、`mcp__image_ops__image_diff`。所有工具均为本地免费离线执行，**绝不覆盖原图**，输出必须落到允许目录（如 `D:/work/erp-pilot/exports`）。
+优先使用网关工具 `mcp__office__image_cutout`、`mcp__office__image_clean_scan`、`mcp__office__image_grid_crop`、`mcp__office__image_diff`。所有工具均为本地免费离线执行，**绝不覆盖原图**，输出必须落到允许目录（如 `D:/work/erp-pilot/exports`）。
 
 ## 1. 四个工具怎么选
-- **抠图 / 换纯白底**：`mcp__image_ops__image_cutout`
+- **抠图 / 换纯白底**：`mcp__office__image_cutout`
   - 默认 `model="u2net"`（宿主机已离线缓存，严禁随意切未缓存模型）。
   - 要透明 PNG 传 `background="transparent"`；要白底商品图/零件图传 `background="#FFFFFF"`。
-- **拍照文档 / 奖状 / 单据去阴影反光**：`mcp__image_ops__image_clean_scan`
+- **拍照文档 / 奖状 / 单据去阴影反光**：`mcp__office__image_clean_scan`
   - 用于去光照不均、阴影、泛黄底色，提升文字与印章清晰度。
-- **高分辨率大图分块放大查细节**：`mcp__image_ops__image_grid_crop`
+- **高分辨率大图分块放大查细节**：`mcp__office__image_grid_crop`
   - 手机拍板卡、丝印、位号、标签、外观缺陷时，先切九宫格（如 `rows=3, cols=3`）再逐块用 `read` 放大核对，避免漏看角落。
-- **两图差异对比与高亮**：`mcp__image_ops__image_diff`
+- **两图差异对比与高亮**：`mcp__office__image_diff`
   - 用于来料与封样比对、两版图纸/丝印找差异，自动输出差异热图与差异区域坐标框。
 
 ## 2. 明确能力边界（绝不硬撑）

@@ -1124,7 +1124,7 @@ def mint_preview_token(
 def _used_token_store_path() -> Path:
     return _shared_resolve_qms_state_path(
         ".qms_process_write_used.json",
-        env_override="NUVO_PREVIEW_STORE",
+        env_override="NUVO_QMS_PROCESS_PREVIEW_STORE",
     )
 
 

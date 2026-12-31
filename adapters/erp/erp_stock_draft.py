@@ -708,7 +708,7 @@ def mint_preview_token(
 
 
 def _used_token_store_path() -> Path:
-    custom = str(os.environ.get("NUVO_PREVIEW_STORE") or "").strip()
+    custom = str(os.environ.get("NUVO_ERP_STOCK_DRAFT_PREVIEW_STORE") or "").strip()
     if custom:
         return Path(custom)
     return _erp_root() / "sessions" / ".stock_draft_used.json"
