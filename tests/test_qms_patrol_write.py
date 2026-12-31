@@ -601,3 +601,15 @@ def test_caller_lane_inbox_source_file_security(tmp_path: Path, monkeypatch: pyt
     for bad_lane in ("relative/lane", "/", r"C:\\", r"D:/a/../b", r"\\?\D:\lane", r"\\server\share\lane"):
         assert mod._caller_lane_inbox_dir({"lane_dir": bad_lane}) is None
     assert mod._caller_lane_inbox_dir({"lane_dir": r"D:\state\lanes\dm\user_a"}) is not None
+
+
+def test_patrol_exec_ps1_uses_chinese_ymd_date_format() -> None:
+    ps1_path = Path(__file__).resolve().parents[1] / "adapters" / "qms" / "qms_patrol_exec.ps1"
+    raw = ps1_path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "qms_patrol_exec.ps1 must keep UTF-8 BOM"
+    assert b"\n" not in raw.replace(b"\r\n", b""), "qms_patrol_exec.ps1 must keep pure CRLF"
+    text = raw.decode("utf-8-sig")
+    assert '"m/d/yy"' not in text
+    assert 'ToString("M/d/yyyy")' not in text
+    assert text.count('$cellDate.NumberFormat = \'yyyy"年"m"月"d"日"\'') == 3
+    assert 'ToString("yyyy年M月d日")' in text
