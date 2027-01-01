@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>罗孚供应商送货协同 · 流程演示</title>
+  <meta name="description" content="罗孚供应商送货协同演示：采购推单、微信服务号 H5 回签、采购确认放行出码、仓库扫码收货（使用独立演示数据，不影响生产系统）。">
+  <link rel="stylesheet" href="/static/tokens.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand-block">
+        <h1>罗孚供应商送货协同</h1>
+        <p class="brand-sub">采购推单，供应商微信回签交期，发货申请经采购确认后出二维码，仓库扫码收货（演示数据，不影响正式系统）。</p>
+      </div>
+      <div class="top-meta">
+        <button type="button" class="btn btn-sm" id="btn-reset">重新开始演示</button>
+      </div>
+    </header>
+
+    <div class="flow-strip" aria-label="协同流程总览">
+      <button type="button" class="flow-step" id="step-order" data-view="order">
+        <span class="flow-num">1</span>
+        <span class="flow-copy">
+          <span class="flow-title">推单与回签</span>
+          <span class="flow-meta" id="kpi-orders">已回签 0 单</span>
+        </span>
+      </button>
+      <button type="button" class="flow-step" id="step-supplier" data-view="supplier">
+        <span class="flow-num">2</span>
+        <span class="flow-copy">
+          <span class="flow-title">供应商发单</span>
+          <span class="flow-meta" id="kpi-docs">共发出 0 单</span>
+        </span>
+      </button>
+      <button type="button" class="flow-step" id="step-buyer" data-view="buyer">
+        <span class="flow-num">3</span>
+        <span class="flow-copy">
+          <span class="flow-title">采购确认</span>
+          <span class="flow-meta" id="kpi-pending">待确认 0 单</span>
+        </span>
+      </button>
+      <button type="button" class="flow-step" id="step-warehouse" data-view="warehouse">
+        <span class="flow-num">4</span>
+        <span class="flow-copy">
+          <span class="flow-title">仓库扫码收货</span>
+          <span class="flow-meta" id="kpi-ready">待收 0 · 已收 0</span>
+        </span>
+      </button>
+    </div>
+
+    <div class="feedback-bar" id="feedback-bar" role="status" aria-live="polite" data-tone="neutral">
+      <span id="feedback-text">从第 1 步点「推给供应商（微信服务号）」开始，或直接切到第 2 步点场景试跑。</span>
+      <span id="feedback-action"></span>
+    </div>
+
+    <nav class="tab-bar" role="tablist" aria-label="角色视角切换">
+      <button type="button" role="tab" class="tab-btn" id="tab-order" aria-selected="true" data-view="order">推单与回签 <span class="tab-count" id="tab-order-count" hidden>0</span></button>
+      <button type="button" role="tab" class="tab-btn" id="tab-supplier" aria-selected="false" tabindex="-1" data-view="supplier">供应商发单</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-buyer" aria-selected="false" tabindex="-1" data-view="buyer">采购确认 <span class="tab-count" id="tab-buyer-count" hidden>0</span></button>
+      <button type="button" role="tab" class="tab-btn" id="tab-warehouse" aria-selected="false" tabindex="-1" data-view="warehouse">仓库扫码收货 <span class="tab-count" id="tab-wh-count" hidden>0</span></button>
+      <button type="button" role="tab" class="tab-btn tab-btn-quiet" id="tab-advanced" aria-selected="false" tabindex="-1" data-view="advanced">高级测试</button>
+    </nav>
+
+    <main>
+      <!-- 1. 推单与回签 -->
+      <section role="tabpanel" id="panel-order" aria-labelledby="tab-order" class="panel-body">
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>采购推送已确认订单（微信服务号通知）</h2>
+            <span class="section-note">先推送已确认订单给供应商回签承诺交期，未回签订单直接送货会被系统拦下转采购。</span>
+          </div>
+          <div class="table-wrap" tabindex="0" role="region" aria-labelledby="cap-po-push">
+            <table>
+              <caption id="cap-po-push">可推送的采购订单与回签基线</caption>
+              <thead>
+                <tr>
+                  <th scope="col">采购订单号</th>
+                  <th scope="col">供应商与通道</th>
+                  <th scope="col">物料明细与要求交期</th>
+                  <th scope="col">回签状态</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-po-push"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>微信服务号通知预览与供应商 H5 回签</h2>
+            <span class="section-note">供应商在个人微信打开服务号卡片，按原交期点确认直接生效；改期或分批会转采购员拍板。</span>
+          </div>
+
+          <div class="empty-hint" id="ack-empty">先在上面任意一笔订单点击「推给供应商（微信服务号）」，这里会立即展示供应商收到的模板消息摘要与回签操作。</div>
+
+          <div class="wechat-notice" id="ack-card" hidden>
+            <div class="wechat-notice-head">
+              <div>
+                <strong id="ack-card-title">新采购订单待回签</strong>
+                <p class="section-note" id="ack-card-sub"></p>
+              </div>
+              <span class="badge" id="ack-card-badge"></span>
+            </div>
+            <div class="wechat-notice-body" id="ack-card-lines"></div>
+            <div class="form-actions" id="ack-quick-actions"></div>
+
+            <details class="extra-drawer" id="ack-custom-drawer">
+              <summary>自己调整承诺交期、拆成多批或写备注说明</summary>
+              <div class="drawer-body">
+                <form id="ack-custom-form" novalidate>
+                  <div class="sub-head">
+                    <h3>承诺交货批次</h3>
+                    <button type="button" class="btn btn-sm" id="btn-add-ack-batch">拆分加一批</button>
+                  </div>
+                  <div class="line-editor" id="ack-batch-editor"></div>
+                  <div class="field" style="margin-top: 12px;">
+                    <label for="ack-note">给采购的说明（留空且按原交期时直接回签生效；写了说明会转采购看一眼）</label>
+                    <textarea id="ack-note" placeholder="例如：产能紧张，第一批按期交付，第二批延后 4 天"></textarea>
+                  </div>
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-primary btn-sm" id="btn-ack-custom-submit">提交回签方案</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+          </div>
+
+          <div class="result-banner" id="ack-result-card" hidden>
+            <div class="result-head">
+              <span class="badge" id="ack-result-badge"></span>
+              <strong id="ack-result-title"></strong>
+            </div>
+            <p class="result-desc" id="ack-result-desc"></p>
+            <div class="form-actions" id="ack-result-actions"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 供应商发单 -->
+      <section role="tabpanel" id="panel-supplier" aria-labelledby="tab-supplier" class="panel-body" hidden="until-found">
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>点一下，模拟供应商发起一张送货申请</h2>
+            <span class="section-note">主入口为微信服务号 H5 免登提交，同时保留邮件表格与防漏校验。</span>
+          </div>
+
+          <div class="mode-bar" id="whitelist-banner">
+            <span id="whitelist-status-text">当前默认规则：送货前须经采购员确认后才出二维码（可切换白名单对比免叫料直通）。</span>
+            <button type="button" class="btn btn-sm" id="btn-toggle-huali-whitelist">为华立电子开启免叫料白名单</button>
+          </div>
+
+          <div class="quick-scenarios" id="quick-scenarios"></div>
+
+          <div class="result-banner" id="supplier-result-card" hidden>
+            <div class="result-head">
+              <span class="badge" id="result-badge"></span>
+              <strong id="result-title"></strong>
+            </div>
+            <p class="result-desc" id="result-desc"></p>
+            <ul class="reason-list" id="result-reasons" hidden></ul>
+            <div class="form-actions" id="result-actions"></div>
+          </div>
+
+          <details class="extra-drawer" id="custom-intake-drawer">
+            <summary>想自己改数量，或测试更多少见情况？（展开全部 9 种场景）</summary>
+            <div class="drawer-body">
+              <div class="preset-list" id="preset-list"></div>
+              <form id="submit-form" novalidate>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="f-partner">发货供应商</label>
+                    <select id="f-partner" required></select>
+                  </div>
+                  <div class="field">
+                    <label for="f-channel">提交方式</label>
+                    <select id="f-channel">
+                      <option value="portal_authenticated">微信服务号 H5 免登提交</option>
+                      <option value="email">邮件发送（兜底通道）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="f-email">发件邮箱（仅邮件通道核对）</label>
+                    <input id="f-email" type="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="ship@example.com">
+                  </div>
+                  <div class="field">
+                    <label for="f-auth">发件邮箱可信度（邮件通道）</label>
+                    <select id="f-auth">
+                      <option value="pass">正常企业邮箱（已通过认证）</option>
+                      <option value="neutral">QQ 等小厂邮箱（未认证，转采购看一眼）</option>
+                      <option value="none">无认证记录（转采购看一眼）</option>
+                      <option value="fail">疑似冒充发件人（直接拦下）</option>
+                      <option value="missing">未提供校验结果（转采购看一眼）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="f-eta">预计到货日期</label>
+                    <input id="f-eta" type="date" value="2027-01-08">
+                  </div>
+                  <div class="field">
+                    <label for="f-ai-mode">智能预审方式</label>
+                    <select id="f-ai-mode">
+                      <option value="none">不调用智能审核（标准回执直通）</option>
+                      <option value="clean_ok">智能审核认为正常（把握高）</option>
+                      <option value="low_conf">单据模糊看不清（转人工看一眼）</option>
+                      <option value="inject_green">对方写话术诱导「直接放行」</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <div class="checkbox-row">
+                      <input id="f-template" type="checkbox" checked>
+                      <label for="f-template">附带标准送货回执表格</label>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <div class="checkbox-row">
+                      <input id="f-thread" type="checkbox" checked>
+                      <label for="f-thread">直接回复原采购订单邮件</label>
+                    </div>
+                  </div>
+                  <div class="field field-full">
+                    <label for="f-body">邮件正文备注（邮件通道留空或只有签名时不拦；如果写了换品牌/涨价会转采购确认）</label>
+                    <textarea id="f-body" placeholder="例如：这批换了替代品牌，涨价5%"></textarea>
+                  </div>
+                </div>
+
+                <div class="sub-head">
+                  <h3>送货明细</h3>
+                  <button type="button" class="btn btn-sm" id="btn-add-line">加一行</button>
+                </div>
+                <div class="line-editor" id="draft-lines"></div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary" id="btn-submit-draft">提交这张送货单</button>
+                  <button type="button" class="btn" id="btn-fill-clean">恢复正常示例</button>
+                </div>
+              </form>
+            </div>
+          </details>
+        </div>
+
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>导入真实数据试跑（Excel / CSV / 邮件）</h2>
+            <span class="section-note">先导入真实采购单建底账，再上传供应商送货单或粘贴邮件试跑，全程不影响正式 ERP。</span>
+          </div>
+          <div class="import-grid">
+            <div class="import-col">
+              <div class="import-head">
+                <h3>1. 导入真实采购单</h3>
+                <div class="template-links">
+                  <a class="text-link" href="/api/templates/po.xlsx" download="srm_po_template.xlsx">下载 Excel 模板</a>
+                  <a class="text-link" href="/api/templates/po.csv" download="srm_po_template.csv">下载 CSV 模板</a>
+                </div>
+              </div>
+              <div class="field">
+                <label for="imp-po-file">选择采购单文件（.xlsx / .csv）</label>
+                <input id="imp-po-file" type="file" accept=".xlsx,.csv,.tsv,.txt">
+              </div>
+              <div class="field">
+                <label for="imp-po-text">或直接从 ERP / Excel 复制多行粘贴</label>
+                <textarea id="imp-po-text" placeholder="含表头粘贴，支持制表符或逗号分隔（例如：采购订单号, 行号, 物料编码, 订单数量, 单价）"></textarea>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-sm" id="btn-import-po">导入采购订单</button>
+              </div>
+            </div>
+
+            <div class="import-col">
+              <div class="import-head">
+                <h3>2. 导入真实送货单</h3>
+                <div class="template-links">
+                  <a class="text-link" href="/api/templates/delivery.xlsx" download="srm_delivery_template.xlsx">下载回执 Excel 模板</a>
+                  <a class="text-link" href="/api/templates/delivery.csv" download="srm_delivery_template.csv">下载 CSV 模板</a>
+                </div>
+              </div>
+              <div class="field">
+                <label for="imp-del-file">选择送货单或邮件（.xlsx / .csv / .eml / 图片 / PDF）</label>
+                <input id="imp-del-file" type="file" accept=".xlsx,.csv,.tsv,.eml,.txt,.pdf,.png,.jpg,.jpeg">
+              </div>
+              <div class="field">
+                <label for="imp-del-text">或直接粘贴送货表格 / 供应商邮件正文</label>
+                <textarea id="imp-del-text" placeholder="支持粘贴标准送货表格、完整邮件原文或正文说明（如：PO202701888 送货数量 500）"></textarea>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-import-del-submit">导入并直接试跑</button>
+                <button type="button" class="btn btn-sm" id="btn-import-del-preview">先识别填到表单</button>
+              </div>
+            </div>
+          </div>
+          <div class="import-note" id="import-feedback" role="status" aria-live="polite" hidden></div>
+        </div>
+
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>采购订单还能送多少</h2>
+            <span class="section-note">每次发单自动扣减「送货中」数量，避免重复多送；取消或过期会自动还回来。</span>
+          </div>
+          <div class="table-wrap" tabindex="0" role="region" aria-labelledby="cap-po-supplier">
+            <table>
+              <caption id="cap-po-supplier">当前演示采购订单余量</caption>
+              <thead>
+                <tr>
+                  <th scope="col">采购单 / 行号</th>
+                  <th scope="col">供应商</th>
+                  <th scope="col">物料名称</th>
+                  <th scope="col">负责采购</th>
+                  <th scope="col">回签状态</th>
+                  <th scope="col" class="num">订单总数</th>
+                  <th scope="col" class="num">已收货</th>
+                  <th scope="col" class="num">送货中</th>
+                  <th scope="col" class="num">还能送</th>
+                  <th scope="col">状态</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-po-supplier"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 采购确认 -->
+      <section role="tabpanel" id="panel-buyer" aria-labelledby="tab-buyer" class="panel-body" hidden="until-found">
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>待采购确认事项（订单回签改期 + 发货申请出码）</h2>
+            <span class="section-note">按现行口径，发货申请默认先由采购一键确认后才签发二维码；分批或改期回签也在这里拍板。</span>
+          </div>
+          <div id="buyer-queue" class="task-list"></div>
+        </div>
+
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>全部协同单据记录</h2>
+            <span class="section-note">可查看订单回签基线、送货单二维码、下载打印 PDF，或继续推进质检与入库。</span>
+          </div>
+          <div class="table-wrap" tabindex="0" role="region" aria-labelledby="cap-docs">
+            <table>
+              <caption id="cap-docs">已生成的订单回签与送货单进度</caption>
+              <thead>
+                <tr>
+                  <th scope="col">单号与类型</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">通知给谁</th>
+                  <th scope="col">明细与原因</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-docs"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 仓库扫码收货 -->
+      <section role="tabpanel" id="panel-warehouse" aria-labelledby="tab-warehouse" class="panel-body" hidden="until-found">
+        <div class="panel-grid">
+          <div class="section-surface">
+            <div class="section-head">
+              <h2>等待收货的送货单</h2>
+              <span class="section-note">不用手抄编码，直接点「模拟扫这张码」。</span>
+            </div>
+            <div id="warehouse-queue" class="task-list"></div>
+          </div>
+
+          <div class="section-surface">
+            <div class="section-head">
+              <h2>现场核对与确认收货</h2>
+              <span class="section-note">默认入 01 仓，货位可现场改；落账前会再核对一次订单有没有被结案或改少。</span>
+            </div>
+
+            <div class="empty-hint" id="scan-empty">先在左边选一张已放行的送货单，点「模拟扫这张码」，这里就会带出物料和应收数量。</div>
+
+            <form id="scan-form" novalidate hidden>
+              <div class="scan-doc-summary" id="scan-doc-summary"></div>
+
+              <div id="scan-lines-container" class="line-editor"></div>
+
+              <div class="form-grid" style="margin-top: 14px;">
+                <div class="field">
+                  <label for="s-wh">收货仓库</label>
+                  <input id="s-wh" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="默认 01">
+                </div>
+                <div class="field">
+                  <label for="s-loc">存放货位</label>
+                  <input id="s-loc" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 A-01-02">
+                </div>
+              </div>
+
+              <details class="extra-drawer" style="margin-top: 12px;">
+                <summary>查看本次扫到的二维码编码（技术参考）</summary>
+                <div class="drawer-body">
+                  <label for="s-qr">二维码内容</label>
+                  <input id="s-qr" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="自动带出">
+                </div>
+              </details>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="btn-scan-submit">确认收货并登记入账草稿</button>
+              </div>
+            </form>
+
+            <div class="result-banner" id="scan-result-card" hidden>
+              <div class="result-head">
+                <span class="badge" id="scan-result-badge"></span>
+                <strong id="scan-result-title"></strong>
+              </div>
+              <p class="result-desc" id="scan-result-desc"></p>
+              <div class="form-actions" id="scan-result-actions"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-surface">
+          <div class="section-head">
+            <h2>已登记的收货草稿</h2>
+            <span class="section-note">每次确认收货都会留下一张收货单与入库草稿回执。</span>
+          </div>
+          <div class="log-list" id="receipt-list"></div>
+        </div>
+      </section>
+
+      <!-- 5. 高级测试（导演工具） -->
+      <section role="tabpanel" id="panel-advanced" aria-labelledby="tab-advanced" class="panel-body" hidden="until-found">
+        <div class="panel-grid">
+          <div>
+            <div class="section-surface">
+              <div class="section-head">
+                <h2>模拟时间流逝与过期释放</h2>
+                <span class="section-note" id="adv-clock-note">放行单超过预计到货日 7 天未送货，会自动作废并把数量还给订单（已回签订单基线不受影响）。</span>
+              </div>
+              <div class="inline-controls">
+                <span class="mono" id="clock-readout">当前演示日期：加载中</span>
+                <button type="button" class="btn btn-sm" id="btn-clock-plus8">快进 8 天</button>
+                <button type="button" class="btn btn-sm" id="btn-expire-stale">清理过期送货单</button>
+              </div>
+            </div>
+
+            <div class="section-surface">
+              <div class="section-head">
+                <h2>模拟后台订单突然变化</h2>
+                <span class="section-note">测试仓库扫码前「再查一次订单」能不能拦住已结案或已手录的单。</span>
+              </div>
+              <div class="inline-controls">
+                <label class="sr-only" for="m-po">选择采购订单</label>
+                <select id="m-po" style="flex: 1; min-width: 200px;"></select>
+                <button type="button" class="btn btn-sm" id="btn-erp-manual-recv">模拟线下已收 +800</button>
+                <button type="button" class="btn btn-sm btn-danger" id="btn-erp-close">模拟订单结案</button>
+                <button type="button" class="btn btn-sm" id="btn-erp-reopen">恢复可收货</button>
+              </div>
+            </div>
+
+            <div class="section-surface">
+              <div class="section-head">
+                <h2>发送通知记录（微信服务号 / 钉钉 / 邮件）</h2>
+              </div>
+              <div class="log-list" id="notif-list"></div>
+            </div>
+
+            <div class="section-surface">
+              <div class="section-head">
+                <h2>系统操作记录</h2>
+                <span class="section-note">只增不改，便于事后对账追查。</span>
+              </div>
+              <div class="log-list" id="event-list"></div>
+            </div>
+          </div>
+
+          <div class="section-surface">
+            <div class="section-head">
+              <h2>审核松紧度与免叫料白名单</h2>
+              <span class="section-note">改完立即生效，不用重启服务。</span>
+            </div>
+            <form id="policy-form" novalidate>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="p-gtol">允许自动放行的超送比例（%）</label>
+                  <input id="p-gtol" type="number" step="0.1" min="0" max="20">
+                </div>
+                <div class="field">
+                  <label for="p-ymax">允许人工放行的超送比例（%）</label>
+                  <input id="p-ymax" type="number" step="0.1" min="0" max="50">
+                </div>
+                <div class="field">
+                  <label for="p-conf">智能预审自动放行最低把握（0~1）</label>
+                  <input id="p-conf" type="number" step="0.01" min="0" max="1">
+                </div>
+                <div class="field">
+                  <label for="p-exp">放行单有效期（天）</label>
+                  <input id="p-exp" type="number" step="1" min="1" max="90">
+                </div>
+                <div class="field">
+                  <label for="p-wh">默认收货仓库</label>
+                  <input id="p-wh" type="text" autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="p-qms">近期允许批退次数</label>
+                  <input id="p-qms" type="number" step="1" min="0" max="10">
+                </div>
+                <div class="field field-full">
+                  <div class="checkbox-row">
+                    <input id="p-auto-approve" type="checkbox">
+                    <label for="p-auto-approve">全局免审直通（关闭时默认须采购确认出码，仅下方白名单供应商免叫料直通）</label>
+                  </div>
+                  <div class="checkbox-row">
+                    <input id="p-require-ack" type="checkbox">
+                    <label for="p-require-ack">要求先完成采购订单回签生效（未回签或超批次承诺一律转采购确认）</label>
+                  </div>
+                  <div class="checkbox-row">
+                    <input id="p-auth" type="checkbox">
+                    <label for="p-auth">小厂邮箱未认证时，转采购确认后再放行</label>
+                  </div>
+                  <div class="checkbox-row">
+                    <input id="p-recheck" type="checkbox">
+                    <label for="p-recheck">仓库扫码入账前，再实时核对一次订单状态和余量</label>
+                  </div>
+                </div>
+                <div class="field field-full">
+                  <label>免叫料直通白名单（单供应商开关）</label>
+                  <div id="p-whitelist-wrap" class="whitelist-checks"></div>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm" id="btn-policy-save">保存设置</button>
+                <button type="button" class="btn btn-sm" id="btn-toggle-notifier">切换通知发送故障模拟</button>
+              </div>
+            </form>
+            <p class="section-note" id="routing-summary" style="margin-top: 14px;"></p>
+            <p class="section-note" id="isolation-summary" style="margin-top: 8px;"></p>
+            <p class="section-note" id="invariant-summary" style="margin-top: 8px;"></p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 原生弹窗：改数量重出 -->
+  <dialog id="dialog-modify" aria-labelledby="modify-title">
+    <div class="section-head">
+      <h2 id="modify-title">修改送货数量并重新出码</h2>
+      <button type="button" class="btn btn-sm" id="btn-close-modify">关闭</button>
+    </div>
+    <p class="section-note" id="modify-desc"></p>
+    <p class="modal-error" id="modify-error" role="alert" hidden></p>
+    <form id="modify-form" novalidate style="margin-top: 12px;">
+      <div class="field" style="margin-bottom: 12px;">
+        <label for="mod-reason">修改说明</label>
+        <input id="mod-reason" type="text" required value="采购确认调整送货数量">
+      </div>
+      <div id="modify-lines" class="line-editor"></div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">作废旧单并生成新二维码</button>
+        <button type="button" class="btn" id="btn-cancel-modify">取消</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 原生弹窗：送货单打印预览 -->
+  <dialog id="dialog-slip" aria-labelledby="slip-title">
+    <div class="section-head">
+      <h2 id="slip-title">送货单打印预览</h2>
+      <div class="inline-controls">
+        <a class="btn btn-sm" id="slip-open-html" target="_blank" rel="noopener noreferrer">新窗口打开</a>
+        <a class="btn btn-sm btn-primary" id="slip-download-pdf" target="_blank" rel="noopener noreferrer">下载打印 PDF</a>
+        <button type="button" class="btn btn-sm" id="btn-close-slip">关闭</button>
+      </div>
+    </div>
+    <iframe class="slip-frame" id="slip-frame" sandbox="" title="送货单预览"></iframe>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

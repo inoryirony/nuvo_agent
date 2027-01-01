@@ -1,0 +1,30 @@
+# WeChat Service Account environment variables for `services/srm/wechat.py`
+# Copy to a private local env file (chmod 600 / NTFS restricted). NEVER commit or send in chat.
+
+SRM_WECHAT_APP_ID=wx_CHANGE_ME
+SRM_WECHAT_APP_SECRET=CHANGE_ME_FROM_MP_WEIXIN
+SRM_WECHAT_TOKEN=CHANGE_ME_CALLBACK_TOKEN_32_CHARS
+SRM_WECHAT_SESSION_SECRET=CHANGE_ME_HMAC_SECRET_64_HEX
+
+# Public HTTPS base URL (must match WeChat OAuth domain & JS safe domain)
+SRM_WECHAT_PUBLIC_BASE_URL=https://srm.hzsamko.com
+
+# Directory containing WeChat `MP_verify_*.txt` verification file(s)
+# Linux example: /etc/nuvo-srm/wechat-verify
+# Windows example: D:/work/erp-state/srm-wechat-verify
+SRM_WECHAT_VERIFY_DIR=/etc/nuvo-srm/wechat-verify
+
+# Display timezone offset for template time fields (default: 8 = Asia/Shanghai UTC+8)
+SRM_WECHAT_TZ_OFFSET_HOURS=8
+
+# Optional: route outbound `api.weixin.qq.com` calls through fixed-IP public host proxy
+# SRM_WECHAT_PROXY_URL=http://127.0.0.1:18118
+
+# Category template IDs granted in mp.weixin.qq.com (single-quoted for POSIX shell compatibility).
+# Supported event keys:
+#   po_pushed, po_ack_pending_buyer, pending_approval, doc_approved, doc_rejected,
+#   delivery_note_ready, scanned, iqc_result, reconcile_notice, default
+SRM_WECHAT_TEMPLATE_MAP='{"default":"CHANGE_ME_GENERIC_TEMPLATE_ID"}'
+
+# Optional: override the 4 category template field keys (subject, doc_no, body, time)
+# SRM_WECHAT_TEMPLATE_FIELDS=thing1,character_string2,thing3,time4

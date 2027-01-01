@@ -1,0 +1,19 @@
+# Public host (Option A: 119.37.199.104 or Option B: Aliyun Hangzhou Lightweight)
+# frps listens on TCP 7000 for frpc tunnel; proxyBindAddr pins forwarded ports strictly to 127.0.0.1.
+
+bindAddr = "0.0.0.0"
+bindPort = 7000
+
+# CRITICAL: bind proxied remotePort ONLY to loopback so 18950 is NEVER exposed on 0.0.0.0
+proxyBindAddr = "127.0.0.1"
+allowPorts = [
+  { single = 18950 },
+]
+
+auth.method = "token"
+auth.token = "CHANGE_ME_STRONG_RANDOM_64_HEX"
+
+transport.tls.force = true
+log.to = "./frps.log"
+log.level = "info"
+log.maxDays = 7

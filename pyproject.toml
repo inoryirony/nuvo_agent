@@ -42,7 +42,7 @@ qms = [
 package = false
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "services/srm/tests"]
 pythonpath = ["."]
 
 [tool.ruff]
@@ -99,4 +99,4 @@ python-version = "3.11"
 extra-paths = ["."]
 
 [tool.ty.src]
-include = ["adapters", "scripts"]
+include = ["adapters", "scripts", "services/srm"]

@@ -3,6 +3,7 @@ config/*.json
 !config/*.example.json
 *secret*
 *token*
+!services/srm/demo/static/tokens.css
 *.key
 *.pem
 .env

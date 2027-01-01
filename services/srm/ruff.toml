@@ -1,0 +1,51 @@
+target-version = "py311"
+line-length = 100
+
+[lint]
+select = [
+  "E",
+  "F",
+  "W605",
+  "I",
+  "UP",
+  "B",
+  "SIM",
+  "PIE",
+  "PLE",
+  "PLW",
+  "ISC001",
+  "DTZ",
+  "RUF",
+  "C901",
+  "PLR0912",
+  "PLR0915",
+  "S102",
+  "S108",
+  "S301",
+  "S307",
+  "S324",
+  "S501",
+  "S602",
+  "T10",
+]
+ignore = [
+  "E501",
+  "RUF001",
+  "SIM102",
+  "SIM105",
+  "SIM108",
+  "SIM117",
+]
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.pylint]
+max-branches = 12
+max-statements = 50
+
+[lint.isort]
+combine-as-imports = true
+
+[lint.per-file-ignores]
+"tests/**/*.py" = ["C901", "PLR0912", "PLR0915", "S108"]

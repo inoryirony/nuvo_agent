@@ -1,0 +1,26 @@
+# Company LAN SRM host (e.g. qm7lrnb-ts / new ST58 V3)
+# Exposes local 127.0.0.1:18950 ONLY to public host loopback 127.0.0.1:18950 (reverse-proxied by Caddy/IIS).
+
+serverAddr = "CHANGE_ME_PUBLIC_HOST_IP"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "CHANGE_ME_STRONG_RANDOM_64_HEX"
+
+transport.tls.enable = true
+log.to = "./frpc.log"
+log.level = "info"
+log.maxDays = 7
+
+[[proxies]]
+name = "nuvo-srm-http"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 18950
+remotePort = 18950
+
+# Note on WeChat API IP whitelist:
+# When SRM runs in company LAN behind a dynamic office broadband IP, set
+# `SRM_WECHAT_PROXY_URL` to a loopback-only HTTP proxy tunneled through the public host
+# (for example via SSH -L or an authenticated tinyproxy/frp stcp proxy) so all
+# `api.weixin.qq.com` requests exit through the fixed whitelisted public host IP.

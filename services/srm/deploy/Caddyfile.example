@@ -1,0 +1,43 @@
+# Option B (Linux / Aliyun Hangzhou Lightweight) Caddy reverse proxy for SRM H5
+# SECURITY WARNING:
+# - NEVER expose `demo/server.py` sandbox endpoints (`/api/state`, `/api/reset`, `/api/decide`,
+#   `/api/scan`, `/api/policy`, `/api/erp-mutate`) to the public internet!
+# - Only allow-listed public routes are forwarded to the authenticated SRM backend on 127.0.0.1:18950.
+# - `srm.hzsamko.com` A record points to this server's public IP; TCP 80/443 open (no DNS TXT needed).
+
+srm.hzsamko.com {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Explicit block on sandbox/admin routes (defense in depth)
+    @blocked_sandbox path /api/state /api/reset /api/policy /api/erp-mutate /api/clock-advance /api/expire-stale /api/toggle-*
+    handle @blocked_sandbox {
+        respond "Forbidden" 403
+    }
+
+    # Public allow-list: SPA routes, static assets, WeChat verification file, health, WeChat auth/callback
+    @public_srm {
+        path / /orders /applications /notes /history /static/* /MP_verify_*.txt /api/health /api/wechat/*
+    }
+    handle @public_srm {
+        reverse_proxy 127.0.0.1:18950 {
+            health_uri /api/health
+            health_interval 15s
+            health_timeout 5s
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+
+    # Default deny all other paths until authenticated production supplier APIs are enabled
+    handle {
+        respond "Not Found" 404
+    }
+}

@@ -1,0 +1,59 @@
+/* Hallmark · v2.0.0 · shape: app screen · genre: modern-minimal · theme: Furrow (2/3) · deal: manual */
+/* critique: warm manila paper, crisp hairline borders, stamped tangerine action fills with ink text; zero eyebrows, zero status dots, zero card-in-card nesting */
+/* waive: local fonts fall back gracefully without external CDN requests so the demo works completely offline */
+
+:root {
+  --color-paper: oklch(96% 0.011 85);
+  --color-surface: oklch(99.2% 0.004 85);
+  --color-surface-alt: oklch(93.5% 0.014 82);
+  --color-ink: oklch(18% 0.006 60);
+  --color-ink-2: oklch(34% 0.008 60);
+  --color-muted: oklch(48% 0.008 60);
+  --color-rule: oklch(83% 0.012 80);
+  --color-rule-strong: oklch(64% 0.014 75);
+
+  --color-accent: oklch(70% 0.19 40);
+  --color-accent-hover: oklch(64% 0.19 40);
+  --color-accent-active: oklch(58% 0.18 40);
+  --color-accent-ink: oklch(18% 0.006 60);
+  --color-focus: oklch(32% 0.12 250);
+
+  --color-green: oklch(39% 0.11 150);
+  --color-green-bg: oklch(92% 0.038 150);
+  --color-green-border: oklch(76% 0.065 150);
+
+  --color-yellow: oklch(42% 0.11 72);
+  --color-yellow-bg: oklch(93% 0.055 82);
+  --color-yellow-border: oklch(78% 0.085 78);
+
+  --color-red: oklch(42% 0.16 25);
+  --color-red-bg: oklch(93% 0.042 25);
+  --color-red-border: oklch(77% 0.08 25);
+
+  --color-neutral-bg: oklch(91% 0.01 80);
+  --color-backdrop: oklch(18% 0.006 60 / 0.48);
+
+  --font-display: "Red Hat Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-body: "Red Hat Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "Red Hat Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --text-xs: 0.78rem;
+  --text-sm: 0.875rem;
+  --text-base: 0.96rem;
+  --text-lg: 1.15rem;
+  --text-xl: 1.55rem;
+
+  --shadow-modal: 0 18px 42px oklch(18% 0.006 60 / 0.22);
+}
