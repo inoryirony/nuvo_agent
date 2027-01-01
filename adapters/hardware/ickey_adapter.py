@@ -153,7 +153,23 @@ def _resolve_map_file(script: Path) -> Path:
     return script.resolve().parent.parent / "ickey-wecom-map.json"
 
 
-def _resolve_export_root(script: Path) -> Path:
+def _resolve_export_root(script: Path, caller: dict[str, Any] | None = None) -> Path:
+    from adapters._tool_compat import (
+        is_owner_caller as _is_owner,
+        validate_lane_dir as _validate_lane,
+    )
+
+    lane_dir, lane_err = _validate_lane(caller.get("lane_dir") if isinstance(caller, dict) else None)
+    if lane_err:
+        raise AdapterError("INVALID_EXPORT_PATH", f"非法的 lane_dir：{lane_err}")
+    if lane_dir is not None:
+        exp_dir = lane_dir / "exports"
+        if is_reparse_or_symlink(exp_dir):
+            raise AdapterError("INVALID_EXPORT_PATH", "lane exports 目录不能是符号链接或重解析点。")
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        return exp_dir
+    if isinstance(caller, dict) and not _is_owner(caller):
+        raise AdapterError("MISSING_LANE_DIR", "非 owner 调用缺少合法 lane_dir，拒绝写入全局导出目录。")
     for key in ("DWS_ICKEY_EXPORT_DIR", "ICKEY_EXPORT_DIR"):
         explicit = (os.environ.get(key) or "").strip()
         if explicit:
@@ -495,13 +511,14 @@ def handle_request(
         raise AdapterError("SCRIPT_MISSING", f"ickey_query 脚本不存在：{script}")
 
     map_file = _resolve_map_file(script)
-    export_root = _resolve_export_root(script)
     operator_name = bare_uid if query == "list" else _check_allowlist(channel, bare_uid, map_file)
 
     export_name = ""
     raw_export = arguments.get("export")
     if query != "list" and raw_export is not None and raw_export != "":
         export_name = _validate_export_filename(raw_export)
+
+    export_root = _resolve_export_root(script, caller=caller)
 
     cmd = [_resolve_python_bin(), "-X", "utf8", *_build_cli_args(script, query, arguments, bare_uid, export_name)]
     env, appkey = _build_child_env(caller, map_file, export_root)

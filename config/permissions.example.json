@@ -408,6 +408,17 @@
       ],
       "allow_groups": [],
       "allow_synthetic": false
+    },
+    "lane_python": {
+      "description": "Sandboxed per-lane Python execution (no network, minimal env, writes restricted to <lane_dir>/{exports,tmp}; OS sandbox required for non-owner by default). Defaults to owner only.",
+      "tools": [
+        "mcp__sandbox__lane_python"
+      ],
+      "allow": [
+        "owner"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
     }
   }
 }

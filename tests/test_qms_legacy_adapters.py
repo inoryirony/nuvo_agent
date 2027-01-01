@@ -89,7 +89,7 @@ def test_qms_query_forwards_ro_config_strips_rw_and_normalizes_caller(
     res = qms_query_adapter.handle_request(
         {
             "action": "qms_query",
-            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "dm", "channel": "dingtalk"},
+            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "dm", "channel": "dingtalk", "lane_dir": str(tmp_path / "lane")},
             "arguments": {"query": "iqc_records", "kw": "R01", "days": 7, "detail": True},
         }
     )
@@ -128,7 +128,7 @@ def test_qms_query_ro_db_config_fail_closed(tmp_path: Path, monkeypatch: pytest.
             monkeypatch.setenv("NUVO_QMS_RO_DB_CONFIG", bad_val)
         with pytest.raises(AdapterError) as exc_info:
             qms_query_adapter.handle_request(
-                {"caller": {"contact_id": "dws:uid_a"}, "arguments": {"query": "iqc_records"}},
+                {"caller": {"contact_id": "dws:uid_a", "lane_dir": str(tmp_path / "lane")}, "arguments": {"query": "iqc_records"}},
                 runner=_runner,
             )
         assert exc_info.value.code == "RO_DB_CONFIG_MISSING"
@@ -171,7 +171,7 @@ def test_qms_query_exit_code_2_and_timeout(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("NUVO_QMS_RO_DB_CONFIG", str(ro_cfg))
     res = qms_query_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_new"},
+            "caller": {"contact_id": "dws:uid_new", "lane_dir": str(tmp_path / "lane")},
             "arguments": {"query": "iqc_records"},
         }
     )
@@ -185,7 +185,7 @@ def test_qms_query_exit_code_2_and_timeout(tmp_path: Path, monkeypatch: pytest.M
 
     with pytest.raises(AdapterError) as exc_info:
         qms_query_adapter.handle_request(
-            {"caller": {"contact_id": "dws:uid_a"}, "arguments": {"query": "iqc_records"}},
+            {"caller": {"contact_id": "dws:uid_a", "lane_dir": str(tmp_path / "lane")}, "arguments": {"query": "iqc_records"}},
             runner=_timeout_runner,
         )
     assert exc_info.value.code == "TIMEOUT"
@@ -235,7 +235,8 @@ def test_qms_query_rejects_traversal_and_bad_export_names(
 def test_qms_query_export_default_no_deliver_and_deliver_true(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    export_root = tmp_path / "exports"
+    lane_dir = tmp_path / "lane"
+    export_root = lane_dir / "exports"
     ro_cfg = tmp_path / "qms-ro.json"
     ro_cfg.write_text("{}", encoding="utf-8")
     map_file = _write_json(tmp_path / "qms-wecom-map.json", {"by_wecom_id": {"uid_wyl": {"name": "汪艳玲"}}})
@@ -266,7 +267,7 @@ def test_qms_query_export_default_no_deliver_and_deliver_true(
     # Default deliver=False does NOT push
     res_nodeliver = qms_query_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "dm"},
+            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "dm", "lane_dir": str(lane_dir)},
             "arguments": {"query": "iqc_records", "export": "report.xlsx"},
         },
         runner=_runner,
@@ -281,7 +282,7 @@ def test_qms_query_export_default_no_deliver_and_deliver_true(
     # Explicit deliver=True strips full local path and invokes deliver_export_file
     res_deliver = qms_query_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "dm"},
+            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "dm", "lane_dir": str(lane_dir)},
             "arguments": {"query": "iqc_records", "export": "report.xlsx", "deliver": True},
         },
         runner=_runner,
@@ -298,7 +299,7 @@ def test_qms_query_export_default_no_deliver_and_deliver_true(
     # Group chat export MUST still force target="dm"
     qms_query_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "group"},
+            "caller": {"contact_id": "dws:uid_wyl", "chat_type": "group", "lane_dir": str(lane_dir)},
             "arguments": {"query": "iqc_records", "export": "report.xlsx", "deliver": True},
         },
         runner=_runner,
@@ -308,8 +309,9 @@ def test_qms_query_export_default_no_deliver_and_deliver_true(
 
 
 def test_qms_query_export_blocks_escape_and_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    export_root = tmp_path / "exports"
-    export_root.mkdir()
+    lane_dir = tmp_path / "lane"
+    export_root = lane_dir / "exports"
+    export_root.mkdir(parents=True)
     outside = tmp_path / "secret.xlsx"
     outside.write_bytes(b"SECRET")
     ro_cfg = tmp_path / "qms-ro.json"
@@ -322,7 +324,7 @@ def test_qms_query_export_blocks_escape_and_symlink(tmp_path: Path, monkeypatch:
     with pytest.raises(AdapterError) as exc_info:
         qms_query_adapter.handle_request(
             {
-                "caller": {"contact_id": "dws:uid_a"},
+                "caller": {"contact_id": "dws:uid_a", "lane_dir": str(lane_dir)},
                 "arguments": {"query": "iqc_records", "export": "report.xlsx"},
             },
             runner=lambda _c, _e, _t: (0, f"已导出 report.xlsx\n文件：{outside}", ""),
@@ -337,7 +339,7 @@ def test_qms_query_export_blocks_escape_and_symlink(tmp_path: Path, monkeypatch:
     with pytest.raises(AdapterError) as exc_info2:
         qms_query_adapter.handle_request(
             {
-                "caller": {"contact_id": "dws:uid_a"},
+                "caller": {"contact_id": "dws:uid_a", "lane_dir": str(lane_dir)},
                 "arguments": {"query": "iqc_records", "export": "link.xlsx"},
             },
             runner=lambda _c, _e, _t: (0, f"已导出 link.xlsx\n文件：{link_path}", ""),
@@ -396,7 +398,7 @@ def test_qms_query_channel_mismatch_cross_channel_label_and_args_safety(
     # Leading-dash values parse cleanly via --flag=value and unrelated env vars stay stripped
     res = qms_query_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_dws"},
+            "caller": {"contact_id": "dws:uid_dws", "lane_dir": str(tmp_path / "lane")},
             "arguments": {"query": "iqc_records", "kw": "-12V", "supplier": "-10%"},
         }
     )

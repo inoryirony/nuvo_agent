@@ -171,7 +171,23 @@ def _resolve_map_file(script: Path) -> Path:
     return script.resolve().parent.parent / "qms-wecom-map.json"
 
 
-def _resolve_export_root(script: Path) -> Path:
+def _resolve_export_root(script: Path, caller: dict[str, Any] | None = None) -> Path:
+    from adapters._tool_compat import (
+        is_owner_caller as _is_owner,
+        validate_lane_dir as _validate_lane,
+    )
+
+    lane_dir, lane_err = _validate_lane(caller.get("lane_dir") if isinstance(caller, dict) else None)
+    if lane_err:
+        raise AdapterError("INVALID_EXPORT_PATH", f"非法的 lane_dir：{lane_err}")
+    if lane_dir is not None:
+        exp_dir = lane_dir / "exports"
+        if is_reparse_or_symlink(exp_dir):
+            raise AdapterError("INVALID_EXPORT_PATH", "lane exports 目录不能是符号链接或重解析点。")
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        return exp_dir
+    if isinstance(caller, dict) and not _is_owner(caller):
+        raise AdapterError("MISSING_LANE_DIR", "非 owner 调用缺少合法 lane_dir，拒绝写入全局导出目录。")
     explicit = (os.environ.get("DWS_QMS_EXPORT_DIR") or "").strip()
     if explicit:
         return Path(explicit)
@@ -276,14 +292,15 @@ def _prepend_pythonpath(existing: str, repo_root: str) -> str:
     return os.pathsep.join(parts)
 
 
-def _build_child_env(caller: dict[str, Any], export_root: Path) -> dict[str, str]:
+def _build_child_env(caller: dict[str, Any], export_root: Path | None) -> dict[str, str]:
     task_ctx = build_task_context(caller)
     task_ctx["chat_type"] = normalize_chat_type(caller.get("chat_type"))
     extra: dict[str, str] = {
         "PYTHONIOENCODING": "utf-8",
-        "DWS_QMS_EXPORT_DIR": str(export_root),
         "DWS_TASK_CONTEXT": json.dumps(task_ctx, ensure_ascii=False),
     }
+    if export_root is not None:
+        extra["DWS_QMS_EXPORT_DIR"] = str(export_root)
     # Explicitly forward read-only DB config and drop read-write DB config.
     ro_cfg = (os.environ.get("NUVO_QMS_RO_DB_CONFIG") or "").strip()
     if ro_cfg:
@@ -472,7 +489,9 @@ def handle_request(
     if not script.is_file():
         raise AdapterError("SCRIPT_MISSING", f"qms_query script not found: {script}")
 
-    export_root = _resolve_export_root(script)
+    export_root: Path | None = None
+    if query != "list" or export_name or caller.get("lane_dir"):
+        export_root = _resolve_export_root(script, caller=caller)
     cmd = [_resolve_python_bin(), "-X", "utf8", *_build_cli_args(script, query, arguments, bare_uid, export_name)]
     env = _build_child_env(caller, export_root)
     timeout_s = QMS_EXPORT_TIMEOUT_SEC if export_name else QMS_QUERY_TIMEOUT_SEC

@@ -83,7 +83,7 @@
 - 来件附件：`[image] <路径>` 用 `read` 直接看图；`[file] <路径> <名>` 用 `read` 或脚本解析；无路径、受限不可读或下载失败如实请对方重发，严禁猜测未读到的文件内容；`[video]` 不下载；`[unsupported]` 请对方私聊或改文字。
 - 趋势/对比图用 matplotlib 存 PNG（Microsoft YaHei），不用 ASCII 图冒充。
 - 交付文件先落临时/导出目录，再经 `deliver_file(path=绝对路径)` 或 `report(attachments=[...])` 发送；仅工具返回 `mode:"pushed"` 时说「已发附件」，禁止无成功回执却写「见附件」。打印规程见能力组 `oa_print`。
-- 不写解释器绝对路径、不 `pip install`、不改系统环境。
+- 无本地 shell 时用 `lane_python` 沙箱执行脚本，配合 `office` 的 `html_to_pdf`/`doc_render_preview` 与 `read` 视觉自检；不写解释器绝对路径、不 `pip install`、不改系统环境。
 </domain>
 
 <domain id="collab">

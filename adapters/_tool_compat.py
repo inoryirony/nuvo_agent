@@ -8,12 +8,14 @@ on ``pulsar`` being installed or present on ``PYTHONPATH``.
 
 from __future__ import annotations
 
+import ntpath
 import os
+import re
 import stat
 import sys
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -211,13 +213,70 @@ def is_reparse_or_symlink(
     return blocked
 
 
+def is_owner_caller(caller: Mapping[str, Any] | None) -> bool:
+    """Return True when trusted gateway caller represents the host owner."""
+    if not isinstance(caller, Mapping):
+        return False
+    principal = str(caller.get("principal") or "").strip().lower()
+    role = str(caller.get("speaker_role") or "").strip().lower()
+    return principal == "owner" or role == "owner" or caller.get("is_owner") is True
+
+
+def validate_lane_dir(raw_lane: Any) -> tuple[Path | None, str]:
+    """Validate and resolve a caller ``lane_dir`` without allowing traversal or symlinks.
+
+    Returns ``(resolved_path, "")`` on success, ``(None, "")`` when absent/blank,
+    or ``(None, reason)`` when a non-empty value is unsafe or malformed.
+    """
+    if raw_lane is None:
+        return None, ""
+    if not isinstance(raw_lane, str):
+        return None, "lane_dir must be a string"
+    lane_s = raw_lane.strip()
+    if not lane_s:
+        return None, ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_s):
+        return None, "lane_dir contains control characters"
+    slash_norm = lane_s.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")) or lane_s.startswith(("\\\\", "//")):
+        return None, "lane_dir extended/UNC path is not allowed"
+    if ".." in [p for p in re.split(r"[\\/]+", lane_s) if p]:
+        return None, "lane_dir must not contain '..'"
+    if os.name == "nt" and re.match(r"^[A-Za-z]:[\\/]", lane_s):
+        norm = ntpath.normpath(slash_norm)
+        _, tail = ntpath.splitdrive(norm)
+        if not tail.strip("\\"):
+            return None, "lane_dir cannot be a drive root"
+        lane_path = Path(norm)
+    elif lane_s.startswith("/"):
+        if os.name == "nt":
+            return None, "POSIX lane_dir is not valid on Windows"
+        norm = os.path.normpath(lane_s)
+        if norm == "/":
+            return None, "lane_dir cannot be filesystem root"
+        lane_path = Path(norm)
+    else:
+        return None, "lane_dir must be an absolute path"
+    if not lane_path.is_absolute() or lane_path.parent == lane_path:
+        return None, "lane_dir must be an absolute non-root path"
+    if is_reparse_or_symlink(lane_path, lstat_fn=os.lstat):
+        return None, "lane_dir must not be a symlink or reparse point"
+    try:
+        resolved = Path(os.path.realpath(str(lane_path)))
+    except OSError as exc:
+        return None, f"cannot resolve lane_dir: {exc}"
+    return resolved, ""
+
+
 __all__ = [
     "NoRedirectHandler",
     "RedirectErrorFactory",
     "inspect_reparse_or_symlink",
     "is_cloud_placeholder_reparse_tag",
+    "is_owner_caller",
     "is_reparse_or_symlink",
     "parse_bool",
     "reconfigure_utf8_stdio",
     "replace_file_atomic",
+    "validate_lane_dir",
 ]

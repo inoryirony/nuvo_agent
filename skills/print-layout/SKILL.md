@@ -9,7 +9,7 @@ description: 准备并提交任何打印任务（图片/发票/截图、Excel/Wo
 
 ## 1. 按素材类型生成干净的 A4 PDF
 
-生成物**必须**落到当前会话允许目录（环境变量 `DWS_ERP_EXPORT_DIR` 指向的 `exports` 目录、同会话 `artifacts`/`tmp` 目录，或 `D:/work/sksoft-erp/exports`），**严禁写到 `C:\Users\...\AppData\Local\Temp` 等系统临时目录**（会被 `print_file` 路径白名单拦截）；直接用 `python` / `msedge` / `soffice`，**不写解释器绝对路径、不 `pip install`、不改系统环境**。
+生成物**必须**落到当前会话允许目录（`$LANE_EXPORTS` / 同会话 `artifacts`/`tmp` 目录；owner 本机可用 `DWS_ERP_EXPORT_DIR` 或 `D:/work/sksoft-erp/exports`），**严禁写到 `C:\Users\...\AppData\Local\Temp` 等系统临时目录**（会被 `print_file` 路径白名单拦截）；无本地 shell 时优先用 `lane_python` 处理素材、`mcp__office__html_to_pdf` 渲染 HTML→PDF、`mcp__office__doc_render_preview` 渲染 PNG 预览图，直接用 `python` / `msedge` / `soffice`，**不写解释器绝对路径、不 `pip install`、不改系统环境**。
 
 - **图片 / 手机拍发票 / 截图（PNG / JPG / WEBP）**
   1. 先用 `PIL.ImageOps.exif_transpose(img)` 纠正手机 EXIF 旋转，避免打出来倒置或横躺。
@@ -18,7 +18,7 @@ description: 准备并提交任何打印任务（图片/发票/截图、Excel/Wo
      "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="<out.pdf>" "<html_file_uri>"
      ```
 - **通知 / 检验单 / 对账表 / 图表报告**
-  - 优先写自包含 HTML + CSS `@page` + `font-family: "Microsoft YaHei", sans-serif`（表格加 `border-collapse: collapse`，行块加 `break-inside: avoid`），走上面 `msedge --print-to-pdf`。
+  - 优先写自包含 HTML + CSS `@page` + `font-family: "Microsoft YaHei", sans-serif`（表格加 `border-collapse: collapse`，行块加 `break-inside: avoid`），无本地 shell 时直接调用 `mcp__office__html_to_pdf`，有本地浏览器时走上面 `msedge --print-to-pdf`。
   - 避免用未注册中文字体的 `reportlab` 直接画中文（容易打出一页黑方块）。
 - **现成 `.docx` / `.xlsx` 原样打印**
   - `.docx`：可用 `soffice --headless --convert-to pdf --outdir "<dir>" "<file>"`。
@@ -29,7 +29,7 @@ description: 准备并提交任何打印任务（图片/发票/截图、Excel/Wo
 
 ## 2. 打印前强制视觉自检（渲染 PNG + `read` 看图）
 
-调用 `print_file` **之前**，必须用 `pymupdf`（`import pymupdf`）检查页数并渲染 PNG，再调用 `read` 工具**实际查看图片**：
+调用 `print_file` **之前**，无本地 shell 时优先调用 `mcp__office__doc_render_preview(input_path=pdf_path)` 生成预览图；有本地 Python 时也可用 `pymupdf`（`import pymupdf`）检查页数并渲染 PNG，再调用 `read` 工具**实际查看图片**：
 
 ```python
 import pymupdf

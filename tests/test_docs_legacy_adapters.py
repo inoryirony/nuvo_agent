@@ -125,16 +125,30 @@ def test_printer_path_containment_and_symlink_blocking(
         assert res["error"] == "path_not_allowed"
     assert called is False
 
-    # Every declared allowed root accepts a regular file
+    # Non-owner caller is strictly isolated to lane_dir/{artifacts,inbox,exports,tmp}
     ok_runner = lambda cmd, env, timeout_s: (  # noqa: E731
         0,
         json.dumps({"ok": True, "action": "print", "job_id": 7, "copies": 1, "file": "ok.pdf"}),
         "",
     )
+    lane_pdf = lane_artifacts / "doc.pdf"
+    lane_pdf.write_bytes(b"%PDF-1.4")
+    res_lane = printer_service.handle_print_file({"path": str(lane_pdf)}, caller, ps_runner=ok_runner)
+    assert res_lane["ok"] is True, f"Expected allow under lane_artifacts: {res_lane}"
+    for global_root in (allowed, erp_exports, erp_artifacts, inbox_dir, global_artifacts):
+        pdf = global_root / "doc.pdf"
+        pdf.write_bytes(b"%PDF-1.4")
+        res_block = printer_service.handle_print_file({"path": str(pdf)}, caller, ps_runner=_never_run)
+        assert res_block["ok"] is False and res_block["error"] == "path_not_allowed", (
+            f"Expected non-owner block under {global_root}: {res_block}"
+        )
+
+    # Owner caller accepts every declared allowed root
+    owner_caller = {**caller, "principal": "owner"}
     for root in (allowed, erp_exports, erp_artifacts, lane_artifacts, inbox_dir, global_artifacts):
         pdf = root / "doc.pdf"
         pdf.write_bytes(b"%PDF-1.4")
-        res = printer_service.handle_print_file({"path": str(pdf)}, caller, ps_runner=ok_runner)
+        res = printer_service.handle_print_file({"path": str(pdf)}, owner_caller, ps_runner=ok_runner)
         assert res["ok"] is True, f"Expected allow under {root}: {res}"
 
     # Symlinked intermediate dir beneath an alias to allowed root MUST still be blocked
@@ -153,7 +167,7 @@ def test_printer_path_containment_and_symlink_blocking(
 
     # Missing default routing config fails closed unless NUVO_PRINTER_ROUTING_DISABLE=1
     monkeypatch.delenv("NUVO_PRINTER_ROUTING_DISABLE", raising=False)
-    res_no_cfg = printer_service.handle_print_file({"path": str(inside_target)}, caller, ps_runner=_never_run)
+    res_no_cfg = printer_service.handle_print_file({"path": str(lane_pdf)}, caller, ps_runner=_never_run)
     assert res_no_cfg["ok"] is False
     assert res_no_cfg["error"] == "ROUTING_CONFIG_MISSING"
 
@@ -163,7 +177,9 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
 ) -> None:
     allowed = tmp_path / "pdfs"
     allowed.mkdir()
-    pdf = allowed / "voucher.pdf"
+    lane_exports = tmp_path / "lane" / "exports"
+    lane_exports.mkdir(parents=True)
+    pdf = lane_exports / "voucher.pdf"
     pdf.write_bytes(b"%PDF-1.4")
     script = tmp_path / "print_job.ps1"
     script.write_text("# stub", encoding="utf-8")
@@ -200,7 +216,7 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
     # Role-based auto-route for allowed caller
     res = printer_service.handle_print_file(
         {"path": str(pdf), "copies": 2, "print_settings": "duplex"},
-        {"contact_id": "qa_user_1", "channel": "dws", "roles": ["qa"]},
+        {"contact_id": "qa_user_1", "channel": "dws", "roles": ["qa"], "lane_dir": str(tmp_path / "lane")},
         ps_runner=_runner,
     )
     assert res["ok"] is True
@@ -216,7 +232,7 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
     # Unauthorized caller blocked fail-closed by printer ACL
     denied = printer_service.handle_print_file(
         {"path": str(pdf), "printer": "QA彩喷"},
-        {"contact_id": "dws:other_user"},
+        {"contact_id": "dws:other_user", "lane_dir": str(tmp_path / "lane")},
         ps_runner=_runner,
     )
     assert denied["ok"] is False
@@ -226,7 +242,7 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
     monkeypatch.setenv("PULSAR_PRINTER_ROUTING_CONFIG", str(tmp_path / "missing.json"))
     fail_closed = printer_service.handle_print_file(
         {"path": str(pdf), "printer": "HPC01803AAD1FF"},
-        {"contact_id": "dws:qa_user_1"},
+        {"contact_id": "dws:qa_user_1", "lane_dir": str(tmp_path / "lane")},
         ps_runner=_runner,
     )
     assert fail_closed["ok"] is False
@@ -245,7 +261,7 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
         with pytest.raises(AdapterError) as exc_arg:
             printer_service.handle_print_file(
                 {"path": str(pdf), **bad_arg_pair},
-                {"contact_id": "dws:qa_user_1"},
+                {"contact_id": "dws:qa_user_1", "lane_dir": str(tmp_path / "lane")},
                 ps_runner=_runner,
             )
         assert exc_arg.value.code == "INVALID_REQUEST"
@@ -262,7 +278,7 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
 
     res_mismatch = printer_service.handle_print_file(
         {"path": str(pdf)},
-        {"contact_id": "dws:qa_user_1"},
+        {"contact_id": "dws:qa_user_1", "lane_dir": str(tmp_path / "lane")},
         ps_runner=_mismatch_runner,
     )
     assert "UNRELATED_SECRET" not in env_seen
@@ -304,7 +320,7 @@ def test_printer_routing_acl_sumatra_env_and_receipt(
     monkeypatch.setattr(printer_service.printer_route, "resolve_printer", _flaky_resolve)
     res_warn = printer_service.handle_print_file(
         {"path": str(pdf)},
-        {"contact_id": "dws:qa_user_1"},
+        {"contact_id": "dws:qa_user_1", "lane_dir": str(tmp_path / "lane")},
         ps_runner=_mismatch_runner,
     )
     monkeypatch.setattr(printer_service.printer_route, "resolve_printer", orig_resolve)
@@ -478,7 +494,7 @@ def test_printer_normalizes_half_a4_with_fake_pymupdf(
         assert out_p.exists()
         return 0, json.dumps({"ok": True, "action": "print", "job_id": 9, "copies": 1}), ""
 
-    caller = {"contact_id": "dws:qa_user_1", "roles": ["erp_reader"]}
+    caller = {"contact_id": "dws:qa_user_1", "principal": "owner", "roles": ["erp_reader"]}
     res = printer_service.handle_print_file(
         {"path": str(pdf), "print_settings": "fit"},
         caller,

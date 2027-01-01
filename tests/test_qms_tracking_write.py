@@ -625,7 +625,12 @@ def test_final_signoff_emits_hint_without_printing_and_lookup_renders_formal_pdf
 
     monkeypatch.setattr(mod, "render_html_to_pdf", _fake_render)
 
-    cwm_caller = {"principal": "CWM", "contact_id": "dws:076151470233889596", "accounts": {"qms": "cwm"}}
+    cwm_caller = {
+        "principal": "CWM",
+        "contact_id": "dws:076151470233889596",
+        "accounts": {"qms": "cwm"},
+        "lane_dir": str(tmp_path / "lane_cwm"),
+    }
     write_args = {
         "tracking_no": "NG20261106",
         "record_id": 1314,
@@ -1058,7 +1063,7 @@ def test_parse_oa_outsource_guard_and_draft_lookup_pdf(
     lk_draft = mod.handle_request(
         {
             "action": "lookup",
-            "caller": {"principal": "ZHY", "accounts": {"qms": "zhy"}},
+            "caller": {"principal": "ZHY", "accounts": {"qms": "zhy"}, "lane_dir": str(tmp_path / "lane_zhy")},
             "arguments": {"tracking_no": "NG20261106", "render_archive_pdf": True},
         }
     )

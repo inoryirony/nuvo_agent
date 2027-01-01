@@ -54,10 +54,12 @@ def test_hardware_service_aggregates_part_search_and_ickey_preserving_locks() ->
 def test_office_service_aggregates_doc_translate_and_image_ops_preserving_locks() -> None:
     tools = office_service.describe_tools()["tools"]
     by_name = {t["name"]: t for t in tools}
-    assert len(tools) == 7
+    assert len(tools) == 9
     assert by_name["doc_normalize"]["lock"] == "doc_translate"
     assert by_name["doc_translate_ooxml"]["lock"] == "doc_translate"
     assert by_name["doc_translate_pdf"]["lock"] == "doc_translate"
+    assert by_name["html_to_pdf"]["lock"] == "doc_translate"
+    assert by_name["doc_render_preview"]["lock"] == "doc_translate"
     for name, spec in by_name.items():
         if name.startswith("image_"):
             assert spec["lock"] == "image_ops"

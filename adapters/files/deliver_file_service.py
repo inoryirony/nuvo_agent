@@ -43,6 +43,26 @@ def _strip_service_prefix(raw: Any) -> str:
 
 
 def _allowed_roots(caller: Mapping[str, Any]) -> list[Path]:
+    from adapters._tool_compat import is_owner_caller, is_reparse_or_symlink, validate_lane_dir
+
+    owner = is_owner_caller(caller)
+    lane_path, lane_err = validate_lane_dir(caller.get("lane_dir"))
+    if lane_err:
+        return []
+    if not owner:
+        if lane_path is None or not lane_path.exists():
+            return []
+        non_owner_roots: list[Path] = []
+        for sub_name in ("exports", "artifacts", "inbox"):
+            sub = lane_path / sub_name
+            if not sub.exists() or is_reparse_or_symlink(sub):
+                continue
+            try:
+                non_owner_roots.append(Path(os.path.realpath(sub)))
+            except OSError:
+                continue
+        return non_owner_roots
+
     erp_script = str(os.environ.get("DWS_ERP_QUERY_SCRIPT") or "").strip()
     erp_export = (
         str(os.environ.get("DWS_ERP_EXPORT_DIR") or "").strip()
@@ -53,7 +73,7 @@ def _allowed_roots(caller: Mapping[str, Any]) -> list[Path]:
         str(os.environ.get("DWS_QMS_EXPORT_DIR") or "").strip()
         or str(os.environ.get("QMS_EXPORT_DIR") or "").strip()
     )
-    lane_dir = str(caller.get("lane_dir") or "").strip()
+    lane_dir = str(lane_path) if lane_path is not None else ""
     extra_raw = str(os.environ.get("DWS_DELIVER_EXTRA_DIRS") or "")
     candidates: list[str] = [
         erp_export,

@@ -65,6 +65,7 @@ PULSAR_DEPENDENT_TESTS: tuple[str, ...] = (
     "tests/test_identity_ssot_and_onboard.py",
     "tests/test_image_ops.py",
     "tests/test_lan_share_sync_depts.py",
+    "tests/test_lane_python_and_isolation.py",
     "tests/test_oa_template_engine.py",
     "tests/test_oa_template_workflow.py",
     "tests/test_oa_voucher.py",

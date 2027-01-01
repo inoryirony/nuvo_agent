@@ -298,7 +298,7 @@ def test_fourth_template_draft_verify_promote_hot_reload_and_rollback(
         encoding="utf-8",
     )
 
-    caller = {"chat_type": "dm", "contact_id": "dws:123456789012", "principal": "ZG"}
+    caller = {"chat_type": "dm", "contact_id": "dws:123456789012", "principal": "ZG", "lane_dir": str(tmp_path / "lane")}
     runner = _fake_dws_runner(_make_fourth_detail(), _names_map())
 
     # 1. draft / verified / deprecated are strictly invisible in production handle_render

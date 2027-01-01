@@ -29,6 +29,7 @@ Security & safety invariants:
 
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import os
@@ -2499,6 +2500,21 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "rows": enriched_rows,
         }
         if raw_render:
+            import secrets as _secrets
+
+            from adapters._tool_compat import (
+                is_owner_caller as _is_owner,
+                is_reparse_or_symlink as _is_reparse,
+                validate_lane_dir as _validate_lane,
+            )
+
+            owner = _is_owner(caller)
+            lane_dir, lane_err = _validate_lane(caller.get("lane_dir"))
+            if lane_err:
+                raise AdapterError("INVALID_LANE_DIR", f"非法的 lane_dir：{lane_err}")
+            if lane_dir is None and not owner:
+                raise AdapterError("MISSING_LANE_DIR", "非 owner 调用缺少合法 lane_dir，拒绝渲染并归档追踪单 PDF。")
+
             target = _select_target_row(enriched_rows, tracking_no=tracking_no, record_id=record_id)
             rec_id = int(target["ID"])
             target_relay = target["relay_status"]
@@ -2509,17 +2525,39 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 signers_map=signers_map,
             )
             pdf_path = render_html_to_pdf(html_str, build_archive_pdf_path(tracking_no, rec_id))
-            res["archive_pdf_path"] = str(pdf_path)
+            exposed_pdf_path = pdf_path
+            if lane_dir is not None:
+                lane_exports = lane_dir / "exports"
+                if _is_reparse(lane_exports):
+                    raise AdapterError("INVALID_LANE_DIR", "lane exports 目录不能是符号链接或重解析点。")
+                lane_exports.mkdir(parents=True, exist_ok=True)
+                lane_copy = lane_exports / pdf_path.name
+                if lane_copy.exists() or lane_copy.is_symlink():
+                    lane_copy = lane_exports / f"{pdf_path.stem}_{_secrets.token_hex(4)}{pdf_path.suffix}"
+                if _is_reparse(lane_copy):
+                    raise AdapterError("INVALID_LANE_DIR", "lane 预览目标不能是符号链接或重解析点。")
+                tmp_copy = lane_exports / f".{lane_copy.name}.{_secrets.token_hex(4)}.tmp"
+                try:
+                    shutil.copy2(pdf_path, tmp_copy)
+                    os.replace(tmp_copy, lane_copy)
+                except OSError as exc:
+                    with contextlib.suppress(OSError):
+                        tmp_copy.unlink(missing_ok=True)
+                    raise AdapterError("EXPORT_COPY_FAILED", f"复制归档 PDF 到会话目录失败：{exc}") from exc
+                exposed_pdf_path = lane_copy
+                if owner:
+                    res["archive_original_pdf_path"] = str(pdf_path)
+            res["archive_pdf_path"] = str(exposed_pdf_path)
             res["archive_is_draft"] = not bool(target_relay["all_required_signed"])
             if target_relay["all_required_signed"]:
                 res["next_action_hint"] = (
-                    f"正式 ISO 归档 PDF 已生成：{pdf_path}。"
+                    f"正式 ISO 归档 PDF 已生成：{exposed_pdf_path}。"
                     "若为本次完签首次归档或用户明确要求补打，请使用打印功能（先用 printers 确认可用的 A4 办公或品管打印机、避开条码/标签机，再用 print_file 打印 1 份存档）并反馈物理机位；"
                     "若打印失败，请告知用户切换其他可用 A4 打印机或交付该 PDF 手动打印。"
                 )
             else:
                 res["next_action_hint"] = (
-                    f"草稿预览 PDF 已生成：{pdf_path}（会签尚未完成，不可作正式 ISO 归档，仅限核对预览）。"
+                    f"草稿预览 PDF 已生成：{exposed_pdf_path}（会签尚未完成，不可作正式 ISO 归档，仅限核对预览）。"
                 )
         return res
 

@@ -13,7 +13,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +31,7 @@ from adapters._identity import (  # noqa: E402
     caller_identity as _id_caller_identity,
     resolve_erp_adapter_binding,
 )
-from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
+from adapters._tool_compat import is_reparse_or_symlink, validate_lane_dir  # noqa: E402
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 from adapters.erp._erp_cli import ALLOWED_DATABASES  # noqa: E402
 
@@ -229,15 +229,35 @@ def _validate_export_filename(raw: Any) -> str:
     return name
 
 
-def _export_target(export_name: str, label: str, script_path: Path) -> tuple[Path, str]:
+def _export_target(
+    export_name: str,
+    label: str,
+    script_path: Path,
+    caller: Mapping[str, Any] | None = None,
+) -> tuple[Path, str]:
     safe_name = _validate_export_filename(export_name)
-    base_raw = (os.environ.get("DWS_ERP_EXPORT_DIR") or "").strip()
-    base_dir = Path(base_raw) if base_raw else (script_path.resolve().parent.parent / "exports")
     safe_label = _LABEL_UNSAFE_RE.sub("_", str(label or "")).strip("._")
     if not safe_label or safe_label in {".", ".."}:
         safe_label = "anon"
-    user_dir = base_dir / safe_label
-    target = user_dir / safe_name
+    lane_dir, lane_err = validate_lane_dir(caller.get("lane_dir") if isinstance(caller, Mapping) else None)
+    if lane_err:
+        raise AdapterError("INVALID_EXPORT_PATH", f"非法的 lane_dir：{lane_err}")
+    if lane_dir is not None:
+        base_dir = lane_dir / "exports"
+        if is_reparse_or_symlink(base_dir):
+            raise AdapterError("INVALID_EXPORT_PATH", f"symlink/reparse blocked: {base_dir}")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        user_dir = base_dir
+        target = base_dir / safe_name
+    else:
+        from adapters._tool_compat import is_owner_caller
+
+        if isinstance(caller, Mapping) and not is_owner_caller(caller):
+            raise AdapterError("MISSING_LANE_DIR", "非 owner 调用缺少合法 lane_dir，拒绝写入全局导出目录。")
+        base_raw = (os.environ.get("DWS_ERP_EXPORT_DIR") or "").strip()
+        base_dir = Path(base_raw) if base_raw else (script_path.resolve().parent.parent / "exports")
+        user_dir = base_dir / safe_label
+        target = user_dir / safe_name
 
     for check_path in (base_dir, user_dir, target):
         if is_reparse_or_symlink(check_path):
@@ -467,7 +487,7 @@ def handle_request(
 
     if query != "list":
         if export_name:
-            export_file, safe_label = _export_target(export_name, label_seed, script_path)
+            export_file, safe_label = _export_target(export_name, label_seed, script_path, caller=caller)
         for arg_name, flag in _STR_FLAG_MAP:
             val = db_val if arg_name == "db" else _validate_flag_text(arg_name, args.get(arg_name))
             if val is not None:

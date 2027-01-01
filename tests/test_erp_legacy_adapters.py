@@ -280,7 +280,8 @@ def test_erp_query_identity_wecom_map_and_gateway_fallback(tmp_path: Path, monke
 
 def test_erp_query_export_traversal_deliver_and_feature_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = _setup_erp_env(tmp_path, monkeypatch, wecom_map={"by_wecom_id": {"u1": {"bh": "zly"}}})
-    caller = {"contact_id": "dws:u1", "chat_type": "dm", "conversation_id": "cid-1"}
+    lane_dir = tmp_path / "lane_erp"
+    caller = {"contact_id": "dws:u1", "chat_type": "dm", "conversation_id": "cid-1", "lane_dir": str(lane_dir)}
 
     # Disallow identity spoofing & flag injection
     with pytest.raises(AdapterError) as exc_unk:
@@ -297,7 +298,7 @@ def test_erp_query_export_traversal_deliver_and_feature_gates(tmp_path: Path, mo
         assert exc_path.value.code == "INVALID_EXPORT_PATH"
 
     # Symlink escape blocked
-    sym_dir = paths["exports"] / "zly"
+    sym_dir = lane_dir / "exports"
     sym_dir.mkdir(parents=True, exist_ok=True)
     outside = tmp_path / "outside.xlsx"
     outside.write_bytes(b"secret")
@@ -1982,7 +1983,14 @@ def test_erp_query_so_schema_and_empty_hint(tmp_path: Path, monkeypatch) -> None
     script = tmp_path / "erp_query.py"
     script.write_text("# stub\n", encoding="utf-8")
     monkeypatch.setenv("DWS_ERP_QUERY_SCRIPT", str(script))
-    caller = {"channel": "dws", "principal": "LJM", "contact_id": "dws:u1", "accounts": {"erp": {"newnuvo": "ljm"}}}
+    lane_dir = tmp_path / "lane_so"
+    caller = {
+        "channel": "dws",
+        "principal": "LJM",
+        "contact_id": "dws:u1",
+        "accounts": {"erp": {"newnuvo": "ljm"}},
+        "lane_dir": str(lane_dir),
+    }
 
     empty_res = erp_query.handle_request(
         {
@@ -2009,7 +2017,7 @@ def test_erp_query_so_schema_and_empty_hint(tmp_path: Path, monkeypatch) -> None
     assert erp_query._is_empty_so_output("已导出：out.xlsx（newnuvo 12 行）", exported=True) is False
 
     # Early return (export + deliver=false) with filename containing "12 行" still attaches hint
-    fake_export, _ = erp_query._export_target("订单 12 行.xlsx", "ljm", script)
+    fake_export, _ = erp_query._export_target("订单 12 行.xlsx", "ljm", script, caller=caller)
     fake_export.parent.mkdir(parents=True, exist_ok=True)
     fake_export.write_bytes(b"xlsx")
     export_res = erp_query.handle_request(

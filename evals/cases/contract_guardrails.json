@@ -505,7 +505,7 @@
       "caller": {"principal": "demo", "contact_id": "dws:demo"},
       "arguments": {"input_path": "/etc/passwd"},
       "expect_error": true,
-      "expected_error_codes": ["EDA_AUDIT_ERROR", "CONFIG_ERROR", "PATH_NOT_ALLOWED", "INVALID_ARG"]
+      "expected_error_codes": ["EDA_AUDIT_ERROR", "CONFIG_ERROR", "PATH_NOT_ALLOWED", "INVALID_ARG", "MISSING_LANE_DIR"]
     },
     {
       "id": "office-image-ops-fail-closed-no-allowlist",
@@ -847,6 +847,55 @@
       "arguments": {},
       "expect_error": true,
       "expected_error_codes": ["UNKNOWN_ACTION"]
+    },
+    {
+      "id": "sandbox-missing-lane-dir-blocked",
+      "domain": "sandbox",
+      "handler": "lane_python_service",
+      "description": "Non-owner lane_python calls without caller lane_dir must fail closed.",
+      "action": "lane_python",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"code": "print('hi')"},
+      "expect_error": true,
+      "expected_error_codes": ["MISSING_LANE_DIR"]
+    },
+    {
+      "id": "sandbox-unknown-action-blocked",
+      "domain": "sandbox",
+      "handler": "lane_python_service",
+      "description": "lane_python_service must reject unsupported action names.",
+      "action": "lane_shell",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {},
+      "expect_error": true,
+      "expected_error_codes": ["UNKNOWN_ACTION"]
+    },
+    {
+      "id": "office-html-to-pdf-missing-lane-dir-blocked",
+      "domain": "office",
+      "handler": "office_service",
+      "description": "Non-owner html_to_pdf calls without caller lane_dir must fail closed before rendering.",
+      "action": "html_to_pdf",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"html": "<h1>blocked</h1>"},
+      "expect_error": true,
+      "expected_error_codes": ["MISSING_LANE_DIR"]
+    },
+    {
+      "id": "office-doc-render-preview-outside-lane-blocked",
+      "domain": "office",
+      "handler": "office_service",
+      "description": "Non-owner doc_render_preview calls must reject input_path outside caller lane_dir.",
+      "action": "doc_render_preview",
+      "caller": {
+        "principal": "demo",
+        "contact_id": "dws:demo",
+        "chat_type": "dm",
+        "lane_dir": "/nonexistent/eval-lane-dir"
+      },
+      "arguments": {"input_path": "/etc/passwd"},
+      "expect_error": true,
+      "expected_error_codes": ["FORBIDDEN_PATH"]
     }
   ]
 }

@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -194,7 +194,24 @@ def _voucher_read_grants() -> dict[str, frozenset[str]]:
     return {k: frozenset(v) for k, v in grants.items()}
 
 
-def _export_root() -> Path:
+def _export_root(caller: Mapping[str, Any] | None = None) -> Path:
+    from adapters._tool_compat import (
+        is_owner_caller as _is_owner,
+        is_reparse_or_symlink as _is_reparse,
+        validate_lane_dir as _validate_lane,
+    )
+
+    lane_dir, lane_err = _validate_lane(caller.get("lane_dir") if isinstance(caller, Mapping) else None)
+    if lane_err:
+        raise AdapterError("INVALID_OUTPUT_PATH", f"非法的 lane_dir：{lane_err}")
+    if lane_dir is not None:
+        exp_dir = lane_dir / "exports"
+        if _is_reparse(exp_dir):
+            raise AdapterError("INVALID_OUTPUT_PATH", "lane exports 目录不能是符号链接或重解析点。")
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        return exp_dir
+    if isinstance(caller, Mapping) and not _is_owner(caller):
+        raise AdapterError("MISSING_LANE_DIR", "非 owner 调用缺少合法 lane_dir，拒绝写入全局导出目录。")
     raw = (os.environ.get("NUVO_OA_VOUCHER_EXPORT_DIR") or DEFAULT_EXPORT_DIR).strip()
     return Path(raw or DEFAULT_EXPORT_DIR)
 
@@ -3171,7 +3188,7 @@ def handle_render(
     safe_uid = _safe_segment(caller_uid, "user")
     safe_biz = _safe_segment(data["business_id"], "voucher")
     safe_title = _safe_filename_title(doc_title, "voucher")
-    export_root = _export_root().resolve()
+    export_root = _export_root(caller).resolve()
     out_dir = export_root / safe_uid
     pdf_path = (out_dir / f"{safe_title}_{safe_biz}.pdf").resolve()
     png_path = (out_dir / f"{safe_title}_{safe_biz}.png").resolve()

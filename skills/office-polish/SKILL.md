@@ -5,7 +5,7 @@ description: 需要对 Excel/Word/PPT 做深度排版、多页签合并、列宽
 
 # office-polish — Office 深度排版与视觉验收
 
-宿主机 `python` 已内置 `openpyxl`、`python-docx`、`python-pptx`、`pymupdf`、`PIL`，以及 `D:/tools/LibreOffice/program/soffice.exe`。所有最终交付文件落到允许目录（如 `D:/work/erp-pilot/exports`）。
+宿主机 `python` 已内置 `openpyxl`、`python-docx`、`python-pptx`、`pymupdf`、`PIL`，以及 `D:/tools/LibreOffice/program/soffice.exe`。所有最终交付文件落到会话隔离导出目录（`$LANE_EXPORTS`；无本地 shell 时用 `lane_python` 生成成品）。
 
 ## 1. Excel（`openpyxl`）交付基线
 - **结构规范**：统一表头加粗+浅底色+居中；冻结首行（`ws.freeze_panes = "A2"`）；开启自动筛选；多页签合并时保留来源列或统一汇总页。
@@ -18,7 +18,6 @@ description: 需要对 Excel/Word/PPT 做深度排版、多页签合并、列宽
 - PPT 单页控制信息密度，表格/文本框防止文字撑出底框；表格列宽显式分配。
 
 ## 3. 交付前强制渲染回看（不盲发）
-1. 用 LibreOffice 无头转为 PDF（带独立临时 profile 防止并发锁冲突）：
-   `soffice --headless -env:UserInstallation=file:///D:/work/erp-pilot/tmp/lo_profile --convert-to pdf --outdir <dir> <file>`
-2. 用 `pymupdf` 把首页及关键数据/图表页渲染成 PNG（150 DPI）。
+1. 无本地 shell 时优先调用 `mcp__office__doc_render_preview(input_path=<file>, dpi=150)`（HTML 成稿先调 `mcp__office__html_to_pdf`）一步生成预览 PNG。
+2. 有本地工具时也可走 `soffice --headless -env:UserInstallation=file:///D:/work/erp-pilot/tmp/lo_profile --convert-to pdf --outdir <dir> <file>` 再用 `pymupdf` 渲染成 PNG（150 DPI）。
 3. 调用 `read` 查看渲染出的 PNG，确认**无乱码、无 `###`、无文字截断、无图片盖字、无多余空白尾页**后，再用 `deliver_file` 发送。

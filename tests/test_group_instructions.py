@@ -220,7 +220,7 @@ def test_partition_visible_tools_deduplicates_multi_service_group_instructions(
         public_names,
         all_locks,
     )
-    assert len(direct_tools) == 6
+    assert len(direct_tools) == 7
     assert set(deferred_groups.keys()) == EXPECTED_GROUPS
 
     for gname in EXPECTED_GROUPS:

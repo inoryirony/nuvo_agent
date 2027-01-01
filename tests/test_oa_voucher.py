@@ -121,7 +121,7 @@ def test_process_code_allowlist_blocks_other_templates(tmp_path: Path, monkeypat
     with pytest.raises(AdapterError) as exc:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:1635134918788739"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(bad),
         )
     assert exc.value.code == "PROCESS_CODE_NOT_ALLOWED"
@@ -132,7 +132,7 @@ def test_non_participant_access_denied(tmp_path: Path, monkeypatch: pytest.Monke
     with pytest.raises(AdapterError) as exc:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER"},
+            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(_ye_detail()),
         )
     assert exc.value.code == "ACCESS_DENIED"
@@ -171,7 +171,7 @@ def test_cc_recipient_in_operation_records_and_lowercase_key(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "CC_ONLY"},
+        {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "CC_ONLY", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(detail),
         pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
     )
@@ -180,7 +180,7 @@ def test_cc_recipient_in_operation_records_and_lowercase_key(
     with pytest.raises(AdapterError) as exc:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER"},
+            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(detail),
             pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
         )
@@ -201,7 +201,7 @@ def test_scoped_read_grant_allows_only_configured_voucher_types(
     ]
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "WYY"},
+        {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "WYY", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(detail),
         pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
     )
@@ -211,7 +211,7 @@ def test_scoped_read_grant_allows_only_configured_voucher_types(
     with pytest.raises(AdapterError) as exc:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER"},
+            {"chat_type": "single", "contact_id": "dws:999999999999", "principal": "OTHER", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(detail),
             pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
         )
@@ -223,7 +223,7 @@ def test_scoped_read_grant_allows_only_configured_voucher_types(
     with pytest.raises(AdapterError) as exc2:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "WYY"},
+            {"chat_type": "single", "contact_id": "dws:176625000629264569", "principal": "WYY", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(mat_detail),
             pdf_renderer=lambda html_doc, pdf_path, png_path: 1,
         )
@@ -247,7 +247,7 @@ def test_ye_guitao_blank_bank_fields_and_named_roles(tmp_path: Path, monkeypatch
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(_ye_detail()),
         pdf_renderer=_fake_pdf,
     )
@@ -278,7 +278,7 @@ def test_wang_yueye_generic_approver_dedup_fallback_upper_and_html_escape(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "3KFlA6yxRjusKD5yabOdBA07561797213426"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(_wang_detail()),
         pdf_renderer=_fake_pdf,
     )
@@ -299,7 +299,7 @@ def test_invalid_proc_inst_id_rejected(tmp_path: Path, monkeypatch: pytest.Monke
     with pytest.raises(AdapterError) as exc:
         oa_voucher.handle_render(
             {"proc_inst_id": "../../etc/passwd"},
-            {"chat_type": "single", "contact_id": "dws:1635134918788739"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "lane_dir": str(tmp_path / "lane")},
         )
     assert exc.value.code == "INVALID_PROC_INST_ID"
 
@@ -361,7 +361,7 @@ def test_reimbursement_voucher_render_and_escape(tmp_path: Path, monkeypatch: py
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(_reimbursement_detail()),
         pdf_renderer=_fake_pdf,
     )
@@ -408,7 +408,7 @@ def test_two_step_named_and_unmapped_approval_no_misplacement(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:014816034226327945", "principal": "KS"},
+        {"chat_type": "single", "contact_id": "dws:014816034226327945", "principal": "KS", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(detail),
         pdf_renderer=_fake_pdf,
     )
@@ -445,7 +445,7 @@ def test_four_step_approval_puts_extra_in_other_row_not_finance_slot(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(detail),
         pdf_renderer=_fake_pdf,
     )
@@ -476,7 +476,7 @@ def test_missing_critical_fields_fail_closed_for_both_templates(
     with pytest.raises(AdapterError) as exc_pay:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(pay_missing),
             pdf_renderer=_fake_pdf,
         )
@@ -494,7 +494,7 @@ def test_missing_critical_fields_fail_closed_for_both_templates(
     with pytest.raises(AdapterError) as exc_reimb:
         oa_voucher.handle_render(
             {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
-            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(reimb_missing),
             pdf_renderer=_fake_pdf,
         )
@@ -518,7 +518,7 @@ def test_print_pagination_css_and_thead_present(tmp_path: Path, monkeypatch: pyt
 
         oa_voucher.handle_render(
             {"proc_inst_id": pid},
-            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(detail),
             pdf_renderer=_cap,
         )
@@ -663,7 +663,7 @@ def test_material_issue_voucher_render_slots_and_warnings(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "2Om85gFTTcisulBbe9qmaw07561797841720"},
-        {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ"},
+        {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(_material_issue_detail()),
         pdf_renderer=_cap,
     )
@@ -702,7 +702,7 @@ def test_material_issue_voucher_render_slots_and_warnings(
     with pytest.raises(AdapterError) as exc_mat:
         oa_voucher.handle_render(
             {"proc_inst_id": "2Om85gFTTcisulBbe9qmaw07561797841720"},
-            {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ"},
+            {"chat_type": "single", "contact_id": "dws:130626685533395811", "principal": "CLJ", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(broken),
             pdf_renderer=_cap,
         )
@@ -733,7 +733,7 @@ def test_voucher_registry_status_gate_edge_profile_and_no_pc_hardcode(
     with pytest.raises(AdapterError) as exc_unk:
         oa_voucher.handle_render(
             {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+            {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
             dws_runner=_fake_runner_for(unk),
             pdf_renderer=lambda h, p, g: 1,
         )
@@ -748,7 +748,7 @@ def test_voucher_registry_status_gate_edge_profile_and_no_pc_hardcode(
         with pytest.raises(AdapterError) as exc_st:
             oa_voucher.handle_render(
                 {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-                {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+                {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
                 dws_runner=_fake_runner_for(bad),
                 pdf_renderer=lambda h, p, g: 1,
             )
@@ -944,12 +944,12 @@ def test_validate_rendered_pdf_payment_and_reimbursement_contracts(
     monkeypatch.setattr(oa_voucher, "_default_render_pdf_and_png", _cap_default_render)
     oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(_ye_detail()),
     )
     oa_voucher.handle_render(
         {"proc_inst_id": "_bswpSEXRiq0PW2h2DsMYw07561797841723"},
-        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH"},
+        {"chat_type": "single", "contact_id": "dws:1635134918788739", "principal": "XH", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_fake_runner_for(_reimbursement_detail()),
     )
     assert seen_expected == [("202612211302000152306", 1), (None, 1)]
@@ -1138,7 +1138,7 @@ def test_render_lists_attachments_without_downloading_by_default(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335"},
-        {"chat_type": "single", "contact_id": "dws:123545315221803044"},
+        {"chat_type": "single", "contact_id": "dws:123545315221803044", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_runner,
         pdf_renderer=_noop_pdf_renderer,
         url_fetcher=_fail_fetch,
@@ -1239,7 +1239,7 @@ def test_render_include_attachments_downloads_skips_and_isolates_failures(
 
     res = oa_voucher.handle_render(
         {"proc_inst_id": "d7zZ89ZXQJ2J9Hd4TL8IYw07561797829335", "include_attachments": True},
-        {"chat_type": "single", "contact_id": "dws:123545315221803044"},
+        {"chat_type": "single", "contact_id": "dws:123545315221803044", "lane_dir": str(tmp_path / "lane")},
         dws_runner=_runner,
         pdf_renderer=_noop_pdf_renderer,
         url_fetcher=_fetcher,

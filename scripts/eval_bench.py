@@ -198,7 +198,7 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
     from adapters.hardware import eda_audit, ickey_adapter, part_search
     from adapters.media import audio_transcribe_service
     from adapters.memory import engram_memory_service
-    from adapters.office import doc_translate, image_ops
+    from adapters.office import doc_translate, image_ops, office_service
     from adapters.qms import (
         qms_iqc_adapter,
         qms_patrol_write,
@@ -207,6 +207,7 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         qms_query_adapter,
         qms_tracking_write,
     )
+    from adapters.sandbox import lane_python_service
     from adapters.web import web_search_service
 
     schemas: dict[str, dict[str, Any]] = {}
@@ -229,6 +230,8 @@ def collect_live_tool_schemas() -> dict[str, dict[str, Any]]:
         ickey_adapter,
         doc_translate,
         image_ops,
+        office_service,
+        lane_python_service,
         browser_service,
         web_search_service,
         engram_memory_service,
@@ -303,7 +306,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
     from adapters.hardware import eda_audit, ickey_adapter, part_search
     from adapters.media import audio_transcribe_service
     from adapters.memory import engram_memory_service
-    from adapters.office import doc_translate, image_ops
+    from adapters.office import doc_translate, image_ops, office_service
     from adapters.qms import (
         qms_iqc_adapter,
         qms_patrol_write,
@@ -312,6 +315,7 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
         qms_query_adapter,
         qms_tracking_write,
     )
+    from adapters.sandbox import lane_python_service
     from adapters.web import web_search_service
 
     case_id = str(case.get("id") or "unnamed")
@@ -569,6 +573,8 @@ def _run_single_contract_case(case: Mapping[str, Any], base_dir: Path) -> dict[s
                 "engram_memory_service": engram_memory_service,
                 "audio_transcribe_service": audio_transcribe_service,
                 "deliver_file_service": deliver_file_service,
+                "lane_python_service": lane_python_service,
+                "office_service": office_service,
             }
             if handler in generic_handlers:
                 mod_obj = generic_handlers[handler]

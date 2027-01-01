@@ -85,7 +85,7 @@ def test_ickey_identity_and_allowlist_checks(tmp_path: Path, monkeypatch: pytest
 
     # list allowed for authenticated caller even if not in whitelist
     res_list = ickey_adapter.handle_request(
-        {"caller": {"contact_id": "dws:uid_unlisted"}, "arguments": {"query": "list"}}
+        {"caller": {"contact_id": "dws:uid_unlisted", "lane_dir": str(tmp_path / "lane")}, "arguments": {"query": "list"}}
     )
     assert res_list["ok"] is True
     assert res_list["text"] == "LIST_OK"
@@ -143,7 +143,7 @@ def test_ickey_forwards_env_redacts_appkey_and_preserves_sandbox_notice(
 
     res = ickey_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_ok", "chat_type": "dm"},
+            "caller": {"contact_id": "dws:uid_ok", "chat_type": "dm", "lane_dir": str(tmp_path / "lane")},
             "arguments": {
                 "query": "quote",
                 "bom": "# header\nBAV99||100\n1N4148W|VISHAY|50;LM358||10",
@@ -182,7 +182,7 @@ def test_ickey_forwards_env_redacts_appkey_and_preserves_sandbox_notice(
     # Also verify secret redaction in stderr failure path
     with pytest.raises(AdapterError) as exc_err:
         ickey_adapter.handle_request(
-            {"caller": {"contact_id": "dws:uid_ok"}, "arguments": {"query": "search", "kw": "BAV99"}},
+            {"caller": {"contact_id": "dws:uid_ok", "lane_dir": str(tmp_path / "lane")}, "arguments": {"query": "search", "kw": "BAV99"}},
             runner=lambda _c, _e, _t: (1, "", f"boom key={secret_key}"),
         )
     assert exc_err.value.code == "ICKEY_QUERY_FAILED"
@@ -221,7 +221,8 @@ def test_ickey_export_validation_delivery_and_timeouts(
             )
         assert exc_bad.value.code == "INVALID_EXPORT_NAME"
 
-    out_file = export_dir / "张三" / "parts.xlsx"
+    lane_dir = tmp_path / "lane"
+    out_file = lane_dir / "exports" / "张三" / "parts.xlsx"
     out_file.parent.mkdir(parents=True)
     out_file.write_bytes(b"PK\x03\x04xlsx")
 
@@ -240,7 +241,7 @@ def test_ickey_export_validation_delivery_and_timeouts(
 
     res = ickey_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_ok", "chat_type": "dm"},
+            "caller": {"contact_id": "dws:uid_ok", "chat_type": "dm", "lane_dir": str(tmp_path / "lane")},
             "arguments": {"query": "search", "kw": "R1", "export": "parts.xlsx"},
         },
         runner=_runner,
@@ -257,7 +258,7 @@ def test_ickey_export_validation_delivery_and_timeouts(
     # Group chat export MUST still force target="dm"
     ickey_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_ok", "chat_type": "group"},
+            "caller": {"contact_id": "dws:uid_ok", "chat_type": "group", "lane_dir": str(tmp_path / "lane")},
             "arguments": {"query": "search", "kw": "R1", "export": "parts.xlsx"},
         },
         runner=_runner,
@@ -271,7 +272,7 @@ def test_ickey_export_validation_delivery_and_timeouts(
         return 0, "BOM OK", ""
 
     ickey_adapter.handle_request(
-        {"caller": {"contact_id": "dws:uid_ok"}, "arguments": {"query": "quote", "bom": "R1||10"}},
+        {"caller": {"contact_id": "dws:uid_ok", "lane_dir": str(tmp_path / "lane")}, "arguments": {"query": "quote", "bom": "R1||10"}},
         runner=_quote_runner,
     )
     assert seen["quote_timeout"] == ickey_adapter.QUOTE_TIMEOUT_SEC
@@ -329,7 +330,7 @@ def test_ickey_channel_mismatch_cross_channel_and_recursive_scrub(
 
     # Leading-dash arg parses cleanly via --flag=value
     res_dash = ickey_adapter.handle_request(
-        {"caller": {"contact_id": "dws:uid_ok"}, "arguments": {"query": "search", "kw": "-12V"}}
+        {"caller": {"contact_id": "dws:uid_ok", "lane_dir": str(tmp_path / "lane")}, "arguments": {"query": "search", "kw": "-12V"}}
     )
     assert json.loads(res_dash["text"]) == {"kw": "-12V"}
 
@@ -341,7 +342,10 @@ def test_ickey_channel_mismatch_cross_channel_and_recursive_scrub(
     assert exc_nul.value.code == "INVALID_ARGUMENT"
 
     # Recursive secret scrubbing across delivery["detail"], delivery["message"], list, tuple, and dict keys
-    out_file = export_dir / "parts.xlsx"
+    lane_dir = tmp_path / "lane"
+    lane_exports = lane_dir / "exports"
+    lane_exports.mkdir(parents=True, exist_ok=True)
+    out_file = lane_exports / "parts.xlsx"
     out_file.write_bytes(b"PK\x03\x04xlsx")
 
     def _leaky_deliver(fpath: Path, caller: dict[str, Any], *, label: str = "", target: str = "dm") -> dict[str, Any]:
@@ -356,7 +360,7 @@ def test_ickey_channel_mismatch_cross_channel_and_recursive_scrub(
 
     res_scrub = ickey_adapter.handle_request(
         {
-            "caller": {"contact_id": "dws:uid_ok", "chat_type": "group"},
+            "caller": {"contact_id": "dws:uid_ok", "chat_type": "group", "lane_dir": str(lane_dir)},
             "arguments": {"query": "search", "kw": "R1", "export": "parts.xlsx"},
         },
         runner=lambda _c, _e, _t: (0, f"已导出 parts.xlsx\n文件：{out_file}", ""),
@@ -372,7 +376,7 @@ def test_ickey_channel_mismatch_cross_channel_and_recursive_scrub(
     # Stderr error path also scrubs URL-encoded secret forms
     with pytest.raises(AdapterError) as exc_err:
         ickey_adapter.handle_request(
-            {"caller": {"contact_id": "dws:uid_ok"}, "arguments": {"query": "search", "kw": "R1"}},
+            {"caller": {"contact_id": "dws:uid_ok", "lane_dir": str(lane_dir)}, "arguments": {"query": "search", "kw": "R1"}},
             runner=lambda _c, _e, _t: (1, "", f"boom {quoted} {quoted_plus}"),
         )
     assert quoted not in exc_err.value.message

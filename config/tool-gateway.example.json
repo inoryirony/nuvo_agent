@@ -245,7 +245,7 @@
       "timeout_sec": 120
     },
     "office": {
-      "comment": "Unified office service aggregating doc_translate (3 tools) and image_ops (4 tools).",
+      "comment": "Unified office service aggregating doc_translate (3 tools), image_ops (4 tools), html_to_pdf, and doc_render_preview (9 tools total).",
       "kind": "exec",
       "lock": "doc_translate",
       "exposure": "deferred",
@@ -324,6 +324,16 @@
         "PULSAR_LOCAL_ASR_TOKEN": "env:PULSAR_LOCAL_ASR_TOKEN"
       },
       "timeout_sec": 150
+    },
+    "sandbox": {
+      "comment": "Sandboxed per-lane Python execution service (no network, minimal env, lane exports/tmp only).",
+      "kind": "exec",
+      "lock": "lane_python",
+      "exposure": "direct",
+      "command": ["python", "-X", "utf8", "D:/work/nuvo_agent/adapters/sandbox/lane_python_service.py"],
+      "cwd": "D:/work/nuvo_agent",
+      "discover": true,
+      "timeout_sec": 130
     },
     "deliver_file": {
       "comment": "Safe chat file delivery gateway service reusing export_deliver.mjs and permissions.json SSOT.",

@@ -266,7 +266,7 @@ def _caller_lane_roots(caller: dict[str, Any] | None, *, for_write: bool = False
         return []
     if _shared_is_reparse_or_symlink(lane_path, lstat_fn=os.lstat):
         return []
-    sub_names = ("artifacts",) if for_write else ("inbox", "artifacts")
+    sub_names = ("artifacts", "exports", "tmp") if for_write else ("inbox", "artifacts", "exports", "tmp")
     roots: list[Path] = []
     for sub_name in sub_names:
         sub = lane_path / sub_name
@@ -332,6 +332,16 @@ def _get_allowed_roots(
                 "invalid or unsafe caller lane_dir",
             )
         return True, lane_roots, "", ""
+    if isinstance(caller, dict) and bool(caller):
+        from adapters._tool_compat import is_owner_caller as _is_owner
+
+        if not _is_owner(caller):
+            return (
+                True,
+                [],
+                "MISSING_LANE_DIR",
+                "非 owner 调用缺少合法 lane_dir，拒绝回退至 PULSAR_DOC_ALLOWED_DIRS。",
+            )
     if not env_present:
         if str(os.environ.get("PULSAR_DOC_ALLOW_UNRESTRICTED") or "").strip() == "1":
             return False, [], "", ""

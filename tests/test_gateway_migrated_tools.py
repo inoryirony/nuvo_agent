@@ -482,9 +482,11 @@ def test_deliver_file_roots_symlink_escape_and_identity_ssot(
     erp_file.write_bytes(b"PK\x03\x04data")
     qms_file = qms_exports / "qa.pdf"
     qms_file.write_bytes(b"%PDF-1.4")
-    lane_file = lane_dir / "chart.png"
+    lane_exports = lane_dir / "exports"
+    lane_exports.mkdir()
+    lane_file = lane_exports / "chart.png"
     lane_file.write_bytes(_SAMPLE_PNG)
-    empty_file = lane_dir / "empty.txt"
+    empty_file = lane_exports / "empty.txt"
     empty_file.write_bytes(b"")
     secret_file = outside_dir / "permissions.json"
     secret_file.write_text("{}", encoding="utf-8")
@@ -531,9 +533,28 @@ def test_deliver_file_roots_symlink_escape_and_identity_ssot(
     try:
         caller = {"channel": "dws", "contact_id": "dws:u_alice", "lane_dir": str(lane_dir), "chat_type": "dm"}
 
+        # Non-owner caller is strictly isolated to its own lane_dir
+        res = deliver_file_service.handle_request(
+            {"action": "deliver_file", "caller": caller, "arguments": {"path": str(lane_file)}},
+            runner=_runner,
+        )
+        assert res["ok"] is True and res["mode"] == "pushed"
+        cmd = calls[-1][0]
+        assert cmd[cmd.index("--label") + 1] == "ALICE_OP"
+        assert str(lane_file) not in res["message"]  # basename sanitized
+
+        for cross_dir in (erp_file, qms_file, temp_file):
+            iso_res = deliver_file_service.handle_request(
+                {"action": "deliver_file", "caller": caller, "arguments": {"path": str(cross_dir)}},
+                runner=_runner,
+            )
+            assert iso_res["ok"] is False and iso_res["error_code"] == "FORBIDDEN_PATH"
+
+        # Owner caller retains fallback access to export/temp roots
+        owner_caller = {"channel": "dws", "principal": "owner", "contact_id": "dws:u_alice", "lane_dir": str(lane_dir), "chat_type": "dm"}
         for allowed in (erp_file, qms_file, lane_file, temp_file):
             res = deliver_file_service.handle_request(
-                {"action": "deliver_file", "caller": caller, "arguments": {"path": str(allowed)}},
+                {"action": "deliver_file", "caller": owner_caller, "arguments": {"path": str(allowed)}},
                 runner=_runner,
             )
             assert res["ok"] is True and res["mode"] == "pushed"
@@ -541,9 +562,9 @@ def test_deliver_file_roots_symlink_escape_and_identity_ssot(
             assert cmd[cmd.index("--label") + 1] == "ALICE_OP"
             assert str(allowed) not in res["message"]  # basename sanitized
 
-        # Temp perm context file MUST be rejected even inside system temp dir
+        # Temp perm context file MUST be rejected even inside system temp dir for owner
         perm_ctx_res = deliver_file_service.handle_request(
-            {"action": "deliver_file", "caller": caller, "arguments": {"path": str(perm_ctx_file)}},
+            {"action": "deliver_file", "caller": owner_caller, "arguments": {"path": str(perm_ctx_file)}},
             runner=_runner,
         )
         assert perm_ctx_res["ok"] is False and perm_ctx_res["error_code"] == "FORBIDDEN_PATH"

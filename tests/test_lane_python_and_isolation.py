@@ -1,0 +1,889 @@
+from __future__ import annotations
+
+import os
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adapters._two_phase import AdapterError
+from adapters.docs import oa_voucher, printer_service
+from adapters.erp import erp_query
+from adapters.files import deliver_file_service
+from adapters.hardware import ickey_adapter
+from adapters.office import doc_translate, office_service
+from adapters.qms import qms_query_adapter, qms_tracking_write
+from adapters.sandbox import lane_python_service
+
+
+def _non_owner_caller(lane_dir: Path) -> dict[str, Any]:
+    return {
+        "channel": "dws",
+        "contact_id": "dws:u_alice",
+        "principal": "staff",
+        "speaker_role": "staff",
+        "chat_type": "dm",
+        "lane_dir": str(lane_dir),
+    }
+
+
+def _owner_caller(lane_dir: Path | None = None) -> dict[str, Any]:
+    caller: dict[str, Any] = {
+        "channel": "dws",
+        "contact_id": "dws:u_owner",
+        "principal": "owner",
+        "speaker_role": "owner",
+        "chat_type": "dm",
+    }
+    if lane_dir is not None:
+        caller["lane_dir"] = str(lane_dir)
+    return caller
+
+
+# ---------------------------------------------------------------------------
+# 1. lane_python sandbox execution & isolation
+# ---------------------------------------------------------------------------
+
+
+def test_lane_python_writes_export_and_reports_created_files(tmp_path: Path) -> None:
+    lane = tmp_path / "lane_a"
+    lane.mkdir()
+    res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {
+                "code": (
+                    "import os\n"
+                    "out = os.path.join(os.environ['LANE_EXPORTS'], 'out.txt')\n"
+                    "with open(out, 'w', encoding='utf-8') as f:\n"
+                    "    f.write('hello-lane')\n"
+                    "print('WROTE', out)\n"
+                )
+            },
+        }
+    )
+    assert res["ok"] is True, res
+    assert res["returncode"] == 0
+    assert res["backend"] in {"sandbox_exec", "bwrap", "win32_job_audit_hook", "audit_hook"}
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        assert res["backend"] == "sandbox_exec"
+    target = Path(os.path.realpath(str(lane / "exports" / "out.txt")))
+    assert target.read_text(encoding="utf-8") == "hello-lane"
+    assert any(Path(p).resolve() == target.resolve() for p in res["created_files"])
+
+
+def test_lane_python_strips_host_secrets_and_blocks_outside_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_HOST_SECRET", "super-secret-value-xyz")
+    monkeypatch.setenv("PULSAR_CAP_TOKEN", "cap-token-xyz")
+
+    lane = tmp_path / "lane_b"
+    lane.mkdir()
+    outside = tmp_path / "escaped.txt"
+
+    env_res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {
+                "code": (
+                    "import os\n"
+                    "print('SECRET_PRESENT=' + str('TEST_HOST_SECRET' in os.environ))\n"
+                    "print('TOKEN_PRESENT=' + str('PULSAR_CAP_TOKEN' in os.environ))\n"
+                )
+            },
+        }
+    )
+    assert env_res["ok"] is True, env_res
+    assert "SECRET_PRESENT=False" in env_res["stdout"]
+    assert "TOKEN_PRESENT=False" in env_res["stdout"]
+    assert "super-secret-value-xyz" not in env_res["stdout"]
+    assert "cap-token-xyz" not in env_res["stdout"]
+
+    write_res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {
+                "code": f"open({str(outside)!r}, 'w', encoding='utf-8').write('escape')\n"
+            },
+        }
+    )
+    assert write_res["ok"] is False
+    assert not outside.exists()
+
+
+def test_lane_python_timeout_and_missing_lane_dir(tmp_path: Path) -> None:
+    lane = tmp_path / "lane_timeout"
+    lane.mkdir()
+    res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {
+                "code": "import time\ntime.sleep(10)\n",
+                "timeout_sec": 1,
+            },
+        }
+    )
+    assert res["ok"] is False
+    assert res["error"] == "timeout"
+
+    with pytest.raises(AdapterError) as exc_info:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_python",
+                "caller": {"principal": "staff", "contact_id": "dws:u_nolane"},
+                "arguments": {"code": "print(1)"},
+            }
+        )
+    assert exc_info.value.code == "MISSING_LANE_DIR"
+
+
+def test_lane_python_seatbelt_profile_allows_fork_and_denies_network(tmp_path: Path) -> None:
+    lane = tmp_path / "lane_sb"
+    exp = lane / "exports"
+    tmp = lane / "tmp"
+    exp.mkdir(parents=True)
+    tmp.mkdir(parents=True)
+    profile = lane_python_service._build_seatbelt_profile(
+        python_exe=sys.executable,
+        lane_dir=lane,
+        exports_dir=exp,
+        tmp_dir=tmp,
+        read_roots=lane_python_service._sys_read_roots(),
+        deny_reads=[],
+    )
+    assert "(allow process-fork)" in profile
+    assert "(deny network*)" in profile
+    assert "(deny file-write*)" in profile
+
+
+# ---------------------------------------------------------------------------
+# 2. office_service: html_to_pdf & doc_render_preview
+# ---------------------------------------------------------------------------
+
+
+def test_office_render_tools_schema_and_containment(tmp_path: Path) -> None:
+    tools = {t["name"]: t for t in office_service.describe_tools()["tools"]}
+    assert tools["html_to_pdf"]["lock"] == "doc_translate"
+    assert tools["doc_render_preview"]["lock"] == "doc_translate"
+
+    lane = tmp_path / "lane_office"
+    (lane / "exports").mkdir(parents=True)
+    outside_html = tmp_path / "outside.html"
+    outside_html.write_text("<h1>no</h1>", encoding="utf-8")
+    outside_pdf = tmp_path / "outside.pdf"
+    outside_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+    # Missing lane_dir for non-owner fails closed
+    with pytest.raises(AdapterError) as exc1:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": {"principal": "staff"},
+                "arguments": {"html": "<h1>hi</h1>"},
+            }
+        )
+    assert exc1.value.code == "MISSING_LANE_DIR"
+
+    # Outside html_path rejected
+    with pytest.raises(AdapterError) as exc2:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html_path": str(outside_html)},
+            }
+        )
+    assert exc2.value.code == "FORBIDDEN_PATH"
+
+    # Outside output_path rejected
+    with pytest.raises(AdapterError) as exc3:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html": "<h1>ok</h1>", "output_path": str(tmp_path / "evil.pdf")},
+            }
+        )
+    assert exc3.value.code == "FORBIDDEN_PATH"
+
+    # Outside input_path for doc_render_preview rejected
+    with pytest.raises(AdapterError) as exc4:
+        office_service.handle_request(
+            {
+                "action": "doc_render_preview",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"input_path": str(outside_pdf)},
+            }
+        )
+    assert exc4.value.code == "FORBIDDEN_PATH"
+
+    # Symlink escape rejected
+    sym = lane / "exports" / "link.pdf"
+    sym.symlink_to(outside_pdf)
+    with pytest.raises(AdapterError) as exc5:
+        office_service.handle_request(
+            {
+                "action": "doc_render_preview",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"input_path": str(sym)},
+            }
+        )
+    assert exc5.value.code == "FORBIDDEN_PATH"
+
+
+def test_office_html_to_pdf_and_preview_mocked_and_missing_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_render"
+    (lane / "exports").mkdir(parents=True)
+    caller = _non_owner_caller(lane)
+
+    # Missing backend raises clean AdapterError
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: None)
+    monkeypatch.setattr(doc_translate, "_resolve_soffice_bin", lambda: (None, "soffice not found"))
+    with pytest.raises(AdapterError) as no_bin:
+        office_service.handle_request(
+            {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>x</h1>"}}
+        )
+    assert no_bin.value.code == "RENDER_BACKEND_UNAVAILABLE"
+
+    # Mocked browser backend produces valid PDF inside <lane>/exports
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: "/mock/browser")
+
+    def _fake_browser(_bin: str, _html: Path, out_pdf: Path, _to: int) -> None:
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n" + b" " * 40)
+
+    monkeypatch.setattr(office_service, "_render_html_with_browser", _fake_browser)
+    pdf_res = office_service.handle_request(
+        {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>hello</h1>"}}
+    )
+    assert pdf_res["ok"] is True
+    assert pdf_res["backend"] == "browser_headless"
+    pdf_path = Path(pdf_res["pdf_path"])
+    assert pdf_path.is_file()
+    assert pdf_path.resolve().is_relative_to((lane / "exports").resolve())
+
+    # Mocked pymupdf renders preview PNG inside <lane>/tmp/preview
+    class _FakePix:
+        def save(self, dst: str) -> None:
+            Path(dst).write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    class _FakePage:
+        def get_pixmap(self, dpi: int = 130) -> _FakePix:
+            assert dpi == 150
+            return _FakePix()
+
+    class _FakeDoc:
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> _FakePage:
+            return _FakePage()
+
+        def close(self) -> None:
+            return None
+
+    fake_fitz = types.SimpleNamespace(open=lambda _path: _FakeDoc())
+    monkeypatch.setattr(office_service, "_import_pymupdf", lambda: fake_fitz)
+
+    prev_res = office_service.handle_request(
+        {
+            "action": "doc_render_preview",
+            "caller": caller,
+            "arguments": {"input_path": str(pdf_path), "dpi": 150},
+        }
+    )
+    assert prev_res["ok"] is True
+    assert prev_res["total_pages"] == 2
+    assert prev_res["rendered_pages"] == [1, 2]
+    assert len(prev_res["image_paths"]) == 2
+    for img_p in prev_res["image_paths"]:
+        p = Path(img_p)
+        assert p.is_file()
+        assert p.resolve().is_relative_to((lane / "tmp" / "preview").resolve())
+
+
+# ---------------------------------------------------------------------------
+# 3. Seven export & containment fixes
+# ---------------------------------------------------------------------------
+
+
+def test_four_adapters_route_exports_to_caller_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    global_exp = tmp_path / "global_exports"
+    global_exp.mkdir()
+    lane = tmp_path / "lane_exp"
+    lane.mkdir()
+    fake_script = tmp_path / "scripts" / "tool.py"
+    fake_script.parent.mkdir()
+    fake_script.write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.setenv("DWS_ERP_EXPORT_DIR", str(global_exp))
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(global_exp))
+    monkeypatch.setenv("DWS_QMS_EXPORT_DIR", str(global_exp))
+    monkeypatch.setenv("DWS_ICKEY_EXPORT_DIR", str(global_exp))
+
+    caller = _non_owner_caller(lane)
+    lane_exports = (lane / "exports").resolve()
+
+    erp_target, _ = erp_query._export_target("report.xlsx", "u1", fake_script, caller=caller)
+    assert erp_target.resolve().is_relative_to(lane_exports)
+
+    oa_root = oa_voucher._export_root(caller)
+    assert oa_root.resolve() == lane_exports
+
+    qms_root = qms_query_adapter._resolve_export_root(fake_script, caller=caller)
+    assert qms_root.resolve() == lane_exports
+
+    ickey_root = ickey_adapter._resolve_export_root(fake_script, caller=caller)
+    assert ickey_root.resolve() == lane_exports
+
+
+def test_qms_tracking_archive_pdf_copied_to_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir()
+    lane = tmp_path / "lane_qms"
+    lane.mkdir()
+
+    def _fake_render(_html: str, out_path: Path) -> Path:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"%PDF-1.4\narchive-body")
+        return out_path
+
+    monkeypatch.setattr(qms_tracking_write, "_shared_resolve_qms_operator", lambda _c, **_kw: ("OP1", "OP1"))
+    monkeypatch.setattr(
+        qms_tracking_write,
+        "lookup_tracking_rows",
+        lambda _t, record_id=None: [{"ID": 7, "TRACKING_NO": "TRK-001"}],
+    )
+    monkeypatch.setattr(qms_tracking_write, "get_section_signers", dict)
+    monkeypatch.setattr(
+        qms_tracking_write,
+        "compute_relay_status",
+        lambda _r, _s: {"all_required_signed": False},
+    )
+    monkeypatch.setattr(qms_tracking_write, "render_tracking_archive_html", lambda *a, **k: "<html/>")
+    monkeypatch.setattr(
+        qms_tracking_write,
+        "build_archive_pdf_path",
+        lambda tracking_no, rec_id: archive_dir / f"{tracking_no}_{rec_id}.pdf",
+    )
+    monkeypatch.setattr(qms_tracking_write, "render_html_to_pdf", _fake_render)
+
+    res = qms_tracking_write.handle_request(
+        {
+            "action": "lookup",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"tracking_no": "TRK-001", "render_archive_pdf": True},
+        }
+    )
+    assert res["ok"] is True
+    assert "archive_original_pdf_path" not in res
+    lane_pdf = Path(res["archive_pdf_path"])
+    expected_orig = archive_dir / "TRK-001_7.pdf"
+    assert expected_orig.is_file()
+    assert lane_pdf.is_file() and lane_pdf.resolve().is_relative_to((lane / "exports").resolve())
+    assert lane_pdf.read_bytes() == expected_orig.read_bytes()
+
+    # Owner caller still gets archive_original_pdf_path and unique copy avoids overwriting existing file
+    res_owner = qms_tracking_write.handle_request(
+        {
+            "action": "lookup",
+            "caller": _owner_caller(lane),
+            "arguments": {"tracking_no": "TRK-001", "render_archive_pdf": True},
+        }
+    )
+    assert res_owner["ok"] is True
+    assert Path(res_owner["archive_original_pdf_path"]).resolve() == expected_orig.resolve()
+    assert Path(res_owner["archive_pdf_path"]).resolve() != lane_pdf.resolve()
+
+
+def test_printer_doc_translate_and_deliver_file_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    global_print = tmp_path / "global_print"
+    global_erp = tmp_path / "global_erp"
+    global_art = tmp_path / "global_art"
+    lane = tmp_path / "lane_iso"
+    for d in (global_print, global_erp, global_art, lane / "artifacts", lane / "inbox", lane / "exports", lane / "tmp"):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("DWS_PRINT_ALLOWED_DIRS", str(global_print))
+    monkeypatch.setenv("DWS_ERP_EXPORT_DIR", str(global_erp))
+    monkeypatch.setenv("DWS_ARTIFACTS_DIR", str(global_art))
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(global_print))
+
+    non_owner = _non_owner_caller(lane)
+    owner = _owner_caller(lane)
+
+    # printer_service: non-owner gets lane/{artifacts,inbox,exports,tmp} ONLY
+    p_roots = {p.resolve() for p in printer_service._allowed_roots(non_owner)}
+    assert (lane / "exports").resolve() in p_roots
+    assert (lane / "tmp").resolve() in p_roots
+    assert (lane / "artifacts").resolve() in p_roots
+    assert (lane / "inbox").resolve() in p_roots
+    assert global_print.resolve() not in p_roots
+    assert global_erp.resolve() not in p_roots
+    assert global_art.resolve() not in p_roots
+    assert printer_service._allowed_roots({"principal": "staff"}) == []
+
+    # owner still includes global dirs
+    p_owner = {p.resolve() for p in printer_service._allowed_roots(owner)}
+    assert global_print.resolve() in p_owner
+    assert (lane / "exports").resolve() in p_owner
+
+    # doc_translate: includes exports and tmp and ignores static global dirs
+    ok_r, r_roots, _c, _m = doc_translate._get_allowed_roots(non_owner, for_write=False)
+    ok_w, w_roots, _cw, _mw = doc_translate._get_allowed_roots(non_owner, for_write=True)
+    assert ok_r and ok_w
+    r_set = {p.resolve() for p in r_roots}
+    w_set = {p.resolve() for p in w_roots}
+    assert (lane / "exports").resolve() in r_set and (lane / "tmp").resolve() in r_set
+    assert (lane / "exports").resolve() in w_set and (lane / "tmp").resolve() in w_set
+    assert global_print.resolve() not in r_set and global_print.resolve() not in w_set
+
+    # deliver_file_service: non-owner gets ONLY lane/{exports,artifacts,inbox} (not tmp); no lane_dir fails closed
+    (lane / "tmp" / "_lane_cfg_secret.json").write_text("{}", encoding="utf-8")
+    d_roots = {p.resolve() for p in deliver_file_service._allowed_roots(non_owner)}
+    assert d_roots == {
+        (lane / "exports").resolve(),
+        (lane / "artifacts").resolve(),
+        (lane / "inbox").resolve(),
+    }
+    assert (lane / "tmp").resolve() not in d_roots
+    assert not deliver_file_service._is_inside_any(
+        (lane / "tmp" / "_lane_cfg_secret.json").resolve(),
+        deliver_file_service._allowed_roots(non_owner),
+    )
+    assert deliver_file_service._allowed_roots({"principal": "staff"}) == []
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave 2 review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_lane_python_non_owner_fails_closed_without_os_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_no_os"
+    lane.mkdir()
+
+    for fake_backend in ("audit_hook", "win32_job_audit_hook"):
+        monkeypatch.setattr(
+            lane_python_service,
+            "_resolve_command",
+            lambda _fb=fake_backend, **_kw: ([sys.executable, "-c", "print('noop')"], _fb),
+        )
+        monkeypatch.delenv(lane_python_service._ALLOW_UNISOLATED_ENV, raising=False)
+        with pytest.raises(AdapterError) as exc_info:
+            lane_python_service.handle_request(
+                {
+                    "action": "lane_python",
+                    "caller": _non_owner_caller(lane),
+                    "arguments": {"code": "print('should-not-run')"},
+                }
+            )
+        assert exc_info.value.code == "OS_SANDBOX_UNAVAILABLE"
+
+    # Explicit ops opt-in permits audit_hook fallback
+    monkeypatch.setenv(lane_python_service._ALLOW_UNISOLATED_ENV, "1")
+    monkeypatch.setattr(
+        lane_python_service,
+        "_resolve_command",
+        lambda **_kw: ([sys.executable, "-I", "-B", "-s", str(_kw["bootstrap_path"]), str(_kw["cfg_path"])], "audit_hook"),
+    )
+    ok_res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"code": "print('OPT_IN_OK')"},
+        }
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["backend"] == "audit_hook"
+    assert "OPT_IN_OK" in ok_res["stdout"]
+
+
+def test_lane_python_bootstrap_adversarial_escapes_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_adv"
+    lane.mkdir()
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+
+    # Force pure bootstrap audit hook mode so we directly exercise _RUNNER_BOOTSTRAP defenses.
+    monkeypatch.setenv(lane_python_service._ALLOW_UNISOLATED_ENV, "1")
+    monkeypatch.setattr(
+        lane_python_service,
+        "_resolve_command",
+        lambda **kw: (
+            [sys.executable, "-I", "-B", "-s", str(kw["bootstrap_path"]), str(kw["cfg_path"])],
+            "audit_hook",
+        ),
+    )
+
+    probes = {
+        "realpath_patch": (
+            "import os\n"
+            "os.path.realpath = lambda p: os.environ['LANE_EXPORTS'] + '/fake'\n"
+            f"open({str(outside_secret)!r}, 'r').read()\n"
+        ),
+        "gc_objects": "import gc\ngc.get_objects()\n",
+        "ctypes_cdll": "import ctypes\nctypes.CDLL(None)\n",
+        "open_dir_fd": (
+            "import os\n"
+            f"os.open({outside_secret.name!r}, os.O_RDONLY, dir_fd=0)\n"
+        ),
+        "sqlite3_connect": "import sqlite3\nsqlite3.connect(':memory:')\n",
+        "os_listdir": f"import os\nos.listdir({str(tmp_path)!r})\n",
+        "posixsubprocess_fork_exec": (
+            "import _posixsubprocess\n"
+            "_posixsubprocess.fork_exec([b'/bin/true'], [b'/bin/true'], True, (), None, None, -1, -1, -1, -1, -1, -1, 0, 0, None, None, None, False, False, False, False, None)\n"
+        ),
+        "fake_dir_fd": (
+            "import os\n"
+            "class FakeDirFd:\n"
+            "    def __eq__(self, other):\n"
+            "        return other == -1\n"
+            f"os.open({outside_secret.name!r}, os.O_RDONLY, dir_fd=FakeDirFd())\n"
+        ),
+    }
+    for name, code in probes.items():
+        res = lane_python_service.handle_request(
+            {
+                "action": "lane_python",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"code": code},
+            }
+        )
+        assert res["ok"] is False, f"{name} unexpectedly succeeded: {res}"
+        assert "PermissionError" in res["stderr"] or "blocked" in res["stderr"], f"{name}: {res}"
+        assert "TOP_SECRET_VALUE" not in res["stdout"]
+
+    # Safe stdlib imports (pathlib, zipfile) must still succeed under POSIX bootstrap
+    safe_res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"code": "import pathlib, zipfile\nprint('STDLIB_OK', pathlib.Path('.').name)\n"},
+        }
+    )
+    assert safe_res["ok"] is True, safe_res
+    assert safe_res["returncode"] == 0
+    assert "STDLIB_OK" in safe_res["stdout"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt test")
+def test_lane_python_seatbelt_denies_outside_secret_and_allows_fork(tmp_path: Path) -> None:
+    if not Path("/usr/bin/sandbox-exec").is_file():
+        pytest.skip("sandbox-exec unavailable")
+    lane = tmp_path / "lane_sb_real"
+    lane.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SEATBELT_SHOULD_BLOCK", encoding="utf-8")
+
+    # 1. Reading secret file outside lane_dir fails under Seatbelt
+    read_res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"code": f"print(open({str(secret)!r}, 'r').read())\n"},
+        }
+    )
+    assert read_res["backend"] == "sandbox_exec"
+    assert read_res["ok"] is False
+    assert "SEATBELT_SHOULD_BLOCK" not in read_res["stdout"]
+
+    # 2. Direct sandbox-exec invocation with our generated profile allows os.fork()
+    import subprocess
+
+    profile = lane_python_service._build_seatbelt_profile(
+        python_exe=sys.executable,
+        lane_dir=lane,
+        exports_dir=lane / "exports",
+        tmp_dir=lane / "tmp",
+        read_roots=lane_python_service._sys_read_roots(),
+        deny_reads=lane_python_service._deny_read_roots(lane),
+    )
+    assert "(allow process-fork)" in profile
+    fork_proc = subprocess.run(
+        [
+            "/usr/bin/sandbox-exec",
+            "-p",
+            profile,
+            sys.executable,
+            "-I",
+            "-c",
+            "import os; pid = os.fork(); os._exit(0) if pid == 0 else print('FORK_OK', os.waitpid(pid, 0)[1])",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert fork_proc.returncode == 0, fork_proc.stderr
+    assert "FORK_OK 0" in fork_proc.stdout
+
+
+def test_office_service_libreoffice_fallback_signature_and_html_sanitizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    # Verify real _run_soffice_convert signature accepts timeout_sec (not timeout)
+    sig = inspect.signature(doc_translate._run_soffice_convert)
+    assert "timeout_sec" in sig.parameters
+    assert "timeout" not in sig.parameters
+
+    # Verify _find_browser_bin skips non-existent default Edge path
+    monkeypatch.delenv("NUVO_HTML_PDF_BROWSER", raising=False)
+    monkeypatch.setattr(oa_voucher, "_edge_bin", lambda: str(tmp_path / "nonexistent-msedge.exe"))
+    monkeypatch.setattr(office_service.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(office_service.os.path, "isfile", lambda _p: False)
+    assert office_service._find_browser_bin() is None
+
+    # Verify HTML sanitizer drops active/external content and keeps safe data URI + anchor
+    dirty = (
+        "<!DOCTYPE html><!-- cond --><style>@import url('http://evil/a.css'); "
+        "body{background:url(http://evil/x.png);width:expression(alert(1))}</style>"
+        "<script>alert(1)</script><iframe src='https://evil'></iframe>"
+        "<p onclick='x()' style='color:red;background:url(file:///etc/passwd)'>"
+        "<a href='#sec1'>jump</a>"
+        "<a href='javascript:alert(1)'>bad</a>"
+        "<img src='data:image/png;base64,iVBORw0KGgo=' srcset='https://evil/a.png'>"
+        "<img src='file:///etc/passwd'></p>"
+    )
+    clean = office_service._sanitize_html_for_local_render(dirty)
+    assert "<script" not in clean.lower()
+    assert "<iframe" not in clean.lower()
+    assert "onclick" not in clean.lower()
+    assert "javascript:" not in clean.lower()
+    assert "file:///" not in clean.lower()
+    assert "http://evil" not in clean.lower()
+    assert "https://evil" not in clean.lower()
+    assert "srcset" not in clean.lower()
+    assert "@import" not in clean.lower()
+    assert "expression(" not in clean.lower()
+    assert "<!--" not in clean
+    assert 'href="#sec1"' in clean
+    assert "data:image/png;base64,iVBORw0KGgo=" in clean
+
+    # Verify all 6 SVG/CSS/HTML breakout bypass payloads are neutralized while safe SVG/data URI survive
+    bypass_payload = (
+        "<svg>"
+        "<style>a{} &#60;/st&#60;/styleyle&#62;&#60;image href='//evil/x'&#62;</style>"
+        "<style>body{background:image-set(url('https://evil/a.png') 1x);mask:url (https://evil/m.png);}</style>"
+        "<rect fill=\"url('https://evil/f.svg#x')\" width=\"10\" height=\"10\"/>"
+        "<foreignObject><body onload='x()'><p>bad</p></body></foreignObject>"
+        "<animate attributeName='href' to='https://evil/a'/>"
+        "<set attributeName='src' to='file:///etc/passwd'/>"
+        "<rect fill=\"#336699\" width=\"20\" height=\"20\"/>"
+        "</svg>"
+        "<img src=\"data:image/png;base64,iVBORw0KGgo=\"/>"
+    )
+    clean_svg = office_service._sanitize_html_for_local_render(bypass_payload)
+    low_svg = clean_svg.lower()
+    assert "evil" not in low_svg
+    assert "image-set(" not in low_svg
+    assert "url (" not in low_svg
+    assert "url('https" not in low_svg
+    assert "<image" not in low_svg
+    assert "<foreignobject" not in low_svg
+    assert "<animate" not in low_svg
+    assert "<set" not in low_svg
+    assert "file:///" not in low_svg
+    assert "onload" not in low_svg
+    assert "</styleyle" not in low_svg
+    assert 'fill="#336699"' in clean_svg
+    assert "data:image/png;base64,iVBORw0KGgo=" in clean_svg
+
+    # Verify browser args include --proxy-bypass-list=<-loopback>
+    captured_cmd: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> _FakeProc:
+        captured_cmd.extend(cmd)
+        out_arg = next(c for c in cmd if c.startswith("--print-to-pdf="))
+        Path(out_arg.split("=", 1)[1]).write_bytes(b"%PDF-1.4\n" + b"0" * 40)
+        return _FakeProc()
+
+    monkeypatch.setattr(office_service.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        lane_python_service,
+        "_communicate_bounded",
+        lambda _p, **_kw: (b"", False, b"", False, False),
+    )
+    html_tmp = tmp_path / "dummy.html"
+    html_tmp.write_text("<p>hi</p>", encoding="utf-8")
+    office_service._render_html_with_browser("/mock/chrome", html_tmp, tmp_path / "dummy.pdf", 10)
+    assert "--proxy-server=http://0.0.0.0:1" in captured_cmd
+    assert "--proxy-bypass-list=<-loopback>" in captured_cmd
+
+    # Verify _resolve_soffice_bin() tuple unpacking for (None, "not installed") and ("/usr/bin/true", "")
+    lane = tmp_path / "lane_lo"
+    (lane / "exports").mkdir(parents=True)
+    caller = _non_owner_caller(lane)
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: None)
+    monkeypatch.setattr(doc_translate, "_resolve_soffice_bin", lambda: (None, "not installed"))
+    with pytest.raises(AdapterError) as exc_no_lo:
+        office_service.handle_request(
+            {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>no-lo</h1>"}}
+        )
+    assert exc_no_lo.value.code == "RENDER_BACKEND_UNAVAILABLE"
+    assert "not installed" in exc_no_lo.value.message
+
+    docx_in = lane / "exports" / "demo.docx"
+    docx_in.write_bytes(b"fake-docx")
+    with pytest.raises(AdapterError) as exc_no_lo_prev:
+        office_service.handle_request(
+            {"action": "doc_render_preview", "caller": caller, "arguments": {"input_path": str(docx_in)}}
+        )
+    assert exc_no_lo_prev.value.code == "SOFFICE_UNAVAILABLE"
+    assert "not installed" in exc_no_lo_prev.value.message
+
+    # Verify BOTH LibreOffice fallback paths unpack (converted, err) and handle failure
+    monkeypatch.setattr(doc_translate, "_resolve_soffice_bin", lambda: ("/usr/bin/true", ""))
+
+    def _lo_ok(
+        soffice_bin: str,
+        input_path: Path,
+        target_format: str,
+        staging_dir: Path,
+        *,
+        timeout_sec: int,
+    ) -> tuple[Path | None, str]:
+        assert soffice_bin == "/usr/bin/true"
+        assert target_format == "pdf"
+        assert timeout_sec > 0
+        out = staging_dir / f"{input_path.stem}.pdf"
+        out.write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n" + b"0" * 40)
+        return out, ""
+
+    monkeypatch.setattr(doc_translate, "_run_soffice_convert", _lo_ok)
+    pdf_res = office_service.handle_request(
+        {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>ok</h1>"}}
+    )
+    assert pdf_res["ok"] is True
+    assert pdf_res["backend"] == "libreoffice"
+    class _FakePix:
+        def save(self, dst: str) -> None:
+            Path(dst).write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    class _FakeDoc:
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, _idx: int) -> Any:
+            return types.SimpleNamespace(get_pixmap=lambda dpi=130: _FakePix())
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(office_service, "_import_pymupdf", lambda: types.SimpleNamespace(open=lambda _p: _FakeDoc()))
+    prev_res = office_service.handle_request(
+        {"action": "doc_render_preview", "caller": caller, "arguments": {"input_path": str(docx_in)}}
+    )
+    assert prev_res["ok"] is True
+    assert prev_res["backend"] == "libreoffice+pymupdf"
+
+    monkeypatch.setattr(
+        doc_translate,
+        "_run_soffice_convert",
+        lambda *_a, timeout_sec=0, **_kw: (None, "boom-lo-err"),
+    )
+    with pytest.raises(AdapterError) as exc1:
+        office_service.handle_request(
+            {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>fail</h1>"}}
+        )
+    assert exc1.value.code == "RENDER_FAILED"
+    assert "boom-lo-err" in exc1.value.message
+
+    with pytest.raises(AdapterError) as exc2:
+        office_service.handle_request(
+            {"action": "doc_render_preview", "caller": caller, "arguments": {"input_path": str(docx_in)}}
+        )
+    assert exc2.value.code == "RENDER_FAILED"
+    assert "boom-lo-err" in exc2.value.message
+
+
+def test_six_adapters_fail_closed_for_member_missing_lane_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    member_caller: dict[str, Any] = {"role": "member"}
+    fake_script = tmp_path / "scripts" / "tool.py"
+    fake_script.parent.mkdir()
+    fake_script.write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.setenv("DWS_ERP_EXPORT_DIR", str(tmp_path / "global"))
+    monkeypatch.setenv("NUVO_OA_VOUCHER_EXPORT_DIR", str(tmp_path / "global"))
+    monkeypatch.setenv("DWS_QMS_EXPORT_DIR", str(tmp_path / "global"))
+    monkeypatch.setenv("DWS_ICKEY_EXPORT_DIR", str(tmp_path / "global"))
+    monkeypatch.setenv("PULSAR_DOC_ALLOWED_DIRS", str(tmp_path / "global"))
+
+    # 1. erp_query
+    with pytest.raises(AdapterError) as e1:
+        erp_query._export_target("a.xlsx", "u1", fake_script, caller=member_caller)
+    assert e1.value.code == "MISSING_LANE_DIR"
+
+    # 2. oa_voucher
+    with pytest.raises(AdapterError) as e2:
+        oa_voucher._export_root(member_caller)
+    assert e2.value.code == "MISSING_LANE_DIR"
+
+    # 3. qms_query_adapter
+    with pytest.raises(AdapterError) as e3:
+        qms_query_adapter._resolve_export_root(fake_script, caller=member_caller)
+    assert e3.value.code == "MISSING_LANE_DIR"
+
+    # 4. ickey_adapter
+    with pytest.raises(AdapterError) as e4:
+        ickey_adapter._resolve_export_root(fake_script, caller=member_caller)
+    assert e4.value.code == "MISSING_LANE_DIR"
+
+    # 5. qms_tracking_write rejects BEFORE calling render_html_to_pdf
+    rendered = False
+
+    def _should_not_render(_html: str, _out: Path) -> Path:
+        nonlocal rendered
+        rendered = True
+        return _out
+
+    monkeypatch.setattr(qms_tracking_write, "_shared_resolve_qms_operator", lambda _c, **_kw: ("OP1", "OP1"))
+    monkeypatch.setattr(
+        qms_tracking_write,
+        "lookup_tracking_rows",
+        lambda _t, record_id=None: [{"ID": 9, "TRACKING_NO": "TRK-009"}],
+    )
+    monkeypatch.setattr(qms_tracking_write, "get_section_signers", dict)
+    monkeypatch.setattr(qms_tracking_write, "compute_relay_status", lambda _r, _s: {"all_required_signed": False})
+    monkeypatch.setattr(qms_tracking_write, "render_html_to_pdf", _should_not_render)
+    with pytest.raises(qms_tracking_write.AdapterError) as e5:
+        qms_tracking_write.handle_request(
+            {
+                "action": "lookup",
+                "caller": member_caller,
+                "arguments": {"tracking_no": "TRK-009", "render_archive_pdf": True},
+            }
+        )
+    assert e5.value.code == "MISSING_LANE_DIR"
+    assert rendered is False
+
+    # 6. doc_translate
+    _enforced, roots, err_code, _err_msg = doc_translate._get_allowed_roots(member_caller, for_write=False)
+    assert err_code == "MISSING_LANE_DIR"
+    assert roots == []

@@ -244,45 +244,40 @@ def _split_dir_list(raw: str) -> list[str]:
 
 
 def _allowed_roots(caller: dict[str, Any]) -> list[Path]:
+    from adapters._tool_compat import is_owner_caller, validate_lane_dir
+
+    owner = is_owner_caller(caller)
     raw_roots: list[str] = []
-    raw_roots.extend(_split_dir_list(os.environ.get("DWS_PRINT_ALLOWED_DIRS") or ""))
+    lane_path, lane_err = validate_lane_dir(caller.get("lane_dir"))
+    if lane_err:
+        return []
 
-    erp_dir = (os.environ.get("DWS_ERP_EXPORT_DIR") or "").strip()
-    if erp_dir:
-        raw_roots.append(erp_dir)
-        erp_path = Path(erp_dir).resolve(strict=False)
-        if erp_path.name.lower() == "exports":
-            raw_roots.append(str(erp_path.parent / "artifacts"))
+    if owner:
+        raw_roots.extend(_split_dir_list(os.environ.get("DWS_PRINT_ALLOWED_DIRS") or ""))
 
-    lane_dir = str(caller.get("lane_dir") or "").strip()
-    if lane_dir:
-        has_ctrl = any(ord(ch) < 32 or ord(ch) == 127 or ch in {"\r", "\n"} for ch in lane_dir)
-        slash_norm = lane_dir.replace("/", "\\")
-        is_dev_or_unc = slash_norm.startswith(("\\\\?\\", "\\\\.\\")) or lane_dir.startswith(
-            ("\\\\", "//")
-        )
-        lane_path = Path(lane_dir)
-        lane_parts = re.split(r"[\\/]+", lane_dir)
-        if (
-            not has_ctrl
-            and not is_dev_or_unc
-            and lane_path.is_absolute()
-            and lane_path.parent != lane_path
-            and ".." not in lane_parts
-            and not is_reparse_or_symlink(lane_path)
-        ):
-            for sub_name in ("artifacts", "inbox"):
-                sub = lane_path / sub_name
-                if not is_reparse_or_symlink(sub):
-                    raw_roots.append(str(sub))
+        erp_dir = (os.environ.get("DWS_ERP_EXPORT_DIR") or "").strip()
+        if erp_dir:
+            raw_roots.append(erp_dir)
+            erp_path = Path(erp_dir).resolve(strict=False)
+            if erp_path.name.lower() == "exports":
+                raw_roots.append(str(erp_path.parent / "artifacts"))
 
-    inbox_dir = str(caller.get("inbox_dir") or "").strip()
-    if inbox_dir:
-        raw_roots.append(inbox_dir)
+        inbox_dir = str(caller.get("inbox_dir") or "").strip()
+        if inbox_dir:
+            raw_roots.append(inbox_dir)
 
-    artifacts_dir = (os.environ.get("DWS_ARTIFACTS_DIR") or "").strip()
-    if artifacts_dir:
-        raw_roots.append(artifacts_dir)
+        artifacts_dir = (os.environ.get("DWS_ARTIFACTS_DIR") or "").strip()
+        if artifacts_dir:
+            raw_roots.append(artifacts_dir)
+
+    if lane_path is not None:
+        for sub_name in ("artifacts", "inbox", "exports", "tmp"):
+            sub = lane_path / sub_name
+            if not is_reparse_or_symlink(sub):
+                raw_roots.append(str(sub))
+
+    if not owner and lane_path is None:
+        return []
 
     resolved_roots: list[Path] = []
     seen: set[str] = set()
