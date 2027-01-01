@@ -864,6 +864,11 @@ def test_query_windows_scheduled_tasks_sends_pure_ascii_json_and_ps51_headers(
     assert "$ProgressPreference = 'SilentlyContinue'" in ps_script
     assert "try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }" in ps_script
     assert ".TrimStart([char]0xFEFF)" in ps_script
+    assert "[pscustomobject]@{" in ps_script
+    assert "$out.ToArray()" in ps_script
+    assert "if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out.ToArray()) -Compress -Depth 4 }" in ps_script
+    assert "ConvertTo-Json -InputObject @($out)" not in ps_script
+    assert "[ordered]@{" not in ps_script
     assert set(snaps) == set(task_names)
 
 

@@ -59,7 +59,7 @@ $out = New-Object System.Collections.Generic.List[object]
 foreach ($taskName in $names) {
     $nameStr = ([string]$taskName).Trim()
     if ([string]::IsNullOrWhiteSpace($nameStr)) { continue }
-    $entry = [ordered]@{
+    $entry = [pscustomobject]@{
         name = $nameStr
         exists = $false
         enabled = $null
@@ -97,7 +97,7 @@ foreach ($taskName in $names) {
     }
     $out.Add($entry)
 }
-ConvertTo-Json -InputObject @($out) -Compress -Depth 4
+if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out.ToArray()) -Compress -Depth 4 }
 """
 
 
