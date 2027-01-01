@@ -20,6 +20,7 @@ import os
 import sqlite3
 import sys
 import time
+import uuid
 from collections.abc import Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -1444,3 +1445,161 @@ class SmtStore:
             st = str(r["status"])
             counts[st] = int(r["cnt"])
         return counts
+
+    def claim_sync_notify_dedup(
+        self,
+        dedup_key: str,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        lease_sec: float = 60.0,
+        owner: str = "pda-sync",
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically acquire a persistent SQLite dedup lease in outbox_events for synchronous sends."""
+        dk = (dedup_key or "").strip()
+        et = (event_type or "").strip()
+        if not dk:
+            raise ValueError("dedup_key is required")
+        if not et:
+            raise ValueError("event_type is required")
+        now_e = float(now_epoch if now_epoch is not None else time.time())
+        now_s = _now_iso()
+        lease_exp = now_e + max(5.0, float(lease_sec))
+        owner_prefix = (owner or "pda-sync").strip() or "pda-sync"
+        lease_token = f"{owner_prefix}:{uuid.uuid4().hex[:12]}"
+        payload_s = json.dumps(payload or {}, ensure_ascii=False)
+        with self._conn(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO outbox_events (
+                    dedup_key, event_type, payload_json, status, attempts, max_attempts,
+                    next_retry_at, last_error, lease_owner, lease_expires_at, created_at, updated_at
+                ) VALUES (?, ?, ?, 'sync_inflight', 1, 1, 0, '', ?, ?, ?, ?)
+                ON CONFLICT(dedup_key) DO NOTHING
+                """,
+                (dk, et, payload_s, lease_token, lease_exp, now_s, now_s),
+            )
+            if cur.rowcount == 1:
+                return {
+                    "acquired": True,
+                    "id": int(cur.lastrowid),
+                    "status": "sync_inflight",
+                    "recovered": False,
+                    "lease_token": lease_token,
+                }
+            row = conn.execute(
+                "SELECT id, status, lease_expires_at FROM outbox_events WHERE dedup_key = ?",
+                (dk,),
+            ).fetchone()
+            if not row:
+                return {
+                    "acquired": False,
+                    "id": None,
+                    "status": "unknown",
+                    "reason": "conflict_missing",
+                    "lease_token": "",
+                }
+            st = str(row["status"] or "")
+            if st == "sent":
+                return {
+                    "acquired": False,
+                    "id": int(row["id"]),
+                    "status": "sent",
+                    "reason": "already_sent",
+                    "lease_token": "",
+                }
+            if st == "sync_inflight":
+                exp = float(row["lease_expires_at"] or 0.0)
+                if exp > now_e:
+                    return {
+                        "acquired": False,
+                        "id": int(row["id"]),
+                        "status": "sync_inflight",
+                        "reason": "inflight",
+                        "lease_token": "",
+                    }
+                conn.execute(
+                    """
+                    UPDATE outbox_events
+                    SET payload_json = ?, attempts = attempts + 1, lease_owner = ?, lease_expires_at = ?,
+                        last_error = '', updated_at = ?
+                    WHERE id = ? AND status = 'sync_inflight'
+                    """,
+                    (payload_s, lease_token, lease_exp, now_s, int(row["id"])),
+                )
+                return {
+                    "acquired": True,
+                    "id": int(row["id"]),
+                    "status": "sync_inflight",
+                    "recovered": True,
+                    "lease_token": lease_token,
+                }
+            conn.execute(
+                """
+                UPDATE outbox_events
+                SET event_type = ?, payload_json = ?, status = 'sync_inflight',
+                    attempts = attempts + 1, lease_owner = ?, lease_expires_at = ?,
+                    last_error = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (et, payload_s, lease_token, lease_exp, now_s, int(row["id"])),
+            )
+            return {
+                "acquired": True,
+                "id": int(row["id"]),
+                "status": "sync_inflight",
+                "recovered": True,
+                "lease_token": lease_token,
+            }
+
+    def finalize_sync_notify_dedup(
+        self,
+        dedup_key: str,
+        *,
+        sent: bool,
+        lease_token: str = "",
+        event_type: str = "iqc_sync_notify",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Mark a sync notification dedup lease as permanently sent, or release only the matching lease."""
+        dk = (dedup_key or "").strip()
+        if not dk:
+            return
+        now_s = _now_iso()
+        with self._conn(immediate=True) as conn:
+            if sent:
+                cur = conn.execute(
+                    """
+                    UPDATE outbox_events
+                    SET status = 'sent', last_error = '', lease_owner = '', lease_expires_at = 0, updated_at = ?
+                    WHERE dedup_key = ?
+                    """,
+                    (now_s, dk),
+                )
+                if cur.rowcount == 0:
+                    et = (event_type or "iqc_sync_notify").strip() or "iqc_sync_notify"
+                    payload_s = json.dumps(payload or {}, ensure_ascii=False)
+                    conn.execute(
+                        """
+                        INSERT INTO outbox_events (
+                            dedup_key, event_type, payload_json, status, attempts, max_attempts,
+                            next_retry_at, last_error, lease_owner, lease_expires_at, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'sent', 1, 1, 0, '', '', 0, ?, ?)
+                        ON CONFLICT(dedup_key) DO UPDATE SET
+                            status = 'sent',
+                            last_error = '',
+                            lease_owner = '',
+                            lease_expires_at = 0,
+                            updated_at = excluded.updated_at
+                        """,
+                        (dk, et, payload_s, now_s, now_s),
+                    )
+            else:
+                lt = (lease_token or "").strip()
+                if not lt:
+                    return
+                conn.execute(
+                    "DELETE FROM outbox_events WHERE dedup_key = ? AND status = 'sync_inflight' AND lease_owner = ?",
+                    (dk, lt),
+                )

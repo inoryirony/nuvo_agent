@@ -3771,6 +3771,295 @@ def test_dingtalk_notifier_group_send_and_pilot_env_bom(
     assert bad_notifier._load_creds() == ("env-cid", "env-sec")
 
 
+def test_iqc_notify_persistent_sqlite_dedup_across_restart_oscillation_and_failure(tmp_path: Path) -> None:
+    """Real SQLite regression for #21/#22/#29: dedup across retries, restarts, pass->reject->pass, inflight, and failure."""
+    db_path = tmp_path / "iqc_persistent_dedup.db"
+    pass_calls: list[dict[str, Any]] = []
+    reject_calls: list[dict[str, Any]] = []
+
+    class _ConfigurableNotifier:
+        def __init__(self, *, targets: dict[str, Any] | None = None, fail_mode: str = "") -> None:
+            self.targets = targets
+            self.fail_mode = fail_mode
+
+        def load_targets(self) -> dict[str, Any]:
+            if self.targets is None:
+                return {"enabled": False}
+            return dict(self.targets)
+
+        def notify_pass(self, info: dict[str, Any]) -> dict[str, Any]:
+            pass_calls.append(dict(info))
+            if self.fail_mode == "raise":
+                raise RuntimeError("transient_pass_boom")
+            if self.fail_mode == "error_dict":
+                return {"sent": False, "error": "dingtalk_500"}
+            return {"sent": True, "recipients": ["u-board-1"]}
+
+        def notify_reject(self, info: dict[str, Any]) -> dict[str, Any]:
+            reject_calls.append(dict(info))
+            if self.fail_mode == "raise":
+                raise RuntimeError("transient_reject_boom")
+            if self.fail_mode == "error_dict":
+                return {"sent": False, "error": "dingtalk_502"}
+            return {"sent": True, "recipients": ["u-rej-1"]}
+
+    targets_v1 = {
+        "enabled": True,
+        "pass_recipients": {"board": [{"name": "仓管A", "userId": "u-board-1"}]},
+        "recipients": [{"name": "采购A", "userId": "u-rej-1"}],
+    }
+    base_body = {
+        "inspector": "汪燕玲",
+        "accept_no": "2026009901",
+        "record": 1,
+        "item_no": "N1J204M1620AQ",
+        "item_name": "二极管",
+        "qty": 2000,
+        "sync_qms": False,
+    }
+
+    # 1. First pass sends once; immediate repeat skips; restart replay skips; outbox consumer never re-sends
+    store1 = SmtStore(db_path)
+    app1 = SmtPdaApp(
+        ops=StubOps(),
+        store=store1,
+        commit=True,
+        notifier=_ConfigurableNotifier(targets=targets_v1),
+        erp_iqc_sync=False,
+    )
+    try:
+        r1 = app1.iqc_decide({**base_body, "result": "pass", "client_tx_id": "tx-p1"})
+        assert r1["ok"] is True
+        assert r1["result"]["dingtalk_notify"]["sent"] is True
+        assert len(pass_calls) == 1
+
+        r2 = app1.iqc_decide({**base_body, "result": "pass", "client_tx_id": "tx-p2"})
+        assert r2["ok"] is True
+        assert r2["result"]["dingtalk_notify"] == {
+            "sent": False,
+            "skipped": True,
+            "reason": "duplicate_iqc_decision",
+        }
+        assert len(pass_calls) == 1
+    finally:
+        app1.close()
+
+    # 2. Reconstruct SmtStore + SmtPdaApp (simulates service restart)
+    store2 = SmtStore(db_path)
+    app2 = SmtPdaApp(
+        ops=StubOps(),
+        store=store2,
+        commit=True,
+        notifier=_ConfigurableNotifier(targets=targets_v1),
+        erp_iqc_sync=False,
+    )
+    try:
+        assert store2.reclaim_stale_outbox_events() == 0
+        assert app2.process_outbox_once() == 0
+
+        r_restart = app2.iqc_decide({**base_body, "result": "pass", "client_tx_id": "tx-restart-pass"})
+        assert r_restart["ok"] is True
+        assert r_restart["result"]["dingtalk_notify"]["skipped"] is True
+        assert len(pass_calls) == 1
+
+        # 3. State oscillation: pass -> reject -> pass (override_reject=True) MUST NOT re-send pass
+        r_rej = app2.iqc_decide({**base_body, "result": "reject", "client_tx_id": "tx-osc-rej"})
+        assert r_rej["ok"] is True
+        assert r_rej["result"]["dingtalk_notify"]["sent"] is True
+        assert len(reject_calls) == 1
+
+        r_osc_pass = app2.iqc_decide(
+            {**base_body, "result": "pass", "override_reject": True, "client_tx_id": "tx-osc-pass-again"}
+        )
+        assert r_osc_pass["ok"] is True
+        assert r_osc_pass["result"]["dingtalk_notify"] == {
+            "sent": False,
+            "skipped": True,
+            "reason": "duplicate_iqc_notification",
+        }
+        assert len(pass_calls) == 1
+
+        # 4. Different recipient set produces a distinct fingerprint and can still deliver
+        targets_v2 = {
+            "enabled": True,
+            "pass_recipients": {
+                "board": [
+                    {"name": "仓管A", "userId": "u-board-1"},
+                    {"name": "仓管B", "userId": "u-board-2"},
+                ]
+            },
+            "recipients": [{"name": "采购A", "userId": "u-rej-1"}],
+        }
+        app2.notifier = _ConfigurableNotifier(targets=targets_v2)
+        r_new_rcpt = app2.iqc_decide({**base_body, "result": "pass", "client_tx_id": "tx-new-rcpt"})
+        assert r_new_rcpt["ok"] is True
+        assert r_new_rcpt["result"]["dingtalk_notify"]["sent"] is True
+        assert len(pass_calls) == 2
+
+        # 5. Notifier failure (exception & error dict) releases lock so subsequent retry succeeds once
+        fail_body = {**base_body, "accept_no": "2026009902", "result": "pass"}
+        app2.notifier = _ConfigurableNotifier(targets=targets_v1, fail_mode="raise")
+        r_fail_exc = app2.iqc_decide({**fail_body, "client_tx_id": "tx-fail-1"})
+        assert r_fail_exc["ok"] is True
+        assert r_fail_exc["result"]["dingtalk_notify"] == {"sent": False, "error": "transient_pass_boom"}
+
+        app2.notifier = _ConfigurableNotifier(targets=targets_v1, fail_mode="error_dict")
+        r_fail_dict = app2.iqc_decide({**fail_body, "client_tx_id": "tx-fail-2"})
+        assert r_fail_dict["ok"] is True
+        assert r_fail_dict["result"]["dingtalk_notify"] == {"sent": False, "error": "dingtalk_500"}
+
+        app2.notifier = _ConfigurableNotifier(targets=targets_v1, fail_mode="")
+        r_recover = app2.iqc_decide({**fail_body, "client_tx_id": "tx-fail-recover"})
+        assert r_recover["ok"] is True
+        assert r_recover["result"]["dingtalk_notify"]["sent"] is True
+
+        # Once recovered and sent, next duplicate is strictly blocked
+        r_after_recover = app2.iqc_decide({**fail_body, "client_tx_id": "tx-fail-dup"})
+        assert r_after_recover["ok"] is True
+        assert r_after_recover["result"]["dingtalk_notify"] == {
+            "sent": False,
+            "skipped": True,
+            "reason": "duplicate_iqc_decision",
+        }
+
+        # 6. Lease-token race guard: A times out -> B steals lease -> late A release (sent=False)
+        #    MUST NOT delete B's active lock -> C blocked -> B marks sent=True -> C blocked as already_sent
+        race_key = "iqc_notify:commit:2026009903:1:pass:fp1"
+        c_a = store2.claim_sync_notify_dedup(
+            race_key,
+            "iqc_pass_notify",
+            {"accept_no": "2026009903"},
+            lease_sec=60.0,
+            owner="worker-a",
+            now_epoch=1000.0,
+        )
+        assert c_a["acquired"] is True
+        assert c_a["lease_token"].startswith("worker-a:")
+        c_early = store2.claim_sync_notify_dedup(
+            race_key,
+            "iqc_pass_notify",
+            {"accept_no": "2026009903"},
+            lease_sec=60.0,
+            owner="worker-b",
+            now_epoch=1010.0,
+        )
+        assert c_early["acquired"] is False
+        assert c_early["reason"] == "inflight"
+
+        # After A's lease expires, B legitimately takes over with a distinct lease_token
+        c_b = store2.claim_sync_notify_dedup(
+            race_key,
+            "iqc_pass_notify",
+            {"accept_no": "2026009903"},
+            lease_sec=60.0,
+            owner="worker-b",
+            now_epoch=1065.0,
+        )
+        assert c_b["acquired"] is True
+        assert c_b["recovered"] is True
+        assert c_b["lease_token"].startswith("worker-b:")
+        assert c_b["lease_token"] != c_a["lease_token"]
+
+        # Late worker-A failure release (or empty lease_token) MUST NOT delete worker-B's active lock
+        store2.finalize_sync_notify_dedup(race_key, sent=False, lease_token=c_a["lease_token"])
+        store2.finalize_sync_notify_dedup(race_key, sent=False, lease_token="")
+        c_c_during_b = store2.claim_sync_notify_dedup(
+            race_key,
+            "iqc_pass_notify",
+            {"accept_no": "2026009903"},
+            lease_sec=60.0,
+            owner="worker-c",
+            now_epoch=1070.0,
+        )
+        assert c_c_during_b["acquired"] is False
+        assert c_c_during_b["reason"] == "inflight"
+
+        # B marks sent=True -> permanent tombstone blocks C permanently
+        store2.finalize_sync_notify_dedup(
+            race_key,
+            sent=True,
+            lease_token=c_b["lease_token"],
+            event_type="iqc_pass_notify",
+            payload={"accept_no": "2026009903"},
+        )
+        c_c_after_b = store2.claim_sync_notify_dedup(
+            race_key,
+            "iqc_pass_notify",
+            {"accept_no": "2026009903"},
+            owner="worker-c",
+            now_epoch=2000.0,
+        )
+        assert c_c_after_b["acquired"] is False
+        assert c_c_after_b["reason"] == "already_sent"
+
+        # Direct sent=True tombstone upsert when row does not yet exist never silently drops sent status
+        tomb_key = "iqc_notify:commit:2026009904:1:pass:fp-tomb"
+        store2.finalize_sync_notify_dedup(
+            tomb_key,
+            sent=True,
+            event_type="iqc_pass_notify",
+            payload={"accept_no": "2026009904"},
+        )
+        c_tomb = store2.claim_sync_notify_dedup(tomb_key, "iqc_pass_notify", {"accept_no": "2026009904"})
+        assert c_tomb["acquired"] is False
+        assert c_tomb["reason"] == "already_sent"
+
+        # 7. Real DingTalkIqcNotifier(targets_file=missing) stably falls back to "default" fingerprint
+        real_missing_notifier = _pda_server.DingTalkIqcNotifier(
+            targets_file=str(tmp_path / "missing-notify-targets.json")
+        )
+        app_missing = SmtPdaApp(
+            ops=StubOps(),
+            store=store2,
+            commit=True,
+            notifier=real_missing_notifier,
+            erp_iqc_sync=False,
+        )
+        try:
+            fp_missing = app_missing._iqc_notify_recipients_fingerprint(
+                "pass",
+                {"item_no": "N1J204M1620AQ", "item_name": "二极管", "mode": "commit"},
+            )
+            assert fp_missing == "default"
+        finally:
+            app_missing.close()
+
+        # 8. Multi-item same-batch & concurrent isolation: distinct items/records never collide, repeats blocked
+        app2.notifier = _ConfigurableNotifier(targets=targets_v1)
+        pass_before_batch = len(pass_calls)
+        batch_items = [
+            {**base_body, "accept_no": "2026009910", "record": 1, "item_no": "N1J204M1620AQ", "result": "pass"},
+            {**base_body, "accept_no": "2026009910", "record": 2, "item_no": "N1S2FR10700BQ", "result": "pass"},
+            {**base_body, "accept_no": "2026009911", "record": 1, "item_no": "N713WPENDA2AQ", "result": "pass"},
+        ]
+        results_batch: list[dict[str, Any]] = []
+        batch_lock = threading.Lock()
+
+        def _worker(idx: int, item_body: dict[str, Any]) -> None:
+            res_first = app2.iqc_decide({**item_body, "client_tx_id": f"tx-batch-{idx}-1"})
+            res_dup = app2.iqc_decide({**item_body, "client_tx_id": f"tx-batch-{idx}-2"})
+            with batch_lock:
+                results_batch.append({"first": res_first, "dup": res_dup})
+
+        threads = [threading.Thread(target=_worker, args=(i, it)) for i, it in enumerate(batch_items)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10.0)
+            assert not th.is_alive()
+
+        assert len(results_batch) == 3
+        for pair in results_batch:
+            assert pair["first"]["ok"] is True
+            assert pair["first"]["result"]["dingtalk_notify"]["sent"] is True
+            assert pair["dup"]["ok"] is True
+            assert pair["dup"]["result"]["dingtalk_notify"]["skipped"] is True
+        assert len(pass_calls) == pass_before_batch + 3
+    finally:
+        app2.close()
+
+
+
 
 
 

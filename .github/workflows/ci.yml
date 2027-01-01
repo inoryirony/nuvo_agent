@@ -9,7 +9,7 @@ on:
   pull_request:
 
 jobs:
-  verify:
+  verify-standalone:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -20,14 +20,6 @@ jobs:
         with:
           path: nuvo_agent
 
-      - name: Optional sibling pulsar checkout (for full cross-repo verification)
-        uses: actions/checkout@v4
-        continue-on-error: true
-        with:
-          repository: inoryirony/pulsar
-          path: pulsar
-          token: ${{ secrets.PULSAR_READ_TOKEN || github.token }}
-
       - name: Setup uv and Python 3.12
         uses: astral-sh/setup-uv@v5
         with:
@@ -36,8 +28,111 @@ jobs:
       - name: Install dev dependencies (locked, excluding services/srm)
         run: uv sync --frozen --inexact --extra dev --extra pulsar-compat
 
-      - name: Fast hardening gates (ruff ratchet, ps1 BOM/CRLF, 10 repo contracts, eval_bench)
+      - name: Fast standalone hardening gates (ruff ratchet, ps1 BOM/CRLF, 10 repo contracts, eval_bench)
+        run: uv run --no-sync python scripts/ops/verify.py --mode fast --no-pulsar
+
+      - name: Full standalone unit & hardening gate tests (excluding services/srm)
+        run: uv run --no-sync python scripts/ops/verify.py --mode full --skip-fast --no-pulsar
+
+  verify-with-pulsar:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nuvo_agent
+    steps:
+      - name: Enforce PULSAR_READ_TOKEN policy
+        id: token_gate
+        working-directory: .
+        env:
+          HAS_PULSAR_TOKEN: ${{ secrets.PULSAR_READ_TOKEN != '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+        run: |
+          if [ "${HAS_PULSAR_TOKEN}" = "true" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${IS_FORK_PR}" = "true" ]; then
+            echo "::warning::PULSAR_READ_TOKEN missing on fork PR; skipping cross-repo Pulsar verification"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::PULSAR_READ_TOKEN is required for ${EVENT_NAME} (non-fork); refusing to silently skip cross-repo Pulsar verification."
+          exit 1
+
+      - name: Checkout nuvo_agent
+        if: steps.token_gate.outputs.proceed == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: nuvo_agent
+
+      - name: Checkout sibling pulsar (required for cross-repo verification)
+        if: steps.token_gate.outputs.proceed == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: inoryirony/pulsar
+          path: pulsar
+          token: ${{ secrets.PULSAR_READ_TOKEN }}
+
+      - name: Setup uv and Python 3.12
+        if: steps.token_gate.outputs.proceed == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies (locked, excluding services/srm)
+        if: steps.token_gate.outputs.proceed == 'true'
+        run: uv sync --frozen --inexact --extra dev --extra pulsar-compat
+
+      - name: Fast cross-repo hardening gates
+        if: steps.token_gate.outputs.proceed == 'true'
         run: uv run --no-sync python scripts/ops/verify.py --mode fast
 
-      - name: Unit & hardening gate tests (excluding services/srm)
-        run: uv run --no-sync python scripts/ops/verify.py --mode full --skip-fast
+      - name: Full cross-repo verification (assert pulsar_available=True and partial=False)
+        if: steps.token_gate.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          rc=0
+          uv run --no-sync python scripts/ops/verify.py --mode full --skip-fast --json > "${RUNNER_TEMP}/verify-full-pulsar.json" || rc=$?
+          uv run --no-sync python - "${RUNNER_TEMP}/verify-full-pulsar.json" "${rc}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          report_path = Path(sys.argv[1])
+          rc = int(sys.argv[2])
+          raw = report_path.read_text(encoding="utf-8", errors="replace").strip() if report_path.is_file() else ""
+          if not raw:
+              print(f"::error::verify.py produced empty output (rc={rc})")
+              sys.exit(rc or 1)
+          try:
+              report = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error::verify.py emitted invalid JSON (rc={rc}): {exc}")
+              print(raw[-4000:])
+              sys.exit(rc or 1)
+
+          if rc != 0 or report.get("ok") is not True:
+              for step in report.get("steps") or []:
+                  if step.get("ok") is False:
+                      name = step.get("name", "unknown")
+                      print(
+                          f"::error::verify step '{name}' failed "
+                          f"(rc={step.get('returncode')}, duration={step.get('duration_sec')}s)"
+                      )
+                      stdout_tail = str(step.get("stdout_tail") or "").strip()
+                      stderr_tail = str(step.get("stderr_tail") or "").strip()
+                      if stdout_tail:
+                          print(f"--- {name} stdout_tail ---\n{stdout_tail}")
+                      if stderr_tail:
+                          print(f"--- {name} stderr_tail ---\n{stderr_tail}")
+              print(f"::error::cross-repo verify failed (rc={rc}, ok={report.get('ok')})")
+              sys.exit(rc or 1)
+
+          assert report.get("pulsar_available") is True, f"expected pulsar_available=True, got: {report}"
+          assert report.get("partial") is False, f"expected partial=False, got: {report}"
+          print(
+              f"Cross-repo verify passed: pulsar_available={report['pulsar_available']}, "
+              f"partial={report['partial']}, steps={len(report.get('steps', []))}"
+          )
+          PY

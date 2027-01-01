@@ -132,8 +132,8 @@ def test_matrix_schema_completeness_and_summary_consistency() -> None:
     assert summary_block["smoke_probes"] == 3
     assert summary_block["real_incidents"] == 51
     assert summary_block["real_by_status"] == {
-        "covered": 37,
-        "gap": 10,
+        "covered": 41,
+        "gap": 6,
         "backlog": 4,
     }
     assert dict(real_status_counts) == summary_block["real_by_status"]

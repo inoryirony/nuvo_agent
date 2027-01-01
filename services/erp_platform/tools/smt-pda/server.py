@@ -10,6 +10,7 @@ Strict architecture boundary:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -3471,6 +3472,127 @@ class SmtPdaApp:
             "all_pending_count": len(pending),
         }
 
+    def _iqc_notify_recipients_fingerprint(self, result: str, payload: dict[str, Any]) -> str:
+        """Compute deterministic recipient fingerprint for persistent IQC notification dedup."""
+        notifier = self.notifier
+        load_targets = getattr(notifier, "load_targets", None)
+        if not callable(load_targets):
+            return "default"
+        try:
+            cfg = load_targets()
+        except (OSError, ValueError, RuntimeError):
+            return "default"
+        if not isinstance(cfg, dict) or not cfg.get("enabled"):
+            return "default"
+        ctx = dict(payload)
+        if result == "pass":
+            group = str(ctx.get("material_group") or "").strip().lower()
+            if group not in ("board", "assembly"):
+                cfg_rules = cfg.get("material_group_rules")
+                group = classify_material_group(
+                    item_no=str(ctx.get("item_no") or ""),
+                    item_name=str(ctx.get("item_name") or ""),
+                    item_type=str(ctx.get("item_type") or ""),
+                    rules=cfg_rules if isinstance(cfg_rules, dict) else None,
+                )
+            ctx["material_group"] = group
+        recipients, _meta = resolve_notify_targets(cfg, result, ctx)
+        uids = sorted({str(r.get("userId") or "").strip() for r in recipients if str(r.get("userId") or "").strip()})
+        if not uids:
+            return "default"
+        return hashlib.sha256(",".join(uids).encode("utf-8")).hexdigest()[:16]
+
+    def _dispatch_iqc_notification(
+        self,
+        *,
+        result: str,
+        eff_mode: str,
+        eff_accept_no: str,
+        record: int,
+        payload: dict[str, Any],
+        prev_same_decision: bool,
+        force_notify: bool,
+    ) -> dict[str, Any] | None:
+        if not self.notifier or result not in ("pass", "reject"):
+            return None
+        send_fn = (
+            getattr(self.notifier, "notify_pass", None)
+            if result == "pass"
+            else getattr(self.notifier, "notify_reject", None)
+        )
+        if not callable(send_fn):
+            return None
+
+        recipients_fp = self._iqc_notify_recipients_fingerprint(result, payload)
+        dedup_key = f"iqc_notify:{eff_mode}:{eff_accept_no}:{int(record)}:{result}:{recipients_fp}"
+        dedup_meta = {
+            "mode": eff_mode,
+            "accept_no": eff_accept_no,
+            "record": int(record),
+            "result": result,
+            "recipients_fp": recipients_fp,
+            "item_no": str(payload.get("item_no") or ""),
+        }
+        has_durable_dedup = hasattr(self.store, "claim_sync_notify_dedup") and hasattr(
+            self.store, "finalize_sync_notify_dedup"
+        )
+
+        claimed = False
+        lease_token = ""
+        event_type = f"iqc_{result}_notify"
+        if not force_notify:
+            if has_durable_dedup:
+                claim = self.store.claim_sync_notify_dedup(
+                    dedup_key=dedup_key,
+                    event_type=event_type,
+                    payload=dedup_meta,
+                    owner=self._outbox_owner,
+                )
+                if not claim.get("acquired"):
+                    reason = "duplicate_iqc_decision" if prev_same_decision else "duplicate_iqc_notification"
+                    return {
+                        "sent": False,
+                        "skipped": True,
+                        "reason": reason,
+                    }
+                claimed = True
+                lease_token = str(claim.get("lease_token") or "")
+            elif prev_same_decision:
+                return {
+                    "sent": False,
+                    "skipped": True,
+                    "reason": "duplicate_iqc_decision",
+                }
+
+        try:
+            res = send_fn(payload)
+        except Exception as exc:
+            if claimed:
+                self.store.finalize_sync_notify_dedup(
+                    dedup_key,
+                    sent=False,
+                    lease_token=lease_token,
+                )
+            return {"sent": False, "error": str(exc)}
+
+        sent_ok = isinstance(res, dict) and res.get("sent") is True
+        if claimed:
+            self.store.finalize_sync_notify_dedup(
+                dedup_key,
+                sent=sent_ok,
+                lease_token=lease_token,
+                event_type=event_type,
+                payload=dedup_meta,
+            )
+        elif force_notify and sent_ok and has_durable_dedup:
+            self.store.finalize_sync_notify_dedup(
+                dedup_key,
+                sent=True,
+                event_type=event_type,
+                payload=dedup_meta,
+            )
+        return res
+
     def iqc_decide(self, body: dict[str, Any]) -> dict[str, Any]:
         tx_id = str(body.get("client_tx_id", "")).strip()
         if tx_id:
@@ -3696,38 +3818,32 @@ class SmtPdaApp:
 
             dingtalk_notify: dict[str, Any] | None = None
             force_notify = bool(body.get("force_notify", False))
-            if (
-                prev_same_decision
-                and not force_notify
-                and result in ("pass", "reject")
-                and self.notifier
-                and bool(body.get("notify_dingtalk", True))
-            ):
-                dingtalk_notify = {
-                    "sent": False,
-                    "skipped": True,
-                    "reason": "duplicate_iqc_decision",
-                }
-            elif result == "reject" and self.notifier and bool(body.get("notify_dingtalk", True)):
+            if result == "reject" and self.notifier and bool(body.get("notify_dingtalk", True)):
                 buyer = self._resolve_buyer(body, res=erp_res, flow_rec=flow_rec)
-                try:
-                    dingtalk_notify = self.notifier.notify_reject({
-                        "mode": eff_mode,
-                        "inspector": ins["name"],
-                        "accept_no": eff_accept_no,
-                        "record": record,
-                        "stock_no": str(flow_rec.get("stock_no") or stock_no),
-                        "buyer": buyer,
-                        "item_no": flow_rec["item_no"],
-                        "item_name": eff_item_name,
-                        "item_spec": eff_item_spec,
-                        "supplier_name": eff_supplier,
-                        "delivery_no": eff_delivery_no,
-                        "qty": eff_qty,
-                        "note": note,
-                    })
-                except Exception as exc:
-                    dingtalk_notify = {"sent": False, "error": str(exc)}
+                reject_payload = {
+                    "mode": eff_mode,
+                    "inspector": ins["name"],
+                    "accept_no": eff_accept_no,
+                    "record": record,
+                    "stock_no": str(flow_rec.get("stock_no") or stock_no),
+                    "buyer": buyer,
+                    "item_no": flow_rec["item_no"],
+                    "item_name": eff_item_name,
+                    "item_spec": eff_item_spec,
+                    "supplier_name": eff_supplier,
+                    "delivery_no": eff_delivery_no,
+                    "qty": eff_qty,
+                    "note": note,
+                }
+                dingtalk_notify = self._dispatch_iqc_notification(
+                    result="reject",
+                    eff_mode=eff_mode,
+                    eff_accept_no=eff_accept_no,
+                    record=record,
+                    payload=reject_payload,
+                    prev_same_decision=prev_same_decision,
+                    force_notify=force_notify,
+                )
             elif result == "pass" and self.notifier and hasattr(self.notifier, "notify_pass") and bool(body.get("notify_dingtalk", True)):
                 buyer = self._resolve_buyer(body, res=erp_res, flow_rec=flow_rec)
                 item_type = str(body.get("item_type") or "").strip()
@@ -3736,33 +3852,38 @@ class SmtPdaApp:
                         item_type = self.ops.resolve_item_type(flow_rec["item_no"])
                     except Exception:
                         item_type = ""
+                pass_payload: dict[str, Any] = {
+                    "mode": eff_mode,
+                    "inspector": ins["name"],
+                    "accept_no": eff_accept_no,
+                    "record": record,
+                    "stock_no": str(flow_rec.get("stock_no") or stock_no),
+                    "buyer": buyer,
+                    "item_no": flow_rec["item_no"],
+                    "item_name": eff_item_name,
+                    "item_spec": eff_item_spec,
+                    "item_type": item_type,
+                    "supplier_name": eff_supplier,
+                    "delivery_no": eff_delivery_no,
+                    "qty": eff_qty,
+                    "note": note,
+                }
                 try:
-                    pass_payload: dict[str, Any] = {
-                        "mode": eff_mode,
-                        "inspector": ins["name"],
-                        "accept_no": eff_accept_no,
-                        "record": record,
-                        "stock_no": str(flow_rec.get("stock_no") or stock_no),
-                        "buyer": buyer,
-                        "item_no": flow_rec["item_no"],
-                        "item_name": eff_item_name,
-                        "item_spec": eff_item_spec,
-                        "item_type": item_type,
-                        "supplier_name": eff_supplier,
-                        "delivery_no": eff_delivery_no,
-                        "qty": eff_qty,
-                        "note": note,
-                    }
-                    try:
-                        usage_ctx = self.lookup_item_usage_context(flow_rec["item_no"])
-                        for k, v in (usage_ctx or {}).items():
-                            if v:
-                                pass_payload[k] = v
-                    except Exception:
-                        pass
-                    dingtalk_notify = self.notifier.notify_pass(pass_payload)
-                except Exception as exc:
-                    dingtalk_notify = {"sent": False, "error": str(exc)}
+                    usage_ctx = self.lookup_item_usage_context(flow_rec["item_no"])
+                    for k, v in (usage_ctx or {}).items():
+                        if v:
+                            pass_payload[k] = v
+                except Exception:
+                    pass
+                dingtalk_notify = self._dispatch_iqc_notification(
+                    result="pass",
+                    eff_mode=eff_mode,
+                    eff_accept_no=eff_accept_no,
+                    record=record,
+                    payload=pass_payload,
+                    prev_same_decision=prev_same_decision,
+                    force_notify=force_notify,
+                )
 
             qms_sync: dict[str, Any] | None = None
             if eff_mode == "commit" and bool(body.get("sync_qms", True)):

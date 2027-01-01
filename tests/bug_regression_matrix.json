@@ -6,16 +6,16 @@
     "smoke_probes": 3,
     "real_incidents": 51,
     "real_by_status": {
-      "covered": 37,
-      "gap": 10,
+      "covered": 41,
+      "gap": 6,
       "backlog": 4
     },
     "all_by_status": {
-      "covered": 40,
-      "gap": 10,
+      "covered": 44,
+      "gap": 6,
       "backlog": 4
     },
-    "coverage_rate_pct": 72.5
+    "coverage_rate_pct": 80.4
   },
   "entries": [
     {
@@ -431,9 +431,20 @@
       "date": "2026-12-24",
       "category": "notification_dedup",
       "summary": "同一条 IQC 合格通知卡片私聊重复推送",
-      "status": "gap",
-      "covered_by": [],
-      "notes": "缺 IQC 合格通知幂等去重状态机/指纹持久化回归（与 #25/#32 连续复发）"
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_smt_pda.py",
+          "test": "test_iqc_decide_dedups_repeated_same_result_notification"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_smt_pda.py",
+          "test": "test_iqc_notify_persistent_sqlite_dedup_across_restart_oscillation_and_failure"
+        }
+      ],
+      "notes": "已接入 SQLite outbox_events 持久化去重锁（覆盖 mode/accept_no/record/result/recipients 指纹），阻断重复调用、重启重放与状态振荡刷屏"
     },
     {
       "line_no": 25,
@@ -442,9 +453,20 @@
       "date": "2026-12-24",
       "category": "notification_dedup",
       "summary": "IQC 合格通知卡片重复推送扩大至多物料（接 #24）",
-      "status": "gap",
-      "covered_by": [],
-      "notes": "同 #24，缺推送游标/指纹去重回归"
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_smt_pda.py",
+          "test": "test_iqc_decide_dedups_repeated_same_result_notification"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_smt_pda.py",
+          "test": "test_iqc_notify_persistent_sqlite_dedup_across_restart_oscillation_and_failure"
+        }
+      ],
+      "notes": "同 #24，SQLite 持久化通知去重锁与回归测试已覆盖多物料并发/重启/振荡场景"
     },
     {
       "line_no": 26,
@@ -574,9 +596,20 @@
       "date": "2026-12-25",
       "category": "notification_dedup",
       "summary": "IQC 合格通知卡片第三次复发重复推送（接 #24/#25）",
-      "status": "gap",
-      "covered_by": [],
-      "notes": "同 #24/#25，高频复发缺口，需补幂等去重状态机回归"
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_smt_pda.py",
+          "test": "test_iqc_decide_dedups_repeated_same_result_notification"
+        },
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_smt_pda.py",
+          "test": "test_iqc_notify_persistent_sqlite_dedup_across_restart_oscillation_and_failure"
+        }
+      ],
+      "notes": "同 #24/#25，已通过 SQLite 持久化通知去重锁根治重复推送并补齐跨重启/状态振荡/失败释放回归"
     },
     {
       "line_no": 33,
@@ -976,9 +1009,15 @@
       "date": "2026-12-31",
       "category": "qms_iqc_seq",
       "summary": "来料检验单序编号跨日期/草稿冲突复用同一序号",
-      "status": "gap",
-      "covered_by": [],
-      "notes": "根因已定位：services/kustom_qms/qms_iqc_write_exec.ps1 仅按检验人员与精确送货日期取最大序号，未按前缀全局防重，缺跨日期防重回归"
+      "status": "covered",
+      "covered_by": [
+        {
+          "repo": "nuvo_agent",
+          "path": "tests/test_qms_iqc_write.py",
+          "test": "QmsIqcWriteTest.test_qms_iqc_seq_global_prefix_lock_and_cross_date_dedup"
+        }
+      ],
+      "notes": "已修复 services/kustom_qms/qms_iqc_write_exec.ps1 改为 WITH (UPDLOCK, HOLDLOCK) + WHERE 送货序号 LIKE @seqPrefix 全局按日前缀取最大序号，并补齐跨日期/带时分秒防回归单测"
     },
     {
       "line_no": 54,

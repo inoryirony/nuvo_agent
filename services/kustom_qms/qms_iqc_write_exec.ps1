@@ -309,16 +309,16 @@ try {
 
   # 3. Compute daily seq 送货序号 (exact match to 木箱.frm Sub JYD: YYMMDD + 3-digit seq + '.' + inspector_num)
   $yymmdd = $shipDateStr.Substring(2, 2) + $shipDateStr.Substring(5, 2) + $shipDateStr.Substring(8, 2)
+  $seqPrefix = "$yymmdd%"
   $cmdSeq = $conn.CreateCommand()
   $cmdSeq.Transaction = $tx
-  $cmdSeq.CommandText = "SELECT 送货序号 FROM NUVOSQL.dbo.检验单 WITH (UPDLOCK, HOLDLOCK) WHERE 检验人员 = @ins AND 送货日期 = CAST(@dt AS datetime)"
-  Add-Param $cmdSeq '@ins' ([System.Data.SqlDbType]::NVarChar) $inspector 50
-  Add-Param $cmdSeq '@dt'  ([System.Data.SqlDbType]::NVarChar) $shipDateStr 20
+  $cmdSeq.CommandText = "SELECT 送货序号 FROM NUVOSQL.dbo.检验单 WITH (UPDLOCK, HOLDLOCK) WHERE 送货序号 LIKE @seqPrefix"
+  Add-Param $cmdSeq '@seqPrefix' ([System.Data.SqlDbType]::NVarChar) $seqPrefix 20
   $rSeq = $cmdSeq.ExecuteReader()
   $maxSeqNum = 0
   while ($rSeq.Read()) {
     $s = ([string]$rSeq['送货序号']).Trim()
-    if ($s -match "^$([regex]::Escape($yymmdd))(\d{3})\.\d+$") {
+    if ($s -match "^$([regex]::Escape($yymmdd))(\d{3,})(?:\.\d+)?$") {
       $n = [int]$Matches[1]
       if ($n -gt $maxSeqNum) { $maxSeqNum = $n }
     }

@@ -2,6 +2,7 @@ import argparse
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -1243,6 +1244,73 @@ class QmsIqcWriteTest(unittest.TestCase):
         adapter_text = (Path(__file__).resolve().parents[1] / "adapters" / "qms" / "qms_iqc_adapter.py").read_text(encoding="utf-8")
         self.assertNotIn("allow_supplier_override", adapter_text)
         self.assertNotIn("allow-supplier-override", adapter_text)
+
+    def test_qms_iqc_seq_global_prefix_lock_and_cross_date_dedup(self) -> None:
+        ps1_path = Path(__file__).resolve().parents[1] / "services" / "kustom_qms" / "qms_iqc_write_exec.ps1"
+        raw_ps1 = ps1_path.read_bytes()
+        # UTF-8 BOM + strict CRLF
+        self.assertTrue(raw_ps1.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(raw_ps1.replace(b"\r\n", b"").count(b"\n"), 0)
+
+        ps1_text = raw_ps1.decode("utf-8-sig")
+        seq_section = ps1_text.split("# 3. Compute daily seq 送货序号", 1)[1].split("# 4. Compute 厂家批次", 1)[0]
+
+        # Must lock globally by daily YYMMDD prefix with UPDLOCK/HOLDLOCK
+        self.assertIn("WITH (UPDLOCK, HOLDLOCK)", seq_section)
+        self.assertIn("WHERE 送货序号 LIKE @seqPrefix", seq_section)
+        self.assertIn('$seqPrefix = "$yymmdd%"', seq_section)
+        self.assertIn("Add-Param $cmdSeq '@seqPrefix'", seq_section)
+
+        # Must NOT regress to narrow per-inspector or exact-midnight datetime equality filter
+        self.assertNotIn("送货日期 = CAST(@dt AS datetime)", seq_section)
+        self.assertNotIn("WHERE 检验人员 = @ins", seq_section)
+
+        # Extract the real `-match "..."` regex from PS1 source and compile it directly
+        match_expr = re.search(r'-match\s+"([^"]+)"', seq_section)
+        self.assertIsNotNone(match_expr, "Step 3 must contain -match regex on 送货序号")
+        assert match_expr is not None
+        ps1_regex_template = match_expr.group(1)
+        self.assertIn(r"(\d{3,})", ps1_regex_template)
+
+        # Simulate allocation against cross-date, non-midnight timestamp, multi-inspector, and >=1000 rows
+        def allocate_next_seq(ship_date: str, inspector_num: int, existing_rows: list[dict[str, str]]) -> str:
+            yymmdd = ship_date[2:4] + ship_date[5:7] + ship_date[8:10]
+            pat_str = ps1_regex_template.replace("$([regex]::Escape($yymmdd))", re.escape(yymmdd))
+            pat = re.compile(pat_str)
+            # SQL `WHERE 送货序号 LIKE @seqPrefix` matches every row starting with YYMMDD
+            # regardless of 检验人员 or whether 送货日期 carries HH:MM:SS / differs from midnight.
+            matched = [r["送货序号"].strip() for r in existing_rows if r["送货序号"].strip().startswith(yymmdd)]
+            max_seq = 0
+            for s in matched:
+                m = pat.match(s)
+                if m:
+                    max_seq = max(max_seq, int(m.group(1)))
+            next_seq = max_seq + 1
+            if next_seq > 999:
+                raise RuntimeError("daily sequence overflow (>999)")
+            return f"{yymmdd}{next_seq:03d}.{inspector_num}"
+
+        existing_db_rows = [
+            # Same-day draft with non-midnight timestamp from another inspector
+            {"检验人员": "检验员B", "送货日期": "2026-04-16 14:35:22", "送货序号": "260416002.2"},
+            # Cross-date draft whose 送货日期 differs but carries the 260416 prefix
+            {"检验人员": "检验员C", "送货日期": "2026-04-15 23:59:10", "送货序号": "260416004.3"},
+            # Legacy row without .inspectorNum suffix
+            {"检验人员": "检验员A", "送货日期": "2026-04-16 09:00:01", "送货序号": "260416005"},
+            # Previous-day high sequence must be ignored by prefix filter
+            {"检验人员": "检验员A", "送货日期": "2026-04-15 00:00:00", "送货序号": "260415099.1"},
+        ]
+        # Inspector 1 must allocate 260416006.1 (no collision with 002/004/005)
+        self.assertEqual(allocate_next_seq("2026-04-16", 1, existing_db_rows), "260416006.1")
+        # Next day starts cleanly at 001
+        self.assertEqual(allocate_next_seq("2026-04-17", 1, existing_db_rows), "260417001.1")
+        # Historical >=1000 row must NOT be silently skipped; must trigger >999 overflow guard
+        overflow_rows = [
+            *existing_db_rows,
+            {"检验人员": "检验员D", "送货日期": "2026-04-16 18:00:00", "送货序号": "2604161000.4"},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            allocate_next_seq("2026-04-16", 1, overflow_rows)
 
 
 if __name__ == "__main__":
