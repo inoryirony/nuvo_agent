@@ -326,7 +326,7 @@
       "timeout_sec": 150
     },
     "sandbox": {
-      "comment": "Sandboxed per-lane Python execution service (no network, minimal env, lane exports/tmp only).",
+      "comment": "Sandboxed per-lane Python & read-only file listing service (lane_python + lane_list_files; delegates OS isolation to Pulsar packages.common.os_sandbox without requiring NUVO_LANE_PYTHON_ALLOW_UNISOLATED_NON_OWNER).",
       "kind": "exec",
       "lock": "lane_python",
       "exposure": "direct",

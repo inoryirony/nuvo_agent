@@ -12,8 +12,8 @@ description: 准备并提交任何打印任务（图片/发票/截图、Excel/Wo
 生成物**必须**落到当前会话允许目录（`$LANE_EXPORTS` / 同会话 `artifacts`/`tmp` 目录；owner 本机可用 `DWS_ERP_EXPORT_DIR` 或 `D:/work/sksoft-erp/exports`），**严禁写到 `C:\Users\...\AppData\Local\Temp` 等系统临时目录**（会被 `print_file` 路径白名单拦截）；无本地 shell 时优先用 `lane_python` 处理素材、`mcp__office__html_to_pdf` 渲染 HTML→PDF、`mcp__office__doc_render_preview` 渲染 PNG 预览图，直接用 `python` / `msedge` / `soffice`，**不写解释器绝对路径、不 `pip install`、不改系统环境**。
 
 - **图片 / 手机拍发票 / 截图（PNG / JPG / WEBP）**
-  1. 先用 `PIL.ImageOps.exif_transpose(img)` 纠正手机 EXIF 旋转，避免打出来倒置或横躺。
-  2. 手机拍发票/电子发票图片默认嵌入 A4 竖版上半页 HTML（`@page { size: A4 portrait; margin: 6mm; }`，图片等比限制 `max-width: 100%; max-height: 136mm;` 居中置顶、下半页留白方便裁切），打印时传 `print_settings="portrait,noscale"`；普通宽图/截图再按需改 `landscape` 或等比居中，多张小票/电子发票仅在用户明确要求时做 2-up 拼页。用 Edge 无头渲染为 PDF：
+  1. 无本地 shell 时，可直接调用 `mcp__office__html_to_pdf` 并在 HTML 中使用 `<img src="lane-file://inbox/xxx.jpg">`（或直接传 `inline_images=["inbox/xxx.jpg"]` 按标准 A4 竖版上半页模板直出 PDF）：服务端会自动校验 `lane_dir/{inbox,exports,artifacts}` 边界、拒绝外链/`<script>`/`..` 穿越与 SVG，并自动调用 `PIL.ImageOps.exif_transpose` 纠偏方向后 base64 内联，严禁手写 `file://` 或 `http(s)://` 外链。
+  2. 有本地 Python/Edge 时，先用 `PIL.ImageOps.exif_transpose(img)` 纠正手机 EXIF 旋转，避免打出来倒置或横躺；手机拍发票/电子发票图片默认嵌入 A4 竖版上半页 HTML（`@page { size: A4 portrait; margin: 6mm; }`，图片等比限制 `max-width: 100%; max-height: 136mm;` 居中置顶、下半页留白方便裁切），打印时传 `print_settings="portrait,noscale"`；普通宽图/截图再按需改 `landscape` 或等比居中，多张小票/电子发票仅在用户明确要求时做 2-up 拼页。用 Edge 无头渲染为 PDF：
      ```bash
      "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="<out.pdf>" "<html_file_uri>"
      ```

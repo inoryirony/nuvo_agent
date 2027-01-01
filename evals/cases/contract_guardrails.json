@@ -857,7 +857,18 @@
       "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
       "arguments": {"code": "print('hi')"},
       "expect_error": true,
-      "expected_error_codes": ["MISSING_LANE_DIR"]
+      "expected_error_codes": ["LANE_REQUIRED"]
+    },
+    {
+      "id": "sandbox-list-files-missing-lane-dir-blocked",
+      "domain": "sandbox",
+      "handler": "lane_python_service",
+      "description": "Non-owner lane_list_files calls without caller lane_dir must fail closed.",
+      "action": "lane_list_files",
+      "caller": {"principal": "demo", "contact_id": "dws:demo", "chat_type": "dm"},
+      "arguments": {"subdir": "all"},
+      "expect_error": true,
+      "expected_error_codes": ["LANE_REQUIRED"]
     },
     {
       "id": "sandbox-unknown-action-blocked",

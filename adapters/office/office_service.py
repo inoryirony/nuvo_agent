@@ -9,15 +9,20 @@ and schema.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import html
+import io
 import os
 import re
 import secrets
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
@@ -39,6 +44,26 @@ SERVICE_NAME = "office"
 _STRIP_PREFIXES: tuple[str, ...] = ("mcp__office__", "mcp__doc_translate__", "mcp__image_ops__")
 _RENDER_LOCK = "doc_translate"
 _MAX_INLINE_HTML_BYTES = 2 * 1024 * 1024
+_MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024
+_MAX_TOTAL_INLINE_IMAGES_BYTES = 30 * 1024 * 1024
+_MAX_INLINE_IMAGE_PIXELS = 50_000_000
+_MAX_INLINE_IMAGES_COUNT = 20
+_ALLOWED_INLINE_IMAGE_AREAS = frozenset({"inbox", "exports", "artifacts"})
+_ALLOWED_BITMAP_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "BMP", "TIFF"})
+_LANE_FILE_PREFIX = "lane-file://"
+_BLOCKED_SRC_SCHEMES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "file://",
+    "//",
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "ftp://",
+    "about:",
+    "blob:",
+    "cid:",
+)
 _MAX_PREVIEW_PAGES = 12
 _OFFICE_EXTS = frozenset({".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"})
 _HTML_EXTS = frozenset({".html", ".htm"})
@@ -191,12 +216,13 @@ def _sanitize_url_attr(attr_name: str, raw_val: str) -> str | None:
 
 
 class _LocalRenderHTMLSanitizer(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, *, img_resolver: Callable[[str], str | None] | None = None) -> None:
         super().__init__(convert_charrefs=False)
         self._parts: list[str] = []
         self._skip_stack: list[str] = []
         self._in_style = False
         self._style_buf: list[str] = []
+        self._img_resolver = img_resolver
 
     def _flush_style(self) -> None:
         if self._style_buf:
@@ -229,6 +255,10 @@ class _LocalRenderHTMLSanitizer(HTMLParser):
             v = raw_v if raw_v is not None else ""
             if k in _URL_ATTRS:
                 safe_u = _sanitize_url_attr(k, v)
+                if safe_u is None and t == "img" and k == "src" and self._img_resolver is not None:
+                    resolved_u = self._img_resolver(html.unescape(v).strip())
+                    if resolved_u is not None and _is_safe_data_image_uri(resolved_u):
+                        safe_u = _CTRL_WS_RE.sub("", resolved_u)
                 if safe_u is None:
                     continue
                 clean_attrs.append(f' {k}="{html.escape(safe_u, quote=True)}"')
@@ -313,9 +343,366 @@ class _LocalRenderHTMLSanitizer(HTMLParser):
         return "".join(self._parts)
 
 
-def _sanitize_html_for_local_render(html_text: str) -> str:
+def _sniff_raster_format(raw: bytes) -> str | None:
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "WEBP"
+    if raw.startswith(b"BM"):
+        return "BMP"
+    if raw.startswith((b"II*\x00", b"MM\x00*")):
+        return "TIFF"
+    return None
+
+
+def _extract_safe_lane_relpath(raw_src: str) -> tuple[str, str] | None:
+    """Parse ``lane-file://<rel>`` or ``{inbox,exports,artifacts}/<rel>``; return ``(area, rel)`` or None."""
+    s = raw_src.strip()
+    if not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return None
+    low = s.lower()
+    if low.startswith(_LANE_FILE_PREFIX):
+        rel = s[len(_LANE_FILE_PREFIX) :]
+    else:
+        if any(low.startswith(prefix) for prefix in _BLOCKED_SRC_SCHEMES):
+            return None
+        rel = s
+    if not rel or rel.startswith(("/", "\\")) or ":" in rel or "?" in rel or "#" in rel:
+        return None
+    rel_norm = rel.replace("\\", "/")
+    parts = [p for p in rel_norm.split("/") if p]
+    if len(parts) < 2 or any(p in (".", "..") for p in parts):
+        return None
+    area = parts[0]
+    if area not in _ALLOWED_INLINE_IMAGE_AREAS:
+        return None
+    return area, "/".join(parts)
+
+
+def _redact_img_src(raw_src: str) -> str:
+    cleaned = _CTRL_WS_RE.sub(" ", str(raw_src or "")).strip()
+    if cleaned.lower().startswith("data:"):
+        head = cleaned.split(",", 1)[0][:48]
+        return f"{head},<redacted>"
+    if len(cleaned) > 120:
+        return cleaned[:117] + "..."
+    return cleaned
+
+
+def _read_regular_image_bytes(
+    img_path: Path,
+    *,
+    strict: bool,
+    reason_out: list[str] | None = None,
+) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(img_path), flags)
+    except OSError as exc:
+        err_no = getattr(exc, "errno", None)
+        is_link_err = err_no in {getattr(os, "ELOOP", 62), 40, 62, 100} or is_reparse_or_symlink(img_path)
+        if strict:
+            if is_link_err:
+                raise AdapterError("FORBIDDEN_PATH", f"禁止内联符号链接或重解析点图片：{img_path.name}") from None
+            raise AdapterError("FILE_NOT_FOUND", f"无法打开图片文件：{img_path.name}") from None
+        if reason_out is not None:
+            reason_out.append("link_rejected" if is_link_err else "not_found")
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if strict:
+                raise AdapterError("FORBIDDEN_PATH", f"内联图片必须是普通文件：{img_path.name}")
+            if reason_out is not None:
+                reason_out.append("link_rejected")
+            return None
+        if st.st_nlink != 1:
+            if strict:
+                raise AdapterError("FORBIDDEN_PATH", f"禁止内联硬链接图片（st_nlink={st.st_nlink}）：{img_path.name}")
+            if reason_out is not None:
+                reason_out.append("link_rejected")
+            return None
+        if st.st_size <= 0:
+            if reason_out is not None:
+                reason_out.append("decode_failed")
+            return None
+        if st.st_size > _MAX_INLINE_IMAGE_BYTES:
+            raise AdapterError("INVALID_ARGUMENT", f"单张内联图片超过 15 MB 上限：{img_path.name}")
+        chunks: list[bytes] = []
+        total = 0
+        limit = _MAX_INLINE_IMAGE_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65_536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    if not raw:
+        if reason_out is not None:
+            reason_out.append("decode_failed")
+        return None
+    if len(raw) > _MAX_INLINE_IMAGE_BYTES:
+        raise AdapterError("INVALID_ARGUMENT", f"单张内联图片超过 15 MB 上限：{img_path.name}")
+    return raw
+
+
+def _charge_inline_budget(budget: dict[str, int], byte_len: int) -> None:
+    new_count = budget.get("count", 0) + 1
+    if new_count > _MAX_INLINE_IMAGES_COUNT:
+        raise AdapterError("INVALID_ARGUMENT", f"单次 HTML 最多允许内联 {_MAX_INLINE_IMAGES_COUNT} 张图片。")
+    new_total = budget.get("total_bytes", 0) + byte_len
+    if new_total > _MAX_TOTAL_INLINE_IMAGES_BYTES:
+        raise AdapterError("INVALID_ARGUMENT", "单次 HTML 内联图片总大小超过 30 MB 上限。")
+    budget["count"] = new_count
+    budget["total_bytes"] = new_total
+
+
+def _encode_local_bitmap_to_data_uri(
+    img_path: Path,
+    budget: dict[str, int],
+    cache: dict[Path, tuple[str, int]],
+    *,
+    strict: bool = False,
+    charge_budget: bool = True,
+    reason_out: list[str] | None = None,
+) -> str | None:
+    cached = cache.get(img_path)
+    if cached is not None:
+        data_uri, cached_len = cached
+        if charge_budget:
+            _charge_inline_budget(budget, cached_len)
+        return data_uri
+
+    raw = _read_regular_image_bytes(img_path, strict=strict, reason_out=reason_out)
+    if raw is None:
+        return None
+
+    sniffed = _sniff_raster_format(raw)
+    if sniffed is None:
+        if reason_out is not None:
+            reason_out.append("unsupported_format")
+        return None
+
+    encoded_bytes: bytes
+    mime: str
+    try:
+        from PIL import Image, ImageOps  # type: ignore[import-not-found]
+    except ImportError:
+        if sniffed == "JPEG":
+            mime, encoded_bytes = "image/jpeg", raw
+        elif sniffed == "PNG":
+            mime, encoded_bytes = "image/png", raw
+        elif sniffed == "WEBP":
+            mime, encoded_bytes = "image/webp", raw
+        else:
+            if reason_out is not None:
+                reason_out.append("pillow_required_for_tiff_bmp")
+            return None
+    else:
+        bomb_err_cls = getattr(Image, "DecompressionBombError", None)
+        bomb_catch: tuple[type[BaseException], ...] = (
+            (bomb_err_cls,) if isinstance(bomb_err_cls, type) and issubclass(bomb_err_cls, BaseException) else ()
+        )
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                fmt = (img.format or "").upper()
+                if fmt not in _ALLOWED_BITMAP_FORMATS:
+                    if reason_out is not None:
+                        reason_out.append("unsupported_format")
+                    return None
+                if img.width * img.height > _MAX_INLINE_IMAGE_PIXELS:
+                    raise AdapterError("INVALID_ARGUMENT", f"内联图片像素尺寸超过安全上限：{img_path.name}")
+                try:
+                    transposed = ImageOps.exif_transpose(img)
+                except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RuntimeError):
+                    transposed = img
+                has_alpha = (
+                    fmt == "PNG"
+                    or transposed.mode in ("RGBA", "LA")
+                    or (transposed.mode == "P" and "transparency" in transposed.info)
+                )
+                buf = io.BytesIO()
+                if has_alpha:
+                    out_img = transposed if transposed.mode in ("RGBA", "LA", "RGB", "L") else transposed.convert("RGBA")
+                    out_img.save(buf, format="PNG", optimize=True)
+                    mime = "image/png"
+                else:
+                    out_img = transposed if transposed.mode == "RGB" else transposed.convert("RGB")
+                    out_img.save(buf, format="JPEG", quality=90)
+                    mime = "image/jpeg"
+                encoded_bytes = buf.getvalue()
+        except AdapterError:
+            raise
+        except bomb_catch:
+            raise AdapterError("INVALID_ARGUMENT", f"内联图片触发解压炸弹保护：{img_path.name}") from None
+        except (OSError, ValueError, TypeError, SyntaxError, MemoryError):
+            if reason_out is not None:
+                reason_out.append("decode_failed")
+            return None
+
+    if len(encoded_bytes) > _MAX_INLINE_IMAGE_BYTES:
+        raise AdapterError("INVALID_ARGUMENT", f"内联图片编码后超过 15 MB 上限：{img_path.name}")
+    data_uri = f"data:{mime};base64,{base64.b64encode(encoded_bytes).decode('ascii')}"
+    cache[img_path] = (data_uri, len(encoded_bytes))
+    if charge_budget:
+        _charge_inline_budget(budget, len(encoded_bytes))
+    return data_uri
+
+
+def _resolve_lane_image_file(
+    raw_ref: str,
+    lane_dir: Path | None,
+    owner: bool,
+    *,
+    strict: bool,
+    reason_out: list[str] | None = None,
+) -> Path | None:
+    low = raw_ref.strip().lower()
+    if not low.startswith(_LANE_FILE_PREFIX) and any(low.startswith(prefix) for prefix in _BLOCKED_SRC_SCHEMES):
+        if strict:
+            raise AdapterError("FORBIDDEN_PATH", f"禁止外链或危险协议图片：{raw_ref}")
+        if reason_out is not None:
+            reason_out.append("blocked_scheme")
+        return None
+    parsed = _extract_safe_lane_relpath(raw_ref)
+    if parsed is not None:
+        area, rel_norm = parsed
+        if lane_dir is None:
+            if strict:
+                raise AdapterError("INVALID_ARGUMENT", f"未提供 lane_dir，无法解析相对图片路径：{raw_ref}")
+            if reason_out is not None:
+                reason_out.append("out_of_lane")
+            return None
+        area_dir = lane_dir / area
+        if is_reparse_or_symlink(area_dir):
+            if strict:
+                raise AdapterError("FORBIDDEN_PATH", f"lane 子目录不能是符号链接：{area}")
+            if reason_out is not None:
+                reason_out.append("link_rejected")
+            return None
+        cand = lane_dir / rel_norm
+        if is_reparse_or_symlink(cand):
+            if strict:
+                raise AdapterError("FORBIDDEN_PATH", f"图片路径不能是符号链接或重解析点：{raw_ref}")
+            if reason_out is not None:
+                reason_out.append("link_rejected")
+            return None
+        try:
+            resolved = _resolve_contained_path(
+                rel_norm,
+                lane_dir,
+                owner,
+                must_exist=True,
+                label="inline_image",
+            )
+        except AdapterError as exc:
+            if strict:
+                raise
+            if reason_out is not None:
+                if "符号链接" in str(exc) or "重解析点" in str(exc):
+                    reason_out.append("link_rejected")
+                elif exc.code == "FILE_NOT_FOUND":
+                    reason_out.append("not_found")
+                else:
+                    reason_out.append("out_of_lane")
+            return None
+        area_real = Path(os.path.realpath(str(area_dir)))
+        if not resolved.is_relative_to(area_real) or not resolved.is_file():
+            if strict:
+                raise AdapterError("FORBIDDEN_PATH", f"图片路径不在允许目录 {area} 内：{raw_ref}")
+            if reason_out is not None:
+                reason_out.append("out_of_lane")
+            return None
+        return resolved
+
+    if strict and owner and lane_dir is None:
+        resolved = _resolve_contained_path(raw_ref, None, True, must_exist=True, label="inline_image")
+        if not resolved.is_file():
+            raise AdapterError("INVALID_ARGUMENT", f"inline_image 不是普通文件：{raw_ref}")
+        return resolved
+    if strict:
+        raise AdapterError(
+            "FORBIDDEN_PATH",
+            f"非法图片路径（仅允许 lane-file:// 或 lane_dir/{{inbox,exports,artifacts}} 内安全相对路径）：{raw_ref}",
+        )
+    if reason_out is not None:
+        reason_out.append("out_of_lane")
+    return None
+
+
+def _make_lane_image_resolver(
+    lane_dir: Path | None,
+    owner: bool,
+    *,
+    budget: dict[str, int],
+    cache: dict[Path, tuple[str, int]],
+    explicit_map: dict[str, Path] | None = None,
+    stats: dict[str, int] | None = None,
+    skipped: list[dict[str, str]] | None = None,
+) -> Callable[[str], str | None]:
+    def _record_skip(raw_src: str, reason: str) -> None:
+        if skipped is not None:
+            skipped.append({"src": _redact_img_src(raw_src), "reason": reason})
+
+    def _resolve(raw_src: str) -> str | None:
+        reasons: list[str] = []
+        if explicit_map and raw_src in explicit_map:
+            img_path: Path | None = explicit_map[raw_src]
+        else:
+            img_path = _resolve_lane_image_file(raw_src, lane_dir, owner, strict=False, reason_out=reasons)
+        if img_path is None:
+            _record_skip(raw_src, reasons[0] if reasons else "out_of_lane")
+            return None
+        uri = _encode_local_bitmap_to_data_uri(img_path, budget, cache, strict=False, charge_budget=True, reason_out=reasons)
+        if uri is None:
+            _record_skip(raw_src, reasons[0] if reasons else "decode_failed")
+            return None
+        if stats is not None:
+            stats["count"] += 1
+        return uri
+
+    return _resolve
+
+
+def _build_inline_images_html(image_uris: list[str]) -> str:
+    blocks = "".join(
+        f'<div class="img-block"><img src="{html.escape(uri, quote=True)}" alt="image" /></div>'
+        for uri in image_uris
+    )
+    return (
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+        "@page { size: A4 portrait; margin: 6mm; }"
+        "html, body { margin: 0; padding: 0; background: #fff; }"
+        ".img-block { text-align: center; margin: 0 0 6mm 0; break-inside: avoid; page-break-inside: avoid; }"
+        ".img-block img { max-width: 100%; max-height: 136mm; width: auto; height: auto; "
+        "object-fit: contain; display: block; margin: 0 auto; }"
+        f"</style></head><body>{blocks}</body></html>"
+    )
+
+
+def _sanitize_html_for_local_render(
+    html_text: str,
+    *,
+    lane_dir: Path | None = None,
+    owner: bool = False,
+    img_resolver: Callable[[str], str | None] | None = None,
+) -> str:
     """Strictly sanitize HTML via stdlib `html.parser` before local browser/soffice rendering."""
-    sanitizer = _LocalRenderHTMLSanitizer()
+    resolver = img_resolver
+    if resolver is None and lane_dir is not None:
+        resolver = _make_lane_image_resolver(
+            lane_dir,
+            owner,
+            budget={"total_bytes": 0},
+            cache={},
+        )
+    sanitizer = _LocalRenderHTMLSanitizer(img_resolver=resolver)
     sanitizer.feed(html_text)
     sanitizer.close()
     return sanitizer.get_html()
@@ -410,9 +797,10 @@ def _resolve_contained_path(
         raise AdapterError("FILE_NOT_FOUND", f"找不到 {label}：{raw_s}")
     real = Path(os.path.realpath(str(candidate)))
     if lane_dir is not None:
-        if not real.is_relative_to(lane_dir):
+        lane_real = Path(os.path.realpath(str(lane_dir)))
+        if not real.is_relative_to(lane_real):
             raise AdapterError("FORBIDDEN_PATH", f"{label} 超出当前会话隔离目录 lane_dir。")
-        _check_no_symlink_inside(candidate, lane_dir)
+        _check_no_symlink_inside(candidate, lane_real)
     elif not owner:
         raise AdapterError("FORBIDDEN_PATH", f"{label} 缺少 lane_dir 边界约束。")
     return real
@@ -476,11 +864,91 @@ def _validate_pdf_file(pdf_path: Path) -> int:
     return int(size)
 
 
-def _render_html_with_browser(browser_bin: str, html_file: Path, out_pdf: Path, timeout_sec: int) -> None:
-    from adapters.sandbox import lane_python_service
+def _drain_pipe(stream: Any, limit: int, box: dict[str, Any]) -> None:
+    if stream is None:
+        return
+    chunks: list[bytes] = []
+    kept = 0
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            if kept < limit:
+                take = min(len(chunk), limit - kept)
+                chunks.append(chunk[:take])
+                kept += take
+                if take < len(chunk):
+                    truncated = True
+            else:
+                truncated = True
+    except (OSError, ValueError):
+        pass
+    finally:
+        box["data"] = b"".join(chunks)
+        box["truncated"] = truncated
+        with contextlib.suppress(OSError):
+            stream.close()
 
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    pid = getattr(proc, "pid", 0) or 0
+    if pid > 0:
+        if os.name == "nt":
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+        else:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def _communicate_bounded(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout_sec: int | float,
+    max_output_bytes: int = 65_536,
+) -> tuple[bytes, bool, bytes, bool, bool]:
+    out_box: dict[str, Any] = {"data": b"", "truncated": False}
+    err_box: dict[str, Any] = {"data": b"", "truncated": False}
+    t_out = threading.Thread(target=_drain_pipe, args=(proc.stdout, max_output_bytes, out_box), daemon=True)
+    t_err = threading.Thread(target=_drain_pipe, args=(proc.stderr, max_output_bytes, err_box), daemon=True)
+    t_out.start()
+    t_err.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=max(0.1, float(timeout_sec)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        # Always reap the entire process tree (e.g., Chromium crashpad_handler) so
+        # background helpers never hang pipe reads or lock --user-data-dir on cleanup.
+        _kill_process_tree(proc)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+    return (
+        bytes(out_box["data"]),
+        bool(out_box["truncated"]),
+        bytes(err_box["data"]),
+        bool(err_box["truncated"]),
+        timed_out,
+    )
+
+
+def _render_html_with_browser(browser_bin: str, html_file: Path, out_pdf: Path, timeout_sec: int) -> None:
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="nuvo_html_pdf_") as profile_dir:
+    with tempfile.TemporaryDirectory(prefix="nuvo_html_pdf_", ignore_cleanup_errors=True) as profile_dir:
         cmd = [
             browser_bin,
             "--headless=new",
@@ -506,13 +974,15 @@ def _render_html_with_browser(browser_bin: str, html_file: Path, out_pdf: Path, 
             "env": _safe_render_env(),
             "shell": False,
         }
-        if os.name != "nt":
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        else:
             popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             raise AdapterError("RENDER_FAILED", f"启动浏览器渲染失败：{exc}") from exc
-        stdout_b, _, stderr_b, _, timed_out = lane_python_service._communicate_bounded(
+        stdout_b, _, stderr_b, _, timed_out = _communicate_bounded(
             proc,
             timeout_sec=timeout_sec,
         )
@@ -532,9 +1002,50 @@ def _handle_html_to_pdf(req: dict[str, Any]) -> dict[str, Any]:
 
     has_path = params.get("html_path") is not None and str(params.get("html_path") or "").strip() != ""
     has_inline = params.get("html") is not None and str(params.get("html") or "") != ""
-    if has_path == has_inline:
-        raise AdapterError("INVALID_ARGUMENT", "html_path 与 html 必须且只能提供其中一个。")
+    raw_inline_images = params.get("inline_images")
+    has_inline_images = raw_inline_images is not None
+    if has_path and has_inline:
+        raise AdapterError("INVALID_ARGUMENT", "html_path 与 html 不能同时提供。")
+    if not has_path and not has_inline and not has_inline_images:
+        raise AdapterError("INVALID_ARGUMENT", "必须提供 html_path、html 或 inline_images 之一。")
     timeout_sec = _parse_timeout(params.get("timeout_sec"))
+
+    budget: dict[str, int] = {"total_bytes": 0, "count": 0}
+    cache: dict[Path, tuple[str, int]] = {}
+    explicit_map: dict[str, Path] = {}
+    explicit_uris: list[str] = []
+    use_template_only = has_inline_images and not has_path and not has_inline
+    if has_inline_images:
+        if not isinstance(raw_inline_images, list) or not raw_inline_images:
+            raise AdapterError("INVALID_ARGUMENT", "inline_images 必须是非空路径列表。")
+        if len(raw_inline_images) > _MAX_INLINE_IMAGES_COUNT:
+            raise AdapterError("INVALID_ARGUMENT", f"inline_images 最多允许 {_MAX_INLINE_IMAGES_COUNT} 张图片。")
+        for item in raw_inline_images:
+            if not isinstance(item, str) or not item.strip():
+                raise AdapterError("INVALID_ARGUMENT", "inline_images 中的每一项必须是非空路径字符串。")
+            raw_ref = item.strip()
+            img_path = _resolve_lane_image_file(raw_ref, lane_dir, owner, strict=True)
+            if img_path is None:
+                raise AdapterError("FORBIDDEN_PATH", f"无法解析本地图片路径：{raw_ref}")
+            uri = _encode_local_bitmap_to_data_uri(
+                img_path,
+                budget,
+                cache,
+                strict=True,
+                charge_budget=use_template_only,
+            )
+            if uri is None:
+                raise AdapterError(
+                    "INVALID_ARGUMENT",
+                    f"inline_images 仅允许真实位图（JPEG/PNG/WEBP/BMP/TIFF），拒绝：{raw_ref}",
+                )
+            explicit_uris.append(uri)
+            explicit_map[raw_ref] = img_path
+            parsed_ref = _extract_safe_lane_relpath(raw_ref)
+            if parsed_ref is not None:
+                _, rel_norm = parsed_ref
+                explicit_map[rel_norm] = img_path
+                explicit_map[f"{_LANE_FILE_PREFIX}{rel_norm}"] = img_path
 
     temp_html: Path | None = None
     try:
@@ -554,15 +1065,30 @@ def _handle_html_to_pdf(req: dict[str, Any]) -> dict[str, Any]:
                 raise AdapterError("INVALID_ARGUMENT", f"html 文件超过上限（{_MAX_INLINE_HTML_BYTES} 字节）。")
             raw_html = src_html.read_text(encoding="utf-8", errors="replace")
             stem = src_html.stem
-        else:
+        elif has_inline:
             raw_html = params.get("html")
             if not isinstance(raw_html, str) or not raw_html.strip():
                 raise AdapterError("INVALID_ARGUMENT", "html 必须是非空字符串。")
             if len(raw_html.encode("utf-8")) > _MAX_INLINE_HTML_BYTES:
                 raise AdapterError("INVALID_ARGUMENT", f"html 内容超过上限（{_MAX_INLINE_HTML_BYTES} 字节）。")
             stem = f"html_{secrets.token_hex(6)}"
+        else:
+            raw_html = _build_inline_images_html(explicit_uris)
+            stem = f"images_{secrets.token_hex(6)}"
 
-        sanitized_html = _sanitize_html_for_local_render(raw_html)
+        stats: dict[str, int] = {"count": 0}
+        skipped_images: list[dict[str, str]] = []
+        resolver = _make_lane_image_resolver(
+            lane_dir,
+            owner,
+            budget=budget,
+            cache=cache,
+            explicit_map=explicit_map or None,
+            stats=stats,
+            skipped=skipped_images,
+        )
+        sanitized_html = _sanitize_html_for_local_render(raw_html, img_resolver=resolver)
+        inlined_count = stats["count"] if (has_path or has_inline) else len(explicit_uris)
         if lane_dir is not None:
             tmp_base = lane_dir / "tmp"
             if is_reparse_or_symlink(tmp_base):
@@ -609,7 +1135,7 @@ def _handle_html_to_pdf(req: dict[str, Any]) -> dict[str, Any]:
                 )
             backend = "libreoffice"
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="nuvo_lo_pdf_") as lo_out:
+            with tempfile.TemporaryDirectory(prefix="nuvo_lo_pdf_", ignore_cleanup_errors=True) as lo_out:
                 lo_out_path = Path(lo_out)
                 converted, lo_err = doc_translate._run_soffice_convert(
                     soffice_bin,
@@ -623,12 +1149,16 @@ def _handle_html_to_pdf(req: dict[str, Any]) -> dict[str, Any]:
                 shutil.copy2(converted, out_pdf)
 
         pdf_bytes = _validate_pdf_file(out_pdf)
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "pdf_path": str(out_pdf),
             "backend": backend,
             "bytes": pdf_bytes,
+            "inlined_images": inlined_count,
         }
+        if skipped_images:
+            result["skipped_images"] = skipped_images
+        return result
     finally:
         if temp_html is not None:
             with contextlib.suppress(OSError):
@@ -785,7 +1315,8 @@ _BUILTIN_SPECS: tuple[dict[str, Any], ...] = (
         "name": "html_to_pdf",
         "lock": _RENDER_LOCK,
         "description": (
-            "将受限目录（lane_dir）内的 HTML 文件或内联 HTML 内容安全渲染为 PDF（输出到 <lane_dir>/exports/），"
+            "将受限目录（lane_dir）内的 HTML 文件、内联 HTML 内容或本地位图列表安全渲染为 PDF（输出到 <lane_dir>/exports/），"
+            "支持安全内联 lane-file://<rel_path> 及 inbox/exports/artifacts 本地图片（自动 EXIF 纠偏，严禁外链与 SVG），"
             "优先使用 headless Chromium/Edge，其次回退 LibreOffice。"
         ),
         "inputSchema": {
@@ -793,7 +1324,15 @@ _BUILTIN_SPECS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
             "properties": {
                 "html_path": {"type": "string", "description": "lane_dir 内的 .html/.htm 文件路径（与 html 二选一）。"},
-                "html": {"type": "string", "description": "内联 HTML 内容（与 html_path 二选一）。"},
+                "html": {"type": "string", "description": "内联 HTML 内容（支持 <img src=\"lane-file://inbox/xxx.jpg\">；与 html_path 二选一）。"},
+                "inline_images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "可选：lane_dir/{inbox,exports,artifacts} 内的本地位图路径列表（JPG/PNG/WEBP/BMP/TIFF，"
+                        "单图 ≤15MB、总计 ≤30MB，自动 EXIF 纠偏并安全 base64 内联；省略 html/html_path 时按 A4 竖版模板直出 PDF）。"
+                    ),
+                },
                 "output_path": {"type": "string", "description": "可选：输出 .pdf 路径（默认写入 <lane_dir>/exports/）。"},
                 "timeout_sec": {
                     "type": "integer",

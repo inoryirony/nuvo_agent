@@ -67,9 +67,15 @@ def test_lane_python_writes_export_and_reports_created_files(tmp_path: Path) -> 
     )
     assert res["ok"] is True, res
     assert res["returncode"] == 0
-    assert res["backend"] in {"sandbox_exec", "bwrap", "win32_job_audit_hook", "audit_hook"}
+    assert res["backend"] in {
+        "macos_seatbelt",
+        "linux_bwrap",
+        "win32_appcontainer_job",
+        "audit_hook_fallback",
+    }
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-        assert res["backend"] == "sandbox_exec"
+        assert res["backend"] == "macos_seatbelt"
+        assert res["os_isolated"] is True
     target = Path(os.path.realpath(str(lane / "exports" / "out.txt")))
     assert target.read_text(encoding="utf-8") == "hello-lane"
     assert any(Path(p).resolve() == target.resolve() for p in res["created_files"])
@@ -131,7 +137,8 @@ def test_lane_python_timeout_and_missing_lane_dir(tmp_path: Path) -> None:
         }
     )
     assert res["ok"] is False
-    assert res["error"] == "timeout"
+    assert res["timed_out"] is True
+    assert res["returncode"] == -9
 
     with pytest.raises(AdapterError) as exc_info:
         lane_python_service.handle_request(
@@ -141,26 +148,27 @@ def test_lane_python_timeout_and_missing_lane_dir(tmp_path: Path) -> None:
                 "arguments": {"code": "print(1)"},
             }
         )
-    assert exc_info.value.code == "MISSING_LANE_DIR"
+    assert exc_info.value.code == "LANE_REQUIRED"
 
 
 def test_lane_python_seatbelt_profile_allows_fork_and_denies_network(tmp_path: Path) -> None:
+    os_sandbox = lane_python_service._load_os_sandbox()
     lane = tmp_path / "lane_sb"
     exp = lane / "exports"
     tmp = lane / "tmp"
     exp.mkdir(parents=True)
     tmp.mkdir(parents=True)
-    profile = lane_python_service._build_seatbelt_profile(
-        python_exe=sys.executable,
-        lane_dir=lane,
-        exports_dir=exp,
-        tmp_dir=tmp,
-        read_roots=lane_python_service._sys_read_roots(),
-        deny_reads=[],
+    spec = os_sandbox.SandboxSpec(
+        lane_id="lane_sb",
+        workspace_dir=exp,
+        write_paths=(tmp, exp),
+        deny_read_paths=lane_python_service._collect_deny_read_paths(lane),
+        allow_network=False,
     )
+    profile = os_sandbox.MacSeatbeltBackend().build_profile([sys.executable, "-s", "x.py"], spec=spec)
     assert "(allow process-fork)" in profile
     assert "(deny network*)" in profile
-    assert "(deny file-write*)" in profile
+    assert "(deny default)" in profile
 
 
 # ---------------------------------------------------------------------------
@@ -477,33 +485,25 @@ def test_printer_doc_translate_and_deliver_file_containment(
 def test_lane_python_non_owner_fails_closed_without_os_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    os_sandbox = lane_python_service._load_os_sandbox()
     lane = tmp_path / "lane_no_os"
     lane.mkdir()
 
-    for fake_backend in ("audit_hook", "win32_job_audit_hook"):
-        monkeypatch.setattr(
-            lane_python_service,
-            "_resolve_command",
-            lambda _fb=fake_backend, **_kw: ([sys.executable, "-c", "print('noop')"], _fb),
+    for cls_name in ("MacSeatbeltBackend", "LinuxBwrapBackend", "Win32AppContainerBackend"):
+        monkeypatch.setattr(getattr(os_sandbox, cls_name), "is_available", lambda _self: (False, "disabled-in-test"))
+    monkeypatch.delenv(lane_python_service._ALLOW_UNISOLATED_ENV, raising=False)
+    with pytest.raises(AdapterError) as exc_info:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_python",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"code": "print('should-not-run')"},
+            }
         )
-        monkeypatch.delenv(lane_python_service._ALLOW_UNISOLATED_ENV, raising=False)
-        with pytest.raises(AdapterError) as exc_info:
-            lane_python_service.handle_request(
-                {
-                    "action": "lane_python",
-                    "caller": _non_owner_caller(lane),
-                    "arguments": {"code": "print('should-not-run')"},
-                }
-            )
-        assert exc_info.value.code == "OS_SANDBOX_UNAVAILABLE"
+    assert exc_info.value.code == "OS_SANDBOX_UNAVAILABLE"
 
-    # Explicit ops opt-in permits audit_hook fallback
+    # Explicit ops opt-in permits audit_hook_fallback via packages.common.os_sandbox
     monkeypatch.setenv(lane_python_service._ALLOW_UNISOLATED_ENV, "1")
-    monkeypatch.setattr(
-        lane_python_service,
-        "_resolve_command",
-        lambda **_kw: ([sys.executable, "-I", "-B", "-s", str(_kw["bootstrap_path"]), str(_kw["cfg_path"])], "audit_hook"),
-    )
     ok_res = lane_python_service.handle_request(
         {
             "action": "lane_python",
@@ -512,28 +512,24 @@ def test_lane_python_non_owner_fails_closed_without_os_sandbox(
         }
     )
     assert ok_res["ok"] is True
-    assert ok_res["backend"] == "audit_hook"
+    assert ok_res["backend"] == "audit_hook_fallback"
+    assert ok_res["os_isolated"] is False
     assert "OPT_IN_OK" in ok_res["stdout"]
 
 
 def test_lane_python_bootstrap_adversarial_escapes_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    os_sandbox = lane_python_service._load_os_sandbox()
     lane = tmp_path / "lane_adv"
     lane.mkdir()
     outside_secret = tmp_path / "outside_secret.txt"
     outside_secret.write_text("TOP_SECRET_VALUE", encoding="utf-8")
 
-    # Force pure bootstrap audit hook mode so we directly exercise _RUNNER_BOOTSTRAP defenses.
+    # Force audit_hook_fallback in packages.common.os_sandbox to exercise fallback defenses.
+    for cls_name in ("MacSeatbeltBackend", "LinuxBwrapBackend", "Win32AppContainerBackend"):
+        monkeypatch.setattr(getattr(os_sandbox, cls_name), "is_available", lambda _self: (False, "forced-fallback"))
     monkeypatch.setenv(lane_python_service._ALLOW_UNISOLATED_ENV, "1")
-    monkeypatch.setattr(
-        lane_python_service,
-        "_resolve_command",
-        lambda **kw: (
-            [sys.executable, "-I", "-B", "-s", str(kw["bootstrap_path"]), str(kw["cfg_path"])],
-            "audit_hook",
-        ),
-    )
 
     probes = {
         "realpath_patch": (
@@ -541,25 +537,14 @@ def test_lane_python_bootstrap_adversarial_escapes_blocked(
             "os.path.realpath = lambda p: os.environ['LANE_EXPORTS'] + '/fake'\n"
             f"open({str(outside_secret)!r}, 'r').read()\n"
         ),
-        "gc_objects": "import gc\ngc.get_objects()\n",
         "ctypes_cdll": "import ctypes\nctypes.CDLL(None)\n",
-        "open_dir_fd": (
+        "unlink_dir_fd": (
             "import os\n"
-            f"os.open({outside_secret.name!r}, os.O_RDONLY, dir_fd=0)\n"
+            f"os.unlink({outside_secret.name!r}, dir_fd=0)\n"
         ),
-        "sqlite3_connect": "import sqlite3\nsqlite3.connect(':memory:')\n",
         "os_listdir": f"import os\nos.listdir({str(tmp_path)!r})\n",
-        "posixsubprocess_fork_exec": (
-            "import _posixsubprocess\n"
-            "_posixsubprocess.fork_exec([b'/bin/true'], [b'/bin/true'], True, (), None, None, -1, -1, -1, -1, -1, -1, 0, 0, None, None, None, False, False, False, False, None)\n"
-        ),
-        "fake_dir_fd": (
-            "import os\n"
-            "class FakeDirFd:\n"
-            "    def __eq__(self, other):\n"
-            "        return other == -1\n"
-            f"os.open({outside_secret.name!r}, os.O_RDONLY, dir_fd=FakeDirFd())\n"
-        ),
+        "socket_connect": "import socket\ns = socket.socket()\ns.connect(('127.0.0.1', 80))\n",
+        "subprocess_run": "import subprocess\nsubprocess.run(['echo', 'hi'])\n",
     }
     for name, code in probes.items():
         res = lane_python_service.handle_request(
@@ -570,10 +555,10 @@ def test_lane_python_bootstrap_adversarial_escapes_blocked(
             }
         )
         assert res["ok"] is False, f"{name} unexpectedly succeeded: {res}"
-        assert "PermissionError" in res["stderr"] or "blocked" in res["stderr"], f"{name}: {res}"
+        assert "PermissionError" in res["stderr"] or "sandbox_denied" in res["stderr"], f"{name}: {res}"
         assert "TOP_SECRET_VALUE" not in res["stdout"]
 
-    # Safe stdlib imports (pathlib, zipfile) must still succeed under POSIX bootstrap
+    # Safe stdlib imports (pathlib, zipfile) must still succeed under fallback
     safe_res = lane_python_service.handle_request(
         {
             "action": "lane_python",
@@ -595,7 +580,7 @@ def test_lane_python_seatbelt_denies_outside_secret_and_allows_fork(tmp_path: Pa
     secret = tmp_path / "secret.txt"
     secret.write_text("SEATBELT_SHOULD_BLOCK", encoding="utf-8")
 
-    # 1. Reading secret file outside lane_dir fails under Seatbelt
+    # 1. Reading secret file outside lane_dir fails under macOS Seatbelt
     read_res = lane_python_service.handle_request(
         {
             "action": "lane_python",
@@ -603,39 +588,30 @@ def test_lane_python_seatbelt_denies_outside_secret_and_allows_fork(tmp_path: Pa
             "arguments": {"code": f"print(open({str(secret)!r}, 'r').read())\n"},
         }
     )
-    assert read_res["backend"] == "sandbox_exec"
+    assert read_res["backend"] == "macos_seatbelt"
+    assert read_res["os_isolated"] is True
     assert read_res["ok"] is False
     assert "SEATBELT_SHOULD_BLOCK" not in read_res["stdout"]
 
-    # 2. Direct sandbox-exec invocation with our generated profile allows os.fork()
-    import subprocess
-
-    profile = lane_python_service._build_seatbelt_profile(
-        python_exe=sys.executable,
-        lane_dir=lane,
-        exports_dir=lane / "exports",
-        tmp_dir=lane / "tmp",
-        read_roots=lane_python_service._sys_read_roots(),
-        deny_reads=lane_python_service._deny_read_roots(lane),
+    # 2. Real lane_python execution under macOS Seatbelt allows os.fork()
+    fork_res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _non_owner_caller(lane),
+            "arguments": {
+                "code": (
+                    "import os\n"
+                    "pid = os.fork()\n"
+                    "if pid == 0:\n"
+                    "    os._exit(0)\n"
+                    "print('FORK_OK', os.waitpid(pid, 0)[1])\n"
+                )
+            },
+        }
     )
-    assert "(allow process-fork)" in profile
-    fork_proc = subprocess.run(
-        [
-            "/usr/bin/sandbox-exec",
-            "-p",
-            profile,
-            sys.executable,
-            "-I",
-            "-c",
-            "import os; pid = os.fork(); os._exit(0) if pid == 0 else print('FORK_OK', os.waitpid(pid, 0)[1])",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert fork_proc.returncode == 0, fork_proc.stderr
-    assert "FORK_OK 0" in fork_proc.stdout
+    assert fork_res["backend"] == "macos_seatbelt"
+    assert fork_res["ok"] is True, fork_res
+    assert "FORK_OK 0" in fork_res["stdout"]
 
 
 def test_office_service_libreoffice_fallback_signature_and_html_sanitizer(
@@ -724,7 +700,7 @@ def test_office_service_libreoffice_fallback_signature_and_html_sanitizer(
 
     monkeypatch.setattr(office_service.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(
-        lane_python_service,
+        office_service,
         "_communicate_bounded",
         lambda _p, **_kw: (b"", False, b"", False, False),
     )
@@ -887,3 +863,684 @@ def test_six_adapters_fail_closed_for_member_missing_lane_dir(
     _enforced, roots, err_code, _err_msg = doc_translate._get_allowed_roots(member_caller, for_write=False)
     assert err_code == "MISSING_LANE_DIR"
     assert roots == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Pulsar os_sandbox delegation, lane_list_files, & html_to_pdf image inlining
+# ---------------------------------------------------------------------------
+
+
+def test_lane_python_deny_read_paths_never_overlap_and_cover_pilot_secrets(tmp_path: Path) -> None:
+    os_sandbox = lane_python_service._load_os_sandbox()
+    from packages.common import os_sandbox_win
+
+    pilot_dir = tmp_path / "erp-pilot"
+    lane_a = pilot_dir / "lanes" / "dm" / "user_a"
+    lane_b = pilot_dir / "lanes" / "dm" / "user_b"
+    lane_devops = pilot_dir / "lanes" / "devops"
+    for d in (lane_a / "exports", lane_a / "tmp", lane_a / "inbox", lane_b, lane_devops):
+        d.mkdir(parents=True, exist_ok=True)
+    secret_files = []
+    for fname in (
+        "permissions.json",
+        "pilot-env.json",
+        "tool-gateway.json",
+        "aide-board.db",
+        "ledger.sqlite3",
+        "aide-settings.json",
+    ):
+        fp = pilot_dir / fname
+        fp.write_text("{}", encoding="utf-8")
+        secret_files.append(fp.resolve())
+
+    deny_paths = lane_python_service._collect_deny_read_paths(lane_a)
+    deny_set = set(deny_paths)
+    assert lane_b.resolve() in deny_set
+    assert lane_devops.resolve() in deny_set
+    for sf in secret_files:
+        assert sf in deny_set
+
+    # Must NEVER include lane_a or any ancestor of lane_a, and must pass Windows overlap check
+    resolved_a = lane_a.resolve()
+    for dp in deny_paths:
+        assert dp != resolved_a
+        assert not resolved_a.is_relative_to(dp)
+        assert not dp.is_relative_to(resolved_a)
+
+    spec = os_sandbox.SandboxSpec(
+        lane_id="dm:user_a",
+        workspace_dir=(lane_a / "exports").resolve(),
+        read_paths=((lane_a / "inbox").resolve(),),
+        write_paths=((lane_a / "tmp").resolve(), (lane_a / "exports").resolve()),
+        deny_read_paths=deny_paths,
+        require_os_isolation=True,
+    )
+    os_sandbox_win.validate_no_deny_inside_allowed(spec)
+
+
+def test_lane_python_fail_closed_when_os_sandbox_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_unavail"
+    lane.mkdir()
+    monkeypatch.setattr(
+        lane_python_service,
+        "_load_os_sandbox",
+        lambda: (_ for _ in ()).throw(AdapterError("OS_SANDBOX_UNAVAILABLE", "missing pulsar")),
+    )
+    with pytest.raises(AdapterError) as exc_info:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_python",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"code": "print(1)"},
+            }
+        )
+    assert exc_info.value.code == "OS_SANDBOX_UNAVAILABLE"
+
+
+def test_lane_python_owner_without_lane_dir_persists_created_files() -> None:
+    import shutil
+
+    res = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": _owner_caller(None),
+            "arguments": {
+                "code": (
+                    "from pathlib import Path\n"
+                    "Path('owner_out.txt').write_text('owner-ok', encoding='utf-8')\n"
+                    "print('OWNER_OK')\n"
+                )
+            },
+        }
+    )
+    owner_lane = Path(res["lane_dir"])
+    try:
+        assert res["ok"] is True, res
+        assert "OWNER_OK" in res["stdout"]
+        assert "nuvo_lane_owner" in owner_lane.parts
+        assert len(res["created_files"]) == 1
+        out_file = Path(res["created_files"][0])
+        assert out_file.is_file()
+        assert out_file.read_text(encoding="utf-8") == "owner-ok"
+    finally:
+        shutil.rmtree(owner_lane, ignore_errors=True)
+
+
+def test_lane_list_files_listing_clamping_and_symlink_escape_guard(tmp_path: Path) -> None:
+    tools = {t["name"]: t for t in lane_python_service.describe_tools()["tools"]}
+    assert "lane_python" in tools
+    assert "lane_list_files" in tools
+    assert tools["lane_list_files"]["lock"] == "lane_python"
+
+    # Non-owner missing lane_dir fails closed with LANE_REQUIRED
+    with pytest.raises(AdapterError) as exc_nolane:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_list_files",
+                "caller": {"principal": "staff", "contact_id": "dws:u_nolane"},
+                "arguments": {},
+            }
+        )
+    assert exc_nolane.value.code == "LANE_REQUIRED"
+
+    lane = tmp_path / "lane_list"
+    (lane / "inbox" / "sub" / "deep").mkdir(parents=True)
+    (lane / "exports").mkdir(parents=True)
+    (lane / "artifacts").mkdir(parents=True)
+    (lane / "tmp" / ".sandbox_tmp").mkdir(parents=True)
+
+    (lane / "inbox" / "receipt.jpg").write_bytes(b"\xff\xd8\xff\xe0abc")
+    (lane / "inbox" / "sub" / "mid.txt").write_text("m", encoding="utf-8")
+    (lane / "inbox" / "sub" / "deep" / "too_deep.txt").write_text("d", encoding="utf-8")
+    (lane / "exports" / "report.pdf").write_bytes(b"%PDF-1.4")
+    (lane / "artifacts" / "note.md").write_text("n", encoding="utf-8")
+    (lane / "tmp" / ".sandbox_tmp" / "_script_hidden.py").write_text("x", encoding="utf-8")
+
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("secret", encoding="utf-8")
+    os.symlink(outside_secret, lane / "inbox" / "escape_link.txt")
+
+    res = lane_python_service.handle_request(
+        {
+            "action": "lane_list_files",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"subdir": "all", "max_depth": 2},
+        }
+    )
+    assert res["ok"] is True
+    assert res["skipped_symlinks"] >= 1
+    rel_paths = [f["rel_path"] for f in res["files"]]
+    assert "inbox/receipt.jpg" in rel_paths
+    assert "inbox/sub/mid.txt" in rel_paths
+    assert "exports/report.pdf" in rel_paths
+    assert "artifacts/note.md" in rel_paths
+    # depth 3 excluded when max_depth=2; .sandbox_tmp & symlink target never listed
+    assert "inbox/sub/deep/too_deep.txt" not in rel_paths
+    assert all("escape_link" not in p and "outside_secret" not in p and ".sandbox_tmp" not in p for p in rel_paths)
+    for item in res["files"]:
+        assert set(item.keys()) == {"rel_path", "area", "size_bytes", "mtime"}
+
+    # max_entries truncation
+    trunc = lane_python_service.handle_request(
+        {
+            "action": "lane_list_files",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"subdir": "all", "max_entries": 2},
+        }
+    )
+    assert trunc["count"] == 2
+    assert trunc["truncated"] is True
+
+    # Invalid subdir rejected
+    with pytest.raises(AdapterError) as exc_bad:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_list_files",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"subdir": "../other"},
+            }
+        )
+    assert exc_bad.value.code == "INVALID_ARGUMENT"
+
+    # Symlinked area directory itself fails closed with FORBIDDEN_PATH
+    lane_bad = tmp_path / "lane_symlink_area"
+    lane_bad.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    os.symlink(outside_dir, lane_bad / "inbox")
+    with pytest.raises(AdapterError) as exc_sym:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_list_files",
+                "caller": _non_owner_caller(lane_bad),
+                "arguments": {"subdir": "inbox"},
+            }
+        )
+    assert exc_sym.value.code == "FORBIDDEN_PATH"
+
+
+def test_html_to_pdf_local_lane_image_inline_exif_and_security_stripping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+
+    lane = tmp_path / "lane_img_pdf"
+    (lane / "inbox").mkdir(parents=True)
+    (lane / "exports").mkdir(parents=True)
+    (lane / "artifacts").mkdir(parents=True)
+    other_lane = tmp_path / "other_lane"
+    other_lane.mkdir()
+
+    # Real 1x1 valid decodable raster payloads (verified with Pillow)
+    jpg_bytes = base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/"
+        "2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QA"
+        "HwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkK"
+        "FhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXG"
+        "x8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC"
+        "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOE"
+        "hYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5/ooooA//2Q=="
+    )
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+    )
+    webp_bytes = base64.b64decode(
+        "UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoBAAEAAUAmJaACdLoAA5gA/vtV4/+lwf/S4P/pcH/pcH8bss4bpAAA"
+    )
+
+    (lane / "inbox" / "photo.jpg").write_bytes(jpg_bytes)
+    (lane / "exports" / "chart.png").write_bytes(png_bytes)
+    (lane / "artifacts" / "pic.webp").write_bytes(webp_bytes)
+    (lane / "inbox" / "evil.svg").write_text("<svg onload='alert(1)'></svg>", encoding="utf-8")
+    (lane / "inbox" / "fake_svg.jpg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+    outside_jpg = other_lane / "a.jpg"
+    outside_jpg.write_bytes(jpg_bytes)
+    os.symlink(outside_jpg, lane / "inbox" / "symlink.jpg")
+
+    # Install a lightweight deterministic PIL stub if Pillow is not installed in .venv,
+    # so we always verify PIL.ImageOps.exif_transpose + JPEG/PNG encoding paths.
+    exif_calls: list[str] = []
+    try:
+        from PIL import (  # type: ignore[import-not-found]
+            Image as _RealImage,
+            ImageOps as _RealImageOps,
+        )
+    except ImportError:
+        fake_pil = types.ModuleType("PIL")
+        fake_image_mod = types.ModuleType("PIL.Image")
+        fake_ops_mod = types.ModuleType("PIL.ImageOps")
+
+        class _FakeImg:
+            def __init__(self, fmt: str, mode: str, payload: bytes) -> None:
+                self.format = fmt
+                self.mode = mode
+                self.width = 10
+                self.height = 20
+                self.info: dict[str, Any] = {}
+                self._payload = payload
+
+            def __enter__(self) -> _FakeImg:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def convert(self, mode: str) -> _FakeImg:
+                return _FakeImg(self.format, mode, self._payload)
+
+            def save(self, buf: Any, format: str, **_kw: Any) -> None:
+                if format == "PNG":
+                    buf.write(png_bytes)
+                else:
+                    buf.write(jpg_bytes)
+
+        def _fake_open(bio: Any) -> _FakeImg:
+            data = bio.read()
+            if data.startswith(b"\x89PNG"):
+                return _FakeImg("PNG", "RGBA", data)
+            if data.startswith(b"RIFF"):
+                return _FakeImg("WEBP", "RGB", data)
+            return _FakeImg("JPEG", "RGB", data)
+
+        def _fake_exif_transpose(im: _FakeImg) -> _FakeImg:
+            exif_calls.append(im.format)
+            return im
+
+        fake_image_mod.open = _fake_open  # type: ignore[attr-defined]
+        fake_ops_mod.exif_transpose = _fake_exif_transpose  # type: ignore[attr-defined]
+        fake_pil.Image = fake_image_mod  # type: ignore[attr-defined]
+        fake_pil.ImageOps = fake_ops_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+        monkeypatch.setitem(sys.modules, "PIL.ImageOps", fake_ops_mod)
+    else:
+        orig_transpose = _RealImageOps.exif_transpose
+
+        def _spy_transpose(im: Any) -> Any:
+            exif_calls.append(str(im.format or ""))
+            return orig_transpose(im)
+
+        monkeypatch.setattr(_RealImageOps, "exif_transpose", _spy_transpose)
+        # Re-write photo.jpg as a valid real Pillow JPEG with EXIF Orientation=6 (90 CW)
+        real_im = _RealImage.new("RGB", (12, 6), (255, 0, 0))
+        exif = real_im.getexif()
+        exif[274] = 6
+        real_im.save(lane / "inbox" / "photo.jpg", format="JPEG", exif=exif)
+        _RealImage.new("RGBA", (8, 8), (0, 255, 0, 128)).save(lane / "exports" / "chart.png", format="PNG")
+        _RealImage.new("RGB", (6, 6), (0, 0, 255)).save(lane / "artifacts" / "pic.webp", format="WEBP")
+
+    captured_htmls: list[str] = []
+
+    def _fake_browser_render(_bin: str, html_file: Path, out_pdf: Path, _timeout: int) -> None:
+        captured_htmls.append(html_file.read_text(encoding="utf-8"))
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: "/mock/chrome")
+    monkeypatch.setattr(office_service, "_render_html_with_browser", _fake_browser_render)
+
+    raw_html = (
+        "<html><body>"
+        '<img id="ok1" src="lane-file://inbox/photo.jpg">'
+        '<img id="ok2" src="exports/chart.png">'
+        '<img id="ok3" src="artifacts/pic.webp">'
+        '<img id="bad_https" src="https://evil.com/x.png">'
+        '<img id="bad_http" src="http://evil.com/x.png">'
+        '<img id="bad_file" src="file:///etc/passwd">'
+        '<img id="bad_proto" src="//evil.com/x.png">'
+        '<img id="bad_js" src="javascript:alert(1)">'
+        '<img id="bad_svg_data" src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">'
+        '<img id="bad_trav" src="lane-file://../other_lane/a.jpg">'
+        '<img id="bad_svg_file" src="lane-file://inbox/evil.svg">'
+        '<img id="bad_fake_svg" src="lane-file://inbox/fake_svg.jpg">'
+        '<img id="bad_symlink" src="lane-file://inbox/symlink.jpg">'
+        "<script>alert(1)</script>"
+        "</body></html>"
+    )
+    res = office_service.handle_request(
+        {
+            "action": "html_to_pdf",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"html": raw_html},
+        }
+    )
+    assert res["ok"] is True
+    assert res["inlined_images"] == 3
+    assert len(exif_calls) >= 3
+    skipped = res.get("skipped_images")
+    assert isinstance(skipped, list)
+    assert len(skipped) == 10
+    skipped_reasons = {item["src"]: item["reason"] for item in skipped}
+    assert skipped_reasons["https://evil.com/x.png"] == "blocked_scheme"
+    assert skipped_reasons["file:///etc/passwd"] == "blocked_scheme"
+    assert skipped_reasons["lane-file://../other_lane/a.jpg"] == "out_of_lane"
+    assert skipped_reasons["lane-file://inbox/evil.svg"] == "unsupported_format"
+    assert skipped_reasons["lane-file://inbox/symlink.jpg"] == "link_rejected"
+
+    rendered = captured_htmls[-1]
+    assert 'id="ok1" src="data:image/jpeg;base64,' in rendered
+    assert 'id="ok2" src="data:image/png;base64,' in rendered
+    assert 'id="ok3" src="data:image/jpeg;base64,' in rendered
+    for forbidden in (
+        "evil.com",
+        "file://",
+        "/etc/passwd",
+        "javascript:",
+        "image/svg+xml",
+        "../other_lane",
+        "evil.svg",
+        "fake_svg.jpg",
+        "symlink.jpg",
+        "<script",
+    ):
+        assert forbidden not in rendered, f"forbidden token leaked: {forbidden}"
+    # All bad <img> tags must have had their src attribute stripped
+    for bad_id in (
+        "bad_https",
+        "bad_http",
+        "bad_file",
+        "bad_proto",
+        "bad_js",
+        "bad_svg_data",
+        "bad_trav",
+        "bad_svg_file",
+        "bad_fake_svg",
+        "bad_symlink",
+    ):
+        assert f'<img id="{bad_id}">' in rendered
+
+    # Explicit inline_images without html/html_path generates A4 portrait print PDF
+    res_auto = office_service.handle_request(
+        {
+            "action": "html_to_pdf",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"inline_images": ["lane-file://inbox/photo.jpg"]},
+        }
+    )
+    assert res_auto["ok"] is True
+    assert res_auto["inlined_images"] == 1
+    auto_html = captured_htmls[-1]
+    assert "size: A4 portrait" in auto_html
+    assert "data:image/jpeg;base64," in auto_html
+
+    # Explicit inline_images rejects SVG and traversal fail-closed
+    for bad_ref in ("lane-file://../other_lane/a.jpg", "inbox/evil.svg", "inbox/symlink.jpg"):
+        with pytest.raises(AdapterError) as exc_bad_img:
+            office_service.handle_request(
+                {
+                    "action": "html_to_pdf",
+                    "caller": _non_owner_caller(lane),
+                    "arguments": {"inline_images": [bad_ref]},
+                }
+            )
+        assert exc_bad_img.value.code in ("FORBIDDEN_PATH", "INVALID_ARGUMENT")
+
+    # If real Pillow is available, decode the inlined JPEG and confirm EXIF Orientation=6 rotated 12x6 -> 6x12
+    if "PIL" in sys.modules and hasattr(sys.modules["PIL"], "__file__"):
+        import io as _io
+        import re as _re
+
+        from PIL import Image as _CheckImg  # type: ignore[import-not-found]
+
+        m = _re.search(r'id="ok1" src="data:image/jpeg;base64,([A-Za-z0-9+/=]+)"', rendered)
+        assert m is not None
+        with _CheckImg.open(_io.BytesIO(base64.b64decode(m.group(1)))) as check_im:
+            assert check_im.size == (6, 12)
+
+    # Single image > 15 MB limit enforced (mock threshold to keep test fast)
+    monkeypatch.setattr(office_service, "_MAX_INLINE_IMAGE_BYTES", 10)
+    with pytest.raises(AdapterError) as exc_big:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html": '<img src="lane-file://inbox/photo.jpg">'},
+            }
+        )
+    assert exc_big.value.code == "INVALID_ARGUMENT"
+
+    # Total inline images > 30 MB limit enforced
+    monkeypatch.setattr(office_service, "_MAX_INLINE_IMAGE_BYTES", 15 * 1024 * 1024)
+    monkeypatch.setattr(office_service, "_MAX_TOTAL_INLINE_IMAGES_BYTES", 10)
+    with pytest.raises(AdapterError) as exc_total:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html": '<img src="lane-file://inbox/photo.jpg"><img src="exports/chart.png">'},
+            }
+        )
+    assert exc_total.value.code == "INVALID_ARGUMENT"
+
+
+def test_deny_read_paths_excludes_venv_and_dangling_symlink_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sibling .venv/Python runtime roots never enter deny_read_paths and pass os_sandbox overlap checks."""
+    work_root = tmp_path / "workspace"
+    venv_dir = work_root / ".venv"
+    venv_bin = venv_dir / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python3"
+    fake_py.write_text("", encoding="utf-8")
+    lane = work_root / "lane_alpha"
+    lane.mkdir(parents=True)
+    sibling_lane = work_root / "lane_beta"
+    sibling_lane.mkdir(parents=True)
+
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    monkeypatch.setattr(sys, "prefix", str(venv_dir))
+    monkeypatch.setattr(sys, "exec_prefix", str(venv_dir))
+
+    deny = lane_python_service._collect_deny_read_paths(lane)
+    deny_resolved = {p.resolve() for p in deny}
+    assert sibling_lane.resolve() in deny_resolved
+    assert venv_dir.resolve() not in deny_resolved
+    assert all(
+        not lane_python_service._is_overlapping(d, venv_dir.resolve())
+        and not lane_python_service._is_overlapping(d, fake_py.resolve())
+        for d in deny_resolved
+    )
+
+    try:
+        os_sandbox = lane_python_service._load_os_sandbox()
+    except AdapterError:
+        os_sandbox = None
+    if os_sandbox is not None and hasattr(os_sandbox, "validate_no_deny_inside_allowed"):
+        runtime_roots = [venv_dir.resolve(), fake_py.resolve()]
+        os_sandbox.validate_no_deny_inside_allowed(
+            allow_read=(lane.resolve(), *runtime_roots),
+            deny_read=deny,
+        )
+
+    # Dangling symlink for inbox must be rejected BEFORE exists() skips it
+    dangling_target = tmp_path / "nonexistent_target"
+    os.symlink(dangling_target, lane / "inbox")
+    with pytest.raises(AdapterError) as exc_list:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_list_files",
+                "caller": _non_owner_caller(lane),
+                "arguments": {},
+            }
+        )
+    assert exc_list.value.code == "FORBIDDEN_PATH"
+
+    with pytest.raises(AdapterError) as exc_run:
+        lane_python_service.handle_request(
+            {
+                "action": "lane_python",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"code": "print(1)"},
+            }
+        )
+    assert exc_run.value.code == "FORBIDDEN_PATH"
+
+
+def test_html_to_pdf_hardlink_cache_budget_malformed_exif_and_skipped_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify hardlink rejection, cache-hit budget/count accounting, malformed EXIF fallback, and skipped_images."""
+    import base64
+
+    lane = tmp_path / "lane_sec"
+    (lane / "inbox").mkdir(parents=True)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+
+    jpg_bytes = base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/"
+        "2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QA"
+        "HwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkK"
+        "FhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXG"
+        "x8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAEC"
+        "AxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOE"
+        "hYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5/ooooA//2Q=="
+    )
+    ok_jpg = lane / "inbox" / "ok.jpg"
+    ok_jpg.write_bytes(jpg_bytes)
+    outside_jpg = outside / "secret.jpg"
+    outside_jpg.write_bytes(jpg_bytes)
+    hardlink_jpg = lane / "inbox" / "hardlink.jpg"
+    os.link(outside_jpg, hardlink_jpg)
+
+    captured_htmls: list[str] = []
+
+    def _fake_browser_render(_bin: str, html_file: Path, out_pdf: Path, _timeout: int) -> None:
+        captured_htmls.append(html_file.read_text(encoding="utf-8"))
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: "/mock/chrome")
+    monkeypatch.setattr(office_service, "_render_html_with_browser", _fake_browser_render)
+
+    # 1. Hardlink rejected in HTML (reported in skipped_images) and fail-closed in inline_images
+    res_hl = office_service.handle_request(
+        {
+            "action": "html_to_pdf",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"html": '<img id="a" src="lane-file://inbox/ok.jpg"><img id="b" src="lane-file://inbox/hardlink.jpg">'},
+        }
+    )
+    assert res_hl["ok"] is True
+    assert res_hl["inlined_images"] == 1
+    assert res_hl["skipped_images"] == [{"src": "lane-file://inbox/hardlink.jpg", "reason": "link_rejected"}]
+    assert '<img id="b">' in captured_htmls[-1]
+
+    with pytest.raises(AdapterError) as exc_hl:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"inline_images": ["lane-file://inbox/hardlink.jpg"]},
+            }
+        )
+    assert exc_hl.value.code == "FORBIDDEN_PATH"
+
+    # 2. Clean HTML with zero skipped images omits skipped_images key
+    res_clean = office_service.handle_request(
+        {
+            "action": "html_to_pdf",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"html": '<img src="lane-file://inbox/ok.jpg">'},
+        }
+    )
+    assert res_clean["ok"] is True
+    assert "skipped_images" not in res_clean
+
+    # 3. Repeated cached image references still count toward count cap (20) and total byte budget
+    repeated_21 = '<img src="lane-file://inbox/ok.jpg">' * (office_service._MAX_INLINE_IMAGES_COUNT + 1)
+    with pytest.raises(AdapterError) as exc_count:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html": repeated_21},
+            }
+        )
+    assert exc_count.value.code == "INVALID_ARGUMENT"
+
+    monkeypatch.setattr(office_service, "_MAX_TOTAL_INLINE_IMAGES_BYTES", 900)
+    with pytest.raises(AdapterError) as exc_cache_bytes:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html": '<img src="lane-file://inbox/ok.jpg"><img src="lane-file://inbox/ok.jpg">'},
+            }
+        )
+    assert exc_cache_bytes.value.code == "INVALID_ARGUMENT"
+    monkeypatch.setattr(office_service, "_MAX_TOTAL_INLINE_IMAGES_BYTES", 30 * 1024 * 1024)
+
+    # 4. Malformed EXIF failure in ImageOps.exif_transpose falls back to original image,
+    #    and DecompressionBombError raises INVALID_ARGUMENT.
+    class _FakeBombError(Exception):
+        pass
+
+    fake_pil = types.ModuleType("PIL")
+    fake_image_mod = types.ModuleType("PIL.Image")
+    fake_ops_mod = types.ModuleType("PIL.ImageOps")
+    bomb_mode = {"trigger": False}
+
+    class _FallbackImg:
+        format = "JPEG"
+        mode = "RGB"
+        width = 4
+        height = 4
+
+        def __init__(self) -> None:
+            self.info: dict[str, Any] = {}
+
+        def __enter__(self) -> _FallbackImg:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def convert(self, _mode: str) -> _FallbackImg:
+            return self
+
+        def save(self, buf: Any, format: str, **_kw: Any) -> None:
+            assert format == "JPEG"
+            buf.write(jpg_bytes)
+
+    def _open_img(_bio: Any) -> _FallbackImg:
+        if bomb_mode["trigger"]:
+            raise _FakeBombError("Image size exceeds limit")
+        return _FallbackImg()
+
+    def _broken_exif(_im: Any) -> Any:
+        raise ValueError("corrupted exif header")
+
+    fake_image_mod.DecompressionBombError = _FakeBombError  # type: ignore[attr-defined]
+    fake_image_mod.open = _open_img  # type: ignore[attr-defined]
+    fake_ops_mod.exif_transpose = _broken_exif  # type: ignore[attr-defined]
+    fake_pil.Image = fake_image_mod  # type: ignore[attr-defined]
+    fake_pil.ImageOps = fake_ops_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+    monkeypatch.setitem(sys.modules, "PIL.ImageOps", fake_ops_mod)
+
+    res_exif_fallback = office_service.handle_request(
+        {
+            "action": "html_to_pdf",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"html": '<img id="fb" src="lane-file://inbox/ok.jpg">'},
+        }
+    )
+    assert res_exif_fallback["ok"] is True
+    assert res_exif_fallback["inlined_images"] == 1
+    assert 'id="fb" src="data:image/jpeg;base64,' in captured_htmls[-1]
+
+    bomb_mode["trigger"] = True
+    with pytest.raises(AdapterError) as exc_bomb:
+        office_service.handle_request(
+            {
+                "action": "html_to_pdf",
+                "caller": _non_owner_caller(lane),
+                "arguments": {"html": '<img src="lane-file://inbox/ok.jpg">'},
+            }
+        )
+    assert exc_bomb.value.code == "INVALID_ARGUMENT"

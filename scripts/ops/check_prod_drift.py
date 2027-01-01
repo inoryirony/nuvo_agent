@@ -140,8 +140,9 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("skills", "skills/print-layout/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\print-layout\SKILL.md"),
     DriftMapping("skills", "skills/project-follow-up/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\project-follow-up\SKILL.md"),
     DriftMapping("skills", "skills/visual-qc-sop/SKILL.md", r"D:\work\erp-pilot\agent-home\skills\visual-qc-sop\SKILL.md"),
-    # sandboxed lane Python execution service
+    # sandboxed lane Python & office rendering services
     DriftMapping("adapters", "adapters/sandbox/lane_python_service.py", r"D:\work\nuvo_agent\adapters\sandbox\lane_python_service.py"),
+    DriftMapping("adapters", "adapters/office/office_service.py", r"D:\work\nuvo_agent\adapters\office\office_service.py"),
 )
 
 

@@ -12,4 +12,5 @@
 - 外观/装配/封样/标签/丝印等看图质检任务须加载 `visual-qc-sop` skill（先列核对清单 → 分块放大或叠图比对 → 输出三态结论）；凡看不清、反光或被遮挡处强制标注「需现场复核」，严禁凭缩略图硬判合格。
 
 ## 3. 沙箱渲染与视觉验收
-- 无本地 shell 工具时，先用直连工具 `lane_python` 生成 Excel/Word/PPT/HTML 到 `$LANE_EXPORTS`，再用 `html_to_pdf`（HTML→PDF）或 `doc_render_preview`（PDF/Office→PNG 预览图）生成预览图并调用 `read` 肉眼自检无乱码、无截断、无重叠后，用 `deliver_file` 交付。
+- 无本地 shell 工具时，可用直连只读工具 `lane_list_files` 列举会话目录文件，用 `lane_python` 生成 Excel/Word/PPT/HTML 到 `$LANE_EXPORTS`，再用 `html_to_pdf`（HTML→PDF）或 `doc_render_preview`（PDF/Office→PNG 预览图）生成预览图并调用 `read` 肉眼自检无乱码、无截断、无重叠后，用 `deliver_file` 交付。
+- `html_to_pdf` 支持服务端安全内联会话本地位图（`<img src="lane-file://inbox/xxx.jpg">`、安全相对路径 `inbox/...`/`exports/...`/`artifacts/...`，或直接传 `inline_images` 按 A4 竖版模板输出 PDF），自动执行 EXIF 方向纠偏并转 base64；严禁在 HTML 中使用 `<script>`、外部 `http(s)://`/`file://` 链接、`..` 路径穿越或 SVG 图片（均会被服务端剥离/拒绝）。
