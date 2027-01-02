@@ -147,6 +147,9 @@ DEFAULT_MAPPINGS: tuple[DriftMapping, ...] = (
     DriftMapping("adapters", "adapters/web/web_search_service.py", r"D:\work\nuvo_agent\adapters\web\web_search_service.py"),
     DriftMapping("adapters", "adapters/docs/printer_service.py", r"D:\work\nuvo_agent\adapters\docs\printer_service.py"),
     DriftMapping("adapters", "adapters/memory/engram_memory_service.py", r"D:\work\nuvo_agent\adapters\memory\engram_memory_service.py"),
+    # read-only production schema contract & probe
+    DriftMapping("ops", "config/schema_contract.json", r"D:\work\nuvo_agent\config\schema_contract.json"),
+    DriftMapping("ops", "scripts/ops/schema_contract_probe.py", r"D:\work\nuvo_agent\scripts\ops\schema_contract_probe.py"),
 )
 
 

@@ -24,7 +24,7 @@ sys.path.insert(0, HERE)
 from queries_v1 import QUERIES, BY_KEY          # noqa: E402
 from build import render, MAX_LIMIT             # noqa: E402
 
-PIPE = r'\\.\pipe\erp-exec'
+PIPE = os.environ.get("DWS_ERP_PIPE_PATH") or r"\\.\pipe\erp-exec"
 BATCH_PS1 = os.path.join(HERE, "_extract", "batch.ps1")
 DBS = ["newnuvo", "nuvo", "maixu", "hangka"]
 DEFAULT_DB = "newnuvo"

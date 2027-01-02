@@ -665,7 +665,22 @@ def _print_human_report(report: Mapping[str, Any]) -> None:
     print(f"[verify] {verdict} in {report.get('duration_sec', 0.0):.2f}s")
 
 
+def _configure_utf8_stdio(stdout: Any = None, stderr: Any = None) -> None:
+    """Reconfigure stdio streams to UTF-8 on Windows GBK/cp1252 consoles."""
+    for stream in (
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Unified verification gate for nuvo_agent.")
     parser.add_argument(
         "--mode",

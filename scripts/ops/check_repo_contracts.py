@@ -1378,7 +1378,22 @@ def run_all_checks(
     }
 
 
+def _configure_utf8_stdio(stdout: Any = None, stderr: Any = None) -> None:
+    """Reconfigure stdio streams to UTF-8 on Windows GBK/cp1252 consoles."""
+    for stream in (
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    ):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Static architecture & repository contract gate.")
     parser.add_argument(
         "--allow-standalone",

@@ -3,6 +3,9 @@ name: CI
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "0"
+
 on:
   push:
     branches: ["main"]
@@ -10,9 +13,14 @@ on:
 
 jobs:
   verify-standalone:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
+        shell: bash
         working-directory: nuvo_agent
     steps:
       - name: Checkout nuvo_agent
@@ -26,22 +34,35 @@ jobs:
           python-version: "3.12"
 
       - name: Install dev dependencies (locked, excluding services/srm)
+        shell: bash
         run: uv sync --frozen --inexact --extra dev --extra pulsar-compat
 
+      - name: Install tzdata on Windows (without modifying pyproject.toml)
+        shell: bash
+        run: if [ "$RUNNER_OS" = "Windows" ]; then uv pip install --python .venv "tzdata>=2024.1"; fi
+
       - name: Fast standalone hardening gates (ruff ratchet, ps1 BOM/CRLF, 10 repo contracts, eval_bench)
+        shell: bash
         run: uv run --no-sync python scripts/ops/verify.py --mode fast --no-pulsar
 
       - name: Full standalone unit & hardening gate tests (excluding services/srm)
+        shell: bash
         run: uv run --no-sync python scripts/ops/verify.py --mode full --skip-fast --no-pulsar
 
   verify-with-pulsar:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
+        shell: bash
         working-directory: nuvo_agent
     steps:
       - name: Enforce PULSAR_READ_TOKEN policy
         id: token_gate
+        shell: bash
         working-directory: .
         env:
           HAS_PULSAR_TOKEN: ${{ secrets.PULSAR_READ_TOKEN != '' }}
@@ -73,6 +94,7 @@ jobs:
           repository: inoryirony/pulsar
           path: pulsar
           token: ${{ secrets.PULSAR_READ_TOKEN }}
+          persist-credentials: false
 
       - name: Setup uv and Python 3.12
         if: steps.token_gate.outputs.proceed == 'true'
@@ -82,27 +104,55 @@ jobs:
 
       - name: Install dev dependencies (locked, excluding services/srm)
         if: steps.token_gate.outputs.proceed == 'true'
+        shell: bash
         run: uv sync --frozen --inexact --extra dev --extra pulsar-compat
+
+      - name: Install tzdata on Windows (without modifying pyproject.toml)
+        if: steps.token_gate.outputs.proceed == 'true'
+        shell: bash
+        run: if [ "$RUNNER_OS" = "Windows" ]; then uv pip install --python .venv "tzdata>=2024.1"; fi
 
       - name: Fast cross-repo hardening gates
         if: steps.token_gate.outputs.proceed == 'true'
+        shell: bash
         run: uv run --no-sync python scripts/ops/verify.py --mode fast
 
       - name: Full cross-repo verification (assert pulsar_available=True and partial=False)
         if: steps.token_gate.outputs.proceed == 'true'
+        shell: bash
         run: |
           set -euo pipefail
-          rc=0
-          uv run --no-sync python scripts/ops/verify.py --mode full --skip-fast --json > "${RUNNER_TEMP}/verify-full-pulsar.json" || rc=$?
-          uv run --no-sync python - "${RUNNER_TEMP}/verify-full-pulsar.json" "${rc}" <<'PY'
+          uv run --no-sync python - <<'PY'
           import json
+          import os
+          import subprocess
           import sys
           from pathlib import Path
 
-          report_path = Path(sys.argv[1])
-          rc = int(sys.argv[2])
-          raw = report_path.read_text(encoding="utf-8", errors="replace").strip() if report_path.is_file() else ""
+          for _stream in (sys.stdout, sys.stderr):
+              _reconfigure = getattr(_stream, "reconfigure", None)
+              if callable(_reconfigure):
+                  try:
+                      _reconfigure(encoding="utf-8", errors="replace")
+                  except (OSError, ValueError):
+                      pass
+
+          runner_temp = os.environ.get("RUNNER_TEMP") or "."
+          report_path = Path(runner_temp) / "verify-full-pulsar.json"
+          proc = subprocess.run(
+              [sys.executable, "scripts/ops/verify.py", "--mode", "full", "--skip-fast", "--json"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+              check=False,
+          )
+          rc = proc.returncode
+          raw = (proc.stdout or "").strip()
+          report_path.write_text(raw, encoding="utf-8")
           if not raw:
+              if proc.stderr:
+                  print(proc.stderr[-4000:], file=sys.stderr)
               print(f"::error::verify.py produced empty output (rc={rc})")
               sys.exit(rc or 1)
           try:

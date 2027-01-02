@@ -88,6 +88,7 @@ def test_default_pipe_query_success_with_utf8_bom_and_chunked_read(
         "ok": True,
         "cols": ["item_no", "name"],
         "rows": [["01A", "垫片"]],
+        "truncated": False,
         "error": None,
     }
     assert opened == [(r"\\.\pipe\custom-erp", "r+b", 0)]
@@ -124,7 +125,7 @@ def test_default_pipe_query_retries_then_succeeds(monkeypatch: pytest.MonkeyPatc
 
     res = _erp_pipe.default_pipe_query("nuvo", "SELECT 1", 10, pipe_path="fake-pipe")
 
-    assert res == {"ok": True, "cols": ["c1"], "rows": [[1]], "error": None}
+    assert res == {"ok": True, "cols": ["c1"], "rows": [[1]], "truncated": False, "error": None}
     assert attempts == 3
     assert sleeps == [0.08, 0.08]
 
@@ -223,11 +224,11 @@ def test_pipe_exchange_invalid_json_and_empty_line_retry_then_fail(
     [
         (
             {"results": [{"ok": False, "cols": "bad", "rows": None, "error": "SQL syntax error"}]},
-            {"ok": False, "cols": [], "rows": [], "error": "SQL syntax error"},
+            {"ok": False, "cols": [], "rows": [], "truncated": False, "error": "SQL syntax error"},
         ),
         (
             {"results": [{"ok": 1, "cols": ["a"], "rows": [[1]], "error": None}]},
-            {"ok": False, "cols": ["a"], "rows": [[1]], "error": None},
+            {"ok": False, "cols": ["a"], "rows": [[1]], "truncated": False, "error": None},
         ),
         (
             {"results": []},

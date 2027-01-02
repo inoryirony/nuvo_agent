@@ -1,6 +1,7 @@
 # Runtime secrets & machine-local configs
 config/*.json
 !config/*.example.json
+!config/schema_contract.json
 *secret*
 *token*
 !services/srm/demo/static/tokens.css

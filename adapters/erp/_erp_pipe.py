@@ -54,6 +54,7 @@ def pipe_exchange_loop(
                 "ok": first.get("ok") is True,
                 "cols": list(first.get("cols")) if isinstance(first.get("cols"), list) else [],
                 "rows": list(first.get("rows")) if isinstance(first.get("rows"), list) else [],
+                "truncated": bool(first.get("truncated")),
                 "error": first.get("error"),
             }
             return
