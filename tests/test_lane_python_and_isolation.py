@@ -1544,3 +1544,396 @@ def test_html_to_pdf_hardlink_cache_budget_malformed_exif_and_skipped_images(
             }
         )
     assert exc_bomb.value.code == "INVALID_ARGUMENT"
+
+
+# ---------------------------------------------------------------------------
+# 6. Edge CSP injection, Session 0 --no-sandbox, 0-byte fallback & pypdfium2
+# ---------------------------------------------------------------------------
+
+
+def test_office_html_csp_injection_and_malicious_meta_stripping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected_charset = office_service._LOCAL_RENDER_CHARSET_META
+    expected_csp = office_service._LOCAL_RENDER_CSP_META
+    expected_head_metas = office_service._LOCAL_RENDER_HEAD_METAS
+    assert expected_charset == '<meta charset="utf-8">'
+    assert "default-src 'none'" in expected_csp
+    assert "script-src 'none'" in expected_csp
+    assert "img-src data:" in expected_csp
+    assert "style-src 'unsafe-inline'" in expected_csp
+    assert "font-src data:" in expected_csp
+    assert "base-uri 'none'" in expected_csp
+    assert "form-action 'none'" in expected_csp
+    assert expected_head_metas == expected_charset + expected_csp
+
+    # 1. Strips ALL untrusted <meta> tags (charset override, CSP override, refresh, referrer)
+    #    and injects trusted <meta charset="utf-8"> + strict CSP at <head> start
+    dirty_head = (
+        "<!DOCTYPE html><html><head>"
+        '<meta charset="iso-2022-jp">'
+        '<meta name="referrer" content="unsafe-url">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src *; script-src \'unsafe-inline\'">'
+        '<meta HTTP-EQUIV="refresh" content="0;url=https://evil.example/steal">'
+        "<title>Demo</title></head><body><p>ok</p></body></html>"
+    )
+    clean_head = office_service._sanitize_html_for_local_render(dirty_head)
+    assert f"<head>{expected_head_metas}<title>Demo</title>" in clean_head
+    assert "iso-2022-jp" not in clean_head.lower()
+    assert "unsafe-url" not in clean_head.lower()
+    assert "evil.example" not in clean_head.lower()
+    assert "default-src *" not in clean_head.lower()
+    assert clean_head.lower().count("<meta ") == 2
+    assert clean_head.lower().count('http-equiv="content-security-policy"') == 1
+
+    # 2. Without <head>, injects right after <!DOCTYPE html>
+    no_head = "<!DOCTYPE html><body><p>plain</p></body>"
+    clean_no_head = office_service._sanitize_html_for_local_render(no_head)
+    assert clean_no_head.startswith(f"<!DOCTYPE html>{expected_head_metas}")
+
+    # 3. Fake <head> inside <title> cannot hijack CSP injection position
+    rcdata_trick = "<title><head></title><p>body</p>"
+    clean_trick = office_service._sanitize_html_for_local_render(rcdata_trick)
+    assert clean_trick.startswith(f"{expected_head_metas}<title>")
+
+    # 4. Tag-reassembly attacks via stripped <meta> or comments are neutralized by escaping < and >
+    reassembly_payloads = (
+        '<<meta>meta http-equiv="refresh" content="0;url=file:///etc/passwd">',
+        '<<!-- -->meta http-equiv="refresh" content="0;url=https://evil.example/x">',
+        "<<meta>script>alert(1)<</meta>/script>",
+    )
+    for payload in reassembly_payloads:
+        cleaned = office_service._sanitize_html_for_local_render(f"<html><body>{payload}</body></html>")
+        assert cleaned.lower().count("<meta ") == 2
+        assert '<meta http-equiv="refresh"' not in cleaned.lower()
+        assert "<script" not in cleaned.lower()
+        assert "&lt;" in cleaned and "&gt;" in cleaned
+
+    # 5. HTML5 regex boundary bypasses (<head-x>, <html-x><head>, non-ASCII whitespace, vertical tab)
+    for bypass_doc in (
+        "<head-x><p>hi</p></head-x>",
+        "<html-x><head><p>hi</p></head></html-x>",
+        "\u00a0<head><p>hi</p></head>",
+        "\x0b<!DOCTYPE html><body><p>hi</p></body>",
+    ):
+        cleaned = office_service._sanitize_html_for_local_render(bypass_doc)
+        assert cleaned.startswith(expected_head_metas), f"CSP not prepended for {bypass_doc!r}: {cleaned!r}"
+
+    # 6. UTF-8 BOM stripped both for inline HTML and html_path (utf-8-sig)
+    bom_html = "\ufeff<!DOCTYPE html><html><head><title>BOM</title></head><body><p>hi</p></body></html>"
+    clean_bom = office_service._sanitize_html_for_local_render(bom_html)
+    assert "\ufeff" not in clean_bom
+    assert clean_bom.startswith(f"<!DOCTYPE html><html><head>{expected_head_metas}<title>BOM</title>")
+
+    lane = tmp_path / "lane_bom"
+    (lane / "exports").mkdir(parents=True)
+    bom_file = lane / "exports" / "bom.html"
+    bom_file.write_bytes(b"\xef\xbb\xbf<!DOCTYPE html><html><head></head><body><p>bom</p></body></html>")
+    captured_bom_html: list[str] = []
+
+    def _capture_browser(_bin: str, html_file: Path, out_pdf: Path, _to: int) -> None:
+        captured_bom_html.append(html_file.read_text(encoding="utf-8"))
+        out_pdf.parent.mkdir(parents=True, exist_ok=True)
+        out_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 40)
+
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: "/mock/msedge")
+    monkeypatch.setattr(office_service, "_render_html_with_browser", _capture_browser)
+    res_bom = office_service.handle_request(
+        {
+            "action": "html_to_pdf",
+            "caller": _non_owner_caller(lane),
+            "arguments": {"html_path": str(bom_file)},
+        }
+    )
+    assert res_bom["ok"] is True
+    assert "\ufeff" not in captured_bom_html[-1]
+    assert captured_bom_html[-1].startswith(f"<!DOCTYPE html><html><head>{expected_head_metas}</head>")
+
+
+def test_office_browser_flags_session_zero_and_zero_byte_libreoffice_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+
+    # 1. _is_windows_session_zero returns False on POSIX
+    monkeypatch.setattr(office_service.os, "name", "posix")
+    assert office_service._is_windows_session_zero() is False
+
+    # 2. _is_windows_session_zero on Windows: Session 0 -> True, interactive Session 1 -> False
+    session_box = {"sid": 0}
+
+    class _FakeKernel32:
+        def GetCurrentProcessId(self) -> int:
+            return 1234
+
+        def ProcessIdToSessionId(self, pid: int, sid_ptr: Any) -> int:
+            assert pid == 1234
+            sid_ptr._obj.value = session_box["sid"]
+            return 1
+
+    def _fake_win_dll(name: str, **_kw: Any) -> _FakeKernel32:
+        assert name == "kernel32"
+        return _FakeKernel32()
+
+    monkeypatch.setattr(office_service.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_win_dll, raising=False)
+    assert office_service._is_windows_session_zero() is True
+
+    session_box["sid"] = 1
+    assert office_service._is_windows_session_zero() is False
+
+    # 3. Browser CLI excludes --blink-settings=scriptEnabled=false, preserves isolation flags,
+    #    and only adds --no-sandbox when _is_windows_session_zero() is True
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        out_arg = next(c for c in cmd if c.startswith("--print-to-pdf="))
+        Path(out_arg.split("=", 1)[1]).write_bytes(b"%PDF-1.4\n" + b"0" * 40)
+        return _FakeProc()
+
+    monkeypatch.setattr(office_service.os, "name", "posix")
+    monkeypatch.setattr(office_service.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        office_service,
+        "_communicate_bounded",
+        lambda _p, **_kw: (b"", False, b"", False, False),
+    )
+
+    html_tmp = tmp_path / "sample.html"
+    html_tmp.write_text("<p>hi</p>", encoding="utf-8")
+
+    monkeypatch.setattr(office_service, "_is_windows_session_zero", lambda: False)
+    office_service._render_html_with_browser("/mock/msedge", html_tmp, tmp_path / "s1.pdf", 10)
+    cmd_interactive = captured_cmds[-1]
+    assert "--blink-settings=scriptEnabled=false" not in cmd_interactive
+    assert "--no-sandbox" not in cmd_interactive
+    for required_flag in (
+        "--proxy-server=http://0.0.0.0:1",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--disable-extensions",
+        "--disable-file-system",
+    ):
+        assert required_flag in cmd_interactive
+
+    monkeypatch.setattr(office_service, "_is_windows_session_zero", lambda: True)
+    office_service._render_html_with_browser("/mock/msedge", html_tmp, tmp_path / "s0.pdf", 10)
+    cmd_session0 = captured_cmds[-1]
+    assert "--no-sandbox" in cmd_session0
+    assert "--blink-settings=scriptEnabled=false" not in cmd_session0
+
+    # 4. Browser rc=0 producing 0-byte PDF falls back smoothly to LibreOffice when available
+    lane = tmp_path / "lane_zero_pdf"
+    (lane / "exports").mkdir(parents=True)
+    caller = _non_owner_caller(lane)
+
+    def _zero_byte_popen(cmd: list[str], **_kw: Any) -> _FakeProc:
+        out_arg = next(c for c in cmd if c.startswith("--print-to-pdf="))
+        Path(out_arg.split("=", 1)[1]).write_bytes(b"")
+        return _FakeProc()
+
+    monkeypatch.setattr(office_service, "_find_browser_bin", lambda: "/mock/msedge")
+    monkeypatch.setattr(office_service.subprocess, "Popen", _zero_byte_popen)
+    monkeypatch.setattr(doc_translate, "_resolve_soffice_bin", lambda: ("/mock/soffice", ""))
+
+    lo_called: list[Path] = []
+
+    def _lo_fallback_ok(
+        soffice_bin: str,
+        input_path: Path,
+        target_format: str,
+        staging_dir: Path,
+        *,
+        timeout_sec: int,
+    ) -> tuple[Path | None, str]:
+        assert soffice_bin == "/mock/soffice"
+        assert target_format == "pdf"
+        assert timeout_sec > 0
+        # Verify the staged HTML passed to LibreOffice also carries our injected strict CSP
+        assert office_service._LOCAL_RENDER_CSP_META in input_path.read_text(encoding="utf-8")
+        lo_called.append(input_path)
+        out = staging_dir / f"{input_path.stem}.pdf"
+        out.write_bytes(b"%PDF-1.4\n1 0 obj<<>>endobj\n" + b"0" * 40)
+        return out, ""
+
+    monkeypatch.setattr(doc_translate, "_run_soffice_convert", _lo_fallback_ok)
+    res_fb = office_service.handle_request(
+        {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>fallback</h1>"}}
+    )
+    assert res_fb["ok"] is True
+    assert res_fb["backend"] == "libreoffice"
+    assert len(lo_called) == 1
+    assert Path(res_fb["pdf_path"]).stat().st_size >= office_service._MIN_PDF_BYTES
+
+    # 5. Browser rc=0 producing 0-byte PDF with LibreOffice unavailable raises clear RENDER_FAILED
+    monkeypatch.setattr(doc_translate, "_resolve_soffice_bin", lambda: (None, "soffice missing"))
+    with pytest.raises(AdapterError) as exc_empty:
+        office_service.handle_request(
+            {"action": "html_to_pdf", "caller": caller, "arguments": {"html": "<h1>empty</h1>"}}
+        )
+    assert exc_empty.value.code == "RENDER_FAILED"
+    assert "0" in exc_empty.value.message
+    assert "soffice missing" in exc_empty.value.message
+
+
+def test_doc_render_preview_pypdfium2_fallback_and_handle_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_pdfium"
+    (lane / "exports").mkdir(parents=True)
+    pdf_file = lane / "exports" / "report.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n" + b"0" * 64)
+    caller = _non_owner_caller(lane)
+
+    # Simulate pymupdf unavailable so doc_render_preview falls back to pypdfium2
+    def _no_pymupdf() -> Any:
+        raise AdapterError("PYMUPDF_UNAVAILABLE", "pymupdf not installed")
+
+    monkeypatch.setattr(office_service, "_import_pymupdf", _no_pymupdf)
+
+    closed_events: list[str] = []
+    seen_scales: list[float] = []
+    fail_on_save = {"boom": False}
+
+    class _FakePilImage:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def save(self, dst: str, format: str = "PNG") -> None:
+            assert format == "PNG"
+            if fail_on_save["boom"]:
+                raise OSError("disk full")
+            Path(dst).write_bytes(b"\x89PNG\r\n\x1a\nfake-pdfium")
+
+        def close(self) -> None:
+            closed_events.append(f"pil:{self._idx}")
+
+    class _FakeBitmap:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def to_pil(self) -> _FakePilImage:
+            return _FakePilImage(self._idx)
+
+        def close(self) -> None:
+            closed_events.append(f"bitmap:{self._idx}")
+
+    class _FakePage:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def render(self, scale: float = 1.0) -> _FakeBitmap:
+            seen_scales.append(scale)
+            return _FakeBitmap(self._idx)
+
+        def close(self) -> None:
+            closed_events.append(f"page:{self._idx}")
+
+    class _FakePdfDocument:
+        def __init__(self, path: str) -> None:
+            assert Path(path) == pdf_file.resolve()
+
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> _FakePage:
+            return _FakePage(idx)
+
+        def close(self) -> None:
+            closed_events.append("doc")
+
+    fake_pdfium = types.ModuleType("pypdfium2")
+    fake_pdfium.PdfDocument = _FakePdfDocument  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdfium2", fake_pdfium)
+
+    res = office_service.handle_request(
+        {
+            "action": "doc_render_preview",
+            "caller": caller,
+            "arguments": {"input_path": str(pdf_file), "dpi": 144},
+        }
+    )
+    assert res["ok"] is True
+    assert res["backend"] == "pypdfium2"
+    assert res["total_pages"] == 2
+    assert res["rendered_pages"] == [1, 2]
+    assert len(res["image_paths"]) == 2
+    assert seen_scales == [2.0, 2.0]
+    for img_p in res["image_paths"]:
+        assert Path(img_p).is_file()
+    assert closed_events == [
+        "pil:0",
+        "bitmap:0",
+        "page:0",
+        "pil:1",
+        "bitmap:1",
+        "page:1",
+        "doc",
+    ]
+
+    # On mid-render exception, finally blocks must still close pil, bitmap, page, and doc
+    closed_events.clear()
+    fail_on_save["boom"] = True
+    with pytest.raises(AdapterError) as exc_fail:
+        office_service.handle_request(
+            {
+                "action": "doc_render_preview",
+                "caller": caller,
+                "arguments": {"input_path": str(pdf_file), "dpi": 144},
+            }
+        )
+    assert exc_fail.value.code == "RENDER_FAILED"
+    assert "disk full" in exc_fail.value.message
+    assert closed_events == ["pil:0", "bitmap:0", "page:0", "doc"]
+
+    # Symlinked output img_path must be intercepted BEFORE page.render() with zero leaked handles
+    fail_on_save["boom"] = False
+    closed_events.clear()
+    seen_scales.clear()
+    sym_out_dir = lane / "tmp" / "preview_sym"
+    sym_out_dir.mkdir(parents=True)
+    outside_target = tmp_path / "outside_overwrite.png"
+    outside_target.write_bytes(b"original")
+    os.symlink(outside_target, sym_out_dir / "page_1.png")
+    with pytest.raises(AdapterError) as exc_sym:
+        office_service.handle_request(
+            {
+                "action": "doc_render_preview",
+                "caller": caller,
+                "arguments": {
+                    "input_path": str(pdf_file),
+                    "output_dir": str(sym_out_dir),
+                    "dpi": 144,
+                },
+            }
+        )
+    assert exc_sym.value.code == "FORBIDDEN_PATH"
+    assert seen_scales == []
+    assert closed_events == ["doc"]
+    assert outside_target.read_bytes() == b"original"
+
+    # Symlinked pdf_path passed directly to _render_pdf_with_pypdfium2 is rejected before opening doc
+    closed_events.clear()
+    sym_pdf = lane / "exports" / "sym_direct.pdf"
+    os.symlink(pdf_file, sym_pdf)
+    with pytest.raises(AdapterError) as exc_sym_pdf:
+        office_service._render_pdf_with_pypdfium2(sym_pdf, sym_out_dir, raw_pages=None, dpi=144)
+    assert exc_sym_pdf.value.code == "FORBIDDEN_PATH"
+    assert closed_events == []
+
+    # When pypdfium2 is also missing, raises clean PYMUPDF_UNAVAILABLE error
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    with pytest.raises(AdapterError) as exc_missing:
+        office_service.handle_request(
+            {
+                "action": "doc_render_preview",
+                "caller": caller,
+                "arguments": {"input_path": str(pdf_file)},
+            }
+        )
+    assert exc_missing.value.code == "PYMUPDF_UNAVAILABLE"
+    assert "pypdfium2" in exc_missing.value.message

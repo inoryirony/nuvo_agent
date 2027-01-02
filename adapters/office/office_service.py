@@ -91,7 +91,7 @@ _DROP_CONTENT_TAGS = frozenset(
         "feimage",
     }
 )
-_DROP_ALWAYS_TAGS = frozenset({"base", "link", "embed"})
+_DROP_ALWAYS_TAGS = frozenset({"base", "link", "embed", "meta"})
 _VOID_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
@@ -242,10 +242,6 @@ class _LocalRenderHTMLSanitizer(HTMLParser):
             return
         if t in _DROP_ALWAYS_TAGS:
             return
-        if t == "meta":
-            for k, _ in attrs:
-                if (k or "").strip().lower() == "http-equiv":
-                    return
 
         clean_attrs: list[str] = []
         for raw_k, raw_v in attrs:
@@ -308,7 +304,7 @@ class _LocalRenderHTMLSanitizer(HTMLParser):
         if self._in_style:
             self._style_buf.append(data)
         else:
-            self._parts.append(data)
+            self._parts.append(data.replace("<", "&lt;").replace(">", "&gt;"))
 
     def handle_entityref(self, name: str) -> None:
         if self._skip_stack:
@@ -686,6 +682,37 @@ def _build_inline_images_html(image_uris: list[str]) -> str:
     )
 
 
+_LOCAL_RENDER_CHARSET_META = '<meta charset="utf-8">'
+_LOCAL_RENDER_CSP_META = (
+    '<meta http-equiv="Content-Security-Policy" '
+    "content=\"default-src 'none'; script-src 'none'; img-src data:; "
+    "style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none';\">"
+)
+_LOCAL_RENDER_HEAD_METAS = _LOCAL_RENDER_CHARSET_META + _LOCAL_RENDER_CSP_META
+_HTML5_WS = r"[ \t\n\r\f]"
+_LEADING_HEAD_RE = re.compile(
+    rf"^{_HTML5_WS}*(?:<!doctype{_HTML5_WS}+html>{_HTML5_WS}*)?"
+    rf"(?:<html(?=[ \t\n\r\f/>])[^>]*>{_HTML5_WS}*)?"
+    r"<head(?=[ \t\n\r\f/>])[^>]*>",
+    re.IGNORECASE,
+)
+_LEADING_DOCTYPE_RE = re.compile(rf"^{_HTML5_WS}*<!doctype{_HTML5_WS}+html>", re.IGNORECASE)
+
+
+def _with_local_render_csp(sanitized_html: str) -> str:
+    """Inject `<meta charset="utf-8">` and a strict CSP `<meta>` so scripts/network stay blocked."""
+    cleaned = sanitized_html.lstrip("\ufeff")
+    head_match = _LEADING_HEAD_RE.match(cleaned)
+    if head_match is not None:
+        pos = head_match.end()
+        return cleaned[:pos] + _LOCAL_RENDER_HEAD_METAS + cleaned[pos:]
+    doctype_match = _LEADING_DOCTYPE_RE.match(cleaned)
+    if doctype_match is not None:
+        pos = doctype_match.end()
+        return cleaned[:pos] + _LOCAL_RENDER_HEAD_METAS + cleaned[pos:]
+    return _LOCAL_RENDER_HEAD_METAS + cleaned
+
+
 def _sanitize_html_for_local_render(
     html_text: str,
     *,
@@ -703,9 +730,9 @@ def _sanitize_html_for_local_render(
             cache={},
         )
     sanitizer = _LocalRenderHTMLSanitizer(img_resolver=resolver)
-    sanitizer.feed(html_text)
+    sanitizer.feed(html_text.lstrip("\ufeff"))
     sanitizer.close()
-    return sanitizer.get_html()
+    return _with_local_render_csp(sanitizer.get_html())
 
 
 def _strip_service_prefix(raw: Any) -> str:
@@ -946,17 +973,45 @@ def _communicate_bounded(
     )
 
 
+def _is_windows_session_zero() -> bool:
+    """Return True on Windows when the current process runs in non-interactive Session 0."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return False
+        k32 = win_dll("kernel32", use_last_error=True)
+        pid = k32.GetCurrentProcessId()
+        sid = ctypes.c_ulong(0xFFFFFFFF)
+        if k32.ProcessIdToSessionId(pid, ctypes.byref(sid)):
+            return int(sid.value) == 0
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False
+    return False
+
+
 def _render_html_with_browser(browser_bin: str, html_file: Path, out_pdf: Path, timeout_sec: int) -> None:
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nuvo_html_pdf_", ignore_cleanup_errors=True) as profile_dir:
+        # Note: Do NOT pass `--blink-settings=scriptEnabled=false`: in Win10/Win11 Microsoft Edge /
+        # Chromium `--headless=new --print-to-pdf`, disabling Blink scripts globally breaks the
+        # internal print-to-PDF pipeline (exiting rc=0 with no/empty output file). Document scripts
+        # and external loads remain blocked by `_LocalRenderHTMLSanitizer`, the injected strict CSP
+        # `<meta>` (`default-src 'none'; script-src 'none'`), and the proxy/DNS sinkhole.
+        # In Windows Session 0 (e.g. Task Scheduler S4U/Highest), Chromium's renderer sandbox
+        # cannot attach to an interactive desktop and hangs headless print-to-pdf; pass
+        # `--no-sandbox` only in that Session-0 environment.
         cmd = [
             browser_bin,
             "--headless=new",
+            *(("--no-sandbox",) if _is_windows_session_zero() else ()),
             "--disable-gpu",
             "--disable-background-networking",
             "--disable-extensions",
             "--disable-file-system",
-            "--blink-settings=scriptEnabled=false",
             "--proxy-server=http://0.0.0.0:1",
             "--proxy-bypass-list=<-loopback>",
             "--host-resolver-rules=MAP * ~NOTFOUND",
@@ -988,7 +1043,7 @@ def _render_html_with_browser(browser_bin: str, html_file: Path, out_pdf: Path, 
         )
         if timed_out:
             raise AdapterError("RENDER_TIMEOUT", f"HTML 转 PDF 超时（>{timeout_sec}s）。")
-    if proc.returncode != 0 and not out_pdf.is_file():
+    if proc.returncode != 0 and not (out_pdf.is_file() and out_pdf.stat().st_size > 0):
         err_msg = (stderr_b or stdout_b or b"").decode("utf-8", errors="replace").strip()[:400]
         raise AdapterError("RENDER_FAILED", f"浏览器渲染 PDF 失败（exit={proc.returncode}）：{err_msg}")
 
@@ -1063,7 +1118,7 @@ def _handle_html_to_pdf(req: dict[str, Any]) -> dict[str, Any]:
                 raise AdapterError("INVALID_ARGUMENT", f"html_path 不是普通文件：{src_html}")
             if src_html.stat().st_size > _MAX_INLINE_HTML_BYTES:
                 raise AdapterError("INVALID_ARGUMENT", f"html 文件超过上限（{_MAX_INLINE_HTML_BYTES} 字节）。")
-            raw_html = src_html.read_text(encoding="utf-8", errors="replace")
+            raw_html = src_html.read_text(encoding="utf-8-sig", errors="replace")
             stem = src_html.stem
         elif has_inline:
             raw_html = params.get("html")
@@ -1123,12 +1178,27 @@ def _handle_html_to_pdf(req: dict[str, Any]) -> dict[str, Any]:
                 raise AdapterError("INVALID_ARGUMENT", "未提供 lane_dir 时必须显式指定 output_path。")
 
         browser_bin = _find_browser_bin()
+        backend = ""
+        browser_empty_err = ""
         if browser_bin:
-            backend = "browser_headless"
-            _render_html_with_browser(browser_bin, html_file, out_pdf, timeout_sec)
-        else:
+            with tempfile.TemporaryDirectory(prefix="nuvo_br_pdf_", ignore_cleanup_errors=True) as br_out:
+                staged_pdf = Path(br_out) / f"{stem}.pdf"
+                _render_html_with_browser(browser_bin, html_file, staged_pdf, timeout_sec)
+                if staged_pdf.is_file() and staged_pdf.stat().st_size > 0:
+                    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(staged_pdf, out_pdf)
+                    backend = "browser_headless"
+                else:
+                    browser_empty_err = (
+                        f"浏览器渲染退出码为 0 但未产出非空 PDF 文件：{out_pdf.name}"
+                    )
+
+        if not backend:
             soffice_bin, soffice_err = doc_translate._resolve_soffice_bin()
             if not soffice_bin:
+                if browser_empty_err:
+                    detail = f"；回退 LibreOffice 不可用：{soffice_err}" if soffice_err else ""
+                    raise AdapterError("RENDER_FAILED", f"{browser_empty_err}{detail}")
                 raise AdapterError(
                     "RENDER_BACKEND_UNAVAILABLE",
                     soffice_err or "未找到可用的 HTML→PDF 渲染后端（msedge/chromium/soffice）。",
@@ -1206,6 +1276,80 @@ def _select_preview_pages(raw_pages: Any, total_pages: int) -> list[int]:
     return chosen
 
 
+def _render_pdf_with_pypdfium2(
+    pdf_path: Path,
+    out_dir: Path,
+    *,
+    raw_pages: Any,
+    dpi: int,
+) -> tuple[bool, int, list[int], list[str], str]:
+    try:
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+    except ImportError:
+        return False, 0, [], [], "pypdfium2 not installed"
+
+    if is_reparse_or_symlink(pdf_path):
+        raise AdapterError("FORBIDDEN_PATH", f"PDF 文件不能是符号链接或重解析点：{pdf_path.name}")
+
+    pdfium_err_cls = getattr(pdfium, "PdfiumError", None)
+    pdfium_catch: tuple[type[BaseException], ...] = (
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        MemoryError,
+        *(
+            (pdfium_err_cls,)
+            if isinstance(pdfium_err_cls, type) and issubclass(pdfium_err_cls, BaseException)
+            else ()
+        ),
+    )
+
+    scale = dpi / 72.0
+    image_paths: list[str] = []
+    doc: Any = None
+    try:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        total_pages = int(len(doc))
+        selected_pages = _select_preview_pages(raw_pages, total_pages)
+        for page_num in selected_pages:
+            img_path = out_dir / f"page_{page_num}.png"
+            if is_reparse_or_symlink(img_path):
+                raise AdapterError(
+                    "FORBIDDEN_PATH",
+                    f"预览输出文件不能是符号链接或重解析点：{img_path.name}",
+                )
+            page: Any = None
+            bitmap: Any = None
+            pil_img: Any = None
+            try:
+                page = doc[page_num - 1]
+                bitmap = page.render(scale=scale)
+                pil_img = bitmap.to_pil()
+                pil_img.save(str(img_path), format="PNG")
+                image_paths.append(str(img_path))
+            finally:
+                if pil_img is not None and hasattr(pil_img, "close"):
+                    with contextlib.suppress(Exception):
+                        pil_img.close()
+                if bitmap is not None and hasattr(bitmap, "close"):
+                    with contextlib.suppress(Exception):
+                        bitmap.close()
+                if page is not None and hasattr(page, "close"):
+                    with contextlib.suppress(Exception):
+                        page.close()
+        return True, total_pages, selected_pages, image_paths, ""
+    except AdapterError:
+        raise
+    except pdfium_catch as exc:
+        return False, 0, [], [], f"pypdfium2 failed: {exc}"
+    finally:
+        if doc is not None and hasattr(doc, "close"):
+            with contextlib.suppress(Exception):
+                doc.close()
+
+
 def _handle_doc_render_preview(req: dict[str, Any]) -> dict[str, Any]:
     args = req.get("arguments")
     params = args if isinstance(args, dict) else {}
@@ -1258,7 +1402,7 @@ def _handle_doc_render_preview(req: dict[str, Any]) -> dict[str, Any]:
 
     if ext == ".pdf":
         pdf_path = input_path
-        backend = "pymupdf"
+        backend_prefix = ""
     else:
         soffice_bin, soffice_err = doc_translate._resolve_soffice_bin()
         if not soffice_bin:
@@ -1275,29 +1419,53 @@ def _handle_doc_render_preview(req: dict[str, Any]) -> dict[str, Any]:
         )
         if pdf_path is None:
             raise AdapterError("RENDER_FAILED", lo_err or "LibreOffice 文档转预览 PDF 失败。")
-        backend = "libreoffice+pymupdf"
+        backend_prefix = "libreoffice+"
 
-    pymupdf = _import_pymupdf()
+    pymupdf: Any = None
+    pymupdf_err = ""
     try:
-        doc = pymupdf.open(str(pdf_path))
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise AdapterError("RENDER_FAILED", f"无法打开 PDF 进行渲染：{exc}") from exc
+        pymupdf = _import_pymupdf()
+    except AdapterError as exc:
+        if exc.code != "PYMUPDF_UNAVAILABLE":
+            raise
+        pymupdf_err = exc.message
 
-    try:
-        total_pages = int(len(doc))
-        selected_pages = _select_preview_pages(params.get("pages"), total_pages)
-        image_paths: list[str] = []
-        for page_num in selected_pages:
-            page = doc[page_num - 1]
-            pix = page.get_pixmap(dpi=dpi)
-            img_path = out_dir / f"page_{page_num}.png"
-            if is_reparse_or_symlink(img_path):
-                raise AdapterError("FORBIDDEN_PATH", f"预览输出文件不能是符号链接或重解析点：{img_path.name}")
-            pix.save(str(img_path))
-            image_paths.append(str(img_path))
-    finally:
-        with contextlib.suppress(Exception):
-            doc.close()
+    if pymupdf is not None:
+        try:
+            doc = pymupdf.open(str(pdf_path))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise AdapterError("RENDER_FAILED", f"无法打开 PDF 进行渲染：{exc}") from exc
+
+        try:
+            total_pages = int(len(doc))
+            selected_pages = _select_preview_pages(params.get("pages"), total_pages)
+            image_paths: list[str] = []
+            for page_num in selected_pages:
+                page = doc[page_num - 1]
+                pix = page.get_pixmap(dpi=dpi)
+                img_path = out_dir / f"page_{page_num}.png"
+                if is_reparse_or_symlink(img_path):
+                    raise AdapterError("FORBIDDEN_PATH", f"预览输出文件不能是符号链接或重解析点：{img_path.name}")
+                pix.save(str(img_path))
+                image_paths.append(str(img_path))
+        finally:
+            with contextlib.suppress(Exception):
+                doc.close()
+        backend = f"{backend_prefix}pymupdf"
+    else:
+        ok, total_pages, selected_pages, image_paths, pdfium_err = _render_pdf_with_pypdfium2(
+            pdf_path,
+            out_dir,
+            raw_pages=params.get("pages"),
+            dpi=dpi,
+        )
+        if not ok:
+            err_code = "PYMUPDF_UNAVAILABLE" if "not installed" in pdfium_err else "RENDER_FAILED"
+            raise AdapterError(
+                err_code,
+                f"PDF 预览渲染不可用（pymupdf/pypdfium2）：{pymupdf_err}；{pdfium_err}",
+            )
+        backend = f"{backend_prefix}pypdfium2"
 
     return {
         "ok": True,
