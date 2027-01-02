@@ -627,7 +627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         qms_config_path=args.qms_config,
     )
     if args.json_output:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=True, indent=2))
     else:
         _print_human_report(report)
     return 0 if report.get("ok") else 1

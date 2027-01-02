@@ -74,7 +74,7 @@
             "price": { "type": "decimal", "nullable": true },
             "money": { "type": "decimal", "nullable": true },
             "plan_no": { "type": "varchar", "nullable": true },
-            "plan_xh": { "type": "", "nullable": true },
+            "plan_xh": { "type": "int", "nullable": true },
             "status": { "type": "varchar", "nullable": true },
             "custom2": { "type": "varchar", "nullable": true },
             "custom4": { "type": "varchar", "nullable": true }
@@ -87,7 +87,7 @@
             "record": { "type": "int", "nullable": false },
             "client_no": { "type": "varchar", "nullable": true },
             "stock_no": { "type": "varchar", "nullable": true },
-            "stock_xh": { "type": "int", "nullable": true },
+            "stock_xh": { "type": "numeric", "nullable": true },
             "accept_date": { "type": "datetime", "nullable": true },
             "item_no": { "type": "varchar", "nullable": true },
             "unit": { "type": "varchar", "nullable": true },
@@ -114,7 +114,7 @@
         "kc_mrp": {
           "strict_not_null_check": true,
           "required_columns": {
-            "id": { "type": "int", "nullable": false },
+            "id": { "type": "numeric", "nullable": false, "identity": true },
             "order_no": { "type": "varchar", "nullable": true },
             "m_item_no": { "type": "varchar", "nullable": true },
             "f_item_no": { "type": "varchar", "nullable": true },
@@ -135,8 +135,8 @@
             "flrq": { "type": "datetime", "nullable": true },
             "update_man": { "type": "varchar", "nullable": true },
             "remark": { "type": "varchar", "nullable": true },
-            "custom4": { "type": "varchar", "nullable": true },
-            "custom5": { "type": "varchar", "nullable": true },
+            "custom4": { "type": "decimal", "nullable": true },
+            "custom5": { "type": "decimal", "nullable": true },
             "client_no": { "type": "varchar", "nullable": true },
             "custom2": { "type": "varchar", "nullable": true },
             "status": { "type": "varchar", "nullable": true }
@@ -168,7 +168,7 @@
         "cg_plan_account": {
           "strict_not_null_check": true,
           "required_columns": {
-            "id": { "type": "int", "nullable": false },
+            "id": { "type": "numeric", "nullable": false, "identity": true },
             "plan_no": { "type": "varchar", "nullable": true },
             "item_no": { "type": "varchar", "nullable": true },
             "client_no": { "type": "varchar", "nullable": true },
@@ -210,7 +210,7 @@
         "xt_rz": {
           "strict_not_null_check": true,
           "required_columns": {
-            "xh": { "type": "int", "nullable": false },
+            "xh": { "type": "numeric", "nullable": false },
             "yhbh": { "type": "varchar", "nullable": true },
             "dlzmk": { "type": "varchar", "nullable": true },
             "dlmk": { "type": "varchar", "nullable": true },
@@ -226,8 +226,13 @@
       "tables": {
         "检验单": {
           "strict_not_null_check": true,
+          "notes": "Live NUVOSQL.dbo.检验单 contains 4 NOT NULL bit columns (ROHS保证书, 供应商属性, 停用, 厂家属性) with COLUMN_DEFAULT IS NULL that are not currently written by services/kustom_qms/qms_iqc_write_exec.ps1 INSERT.",
           "required_columns": {
             "id": { "type": "int", "nullable": false, "identity": true },
+            "ROHS保证书": { "type": "bit", "nullable": false, "notes": "live NOT NULL bit column (COLUMN_DEFAULT IS NULL); currently omitted by qms_iqc_write_exec.ps1 INSERT" },
+            "供应商属性": { "type": "bit", "nullable": false, "notes": "live NOT NULL bit column (COLUMN_DEFAULT IS NULL); currently omitted by qms_iqc_write_exec.ps1 INSERT" },
+            "停用": { "type": "bit", "nullable": false, "notes": "live NOT NULL bit column (COLUMN_DEFAULT IS NULL); currently omitted by qms_iqc_write_exec.ps1 INSERT" },
+            "厂家属性": { "type": "bit", "nullable": false, "notes": "live NOT NULL bit column (COLUMN_DEFAULT IS NULL); currently omitted by qms_iqc_write_exec.ps1 INSERT" },
             "送货序号": { "type": "nvarchar", "nullable": true },
             "送货单号": { "type": "int", "nullable": true },
             "送货日期": { "type": "datetime", "nullable": true },
@@ -302,14 +307,14 @@
             "轻缺陷": { "type": "nvarchar", "nullable": true },
             "审核": { "type": "bit", "nullable": true },
             "审核人": { "type": "nvarchar", "nullable": true },
-            "车间意见": { "type": "", "nullable": true },
-            "车间签字": { "type": "", "nullable": true },
+            "车间意见": { "type": "nvarchar", "nullable": true },
+            "车间签字": { "type": "nvarchar", "nullable": true },
             "cr": { "type": "nvarchar", "nullable": true },
             "maj": { "type": "nvarchar", "nullable": true },
             "min": { "type": "nvarchar", "nullable": true },
             "已入库": { "type": "bit", "nullable": true },
-            "入库签单": { "type": "", "nullable": true },
-            "签单日期": { "type": "", "nullable": true },
+            "入库签单": { "type": "nvarchar", "nullable": true },
+            "签单日期": { "type": "datetime", "nullable": true },
             "抽检": { "type": "int", "nullable": true },
             "全检": { "type": "int", "nullable": true },
             "电性能": { "type": "int", "nullable": true },
@@ -470,10 +475,10 @@
             "物料名称": { "type": "nvarchar", "nullable": true },
             "型号规格": { "type": "nvarchar", "nullable": true },
             "分类": { "type": "nvarchar", "nullable": true },
-            "计划用料": { "type": "", "nullable": true },
+            "计划用料": { "type": "nvarchar", "nullable": true },
             "计划员": { "type": "nvarchar", "nullable": true },
-            "到货数量": { "type": "", "nullable": true },
-            "检验日期": { "type": "", "nullable": true },
+            "到货数量": { "type": "nvarchar", "nullable": true },
+            "检验日期": { "type": "datetime", "nullable": true },
             "检验结果": { "type": "nvarchar", "nullable": true },
             "RoHS结论": { "type": "nvarchar", "nullable": true },
             "上线意见": { "type": "nvarchar", "nullable": true },

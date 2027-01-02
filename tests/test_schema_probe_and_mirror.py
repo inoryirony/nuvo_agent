@@ -132,6 +132,15 @@ def test_schema_contract_contains_all_required_tables_and_calibrated_types() -> 
     assert erp_tables["kc_ddjh"]["required_columns"]["order_no"]["max_len"] == 20
     assert erp_tables["kc_account_master"]["required_columns"]["id"]["type"] == "varchar"
     assert erp_tables["kc_account_detail"]["required_columns"]["id"]["type"] == "varchar"
+    assert erp_tables["kc_account_detail"]["required_columns"]["plan_xh"]["type"] == "int"
+    assert erp_tables["cg_accept_account"]["required_columns"]["stock_xh"]["type"] == "numeric"
+    assert erp_tables["kc_mrp"]["required_columns"]["id"]["type"] == "numeric"
+    assert erp_tables["kc_mrp"]["required_columns"]["id"]["identity"] is True
+    assert erp_tables["kc_mrp"]["required_columns"]["custom4"]["type"] == "decimal"
+    assert erp_tables["kc_mrp"]["required_columns"]["custom5"]["type"] == "decimal"
+    assert erp_tables["cg_plan_account"]["required_columns"]["id"]["type"] == "numeric"
+    assert erp_tables["cg_plan_account"]["required_columns"]["id"]["identity"] is True
+    assert erp_tables["xt_rz"]["required_columns"]["xh"]["type"] == "numeric"
     assert erp_tables["xt_yhqx"]["required_columns"]["qx"]["type"] == "int"
     assert qms_tables["检验单"]["required_columns"]["送货序号"]["type"] == "nvarchar"
     assert qms_tables["检验单"]["required_columns"]["送货单号"]["type"] == "int"
@@ -141,16 +150,37 @@ def test_schema_contract_contains_all_required_tables_and_calibrated_types() -> 
     assert qms_tables["检验单"]["required_columns"]["检验"]["type"] == "nvarchar"
     assert qms_tables["检验单"]["required_columns"]["抽检数"]["type"] == "decimal"
     assert qms_tables["检验单"]["required_columns"]["缺陷数"]["type"] == "decimal"
+    for live_bit_col in ("ROHS保证书", "供应商属性", "停用", "厂家属性"):
+        bit_spec = qms_tables["检验单"]["required_columns"][live_bit_col]
+        assert bit_spec["type"] == "bit"
+        assert bit_spec["nullable"] is False
+        assert not bit_spec.get("identity")
+        assert bit_spec.get("notes")
     assert qms_tables["综合评定记录"]["required_columns"]["数量"]["type"] == "int"
     assert qms_tables["综合评定记录"]["required_columns"]["合格数"]["type"] == "int"
     assert qms_tables["综合评定记录"]["required_columns"]["不合格数"]["type"] == "int"
     assert qms_tables["QA检验单"]["required_columns"]["抽样数轻"]["type"] == "nvarchar"
     assert qms_tables["QA检验单"]["required_columns"]["致命缺陷"]["type"] == "nvarchar"
+    assert qms_tables["QA检验单"]["required_columns"]["车间意见"]["type"] == "nvarchar"
+    assert qms_tables["QA检验单"]["required_columns"]["车间签字"]["type"] == "nvarchar"
+    assert qms_tables["QA检验单"]["required_columns"]["入库签单"]["type"] == "nvarchar"
+    assert qms_tables["QA检验单"]["required_columns"]["签单日期"]["type"] == "datetime"
     assert "过程ID" in qms_tables["过程失效"]["required_columns"]
     assert "id" not in qms_tables["过程失效"]["required_columns"]
     assert "ID" in qms_tables["试用跟踪记录"]["required_columns"]
     assert "跟踪单号" in qms_tables["试用跟踪记录"]["required_columns"]
+    assert qms_tables["试用跟踪记录"]["required_columns"]["计划用料"]["type"] == "nvarchar"
+    assert qms_tables["试用跟踪记录"]["required_columns"]["到货数量"]["type"] == "nvarchar"
+    assert qms_tables["试用跟踪记录"]["required_columns"]["检验日期"]["type"] == "datetime"
     assert qms_tables["试用跟踪记录"]["required_columns"]["不良数"]["type"] == "smallint"
+
+    # Every column in calibrated schema_contract.json must declare a concrete live SQL type
+    for target_name in ("erp", "qms"):
+        for tbl_name, tbl_spec in contract["targets"][target_name]["tables"].items():
+            for col_name, col_spec in tbl_spec["required_columns"].items():
+                assert str(col_spec.get("type") or "").strip(), (
+                    f"{target_name}.{tbl_name}.{col_name} must declare a non-empty SQL type"
+                )
 
 
 def test_probe_sql_passes_both_qms_and_erp_readonly_validators() -> None:
@@ -854,7 +884,12 @@ def _extract_ps1_insert_specs(ps1_path: Path) -> dict[str, tuple[list[tuple[str,
 
 
 def test_schema_contract_matches_ps1_insert_columns_and_types() -> None:
-    """Static cross-check: schema_contract.json must 100% cover real PS1 INSERT columns & SqlDbTypes."""
+    """Static cross-check: schema_contract.json must 100% cover real PS1 INSERT columns & SqlDbTypes.
+
+    Live NOT NULL table columns verified from INFORMATION_SCHEMA (e.g. identity PKs like
+    `序号`/`id` and `检验单`'s 4 live NOT NULL `bit` columns) are permitted in the contract
+    even when not present in the PS1 INSERT column list, while phantom columns remain forbidden.
+    """
     contract = load_schema_contract(DEFAULT_CONTRACT_PATH)
     qms_tables = contract["targets"]["qms"]["tables"]
 
@@ -862,7 +897,10 @@ def test_schema_contract_matches_ps1_insert_columns_and_types() -> None:
         (REPO_ROOT / "adapters" / "qms" / "qms_qa_exec.ps1", {"QA检验单": {"序号"}}),
         (
             REPO_ROOT / "services" / "kustom_qms" / "qms_iqc_write_exec.ps1",
-            {"检验单": {"id"}, "综合评定记录": set()},
+            {
+                "检验单": {"id", "ROHS保证书", "供应商属性", "停用", "厂家属性"},
+                "综合评定记录": set(),
+            },
         ),
         (
             REPO_ROOT / "adapters" / "qms" / "qms_patrol_exec.ps1",
@@ -875,7 +913,7 @@ def test_schema_contract_matches_ps1_insert_columns_and_types() -> None:
         assert set(parsed.keys()) == set(expected_tables.keys()), (
             f"unexpected INSERT tables parsed from {ps1_path.name}: {set(parsed.keys())}"
         )
-        for table_name, allowed_extra in expected_tables.items():
+        for table_name, allowed_live_not_null in expected_tables.items():
             col_val_pairs, param_types = parsed[table_name]
             insert_cols = {col for col, _val in col_val_pairs}
             assert insert_cols, f"no INSERT columns parsed for {table_name}"
@@ -885,8 +923,14 @@ def test_schema_contract_matches_ps1_insert_columns_and_types() -> None:
             missing = insert_cols - contract_cols
             assert not missing, f"{table_name} missing INSERT columns in schema_contract.json: {sorted(missing)}"
 
-            phantom = contract_cols - insert_cols - allowed_extra
+            extra_cols = contract_cols - insert_cols
+            # Extra non-INSERT columns must be both live-verified and explicitly nullable=False
+            phantom = extra_cols - allowed_live_not_null
             assert not phantom, f"{table_name} has non-INSERT phantom columns in schema_contract.json: {sorted(phantom)}"
+            for col in sorted(extra_cols):
+                assert contract_spec[col].get("nullable") is False, (
+                    f"{table_name}.{col} is not in PS1 INSERT and must be a live nullable=False column"
+                )
 
             # Cross-check SqlDbType compatibility for every directly bound @param in INSERT VALUES
             for col, val_expr in col_val_pairs:
@@ -977,12 +1021,28 @@ def test_probe_cli_exit_codes_and_utf8_stdio(
         ["--mode", "check", "--target", "both", "--qms-config", str(ro_cfg_file), "--json"]
     )
     assert rc_ok == 0
-    payload_ok = json.loads(capsys.readouterr().out)
+    raw_ok = capsys.readouterr().out
+    assert raw_ok.isascii(), "--json output must default to ASCII-safe JSON for Win11 GBK subprocess callers"
+    payload_ok = json.loads(raw_ok)
     assert payload_ok["ok"] is True
+
+    # Verify QMS Chinese table/column names remain ASCII-safe in --json failure reports
+    drop_mirror_column(db_path, "检验单", "送货序号")
+    rc_qms_fail = probe_mod.main(
+        ["--mode", "check", "--target", "qms", "--qms-config", str(ro_cfg_file), "--json"]
+    )
+    assert rc_qms_fail == 1
+    raw_qms_fail = capsys.readouterr().out
+    assert raw_qms_fail.isascii()
+    payload_qms_fail = json.loads(raw_qms_fail)
+    assert payload_qms_fail["ok"] is False
+    assert payload_qms_fail["targets"]["qms"]["missing_columns"] == {"检验单": ["送货序号"]}
 
     drop_mirror_column(db_path, "xt_rz", "dlzmk")
     rc_fail = probe_mod.main(["--mode", "check", "--target", "erp", "--json"])
     assert rc_fail == 1
-    payload_fail = json.loads(capsys.readouterr().out)
+    raw_fail = capsys.readouterr().out
+    assert raw_fail.isascii()
+    payload_fail = json.loads(raw_fail)
     assert payload_fail["ok"] is False
     assert payload_fail["targets"]["erp"]["missing_columns"] == {"xt_rz": ["dlzmk"]}
