@@ -1,29 +1,38 @@
 #!/usr/bin/env python3
-"""Pure-stdlib Pulsar `kind: exec` adapter for DeepSeek web search and fetch.
+"""Pure-stdlib Pulsar `kind: exec` adapter for public web search and direct URL fetch.
 
-Migrated from `extensions/web_search_tool.ts`:
-- `web_search`: POST `https://api.deepseek.com/v1/tools/search`
-- `web_fetch`:  POST `https://api.deepseek.com/v1/tools/fetch`
+Tools:
+- `web_search`: POST `https://api.deepseek.com/v1/tools/search` (requires `DEEPSEEK_API_KEY`).
+- `web_fetch`:  Direct public HTTP/HTTPS GET with stdlib HTMLParser extraction
+  (NO `DEEPSEEK_API_KEY` required; completely decoupled from `web_search`).
 
 Security:
-- Reads `DEEPSEEK_API_KEY` from environment and redacts it from all errors/logs.
-- Enforces SSRF protection on target URLs and every redirect hop (`127.0.0.0/8`,
-  `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `0/8`, `::1`,
-  `fc00::/7`, `fe80::/10`, IPv4-mapped IPv6, `localhost`, `.local`, `.internal`,
-  plus DNS-resolved private/local addresses).
+- `DEEPSEEK_API_KEY` is used only by `web_search` and redacted from all errors/logs.
+- Enforces fail-closed SSRF protection on target URLs and every redirect hop (max 5 hops):
+  blocks private/loopback/link-local/CGNAT/reserved/multicast/unspecified IPv4 & IPv6,
+  IPv4-mapped IPv6, 6to4 (`2002::/16`), Teredo (`2001::/32`), `localhost`, `.local`,
+  `.internal`, `.localhost`, and fails closed on DNS resolution errors (`socket.gaierror`).
+- Sends zero authentication headers on `web_fetch` and strips auth/cookie headers on redirect.
+- Bounds both raw wire bytes and decompressed gzip/deflate bytes to 4 MiB.
 """
 
 from __future__ import annotations
 
+import codecs
+import contextvars
+import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +46,6 @@ SERVICE_NAME = "web_search"
 LOCK_NAME = "web_search"
 
 DEFAULT_SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
-DEFAULT_FETCH_URL = "https://api.deepseek.com/v1/tools/fetch"
 _SEARCH_TIMEOUT_SEC = 20.0
 _FETCH_TIMEOUT_SEC = 25.0
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -51,15 +59,102 @@ _BLOCKED_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
     ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("::/128"),
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fec0::/10"),
 )
 _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
 _BLOCKED_SUFFIXES = (".local", ".internal", ".localhost")
 _DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CHARSET_HEADER_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._\-]+)", re.IGNORECASE)
+_META_CHARSET_RE = re.compile(
+    rb"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9._\-]+)",
+    re.IGNORECASE,
+)
+_UNSAFE_TEXT_CODECS = frozenset(
+    {
+        "idna",
+        "punycode",
+        "rot-13",
+        "base64",
+        "base64-codec",
+        "hex",
+        "hex-codec",
+        "bz2",
+        "bz2-codec",
+        "zlib",
+        "zlib-codec",
+        "uu",
+        "uu-codec",
+        "quopri",
+        "quopri-codec",
+        "raw-unicode-escape",
+        "unicode-escape",
+    }
+)
+_DIRECT_FETCH_HEADERS: dict[str, str] = {
+    "User-Agent": "NuVo-WebFetch/1.0 (+public-read-only)",
+    "Accept": "text/html, application/xhtml+xml, text/plain, application/json, text/markdown;q=0.9, */*;q=0.5",
+    "Accept-Encoding": "gzip, deflate",
+}
+_LAST_VALIDATED_IPS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "_LAST_VALIDATED_IPS", default=None
+)
+_PASSTHROUGH_MIME_TYPES = frozenset(
+    {
+        "text/plain",
+        "application/json",
+        "text/markdown",
+        "text/x-markdown",
+        "text/csv",
+        "application/xml",
+        "text/xml",
+    }
+)
+_HTML_MIME_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_SKIP_HTML_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+_BLOCK_HTML_TAGS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "td",
+        "th",
+        "tr",
+        "ul",
+    }
+)
 
 
 def _get_api_key() -> str:
@@ -82,8 +177,15 @@ def _strip_service_prefix(raw: Any) -> str:
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_blocked_ip(ip.ipv4_mapped)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_blocked_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if _is_blocked_ip(server_ip) or _is_blocked_ip(client_ip):
+                return True
     if (
         ip.is_private
         or ip.is_loopback
@@ -91,6 +193,7 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or not ip.is_global
     ):
         return True
     return any(ip in net for net in _BLOCKED_NETWORKS if ip.version == net.version)
@@ -110,11 +213,15 @@ def _try_parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
 
 
 def _resolve_host_ips(host: str, port: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    """Resolve hostname to IPs, failing closed on any DNS/socket error or empty result."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return ips
+    except (socket.gaierror, OSError) as exc:
+        raise AdapterError(
+            "DNS_RESOLUTION_FAILED",
+            f"安全限制：无法解析主机名（{host}），已按 fail-closed 拒绝请求（{type(exc).__name__}）。",
+        ) from exc
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
         sockaddr = info[4]
         raw_ip = str(sockaddr[0]).split("%", 1)[0]
@@ -122,19 +229,38 @@ def _resolve_host_ips(host: str, port: int) -> list[ipaddress.IPv4Address | ipad
             ips.append(ipaddress.ip_address(raw_ip))
         except ValueError:
             continue
+    if not ips:
+        raise AdapterError(
+            "DNS_RESOLUTION_FAILED",
+            f"安全限制：主机名（{host}）未解析出有效 IP 地址，已按 fail-closed 拒绝请求。",
+        )
     return ips
 
 
-def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
-    """Validate URL scheme, hostname, literal IP, and DNS targets against SSRF rules."""
-    url = str(raw_url or "").strip()
+def _validate_public_url_with_ips(raw_url: str, *, resolve_dns: bool = True) -> tuple[str, list[str]]:
+    """Validate URL syntax, control chars, credentials, scheme, hostname, literal IP, and DNS targets."""
+    raw = str(raw_url or "")
+    if _CTRL_CHAR_RE.search(raw):
+        raise AdapterError("INVALID_URL", "无效 URL：包含非法控制字符。")
+    url = raw.strip()
     if not url:
         raise AdapterError("INVALID_URL", "无效 URL：不能为空。")
-    parsed = urllib.parse.urlsplit(url)
-    scheme = parsed.scheme.lower()
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        raw_host = parsed.hostname or ""
+        explicit_port = parsed.port
+        has_userinfo = parsed.username is not None or parsed.password is not None
+    except ValueError as exc:
+        raise AdapterError("INVALID_URL", f"无效 URL 语法或端口：{exc}") from exc
+
     if scheme not in ("http", "https"):
         raise AdapterError("INVALID_SCHEME", f"仅支持 http/https 协议，已拒绝：{scheme or '(empty)'}")
-    raw_host = parsed.hostname or ""
+    if has_userinfo:
+        raise AdapterError("INVALID_URL", "无效 URL：禁止包含用户名或密码。")
+    if explicit_port is not None and not (1 <= explicit_port <= 65535):
+        raise AdapterError("INVALID_URL", f"无效 URL 端口：{explicit_port}")
+
     host = raw_host.strip().lower().strip("[]").rstrip(".")
     if not host:
         raise AdapterError("INVALID_URL", f"无效 URL（缺少主机名）：{url}")
@@ -147,25 +273,170 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     if literal_ip is not None:
         if _is_blocked_ip(literal_ip):
             raise AdapterError("SSRF_BLOCKED", f"安全限制：禁止抓取本机或内网地址（{raw_host}）。")
-        return url
+        return url, [str(literal_ip)]
 
     if resolve_dns:
-        port = parsed.port or (443 if scheme == "https" else 80)
-        for resolved in _resolve_host_ips(host_no_zone, port):
+        port = explicit_port or (443 if scheme == "https" else 80)
+        resolved_ips = _resolve_host_ips(host_no_zone, port)
+        for resolved in resolved_ips:
             if _is_blocked_ip(resolved):
                 raise AdapterError("SSRF_BLOCKED", f"安全限制：禁止抓取本机或内网地址（{raw_host}）。")
+        return url, [str(ip) for ip in resolved_ips]
+    return url, []
+
+
+def validate_public_url(raw_url: str, *, resolve_dns: bool = True) -> str:
+    """Validate URL scheme, hostname, literal IP, and DNS targets against SSRF rules."""
+    url, ips = _validate_public_url_with_ips(raw_url, resolve_dns=resolve_dns)
+    _LAST_VALIDATED_IPS.set(ips)
     return url
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Re-validate every redirect destination for SSRF and strip Authorization cross-origin."""
+def _host_port_key(url: str) -> tuple[str, int]:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").strip().lower().strip("[]").rstrip(".").split("%", 1)[0]
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise AdapterError("INVALID_URL", f"无效 URL 语法或端口：{exc}") from exc
+    return host, port
 
-    def __init__(self, *, resolve_dns: bool = True, max_redirects: int = _MAX_REDIRECTS) -> None:
+
+def _validate_and_pin_url(
+    raw_url: str,
+    pinned_map: dict[tuple[str, int], str],
+    *,
+    resolve_dns: bool = True,
+) -> str:
+    """Validate URL via `validate_public_url` and pin its resolved IP into *pinned_map* (anti-DNS-rebinding)."""
+    token = _LAST_VALIDATED_IPS.set(None)
+    try:
+        safe_url = validate_public_url(raw_url, resolve_dns=resolve_dns)
+        resolved = _LAST_VALIDATED_IPS.get()
+    finally:
+        _LAST_VALIDATED_IPS.reset(token)
+
+    host, port = _host_port_key(safe_url)
+    if resolved:
+        pinned_map[(host, port)] = resolved[0]
+    else:
+        literal = _try_parse_literal_ip(host)
+        if literal is not None:
+            pinned_map[(host, port)] = str(literal)
+        elif resolve_dns:
+            ips = _resolve_host_ips(host, port)
+            for ip in ips:
+                if _is_blocked_ip(ip):
+                    raise AdapterError("SSRF_BLOCKED", f"安全限制：禁止抓取本机或内网地址（{host}）。")
+            pinned_map[(host, port)] = str(ips[0])
+    return safe_url
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection connecting directly to a pre-validated IP while preserving original Host header."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        target_host = self._pinned_ip or self.host
+        self.sock = socket.create_connection(
+            (target_host, self.port),
+            self.timeout,
+            getattr(self, "source_address", None),
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection connecting to a pre-validated IP while keeping original server_hostname for SNI & cert check."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str | None = None,
+        context: ssl.SSLContext | None = None,
+        **kwargs: Any,
+    ) -> None:
+        ssl_ctx = context or ssl.create_default_context()
+        super().__init__(host, port=port, context=ssl_ctx, **kwargs)
+        self._pinned_ip = pinned_ip
+        self._ssl_ctx = ssl_ctx
+
+    def connect(self) -> None:
+        target_host = self._pinned_ip or self.host
+        raw_sock = socket.create_connection(
+            (target_host, self.port),
+            self.timeout,
+            getattr(self, "source_address", None),
+        )
+        self.sock = self._ssl_ctx.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_map: dict[tuple[str, int], str]) -> None:
+        super().__init__()
+        self._pinned_map = pinned_map
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        host_key = _host_port_key(req.full_url)
+        pinned_ip = self._pinned_map.get(host_key)
+        if not pinned_ip:
+            raise AdapterError("SSRF_BLOCKED", f"安全限制：拒绝未通过公网 IP 校验的连接（{host_key[0]}）。")
+
+        def _factory(host: str, **kwargs: Any) -> _PinnedHTTPConnection:
+            return _PinnedHTTPConnection(host, pinned_ip=pinned_ip, **kwargs)
+
+        return self.do_open(_factory, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_map: dict[tuple[str, int], str]) -> None:
+        ssl_ctx = ssl.create_default_context()
+        super().__init__(context=ssl_ctx)
+        self._pinned_map = pinned_map
+        self._ssl_ctx = ssl_ctx
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        host_key = _host_port_key(req.full_url)
+        pinned_ip = self._pinned_map.get(host_key)
+        if not pinned_ip:
+            raise AdapterError("SSRF_BLOCKED", f"安全限制：拒绝未通过公网 IP 校验的连接（{host_key[0]}）。")
+
+        def _factory(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(host, pinned_ip=pinned_ip, **kwargs)
+
+        return self.do_open(_factory, req, context=self._ssl_ctx)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect hop against SSRF rules, pin hop IP, and never forward auth headers."""
+
+    def __init__(
+        self,
+        *,
+        resolve_dns: bool = True,
+        max_redirects: int = _MAX_REDIRECTS,
+        pinned_map: dict[tuple[str, int], str] | None = None,
+    ) -> None:
+        super().__init__()
         self._resolve_dns = resolve_dns
         self._max_redirects = max_redirects
+        self._pinned_map = pinned_map
         self._count = 0
+        self.final_url = ""
 
-    def redirect_request(
+    def redirect_request(  # type: ignore[override]
         self,
         req: urllib.request.Request,
         fp: Any,
@@ -177,22 +448,70 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._count += 1
         if self._count > self._max_redirects:
             raise AdapterError("TOO_MANY_REDIRECTS", f"重定向次数超过上限（{self._max_redirects}）。")
-        target = urllib.parse.urljoin(req.full_url, newurl)
-        validate_public_url(target, resolve_dns=self._resolve_dns)
-        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        target = urllib.parse.urljoin(req.full_url, str(newurl or "").strip())
+        if self._pinned_map is not None:
+            safe_target = _validate_and_pin_url(target, self._pinned_map, resolve_dns=self._resolve_dns)
+        else:
+            safe_target = validate_public_url(target, resolve_dns=self._resolve_dns)
+        self.final_url = safe_target
+        new_req = super().redirect_request(req, fp, code, msg, headers, safe_target)
         if new_req is None:
             return None
-        orig_parts = urllib.parse.urlsplit(req.full_url)
-        new_parts = urllib.parse.urlsplit(target)
-        if (orig_parts.scheme.lower(), orig_parts.netloc.lower()) != (
-            new_parts.scheme.lower(),
-            new_parts.netloc.lower(),
-        ):
-            new_req.remove_header("Authorization")
+        for hdr in ("Authorization", "Proxy-Authorization", "Cookie"):
+            new_req.remove_header(hdr)
         return new_req
 
 
-def _read_bounded_text(resp: Any, max_bytes: int = _MAX_RESPONSE_BYTES) -> str:
+def _build_minimal_fetch_opener(
+    pinned_map: dict[tuple[str, int], str],
+    redirect_handler: _SafeRedirectHandler,
+) -> urllib.request.OpenerDirector:
+    """Construct a minimal OpenerDirector without FTP/File/Data handlers and with proxies disabled."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        urllib.request.UnknownHandler(),
+        _PinnedHTTPHandler(pinned_map),
+        _PinnedHTTPSHandler(pinned_map),
+        urllib.request.HTTPDefaultErrorHandler(),
+        redirect_handler,
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _decompress_bounded(raw: bytes, encoding: str, max_bytes: int) -> bytes:
+    enc = encoding.strip().lower()
+    if not enc or enc == "identity":
+        return raw
+    if enc in ("gzip", "x-gzip"):
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = decomp.decompress(raw, max_bytes + 1)
+        if len(out) > max_bytes or decomp.unconsumed_tail:
+            raise AdapterError("RESPONSE_TOO_LARGE", f"解压后响应超过大小上限（{max_bytes} bytes）。")
+        tail = decomp.flush(max_bytes - len(out) + 1)
+        if len(out) + len(tail) > max_bytes:
+            raise AdapterError("RESPONSE_TOO_LARGE", f"解压后响应超过大小上限（{max_bytes} bytes）。")
+        return out + tail
+    if enc == "deflate":
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decomp = zlib.decompressobj(wbits)
+                out = decomp.decompress(raw, max_bytes + 1)
+                if len(out) > max_bytes or decomp.unconsumed_tail:
+                    raise AdapterError("RESPONSE_TOO_LARGE", f"解压后响应超过大小上限（{max_bytes} bytes）。")
+                tail = decomp.flush(max_bytes - len(out) + 1)
+                if len(out) + len(tail) > max_bytes:
+                    raise AdapterError("RESPONSE_TOO_LARGE", f"解压后响应超过大小上限（{max_bytes} bytes）。")
+                return out + tail
+            except zlib.error:
+                continue
+        raise AdapterError("INVALID_RESPONSE", "网页 deflate 内容解压失败。")
+    return raw
+
+
+def _read_bounded_bytes(resp: Any, max_bytes: int = _MAX_RESPONSE_BYTES) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -203,7 +522,148 @@ def _read_bounded_text(resp: Any, max_bytes: int = _MAX_RESPONSE_BYTES) -> str:
         if total > max_bytes:
             raise AdapterError("RESPONSE_TOO_LARGE", f"响应超过大小上限（{max_bytes} bytes）。")
         chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+    raw = b"".join(chunks)
+    headers = getattr(resp, "headers", None)
+    content_encoding = str(headers.get("Content-Encoding") or "") if headers is not None else ""
+    if content_encoding:
+        # Handle comma-separated encodings in reverse application order.
+        for enc in reversed([part.strip() for part in content_encoding.split(",") if part.strip()]):
+            try:
+                raw = _decompress_bounded(raw, enc, max_bytes)
+            except zlib.error as exc:
+                raise AdapterError("INVALID_RESPONSE", f"网页压缩内容解压失败：{exc}") from exc
+    return raw
+
+
+def _read_bounded_text(resp: Any, max_bytes: int = _MAX_RESPONSE_BYTES) -> str:
+    return _read_bounded_bytes(resp, max_bytes=max_bytes).decode("utf-8", errors="replace")
+
+
+def _is_safe_text_codec(enc: str) -> str | None:
+    norm_raw = enc.strip().lower().replace("_", "-")
+    if not norm_raw or norm_raw in _UNSAFE_TEXT_CODECS:
+        return None
+    try:
+        info = codecs.lookup(enc)
+    except LookupError:
+        return None
+    if not getattr(info, "_is_text_encoding", True):
+        return None
+    norm_name = info.name.strip().lower().replace("_", "-")
+    if norm_name in _UNSAFE_TEXT_CODECS:
+        return None
+    return info.name
+
+
+def _decode_bytes(raw: bytes, content_type: str) -> str:
+    candidates: list[str] = []
+    m_hdr = _CHARSET_HEADER_RE.search(content_type or "")
+    if m_hdr:
+        candidates.append(m_hdr.group(1).strip())
+    m_meta = _META_CHARSET_RE.search(raw[:4096])
+    if m_meta:
+        meta_enc = m_meta.group(1).decode("ascii", errors="ignore").strip()
+        if meta_enc:
+            candidates.append(meta_enc)
+    for fallback in ("utf-8", "gb18030"):
+        if fallback not in [c.lower() for c in candidates]:
+            candidates.append(fallback)
+    for enc in candidates:
+        safe_enc = _is_safe_text_codec(enc)
+        if not safe_enc:
+            continue
+        try:
+            return raw.decode(safe_enc)
+        except (LookupError, UnicodeError, TypeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """Stdlib HTML-to-text extractor: captures `<title>`, strips `<script>/<style>/<noscript>`."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self._body_parts: list[str] = []
+
+    def set_cdata_mode(self, elem: str, *, escapable: bool = False) -> None:
+        if self._in_title:
+            return
+        if escapable:
+            super().set_cdata_mode(elem, escapable=escapable)
+        else:
+            super().set_cdata_mode(elem)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        _ = attrs
+        t = tag.lower()
+        if t == "body":
+            self._in_title = False
+            self._skip_stack.clear()
+            self._body_parts.append("\n")
+            return
+        if self._in_title:
+            return
+        if self._skip_stack:
+            if t in _SKIP_HTML_TAGS:
+                self._skip_stack.append(t)
+            return
+        if t in _SKIP_HTML_TAGS:
+            self._skip_stack.append(t)
+            return
+        if t == "title":
+            self._in_title = True
+        elif t in _BLOCK_HTML_TAGS:
+            self._body_parts.append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        _ = attrs
+        if not self._skip_stack and not self._in_title and tag.lower() in _BLOCK_HTML_TAGS:
+            self._body_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("title", "head"):
+            self._in_title = False
+            self._skip_stack.clear()
+            return
+        if self._skip_stack:
+            if t in self._skip_stack:
+                while self._skip_stack:
+                    if self._skip_stack.pop() == t:
+                        break
+            return
+        if t in _BLOCK_HTML_TAGS:
+            self._body_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_stack:
+            return
+        if self._in_title:
+            self._title_parts.append(data)
+        else:
+            self._body_parts.append(data)
+
+    def extract(self) -> tuple[str, str]:
+        title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+        raw_body = "".join(self._body_parts)
+        lines: list[str] = []
+        for ln in raw_body.splitlines():
+            cleaned = re.sub(r"[ \t\r\f\v]+", " ", ln).strip()
+            if cleaned:
+                lines.append(cleaned)
+        body = "\n".join(lines)
+        return title, body
+
+
+def _extract_html_text(html_text: str) -> tuple[str, str]:
+    parser = _HTMLTextExtractor()
+    parser.feed(html_text)
+    parser.close()
+    return parser.extract()
 
 
 def _post_deepseek_json(
@@ -238,16 +698,67 @@ def _post_deepseek_json(
     except AdapterError:
         raise
     except urllib.error.HTTPError as exc:
-        raw = ""
         try:
             raw = exc.read(4096).decode("utf-8", errors="replace")
-        except Exception:
-            pass
+        except (OSError, ValueError):
+            raw = ""
         safe_raw = _redact_secret(raw, api_key)[:300]
         return int(exc.code), safe_raw, endpoint
+    except http.client.HTTPException as exc:
+        safe_msg = _redact_secret(f"{type(exc).__name__}: {exc}", api_key)[:300]
+        raise AdapterError("FETCH_FAILED", f"联网请求 HTTP 协议异常：{safe_msg}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         safe_msg = _redact_secret(f"{type(exc).__name__}: {exc}", api_key)[:300]
         raise AdapterError("UPSTREAM_ERROR", f"联网请求异常：{safe_msg}") from exc
+
+
+def _fetch_public_url(
+    url: str,
+    *,
+    timeout_sec: float = _FETCH_TIMEOUT_SEC,
+    pinned_map: dict[tuple[str, int], str] | None = None,
+) -> tuple[int, bytes, str, str]:
+    """Directly fetch a public HTTP/HTTPS URL with IP pinning, disabled proxies, and per-hop SSRF validation."""
+    if pinned_map is None:
+        pinned_map = {}
+        safe_url = _validate_and_pin_url(url, pinned_map, resolve_dns=True)
+    else:
+        safe_url = url
+    req = urllib.request.Request(
+        safe_url,
+        headers=dict(_DIRECT_FETCH_HEADERS),
+        method="GET",
+    )
+    redirect_handler = _SafeRedirectHandler(
+        resolve_dns=True,
+        max_redirects=_MAX_REDIRECTS,
+        pinned_map=pinned_map,
+    )
+    opener = _build_minimal_fetch_opener(pinned_map, redirect_handler)
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            final_url = str(resp.geturl() or redirect_handler.final_url or safe_url)
+            if final_url != safe_url and final_url != redirect_handler.final_url:
+                _validate_and_pin_url(final_url, pinned_map, resolve_dns=True)
+            raw = _read_bounded_bytes(resp, max_bytes=_MAX_RESPONSE_BYTES)
+            headers = getattr(resp, "headers", None)
+            content_type = str(headers.get("Content-Type") or "") if headers is not None else ""
+            status = int(getattr(resp, "status", 200) or 200)
+            return status, raw, content_type, final_url
+    except AdapterError:
+        raise
+    except urllib.error.HTTPError as exc:
+        try:
+            snippet = exc.read(1024).decode("utf-8", errors="replace")[:300]
+        except (OSError, ValueError):
+            snippet = ""
+        raise AdapterError("FETCH_HTTP_ERROR", f"网页抓取失败（HTTP {exc.code}）：{snippet}") from exc
+    except http.client.HTTPException as exc:
+        raise AdapterError("FETCH_FAILED", f"网页抓取 HTTP 协议异常：{type(exc).__name__}: {exc}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, AdapterError):
+            raise exc.reason from exc
+        raise AdapterError("UPSTREAM_ERROR", f"网页抓取异常：{type(exc).__name__}: {exc}") from exc
 
 
 def _format_date(raw: Any) -> str:
@@ -260,10 +771,6 @@ def _format_date(raw: Any) -> str:
 
 def _search_endpoint() -> str:
     return str(os.environ.get("DEEPSEEK_SEARCH_URL") or DEFAULT_SEARCH_URL).strip() or DEFAULT_SEARCH_URL
-
-
-def _fetch_endpoint() -> str:
-    return str(os.environ.get("DEEPSEEK_FETCH_URL") or DEFAULT_FETCH_URL).strip() or DEFAULT_FETCH_URL
 
 
 def _handle_web_search(params: dict[str, Any]) -> dict[str, Any]:
@@ -346,10 +853,8 @@ def _handle_web_search(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_web_fetch(params: dict[str, Any]) -> dict[str, Any]:
-    api_key = _get_api_key()
-    if not api_key:
-        raise AdapterError("CONFIG_ERROR", "web_fetch 不可用：未配置 DEEPSEEK_API_KEY。")
-    safe_url = validate_public_url(str(params.get("url") or ""), resolve_dns=True)
+    pinned_map: dict[tuple[str, int], str] = {}
+    safe_url = _validate_and_pin_url(str(params.get("url") or ""), pinned_map, resolve_dns=True)
 
     raw_max = params.get("max_chars", 12_000)
     if isinstance(raw_max, bool):
@@ -361,44 +866,57 @@ def _handle_web_fetch(params: dict[str, Any]) -> dict[str, Any]:
             max_chars = 12_000
     max_chars = max(500, min(30_000, max_chars))
 
-    status, text, _ = _post_deepseek_json(
-        _fetch_endpoint(),
-        {"url": safe_url},
-        api_key=api_key,
+    status, raw_bytes, content_type, final_url = _fetch_public_url(
+        safe_url,
         timeout_sec=_FETCH_TIMEOUT_SEC,
-        validate_redirects=True,
+        pinned_map=pinned_map,
     )
     if status >= 400:
-        raise AdapterError("FETCH_HTTP_ERROR", f"网页抓取失败（HTTP {status}）：{_redact_secret(text, api_key)[:300]}")
+        raise AdapterError("FETCH_HTTP_ERROR", f"网页抓取失败（HTTP {status}）。")
 
-    content = text
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            final_url = parsed.get("final_url") or parsed.get("url")
-            if isinstance(final_url, str) and final_url.strip():
-                validate_public_url(final_url.strip(), resolve_dns=True)
-            if isinstance(parsed.get("content"), str):
-                content = parsed["content"]
-    except ValueError:
-        pass
-    content = content.strip()
+    mime_type = content_type.split(";", 1)[0].strip().lower()
+    if mime_type and mime_type not in _HTML_MIME_TYPES and mime_type not in _PASSTHROUGH_MIME_TYPES:
+        if not mime_type.startswith("text/"):
+            raise AdapterError(
+                "UNSUPPORTED_CONTENT_TYPE",
+                f"不支持直接提取正文的内容类型：{mime_type}（仅支持 HTML/纯文本/JSON/Markdown）。",
+            )
+
+    decoded = _decode_bytes(raw_bytes, content_type)
+    title = ""
+    if mime_type in _PASSTHROUGH_MIME_TYPES:
+        content = decoded.strip()
+    elif mime_type in _HTML_MIME_TYPES or (not mime_type and "<html" in decoded[:1024].lower()):
+        title, body = _extract_html_text(decoded)
+        content = f"# {title}\n\n{body}".strip() if title and body else (title or body)
+    else:
+        content = decoded.strip()
+
     if not content:
-        return {"ok": True, "url": safe_url, "truncated": False, "text": "网页返回内容为空。"}
+        return {
+            "ok": True,
+            "url": final_url,
+            "title": title,
+            "content_type": mime_type or "text/plain",
+            "truncated": False,
+            "text": "网页返回内容为空。",
+        }
     truncated = len(content) > max_chars
     if truncated:
         total_len = len(content)
         content = f"{content[:max_chars]}\n\n[正文已截断，总长 {total_len} 字符]"
     return {
         "ok": True,
-        "url": safe_url,
+        "url": final_url,
+        "title": title,
+        "content_type": mime_type or "text/plain",
         "truncated": truncated,
-        "text": _redact_secret(content, api_key),
+        "text": content,
     }
 
 
 def describe_tools() -> dict[str, Any]:
-    """Return tool schemas matching `extensions/web_search_tool.ts`."""
+    """Return tool schemas for `web_search` and keyless direct `web_fetch`."""
     return {
         "tools": [
             {
@@ -426,13 +944,16 @@ def describe_tools() -> dict[str, Any]:
             {
                 "name": "web_fetch",
                 "lock": LOCK_NAME,
-                "description": "使用 DeepSeek Fetch 接口读取指定公开网页的正文内容（仅支持公网 http/https URL）。",
+                "description": (
+                    "直接抓取指定公开网页并提取结构化正文（无需 API Key，仅支持公网 http/https URL，"
+                    "逐跳防 SSRF，自动提取 HTML 标题/正文并透传 text/plain、application/json、text/markdown）。"
+                ),
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": False,
                     "required": ["url"],
                     "properties": {
-                        "url": {"type": "string", "description": "要读取正文的公开网页 URL（仅支持 http/https）"},
+                        "url": {"type": "string", "description": "要读取正文的公开网页 URL（仅支持公网 http/https）"},
                         "max_chars": {"type": "integer", "description": "最多返回字符数，默认 12000，最大 30000"},
                     },
                 },

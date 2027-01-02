@@ -2,18 +2,23 @@
 """Thin MCP adapter for per-lane sandboxed Python execution & read-only file listing.
 
 Exposes two `kind: exec` tools under service ``sandbox`` (lock ``lane_python``):
-  - ``lane_python``: delegates OS-level isolation to ``packages.common.os_sandbox.run_sandboxed_python``.
-  - ``lane_list_files``: pure read-only, symlink-safe listing of ``<lane_dir>/{inbox,exports,artifacts,tmp}``.
+  - ``lane_python``: delegates to Pulsar ``packages.common.lane_sandbox.run_lane_python``
+    (and ``packages.common.os_sandbox.run_sandboxed_python``) when available, with a
+    fail-closed ``--no-pulsar`` standalone fallback.
+  - ``lane_list_files``: pure read-only, symlink-safe listing of
+    ``<lane_dir>/{inbox,exports,artifacts,tmp}``, reusing Pulsar ``list_lane_files``
+    when available.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,11 +28,11 @@ if _REPO_ROOT not in sys.path:
 
 from adapters._pilot_env import DEFAULT_PILOT_ENV_PATH  # noqa: E402
 from adapters._tool_compat import (  # noqa: E402
-    is_owner_caller,
+    is_owner_caller as _compat_is_owner_caller,
     is_reparse_or_symlink,
-    validate_lane_dir,
+    validate_lane_dir as _compat_validate_lane_dir,
 )
-from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
+from adapters._two_phase import AdapterError, run_exec_cli as _compat_run_exec_cli  # noqa: E402
 
 SERVICE_NAME = "sandbox"
 LOCK_NAME = "lane_python"
@@ -44,6 +49,7 @@ _MAX_MAX_OUTPUT_BYTES = 65_536
 _MAX_CODE_BYTES = 256 * 1024
 
 _LIST_AREAS: tuple[str, ...] = ("inbox", "exports", "artifacts", "tmp")
+_PULSAR_LIST_AREAS: frozenset[str] = frozenset(("inbox", "artifacts", "exports"))
 _VALID_SUBDIRS: frozenset[str] = frozenset(("all", *_LIST_AREAS))
 _DEFAULT_MAX_ENTRIES = 100
 _MAX_ENTRIES_CAP = 300
@@ -70,33 +76,93 @@ def _strip_prefix(raw: Any) -> str:
     return name
 
 
+def _attach_pulsar_candidates() -> None:
+    candidates: list[Path] = []
+    for env_key in ("PULSAR_REPO_DIR", "PULSAR_REPO"):
+        env_dir = os.environ.get(env_key, "").strip()
+        if env_dir:
+            candidates.append(Path(env_dir).expanduser())
+    candidates.append(Path(__file__).resolve().parents[3] / "pulsar")
+    for cand in candidates:
+        if (cand / "packages" / "common" / "os_sandbox.py").is_file():
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+
+
+def _load_pulsar_exec_cli() -> Any | None:
+    try:
+        from packages.common import exec_cli
+
+        return exec_cli
+    except ImportError:
+        _attach_pulsar_candidates()
+        try:
+            from packages.common import exec_cli
+
+            return exec_cli
+        except ImportError:
+            return None
+
+
+def _load_pulsar_lane_sandbox() -> Any | None:
+    try:
+        from packages.common import lane_sandbox
+
+        return lane_sandbox
+    except ImportError:
+        _attach_pulsar_candidates()
+        try:
+            from packages.common import lane_sandbox
+
+            return lane_sandbox
+        except ImportError:
+            return None
+
+
 def _load_os_sandbox() -> Any:
     try:
         from packages.common import os_sandbox
 
         return os_sandbox
     except ImportError:
-        candidates: list[Path] = []
-        for env_key in ("PULSAR_REPO_DIR", "PULSAR_REPO"):
-            env_dir = os.environ.get(env_key, "").strip()
-            if env_dir:
-                candidates.append(Path(env_dir).expanduser())
-        candidates.append(Path(__file__).resolve().parents[3] / "pulsar")
-        for cand in candidates:
-            if (cand / "packages" / "common" / "os_sandbox.py").is_file():
-                cand_str = str(cand)
-                if cand_str not in sys.path:
-                    sys.path.insert(0, cand_str)
-                try:
-                    from packages.common import os_sandbox
+        _attach_pulsar_candidates()
+        try:
+            from packages.common import os_sandbox
 
-                    return os_sandbox
-                except ImportError:
-                    continue
+            return os_sandbox
+        except ImportError:
+            pass
         raise AdapterError(
             "OS_SANDBOX_UNAVAILABLE",
             "无法导入 packages.common.os_sandbox（请确认 PULSAR_REPO_DIR 或同级 ../pulsar 存在），已按 fail-closed 拒绝执行。",
         ) from None
+
+
+def is_owner_caller(caller: Mapping[str, Any] | None) -> bool:
+    """Identify host owner, delegating to Pulsar ``exec_cli.is_owner_caller`` when available."""
+    if not isinstance(caller, Mapping):
+        return False
+    exec_cli = _load_pulsar_exec_cli()
+    if exec_cli is not None and exec_cli.is_owner_caller(caller):
+        return True
+    if _compat_is_owner_caller(caller):
+        return True
+    if str(caller.get("role") or "").strip().lower() == "owner":
+        return True
+    roles = caller.get("roles")
+    if isinstance(roles, (list, tuple, set, frozenset)):
+        return any(str(role).strip().lower() == "owner" for role in roles)
+    return False
+
+
+def lane_id_for_path(path: Path) -> str:
+    """Return a deterministic lane ID, delegating to Pulsar ``lane_sandbox.lane_id_for_path`` when available."""
+    lane_sandbox = _load_pulsar_lane_sandbox()
+    if lane_sandbox is not None and hasattr(lane_sandbox, "lane_id_for_path"):
+        return str(lane_sandbox.lane_id_for_path(path))
+    canonical = os.path.normcase(str(path.expanduser().resolve()))
+    return "lane-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
 def _clamp_int(raw: Any, *, default: int, minimum: int, maximum: int, name: str) -> int:
@@ -140,17 +206,16 @@ def _collect_runtime_protected_roots(os_sandbox_mod: Any | None = None) -> tuple
             p = Path(raw)
         except TypeError:
             return
-        for cand in (p,):
-            if cand not in seen:
-                seen.add(cand)
-                roots.append(cand)
-            try:
-                rp = cand.resolve()
-            except OSError:
-                continue
-            if rp not in seen:
-                seen.add(rp)
-                roots.append(rp)
+        if p not in seen:
+            seen.add(p)
+            roots.append(p)
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp not in seen:
+            seen.add(rp)
+            roots.append(rp)
 
     for raw in (sys.executable, sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
         _push(raw)
@@ -265,7 +330,7 @@ def _snapshot_files(root: Path) -> dict[str, tuple[int, int]]:
 
 def _resolve_lane_dir(caller: dict[str, Any], *, allow_owner_temp: bool) -> tuple[Path, bool]:
     is_owner = is_owner_caller(caller)
-    lane_dir, lane_err = validate_lane_dir(caller.get("lane_dir"))
+    lane_dir, lane_err = _compat_validate_lane_dir(caller.get("lane_dir"))
     if lane_err:
         raise AdapterError("FORBIDDEN_PATH", f"非法的 lane_dir：{lane_err}")
     if lane_dir is None:
@@ -274,7 +339,36 @@ def _resolve_lane_dir(caller: dict[str, Any], *, allow_owner_temp: bool) -> tupl
             owner_dir.mkdir(parents=True, exist_ok=True)
             return owner_dir.resolve(), True
         raise AdapterError("LANE_REQUIRED", "调用缺少合法 lane_dir，拒绝执行沙箱操作。")
+    exec_cli = _load_pulsar_exec_cli()
+    if exec_cli is not None and hasattr(exec_cli, "validate_lane_dir"):
+        try:
+            lane_dir = exec_cli.validate_lane_dir(lane_dir, require_exists=False)
+        except exec_cli.AdapterError as exc:
+            raise AdapterError("FORBIDDEN_PATH", f"非法的 lane_dir：{exc.message}") from None
+    else:
+        home = Path.home().expanduser().resolve()
+        if home == lane_dir or home.is_relative_to(lane_dir):
+            raise AdapterError("FORBIDDEN_PATH", f"非法的 lane_dir：不能为 $HOME 或其祖先目录（{lane_dir}）")
     return lane_dir.resolve(), is_owner
+
+
+def _validate_lane_bucket(lane_dir: Path, name: str, *, create: bool = False) -> Path:
+    bucket = lane_dir / name
+    if is_reparse_or_symlink(bucket):
+        raise AdapterError("FORBIDDEN_PATH", f"lane 子目录不能是符号链接或重解析点：{name}")
+    if bucket.exists() and not bucket.is_dir():
+        raise AdapterError("FORBIDDEN_PATH", f"lane 子目录不是目录：{name}")
+    try:
+        resolved = bucket.resolve()
+    except OSError as exc:
+        raise AdapterError("FORBIDDEN_PATH", f"无法解析 lane 子目录 {name}：{exc}") from exc
+    if not resolved.is_relative_to(lane_dir):
+        raise AdapterError("FORBIDDEN_PATH", f"lane 子目录存在符号链接或越界逃逸：{name}")
+    if create:
+        bucket.mkdir(parents=True, exist_ok=True)
+        if is_reparse_or_symlink(bucket) or not bucket.resolve().is_relative_to(lane_dir):
+            raise AdapterError("FORBIDDEN_PATH", f"lane 子目录创建后越界逃逸：{name}")
+    return bucket
 
 
 def _handle_lane_python(params: dict[str, Any], caller: dict[str, Any]) -> dict[str, Any]:
@@ -304,36 +398,12 @@ def _handle_lane_python(params: dict[str, Any], caller: dict[str, Any]) -> dict[
     )
 
     lane_dir, is_owner = _resolve_lane_dir(caller, allow_owner_temp=True)
-    exports_dir = lane_dir / "exports"
-    tmp_dir = lane_dir / "tmp"
-    inbox_dir = lane_dir / "inbox"
-    artifacts_dir = lane_dir / "artifacts"
-    for d in (exports_dir, tmp_dir):
-        if is_reparse_or_symlink(d):
-            raise AdapterError("FORBIDDEN_PATH", f"lane 子目录不能是符号链接或重解析点：{d.name}")
-        d.mkdir(parents=True, exist_ok=True)
-    for d in (inbox_dir, artifacts_dir):
-        if is_reparse_or_symlink(d):
-            raise AdapterError("FORBIDDEN_PATH", f"lane 子目录不能是符号链接或重解析点：{d.name}")
+    exports_dir = _validate_lane_bucket(lane_dir, "exports", create=True)
+    tmp_dir = _validate_lane_bucket(lane_dir, "tmp", create=True)
+    inbox_dir = _validate_lane_bucket(lane_dir, "inbox", create=False)
+    artifacts_dir = _validate_lane_bucket(lane_dir, "artifacts", create=False)
 
     os_sandbox = _load_os_sandbox()
-    cwd_dir = tmp_dir if cwd_choice == "tmp" else (inbox_dir if cwd_choice == "inbox" and inbox_dir.is_dir() else exports_dir)
-    read_paths = tuple(p.resolve() for p in (inbox_dir, artifacts_dir) if p.is_dir())
-    write_paths = (tmp_dir.resolve(), exports_dir.resolve())
-    deny_read_paths = _collect_deny_read_paths(lane_dir, os_sandbox_mod=os_sandbox)
-    allow_unisolated = os.environ.get(_ALLOW_UNISOLATED_ENV, "").strip().lower() in ("1", "true", "yes")
-    allow_fallback = is_owner or allow_unisolated
-    spec = os_sandbox.SandboxSpec(
-        lane_id=str(caller.get("lane_id") or lane_dir),
-        workspace_dir=cwd_dir.resolve(),
-        read_paths=read_paths,
-        write_paths=write_paths,
-        deny_read_paths=deny_read_paths,
-        allow_network=False,
-        timeout_sec=float(timeout_sec),
-        max_output_bytes=max_output_bytes,
-        require_os_isolation=not is_owner,
-    )
     extra_env = {
         "LANE_DIR": str(lane_dir),
         "LANE_EXPORTS": str(exports_dir.resolve()),
@@ -342,9 +412,68 @@ def _handle_lane_python(params: dict[str, Any], caller: dict[str, Any]) -> dict[
         "LANE_ARTIFACTS": str(artifacts_dir.resolve()) if artifacts_dir.exists() else str(artifacts_dir),
     }
 
+    allow_unisolated = os.environ.get(_ALLOW_UNISOLATED_ENV, "").strip().lower() in ("1", "true", "yes")
+    lane_sandbox = _load_pulsar_lane_sandbox()
+    exec_cli = _load_pulsar_exec_cli()
+
+    # Delegate standard non-owner execution directly to Pulsar's shared lane_sandbox.run_lane_python
+    # (uses read_paths=(inbox, artifacts) never lane_root, require_os_isolation=True, allow_fallback=False).
+    if lane_sandbox is not None and not is_owner and cwd_choice == "exports" and not allow_unisolated:
+        cfg = lane_sandbox.LanePythonConfig(
+            python_exe=sys.executable,
+            timeout_sec=float(timeout_sec),
+            max_output_bytes=max_output_bytes,
+            allow_network=False,
+            extra_env=extra_env,
+        )
+        try:
+            res = lane_sandbox.run_lane_python(code, caller, lane_dir=lane_dir, config=cfg)
+        except Exception as exc:
+            if exec_cli is not None and isinstance(exc, exec_cli.AdapterError):
+                raise AdapterError(exc.code, exc.message, details=exc.details) from None
+            if isinstance(exc, os_sandbox.SandboxUnavailableError):
+                raise AdapterError(exc.code, str(exc)) from None
+            raise
+        rc = int(res.get("returncode", -1))
+        return {
+            "ok": bool(res.get("ok")),
+            "returncode": rc,
+            "rc": rc,
+            "stdout": str(res.get("stdout") or ""),
+            "stderr": str(res.get("stderr") or ""),
+            "backend": str(res.get("backend") or ""),
+            "os_isolated": bool(res.get("os_isolated")),
+            "job_attached": bool(res.get("job_attached", res.get("backend") == "win32_appcontainer_job")),
+            "timed_out": bool(res.get("timed_out")),
+            "truncated": bool(res.get("truncated")),
+            "created_files": list(res.get("created_files") or []),
+            "lane_dir": str(lane_dir),
+            "lane_id": str(res.get("lane_id") or lane_id_for_path(lane_dir)),
+        }
+
+    # Owner / custom cwd / explicit allow_unisolated / standalone fallback path.
+    # Non-owner read_paths strictly stay (inbox, artifacts) — NEVER lane_root.
+    cwd_dir = tmp_dir if cwd_choice == "tmp" else (inbox_dir if cwd_choice == "inbox" and inbox_dir.is_dir() else exports_dir)
+    read_paths = tuple(p.resolve() for p in (inbox_dir, artifacts_dir) if p.is_dir())
+    write_paths = (tmp_dir.resolve(), exports_dir.resolve())
+    deny_read_paths = _collect_deny_read_paths(lane_dir, os_sandbox_mod=os_sandbox)
+    allow_fallback = is_owner or allow_unisolated
+    resolved_lane_id = lane_id_for_path(lane_dir)
+    spec = os_sandbox.SandboxSpec(
+        lane_id=resolved_lane_id,
+        workspace_dir=cwd_dir.resolve(),
+        read_paths=read_paths,
+        write_paths=write_paths,
+        deny_read_paths=deny_read_paths,
+        allow_network=False,
+        timeout_sec=float(timeout_sec),
+        max_output_bytes=max_output_bytes,
+        require_os_isolation=not allow_fallback,
+    )
+
     before = _snapshot_files(exports_dir)
     try:
-        res = os_sandbox.run_sandboxed_python(
+        res_obj = os_sandbox.run_sandboxed_python(
             code,
             python_exe=sys.executable,
             spec=spec,
@@ -355,20 +484,112 @@ def _handle_lane_python(params: dict[str, Any], caller: dict[str, Any]) -> dict[
         raise AdapterError(exc.code, str(exc)) from None
     after = _snapshot_files(exports_dir)
     created_files = sorted(p for p, meta in after.items() if before.get(p) != meta)
+    rc = int(res_obj.returncode)
 
     return {
-        "ok": (res.returncode == 0) and (not res.timed_out),
-        "returncode": res.returncode,
-        "stdout": res.stdout,
-        "stderr": res.stderr,
-        "backend": res.backend,
-        "os_isolated": res.os_isolated,
-        "job_attached": res.job_attached,
-        "timed_out": res.timed_out,
-        "truncated": res.truncated,
+        "ok": (rc == 0) and (not res_obj.timed_out),
+        "returncode": rc,
+        "rc": rc,
+        "stdout": res_obj.stdout,
+        "stderr": res_obj.stderr,
+        "backend": res_obj.backend,
+        "os_isolated": res_obj.os_isolated,
+        "job_attached": res_obj.job_attached,
+        "timed_out": res_obj.timed_out,
+        "truncated": res_obj.truncated,
         "created_files": created_files,
         "lane_dir": str(lane_dir),
+        "lane_id": resolved_lane_id,
     }
+
+
+def _count_skipped_symlinks(lane_dir: Path, area_root: Path, max_depth: int) -> int:
+    skipped = 0
+    stack: list[tuple[Path, int]] = [(area_root.resolve(), 1)]
+    while stack:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == ".sandbox_tmp":
+                continue
+            ep = Path(entry.path)
+            if is_reparse_or_symlink(ep):
+                skipped += 1
+                continue
+            try:
+                rp = ep.resolve()
+            except OSError:
+                skipped += 1
+                continue
+            if not rp.is_relative_to(lane_dir):
+                skipped += 1
+                continue
+            if entry.is_dir(follow_symlinks=False) and depth < max_depth:
+                stack.append((rp, depth + 1))
+    return skipped
+
+
+def _scan_area_standalone(
+    lane_dir: Path,
+    area: str,
+    area_root: Path,
+    *,
+    max_depth: int,
+    remaining: int,
+) -> tuple[list[dict[str, Any]], bool, int]:
+    items: list[dict[str, Any]] = []
+    truncated = False
+    skipped_symlinks = 0
+    stack: list[tuple[Path, int]] = [(area_root.resolve(), 1)]
+    while stack and not truncated:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        subdirs_next: list[tuple[Path, int]] = []
+        for entry in entries:
+            if entry.name == ".sandbox_tmp":
+                continue
+            ep = Path(entry.path)
+            if is_reparse_or_symlink(ep):
+                skipped_symlinks += 1
+                continue
+            try:
+                rp = ep.resolve()
+            except OSError:
+                skipped_symlinks += 1
+                continue
+            if not rp.is_relative_to(lane_dir):
+                skipped_symlinks += 1
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if depth < max_depth:
+                    subdirs_next.append((rp, depth + 1))
+            elif entry.is_file(follow_symlinks=False):
+                if len(items) >= remaining:
+                    truncated = True
+                    break
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                items.append(
+                    {
+                        "rel_path": rp.relative_to(lane_dir).as_posix(),
+                        "area": area,
+                        "size_bytes": int(st.st_size),
+                        "mtime": int(st.st_mtime),
+                    }
+                )
+        for nxt in reversed(subdirs_next):
+            stack.append(nxt)
+    return items, truncated, skipped_symlinks
 
 
 def _handle_lane_list_files(params: dict[str, Any], caller: dict[str, Any]) -> dict[str, Any]:
@@ -392,70 +613,111 @@ def _handle_lane_list_files(params: dict[str, Any], caller: dict[str, Any]) -> d
 
     lane_dir, _ = _resolve_lane_dir(caller, allow_owner_temp=False)
     areas = _LIST_AREAS if subdir == "all" else (subdir,)
+    validated_roots: dict[str, Path] = {}
+    for area in areas:
+        area_root = _validate_lane_bucket(lane_dir, area, create=False)
+        if area_root.is_dir():
+            validated_roots[area] = area_root
+
     files: list[dict[str, Any]] = []
     truncated = False
     skipped_symlinks = 0
 
-    for area in areas:
-        area_root = lane_dir / area
-        if is_reparse_or_symlink(area_root):
-            raise AdapterError("FORBIDDEN_PATH", f"lane 子目录存在符号链接或越界逃逸：{area}")
-        if not area_root.exists():
-            continue
-        if not area_root.resolve().is_relative_to(lane_dir):
-            raise AdapterError("FORBIDDEN_PATH", f"lane 子目录存在符号链接或越界逃逸：{area}")
-        if not area_root.is_dir():
-            continue
+    lane_sandbox = _load_pulsar_lane_sandbox()
+    exec_cli = _load_pulsar_exec_cli()
+    pulsar_areas = [a for a in areas if a in _PULSAR_LIST_AREAS and a in validated_roots]
 
-        stack: list[tuple[Path, int]] = [(area_root.resolve(), 1)]
-        while stack and not truncated:
-            cur_dir, depth = stack.pop()
+    if subdir == "all" and lane_sandbox is not None and pulsar_areas:
+        # Delegate canonical multi-bucket inbox/artifacts/exports listing to Pulsar lane_sandbox.list_lane_files.
+        # Single-bucket requests (`subdir != "all"`) scan only that bucket directly so >1000 files in inbox
+        # can never crowd out exports/artifacts.
+        try:
+            listed = lane_sandbox.list_lane_files(
+                caller,
+                lane_dir=lane_dir,
+                include_exports=("exports" in pulsar_areas),
+                max_files=max(max_entries * 8, 1000),
+            )
+        except Exception as exc:
+            if exec_cli is not None and isinstance(exc, exec_cli.AdapterError):
+                raise AdapterError("FORBIDDEN_PATH", exc.message) from None
+            raise
+        if listed.get("truncated"):
+            truncated = True
+        by_area: dict[str, list[dict[str, Any]]] = {a: [] for a in pulsar_areas}
+        for item in listed.get("files") or []:
+            bucket = str(item.get("bucket") or "")
+            if bucket not in by_area:
+                continue
+            inner_rel = str(item.get("rel_path") or "")
+            parts = [p for p in inner_rel.split("/") if p]
+            if not parts or ".sandbox_tmp" in parts:
+                continue
+            if len(parts) > max_depth:
+                truncated = True
+                continue
+            abs_path = Path(str(item.get("path") or ""))
             try:
-                with os.scandir(cur_dir) as it:
-                    entries = sorted(it, key=lambda e: e.name)
+                st = abs_path.stat(follow_symlinks=False)
             except OSError:
                 continue
-            subdirs_next: list[tuple[Path, int]] = []
-            for entry in entries:
-                if entry.name == ".sandbox_tmp":
-                    continue
-                ep = Path(entry.path)
-                if is_reparse_or_symlink(ep):
-                    skipped_symlinks += 1
-                    continue
-                try:
-                    rp = ep.resolve()
-                except OSError:
-                    skipped_symlinks += 1
-                    continue
-                if not rp.is_relative_to(lane_dir):
-                    skipped_symlinks += 1
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if depth < max_depth:
-                        subdirs_next.append((rp, depth + 1))
-                elif entry.is_file(follow_symlinks=False):
+            by_area[bucket].append(
+                {
+                    "rel_path": f"{bucket}/{inner_rel}",
+                    "area": bucket,
+                    "size_bytes": int(item.get("size", st.st_size)),
+                    "mtime": int(st.st_mtime),
+                }
+            )
+        hit_entry_limit = False
+        for area in areas:
+            if area not in validated_roots:
+                continue
+            if area in by_area:
+                skipped_symlinks += _count_skipped_symlinks(lane_dir, validated_roots[area], max_depth)
+                for row in by_area[area]:
                     if len(files) >= max_entries:
                         truncated = True
+                        hit_entry_limit = True
                         break
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    files.append(
-                        {
-                            "rel_path": rp.relative_to(lane_dir).as_posix(),
-                            "area": area,
-                            "size_bytes": int(st.st_size),
-                            "mtime": int(st.st_mtime),
-                        }
-                    )
-            for nxt in reversed(subdirs_next):
-                stack.append(nxt)
+                    files.append(row)
+                if hit_entry_limit:
+                    break
+            else:
+                batch, hit_limit, sk = _scan_area_standalone(
+                    lane_dir,
+                    area,
+                    validated_roots[area],
+                    max_depth=max_depth,
+                    remaining=max_entries - len(files),
+                )
+                files.extend(batch)
+                skipped_symlinks += sk
+                if hit_limit:
+                    truncated = True
+                    hit_entry_limit = True
+                    break
+    else:
+        for area in areas:
+            if area not in validated_roots:
+                continue
+            batch, hit_limit, sk = _scan_area_standalone(
+                lane_dir,
+                area,
+                validated_roots[area],
+                max_depth=max_depth,
+                remaining=max_entries - len(files),
+            )
+            files.extend(batch)
+            skipped_symlinks += sk
+            if hit_limit:
+                truncated = True
+                break
 
     return {
         "ok": True,
         "lane_dir": str(lane_dir),
+        "lane_id": lane_id_for_path(lane_dir),
         "subdir": subdir,
         "count": len(files),
         "truncated": truncated,
@@ -556,7 +818,16 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    return run_exec_cli(describe_tools, handle_request, error_cls=(AdapterError,))
+    exec_cli = _load_pulsar_exec_cli()
+    if exec_cli is not None and hasattr(exec_cli, "run_exec_cli"):
+        def _dispatch(action: str, arguments: dict[str, Any], caller: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return handle_request({"action": action, "arguments": arguments, "caller": caller})
+            except AdapterError as exc:
+                raise exec_cli.AdapterError(exc.code, exc.message, details=exc.details) from None
+
+        return int(exec_cli.run_exec_cli(describe_tools, _dispatch))
+    return _compat_run_exec_cli(describe_tools, handle_request, error_cls=(AdapterError,))
 
 
 if __name__ == "__main__":

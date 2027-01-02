@@ -283,20 +283,68 @@ export class CoreError extends Error {
   }
 }
 
+export function parseTomlAdminToken(text) {
+  let section = '';
+  let permToken = '';
+  let permissionsToken = '';
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const sec = line.match(/^\[([^\]]+)\]/);
+    if (sec) {
+      section = sec[1].trim();
+      continue;
+    }
+    if (section !== 'perm' && section !== 'permissions') continue;
+    const m = line.match(/^admin_token\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))/);
+    if (m) {
+      const tok = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      if (section === 'perm' && tok && !permToken) permToken = tok;
+      else if (section === 'permissions' && tok && !permissionsToken) permissionsToken = tok;
+    }
+  }
+  return permToken || permissionsToken;
+}
+
+export function loadAdminToken() {
+  const envTok = String(process.env.ENG_PERM_ADMIN_TOKEN || '').trim();
+  if (envTok) return envTok;
+  const home = process.env.ENGRAM_ERP_HOME || HERE;
+  for (const fname of ['engram.local.toml', 'engram.toml']) {
+    try {
+      const raw = readFileSync(join(home, fname), 'utf8').replace(/^\uFEFF/, '');
+      const tok = parseTomlAdminToken(raw);
+      if (tok) return tok;
+    } catch { /* try next candidate */ }
+  }
+  return '';
+}
+
 export async function api(method, path, body, timeoutMs = 8000) {
+  const pathStr = String(path || '');
+  if (!pathStr.startsWith('/') || pathStr.includes('..') || pathStr.includes('://')) {
+    throw new CoreError(`invalid api path: ${pathStr}`, 0, null);
+  }
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const r = await fetch(CORE + path, {
+    const headers = {};
+    if (body) headers['content-type'] = 'application/json';
+    if (pathStr.startsWith('/admin/')) {
+      const adminToken = loadAdminToken();
+      if (adminToken) headers['X-Admin-Token'] = adminToken;
+    }
+    const r = await fetch(CORE + pathStr, {
       method,
+      redirect: 'error',
       signal: ac.signal,
-      headers: body ? { 'content-type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length ? headers : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
     const text = await r.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    if (!r.ok) throw new CoreError(`${method} ${path.split('?')[0]} -> ${r.status}`, r.status, data);
+    if (!r.ok) throw new CoreError(`${method} ${pathStr.split('?')[0]} -> ${r.status}`, r.status, data);
     return data;
   } finally {
     clearTimeout(timer);

@@ -536,11 +536,15 @@ def _s04_context_budget_and_deferral(pulsar_repo: Path | None) -> str:
         assert "OA_SECRET" in _render_prompts(p, "dws", {}, unlocked_locks={"erp", "oa_voucher"})
     cfg = json.loads((REPO_ROOT / "config" / "tool-gateway.example.json").read_text(encoding="utf-8"))
     svcs = cfg.get("services") or {}
+    direct_svcs = sorted(k for k, v in svcs.items() if v.get("exposure") == "direct")
     deferred_groups = sorted({v.get("group") for v in svcs.values() if v.get("exposure") == "deferred" and v.get("group")})
-    assert len(deferred_groups) >= 8, f"too few deferred groups in example config: {deferred_groups}"
-    assert svcs["erp"].get("direct_tools") == ["erp_query", "erp_kit_check"]
-    assert svcs["qms"].get("direct_tools") == ["qms_query"]
-    return f"prompt_gating=ok services={len(svcs)} deferred_groups={len(deferred_groups)}"
+    assert direct_svcs == ["audio_transcribe", "deliver_file", "engram_memory", "sandbox", "web_search"], (
+        f"unexpected direct foundation services: {direct_svcs}"
+    )
+    assert len(deferred_groups) == 10, f"expected 10 deferred domain groups, got: {deferred_groups}"
+    assert not svcs["erp"].get("direct_tools") and svcs["erp"].get("group") == "erp"
+    assert not svcs["qms"].get("direct_tools") and svcs["qms"].get("group") == "qms"
+    return f"prompt_gating=ok services={len(svcs)} direct={len(direct_svcs)} deferred_groups={len(deferred_groups)}"
 
 
 def _s05_half_a4_invoice_stamp_bake() -> str:
@@ -777,9 +781,8 @@ def _run_sandbox_suite(
                     "kind": "exec",
                     "lock": "erp_read",
                     "exposure": "deferred",
-                    "direct_tools": ["erp_query", "erp_kit_check"],
-                    "group": "erp_write",
-                    "group_summary": "ERP 写入与草稿（沙箱）",
+                    "group": "erp",
+                    "group_summary": "ERP 查询与写入草稿（沙箱）",
                     "command": [sys.executable, "-X", "utf8", str(REPO_ROOT / "adapters" / "erp" / "erp_service.py")],
                     "cwd": str(REPO_ROOT),
                     "discover": True,
@@ -789,9 +792,8 @@ def _run_sandbox_suite(
                     "kind": "exec",
                     "lock": "qms",
                     "exposure": "deferred",
-                    "direct_tools": ["qms_query"],
-                    "group": "qms_write",
-                    "group_summary": "QMS 写入与检验草稿（沙箱）",
+                    "group": "qms",
+                    "group_summary": "QMS 查询与检验草稿（沙箱）",
                     "command": [sys.executable, "-X", "utf8", str(REPO_ROOT / "adapters" / "qms" / "qms_service.py")],
                     "cwd": str(REPO_ROOT),
                     "discover": True,

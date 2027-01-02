@@ -31,7 +31,11 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from adapters._export_deliver import build_safe_subprocess_env, parse_caller_identity  # noqa: E402
-from adapters._tool_compat import is_reparse_or_symlink  # noqa: E402
+from adapters._tool_compat import (  # noqa: E402
+    is_owner_caller,
+    is_reparse_or_symlink,
+    validate_lane_dir,
+)
 from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
 from adapters.docs import printer_route  # noqa: E402
 
@@ -244,8 +248,6 @@ def _split_dir_list(raw: str) -> list[str]:
 
 
 def _allowed_roots(caller: dict[str, Any]) -> list[Path]:
-    from adapters._tool_compat import is_owner_caller, validate_lane_dir
-
     owner = is_owner_caller(caller)
     raw_roots: list[str] = []
     lane_path, lane_err = validate_lane_dir(caller.get("lane_dir"))
@@ -526,13 +528,39 @@ def _parse_optional_int(value: Any, *, field_name: str, minimum: int = 1, maximu
     return value
 
 
+_NON_OWNER_REDACTED_KEYS = frozenset(
+    {"sumatra_exe", "hkcu_connections", "DWS_PRINT_SCRIPT", "command", "searched"}
+)
+
+
+def _sanitize_host_paths(payload: dict[str, Any], caller: dict[str, Any]) -> dict[str, Any]:
+    """Strip host-local binary/registry/script paths for non-owner callers."""
+    if is_owner_caller(caller):
+        return payload
+    cleaned: dict[str, Any] = {}
+    for k, v in payload.items():
+        if k in _NON_OWNER_REDACTED_KEYS:
+            continue
+        if k == "printers" and isinstance(v, list):
+            cleaned[k] = [
+                {ik: iv for ik, iv in item.items() if ik not in _NON_OWNER_REDACTED_KEYS}
+                if isinstance(item, dict)
+                else item
+                for item in v
+            ]
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
 def handle_printers(
     _args: dict[str, Any],
-    _caller: dict[str, Any],
+    caller: dict[str, Any],
     *,
     ps_runner: PsRunner | None = None,
 ) -> dict[str, Any]:
-    return _run_ps("list", [], timeout_s=90.0, ps_runner=ps_runner)
+    res = _run_ps("list", [], timeout_s=90.0, ps_runner=ps_runner)
+    return _sanitize_host_paths(res, caller)
 
 
 def _validate_safe_arg(raw_value: Any, *, field_name: str) -> str:
@@ -633,7 +661,7 @@ def handle_print_file(
         action="print",
     )
     if route_err is not None:
-        return route_err
+        return _sanitize_host_paths(route_err, caller)
 
     contact_id = _extract_contact_id(caller)
     roles = _extract_roles(caller)
@@ -705,18 +733,18 @@ def handle_print_file(
                 formatted["printer_mismatch"] = True
             if norm_meta is not None:
                 formatted.update(norm_meta)
-            return formatted
+            return _sanitize_host_paths(formatted, caller)
     elif pre_route and pre_route.get("ok"):
         formatted = printer_route.format_print_receipt(receipt, pre_route)
         if norm_meta is not None:
             formatted.update(norm_meta)
-        return formatted
+        return _sanitize_host_paths(formatted, caller)
 
     if route_warnings:
         receipt["route_warning"] = "；".join(route_warnings)
     if norm_meta is not None:
         receipt.update(norm_meta)
-    return receipt
+    return _sanitize_host_paths(receipt, caller)
 
 
 def handle_print_status(
@@ -734,7 +762,7 @@ def handle_print_status(
         action="status",
     )
     if route_err is not None:
-        return route_err
+        return _sanitize_host_paths(route_err, caller)
 
     target_printer = (
         str(pre_route["printer"])
@@ -746,7 +774,7 @@ def handle_print_status(
         ps_args.extend(["-JobId", str(job_id)])
     if target_printer:
         ps_args.extend(["-Printer", target_printer])
-    return _run_ps("status", ps_args, timeout_s=60.0, ps_runner=ps_runner)
+    return _sanitize_host_paths(_run_ps("status", ps_args, timeout_s=60.0, ps_runner=ps_runner), caller)
 
 
 def describe_tools() -> dict[str, Any]:

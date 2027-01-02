@@ -1122,3 +1122,100 @@ def test_printer_caller_lane_inbox_containment_and_symlink_blocking(
         res = printer_service.handle_print_file({"path": bad}, sym_caller, ps_runner=never_run)
         assert res["ok"] is False
         assert res["error"] == "path_not_allowed"
+
+
+def test_printers_redacts_host_paths_for_non_owner() -> None:
+    raw_list_payload = {
+        "ok": True,
+        "action": "list",
+        "sumatra_exe": r"C:\Users\admin\AppData\Local\SumatraPDF\SumatraPDF.exe",
+        "hkcu_connections": [r"\\192.168.1.99\HP-LaserJet"],
+        "printers": [
+            {
+                "name": "前台打印机",
+                "default": True,
+                "sumatra_exe": r"C:\Tools\SumatraPDF.exe",
+                "hkcu_connections": [r"\\host\share"],
+            }
+        ],
+    }
+    fake_runner = lambda cmd, env, timeout_s: (0, json.dumps(raw_list_payload), "")  # noqa: E731
+
+    non_owner_res = printer_service.handle_printers(
+        {},
+        {"principal": "dws:100001", "speaker_role": "employee"},
+        ps_runner=fake_runner,
+    )
+    assert non_owner_res["ok"] is True
+    assert "sumatra_exe" not in non_owner_res
+    assert "hkcu_connections" not in non_owner_res
+    assert non_owner_res["printers"] == [{"name": "前台打印机", "default": True}]
+
+    owner_res = printer_service.handle_printers(
+        {},
+        {"principal": "owner", "speaker_role": "owner"},
+        ps_runner=fake_runner,
+    )
+    assert owner_res["ok"] is True
+    assert owner_res["sumatra_exe"] == raw_list_payload["sumatra_exe"]
+    assert owner_res["hkcu_connections"] == raw_list_payload["hkcu_connections"]
+
+
+def test_print_file_and_status_redact_host_paths_for_non_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_u"
+    artifacts = lane / "artifacts"
+    artifacts.mkdir(parents=True)
+    pdf = artifacts / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    fake_script = tmp_path / "print_job.ps1"
+    fake_script.write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("DWS_PRINT_SCRIPT", str(fake_script))
+    route_cfg = _write_printer_routing(tmp_path / "printer-routing.json")
+    monkeypatch.setenv("NUVO_PRINTER_ROUTING_CONFIG", str(route_cfg))
+    monkeypatch.delenv("NUVO_PRINTER_ROUTING_DISABLE", raising=False)
+
+    sensitive_payload = {
+        "ok": True,
+        "printer": "HPC01803AAD1FF",
+        "job_id": 42,
+        "command": r"C:\Tools\SumatraPDF.exe -print-to HPC01803AAD1FF D:\secret\doc.pdf",
+        "searched": [r"C:\Tools\SumatraPDF.exe"],
+        "DWS_PRINT_SCRIPT": r"D:\work\nuvo_agent\services\printing\print_job.ps1",
+        "hkcu_connections": [r"\\192.168.1.99\HPC01803AAD1FF"],
+        "sumatra_exe": r"C:\Tools\SumatraPDF.exe",
+    }
+    fake_runner = lambda cmd, env, timeout_s: (0, json.dumps(sensitive_payload), "")  # noqa: E731
+
+    non_owner = {
+        "principal": "dws:100001",
+        "channel": "dws",
+        "contact_id": "dws:100001",
+        "speaker_role": "employee",
+        "lane_dir": str(lane),
+    }
+    owner = {
+        "principal": "owner",
+        "channel": "dws",
+        "contact_id": "dws:owner_1",
+        "speaker_role": "owner",
+        "lane_dir": str(lane),
+    }
+
+    pf_non_owner = printer_service.handle_print_file({"path": str(pdf)}, non_owner, ps_runner=fake_runner)
+    ps_non_owner = printer_service.handle_print_status({"job_id": 42}, non_owner, ps_runner=fake_runner)
+    for res in (pf_non_owner, ps_non_owner):
+        assert res["ok"] is True
+        for forbidden_key in ("command", "searched", "DWS_PRINT_SCRIPT", "hkcu_connections", "sumatra_exe"):
+            assert forbidden_key not in res, f"{forbidden_key} leaked to non-owner"
+
+    pf_owner = printer_service.handle_print_file({"path": str(pdf)}, owner, ps_runner=fake_runner)
+    ps_owner = printer_service.handle_print_status({"job_id": 42}, owner, ps_runner=fake_runner)
+    for res in (pf_owner, ps_owner):
+        assert res["ok"] is True
+        assert res["command"] == sensitive_payload["command"]
+        assert res["searched"] == sensitive_payload["searched"]
+        assert res["sumatra_exe"] == sensitive_payload["sumatra_exe"]
+

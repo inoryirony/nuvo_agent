@@ -1937,3 +1937,185 @@ def test_doc_render_preview_pypdfium2_fallback_and_handle_cleanup(
         )
     assert exc_missing.value.code == "PYMUPDF_UNAVAILABLE"
     assert "pypdfium2" in exc_missing.value.message
+
+
+def test_lane_python_delegates_pulsar_and_standalone_fallback_keeps_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lanes" / "dm" / "user_delegate"
+    (lane / "inbox").mkdir(parents=True)
+    (lane / "artifacts").mkdir(parents=True)
+    (lane / "exports").mkdir(parents=True)
+    (lane / "inbox" / "in.txt").write_text("hello", encoding="utf-8")
+    (lane / "sessions").mkdir(parents=True)
+    (lane / "sessions" / "secret.txt").write_text("top-secret", encoding="utf-8")
+
+    # 1. principal=="owner" is recognized via Pulsar or fallback is_owner_caller
+    assert lane_python_service.is_owner_caller({"principal": "owner"}) is True
+    assert lane_python_service.is_owner_caller({"principal": "dws:100001"}) is False
+
+    # 2. When Pulsar lane_sandbox is available, non-owner default cwd="exports" delegates to it
+    pulsar_mod = lane_python_service._load_pulsar_lane_sandbox()
+    if pulsar_mod is not None:
+        called: list[Any] = []
+        orig_run = pulsar_mod.run_lane_python
+
+        def _spy_run(*args: Any, **kw: Any) -> dict[str, Any]:
+            called.append((args, kw))
+            return orig_run(*args, **kw)
+
+        monkeypatch.setattr(pulsar_mod, "run_lane_python", _spy_run)
+        res = lane_python_service.handle_request(
+            {
+                "action": "lane_python",
+                "caller": {"lane_dir": str(lane), "principal": "dws:100001"},
+                "arguments": {"code": "print('delegated-ok')"},
+            }
+        )
+        assert len(called) == 1
+        assert res["ok"] is True
+        assert res["rc"] == 0 and res["returncode"] == 0
+        assert "job_attached" in res
+        assert "delegated-ok" in res["stdout"]
+
+        # lane_list_files uses `subdir` and returns expected schema
+        listed = lane_python_service.handle_request(
+            {
+                "action": "lane_list_files",
+                "caller": {"lane_dir": str(lane), "principal": "dws:100001"},
+                "arguments": {"subdir": "inbox"},
+            }
+        )
+        assert listed["ok"] is True
+        assert listed["subdir"] == "inbox"
+        assert listed["count"] == 1
+        assert listed["files"][0]["rel_path"] == "inbox/in.txt"
+
+    # 3. Standalone fallback (--no-pulsar): non-owner read_paths MUST be (inbox, artifacts) and NEVER lane_root
+    monkeypatch.setattr(lane_python_service, "_load_pulsar_lane_sandbox", lambda: None)
+    captured_policies: list[Any] = []
+
+    class _FakeOSBox:
+        class SandboxUnavailableError(RuntimeError):
+            def __init__(self, code: str, message: str) -> None:
+                super().__init__(message)
+                self.code = code
+
+        class SandboxSpec:
+            def __init__(self, **kw: Any) -> None:
+                self.__dict__.update(kw)
+
+        @classmethod
+        def run_sandboxed_python(cls, _code: str, *, spec: Any, **_kw: Any) -> Any:
+            captured_policies.append(spec)
+            return type(
+                "_Res",
+                (),
+                {
+                    "returncode": 0,
+                    "stdout": "standalone-ok\n",
+                    "stderr": "",
+                    "backend": "fake-os-sandbox",
+                    "os_isolated": True,
+                    "job_attached": False,
+                    "timed_out": False,
+                    "truncated": False,
+                },
+            )()
+
+    monkeypatch.setattr(lane_python_service, "_load_os_sandbox", lambda: _FakeOSBox)
+    res_fb = lane_python_service.handle_request(
+        {
+            "action": "lane_python",
+            "caller": {"lane_dir": str(lane), "principal": "dws:100001", "lane_id": "../../spoofed-lane-id"},
+            "arguments": {"code": "print('standalone-ok')"},
+        }
+    )
+    assert res_fb["ok"] is True and res_fb["rc"] == 0 and res_fb["os_isolated"] is True
+    assert res_fb["lane_id"] == lane_python_service.lane_id_for_path(lane)
+    assert len(captured_policies) == 1
+    assert captured_policies[0].lane_id == lane_python_service.lane_id_for_path(lane)
+    rp = set(captured_policies[0].read_paths)
+    assert lane.resolve() not in rp
+    assert (lane / "inbox").resolve() in rp and (lane / "artifacts").resolve() in rp
+
+
+def test_lane_list_files_single_subdir_not_crowded_by_large_inbox_and_propagates_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane_big_inbox"
+    inbox = lane / "inbox"
+    exports = lane / "exports"
+    inbox.mkdir(parents=True)
+    exports.mkdir(parents=True)
+    for i in range(1050):
+        (inbox / f"f_{i:04d}.txt").write_text("x", encoding="utf-8")
+    (exports / "final_report.pdf").write_bytes(b"%PDF-1.4")
+    (exports / "summary.xlsx").write_bytes(b"PK")
+
+    # 1. Single-bucket subdir="exports" MUST scan exports directly and never be crowded out by >1000 inbox files
+    res_exp = lane_python_service.handle_request(
+        {
+            "action": "lane_list_files",
+            "caller": {"lane_dir": str(lane), "principal": "dws:100001"},
+            "arguments": {"subdir": "exports"},
+        }
+    )
+    assert res_exp["ok"] is True
+    assert res_exp["subdir"] == "exports"
+    assert res_exp["truncated"] is False
+    exp_rels = {item["rel_path"] for item in res_exp["files"]}
+    assert exp_rels == {"exports/final_report.pdf", "exports/summary.xlsx"}
+
+    # 2. subdir="all" MUST propagate truncated=True when Pulsar list_lane_files truncates or max_depth drops files
+    class _FakeLaneSandbox:
+        @staticmethod
+        def list_lane_files(_caller: Any, *, lane_dir: Path, include_exports: bool, max_files: int) -> dict[str, Any]:
+            _ = (include_exports, max_files)
+            return {
+                "truncated": True,
+                "files": [
+                    {"bucket": "inbox", "rel_path": "f_0000.txt", "path": str(inbox / "f_0000.txt"), "size": 1},
+                ],
+            }
+
+    monkeypatch.setattr(lane_python_service, "_load_pulsar_lane_sandbox", lambda: _FakeLaneSandbox)
+    res_trunc = lane_python_service.handle_request(
+        {
+            "action": "lane_list_files",
+            "caller": {"lane_dir": str(lane), "principal": "dws:100001"},
+            "arguments": {"subdir": "all", "max_entries": 50},
+        }
+    )
+    assert res_trunc["ok"] is True
+    assert res_trunc["truncated"] is True
+
+    # 3. subdir="all" propagates truncated=True when an entry is dropped due to max_depth
+    deep_file = inbox / "a" / "b" / "c" / "deep.txt"
+    deep_file.parent.mkdir(parents=True)
+    deep_file.write_text("deep", encoding="utf-8")
+
+    class _FakeDeepLaneSandbox:
+        @staticmethod
+        def list_lane_files(_caller: Any, *, lane_dir: Path, include_exports: bool, max_files: int) -> dict[str, Any]:
+            _ = (include_exports, max_files)
+            return {
+                "truncated": False,
+                "files": [
+                    {"bucket": "inbox", "rel_path": "f_0000.txt", "path": str(inbox / "f_0000.txt"), "size": 1},
+                    {"bucket": "inbox", "rel_path": "a/b/c/deep.txt", "path": str(deep_file), "size": 4},
+                ],
+            }
+
+    monkeypatch.setattr(lane_python_service, "_load_pulsar_lane_sandbox", lambda: _FakeDeepLaneSandbox)
+    res_depth = lane_python_service.handle_request(
+        {
+            "action": "lane_list_files",
+            "caller": {"lane_dir": str(lane), "principal": "dws:100001"},
+            "arguments": {"subdir": "all", "max_depth": 2},
+        }
+    )
+    assert res_depth["ok"] is True
+    assert res_depth["truncated"] is True
+    assert [f["rel_path"] for f in res_depth["files"]] == ["inbox/f_0000.txt"]
+

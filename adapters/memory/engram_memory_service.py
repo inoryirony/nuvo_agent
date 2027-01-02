@@ -48,9 +48,13 @@ _ALLOWED_ENV_KEYS: tuple[str, ...] = (
     "DWS_PERMISSIONS_FILE",
     "DWS_ERP_WECOM_MAP",
     "DWS_ERP_QUERY_SCRIPT",
+    "DWS_ENGRAM_ERP_MCP",
+    "ENGRAM_CORE_URL",
     "ENGRAM_URL",
     "ENGRAM_API_URL",
     "ENGRAM_TOKEN",
+    "ENG_PERM_ADMIN_TOKEN",
+    "ENGRAM_ERP_HOME",
     "ENGRAM_ERP_STATE_DIR",
     "ENGRAM_ERP_CACHE_FILE",
     "HTTP_PROXY",
@@ -72,6 +76,15 @@ TRANSIENT_PERM_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
 )
+
+
+def _redact_memory_secrets(text: str) -> str:
+    out = str(text or "")
+    for key in ("ENG_PERM_ADMIN_TOKEN", "ENGRAM_TOKEN"):
+        secret = str(os.environ.get(key) or "").strip()
+        if secret:
+            out = out.replace(secret, "<redacted>")
+    return out
 
 
 def _strip_service_prefix(raw: Any) -> str:
@@ -266,10 +279,11 @@ def handle_request(req: dict[str, Any], *, runner: Any = None) -> dict[str, Any]
         raise AdapterError("CONFIG_ERROR", f"engram-erp-mcp.mjs 不存在：{script.name}")
 
     rc, out, err = _run_memory_script(script, wecom_id, action, params, runner=runner)
-    text = (out or "").strip()
+    text = _redact_memory_secrets((out or "").strip())
+    safe_err = _redact_memory_secrets((err or "")[-300:])
     # Exit code 2 means identity/validation rejection whose stdout is already model-facing.
     if not text:
-        raise AdapterError("ENGRAM_ERROR", f"engram_memory exited {rc}: {(err or '')[-300:]}")
+        raise AdapterError("ENGRAM_ERROR", f"engram_memory exited {rc}: {safe_err}")
     return {"ok": rc == 0, "exit_code": rc, "text": text}
 
 

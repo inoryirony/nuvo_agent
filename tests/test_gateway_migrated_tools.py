@@ -74,6 +74,8 @@ def test_web_search_describe_tools() -> None:
         "http://[fd12:3456::1]/",
         "http://[fe80::1]/",
         "http://[::ffff:127.0.0.1]/",
+        "http://[2002:7f00:0001::1]/",
+        "http://[2001:0000:4136:e378:8000:63bf:f5ff:fffe]/",
         "http://2130706433/",
         "file:///etc/passwd",
         "ftp://example.com/file",
@@ -83,49 +85,165 @@ def test_web_search_describe_tools() -> None:
 def test_web_fetch_ssrf_blocks_private_and_local_urls(
     monkeypatch: pytest.MonkeyPatch, bad_url: str
 ) -> None:
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-never-leak-123456")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(AdapterError) as exc_info:
         web_search_service.handle_request({"action": "web_fetch", "arguments": {"url": bad_url}})
     assert exc_info.value.code in ("SSRF_BLOCKED", "INVALID_SCHEME")
-    assert "sk-test-never-leak-123456" not in str(exc_info.value)
 
 
-def test_web_fetch_ssrf_blocks_dns_rebinding_and_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
-    secret = "sk-deepseek-secret-xyz987"
-    monkeypatch.setenv("DEEPSEEK_API_KEY", secret)
-
-    # DNS resolves public-looking domain to loopback
+def test_web_fetch_dns_fail_closed_and_multihop_redirect_ssrf(monkeypatch: pytest.MonkeyPatch) -> None:
     import ipaddress
+    import socket
 
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    # DNS failure (socket.gaierror) MUST fail closed instead of returning [] and allowing fetch
+    def _dns_fail(*_args: Any, **_kw: Any) -> Any:
+        raise socket.gaierror("NXDOMAIN")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(web_search_service.socket, "getaddrinfo", _dns_fail)
+        with pytest.raises(AdapterError) as exc_dns:
+            web_search_service.validate_public_url("https://nonexistent.invalid/page", resolve_dns=True)
+        assert exc_dns.value.code == "DNS_RESOLUTION_FAILED"
+
+    # DNS resolves public-looking domain to loopback -> SSRF_BLOCKED
     monkeypatch.setattr(
         web_search_service,
         "_resolve_host_ips",
-        lambda host, _port: [ipaddress.ip_address("127.0.0.1")] if host == "rebind.example.com" else [],
+        lambda host, _port: [ipaddress.ip_address("127.0.0.1")]
+        if host == "rebind.example.com"
+        else [ipaddress.ip_address("93.184.216.34")],
     )
     with pytest.raises(AdapterError, match="SSRF_BLOCKED"):
         web_search_service.handle_request(
             {"action": "web_fetch", "arguments": {"url": "https://rebind.example.com/data"}}
         )
 
-    # Redirect hop to link-local metadata IP must be blocked before following
+    # Multi-hop redirect: hop 1 (public) -> hop 2 (metadata IP) MUST be blocked on hop 2
+    seen_headers: list[dict[str, str]] = []
+
     class _RedirectHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.send_response(302)
-            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
-            self.end_headers()
+        def do_GET(self) -> None:
+            seen_headers.append(dict(self.headers.items()))
+            if self.path == "/hop1":
+                self.send_response(302)
+                self.send_header("Location", "/hop2")
+                self.end_headers()
+            elif self.path == "/hop2":
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+            elif self.path.startswith("/loop/"):
+                n = int(self.path.rsplit("/", 1)[-1])
+                self.send_response(302)
+                self.send_header("Location", f"/loop/{n + 1}")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
     srv, thread, base_url = _start_mock_server(_RedirectHandler)
     try:
-        monkeypatch.setenv("DEEPSEEK_FETCH_URL", f"{base_url}/fetch")
-        with pytest.raises(AdapterError) as exc_info:
-            web_search_service.handle_request(
-                {"action": "web_fetch", "arguments": {"url": "https://93.184.216.34/page"}}
-            )
-        assert exc_info.value.code == "SSRF_BLOCKED"
-        assert secret not in str(exc_info.value)
+        # Allow local mock server origin on hop1/loop while still rejecting metadata IP 169.254.169.254
+        orig_validate = web_search_service.validate_public_url
+
+        def _allow_mock_only(raw_url: str, *, resolve_dns: bool = True) -> str:
+            if raw_url.startswith(base_url):
+                return raw_url
+            return orig_validate(raw_url, resolve_dns=resolve_dns)
+
+        monkeypatch.setattr(web_search_service, "validate_public_url", _allow_mock_only)
+        with pytest.raises(AdapterError) as exc_hop:
+            web_search_service.handle_request({"action": "web_fetch", "arguments": {"url": f"{base_url}/hop1"}})
+        assert exc_hop.value.code == "SSRF_BLOCKED"
+        assert all("Authorization" not in h and "Cookie" not in h for h in seen_headers)
+
+        # >5 redirect hops MUST fail with TOO_MANY_REDIRECTS
+        with pytest.raises(AdapterError) as exc_loop:
+            web_search_service.handle_request({"action": "web_fetch", "arguments": {"url": f"{base_url}/loop/0"}})
+        assert exc_loop.value.code == "TOO_MANY_REDIRECTS"
+    finally:
+        _stop_mock_server(srv, thread)
+
+
+def test_web_fetch_keyless_direct_html_gzip_and_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gzip
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    # web_search MUST fail independently when DEEPSEEK_API_KEY is absent
+    with pytest.raises(AdapterError) as exc_ws:
+        web_search_service.handle_request({"action": "web_search", "arguments": {"query": "test"}})
+    assert exc_ws.value.code == "CONFIG_ERROR"
+
+    class _DirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/html":
+                html = (
+                    "<html><head><title>NuVo Docs</title><style>body{color:red}</style>"
+                    "<script>alert('x')</script></head>"
+                    "<body><h1>Hello</h1><noscript>nojs</noscript><p>World &amp; Friends</p></body></html>"
+                )
+                raw = gzip.compress(html.encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif self.path == "/json":
+                raw = json.dumps({"status": "ok", "items": [1, 2]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif self.path == "/plain":
+                raw = ("A" * 800).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif self.path == "/bin":
+                raw = b"\x89PNG\r\n\x1a\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv, thread, base_url = _start_mock_server(_DirectHandler)
+    try:
+        monkeypatch.setattr(web_search_service, "validate_public_url", lambda raw_url, **_kw: raw_url)
+
+        res_html = web_search_service.handle_request({"action": "web_fetch", "arguments": {"url": f"{base_url}/html"}})
+        assert res_html["ok"] is True
+        assert res_html["title"] == "NuVo Docs"
+        assert "Hello" in res_html["text"] and "World & Friends" in res_html["text"]
+        assert "alert(" not in res_html["text"] and "color:red" not in res_html["text"] and "nojs" not in res_html["text"]
+
+        res_json = web_search_service.handle_request({"action": "web_fetch", "arguments": {"url": f"{base_url}/json"}})
+        assert res_json["ok"] is True and '"status": "ok"' in res_json["text"]
+
+        res_plain = web_search_service.handle_request(
+            {"action": "web_fetch", "arguments": {"url": f"{base_url}/plain", "max_chars": 500}}
+        )
+        assert res_plain["ok"] is True and res_plain["truncated"] is True and "正文已截断" in res_plain["text"]
+
+        with pytest.raises(AdapterError) as exc_bin:
+            web_search_service.handle_request({"action": "web_fetch", "arguments": {"url": f"{base_url}/bin"}})
+        assert exc_bin.value.code == "UNSUPPORTED_CONTENT_TYPE"
     finally:
         _stop_mock_server(srv, thread)
 
@@ -151,12 +269,6 @@ def test_web_search_redacts_api_key_and_formats_results(monkeypatch: pytest.Monk
                     ]
                 }
                 raw = json.dumps(resp).encode("utf-8")
-                self.send_response(200)
-            elif self.path == "/fetch-json-private-final":
-                raw = json.dumps({"final_url": "http://127.0.0.1/secret", "content": "nope"}).encode("utf-8")
-                self.send_response(200)
-            elif self.path == "/fetch-ok":
-                raw = json.dumps({"content": "A" * 600}).encode("utf-8")
                 self.send_response(200)
             else:
                 raw = f"upstream leaked Bearer {secret} and {secret}".encode()
@@ -184,19 +296,6 @@ def test_web_search_redacts_api_key_and_formats_results(monkeypatch: pytest.Monk
             web_search_service.handle_request({"action": "web_search", "arguments": {"query": "test"}})
         assert secret not in str(exc_info.value)
         assert "<redacted>" in str(exc_info.value)
-
-        monkeypatch.setenv("DEEPSEEK_FETCH_URL", f"{base_url}/fetch-ok")
-        fetched = web_search_service.handle_request(
-            {"action": "web_fetch", "arguments": {"url": "https://93.184.216.34/", "max_chars": 500}}
-        )
-        assert fetched["ok"] is True and fetched["truncated"] is True
-        assert "正文已截断" in fetched["text"]
-
-        monkeypatch.setenv("DEEPSEEK_FETCH_URL", f"{base_url}/fetch-json-private-final")
-        with pytest.raises(AdapterError, match="SSRF_BLOCKED"):
-            web_search_service.handle_request(
-                {"action": "web_fetch", "arguments": {"url": "https://93.184.216.34/"}}
-            )
 
         # Exception message redaction
         def _boom(*_a: Any, **_kw: Any):
@@ -250,7 +349,11 @@ def test_engram_memory_identity_injection_and_transient_perm_blocking(
     assert cmd[2:4] == ["--call", "search"]
     assert "wecom_id" not in json.loads(cmd[4])
 
-    # Falls back to conversation_id when contact_id missing
+    # Falls back to conversation_id when contact_id missing; passes through Engram env allowlist
+    monkeypatch.setenv("ENGRAM_CORE_URL", "http://127.0.0.1:8700")
+    monkeypatch.setenv("ENG_PERM_ADMIN_TOKEN", "admin-tok-test")
+    monkeypatch.setenv("ENGRAM_ERP_HOME", str(tmp_path))
+    monkeypatch.setenv("DWS_ENGRAM_ERP_MCP", str(fake_script))
     engram_memory_service.handle_request(
         {
             "action": "engram_memory",
@@ -259,6 +362,11 @@ def test_engram_memory_identity_injection_and_transient_perm_blocking(
         },
         runner=_runner,
     )
+    _, env2 = captured[-1]
+    assert env2["ENGRAM_CORE_URL"] == "http://127.0.0.1:8700"
+    assert env2["ENG_PERM_ADMIN_TOKEN"] == "admin-tok-test"
+    assert env2["ENGRAM_ERP_HOME"] == str(tmp_path)
+    assert env2["DWS_ENGRAM_ERP_MCP"] == str(fake_script)
     assert captured[-1][1]["ENGRAM_ERP_WECOM_ID"] == "conv_fallback"
 
     # Transient permission assertions blocked for non-policy writes
@@ -318,6 +426,180 @@ def test_engram_memory_identity_injection_and_transient_perm_blocking(
         runner=_runner,
     )
     assert disabled["ok"] is False and disabled["error_code"] == "FEATURE_DISABLED"
+
+
+def test_web_fetch_hardening_proxy_ip_pinning_exceptions_codecs_and_html(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+    import ipaddress
+    import urllib.request
+
+    # 1. Minimal opener disables proxies (no active ProxyHandler) and omits FTP/File/Data handlers
+    pinned: dict[tuple[str, int], str] = {}
+    opener = web_search_service._build_minimal_fetch_opener(
+        pinned,
+        web_search_service._SafeRedirectHandler(pinned_map=pinned),
+    )
+    handler_types = [type(h) for h in opener.handlers]
+    assert not any(
+        isinstance(h, urllib.request.ProxyHandler) and getattr(h, "proxies", {})
+        for h in opener.handlers
+    )
+    assert urllib.request.FTPHandler not in handler_types
+    assert urllib.request.FileHandler not in handler_types
+    assert urllib.request.DataHandler not in handler_types
+    assert web_search_service._PinnedHTTPHandler in handler_types
+    assert web_search_service._PinnedHTTPSHandler in handler_types
+    assert web_search_service._SafeRedirectHandler in handler_types
+
+    # 2. Control chars, userinfo (username/password), and invalid/out-of-range ports -> INVALID_URL
+    for bad_url in (
+        "http://example.com/\r\nX-Injected: 1",
+        "http://example.com/\x00test",
+        "http://user:pass@93.184.216.34/doc",
+        "http://user@93.184.216.34/doc",
+        "http://93.184.216.34:99999/doc",
+        "http://93.184.216.34:0/doc",
+        "http://93.184.216.34:notaport/doc",
+        "http://[invalid-ipv6/doc",
+    ):
+        with pytest.raises(AdapterError) as exc_bad:
+            web_search_service.validate_public_url(bad_url, resolve_dns=False)
+        assert exc_bad.value.code == "INVALID_URL", f"Expected INVALID_URL for {bad_url!r}, got {exc_bad.value.code}"
+
+    # 3. IP pinning: DNS rebinding TOCTOU prevented by connecting directly to the validated IP
+    #    while preserving the original Host header (and ignoring any proxy env vars).
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    observed_hosts: list[str] = []
+
+    class _PinHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            observed_hosts.append(str(self.headers.get("Host") or ""))
+            body = b"<html><head><title>Pinned</title></head><body><p>OK</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv, thread, base_url = _start_mock_server(_PinHandler)
+    port = srv.server_address[1]
+    try:
+        dns_calls = 0
+
+        def _rebind_dns(host: str, _port: int):
+            nonlocal dns_calls
+            dns_calls += 1
+            # First call resolves to a fake public IP; if a second lookup occurred it would return private 10.0.0.1
+            return [ipaddress.ip_address("93.184.216.34" if dns_calls == 1 else "10.0.0.1")]
+
+        connected_targets: list[tuple[str, int]] = []
+        orig_create_conn = web_search_service.socket.create_connection
+
+        def _spy_create_conn(address: tuple[str, int], *a: Any, **kw: Any):
+            connected_targets.append((str(address[0]), int(address[1])))
+            # Redirect the validated public IP to our local mock server solely inside this test spy
+            assert address[0] == "93.184.216.34"
+            return orig_create_conn(("127.0.0.1", port), *a, **kw)
+
+        monkeypatch.setattr(web_search_service, "_resolve_host_ips", _rebind_dns)
+        monkeypatch.setattr(web_search_service.socket, "create_connection", _spy_create_conn)
+
+        res = web_search_service.handle_request(
+            {"action": "web_fetch", "arguments": {"url": f"http://pinned.example.test:{port}/page"}}
+        )
+        assert res["ok"] is True
+        assert dns_calls == 1
+        assert connected_targets == [("93.184.216.34", port)]
+        assert observed_hosts == [f"pinned.example.test:{port}"]
+    finally:
+        _stop_mock_server(srv, thread)
+
+    # 4. http.client.HTTPException -> FETCH_FAILED in both _fetch_public_url and _post_deepseek_json
+    class _BoomOpener:
+        def open(self, *_a: Any, **_kw: Any) -> Any:
+            raise http.client.BadStatusLine("corrupt status line sk-secret-http-err")
+
+    monkeypatch.setattr(web_search_service, "_build_minimal_fetch_opener", lambda *_a: _BoomOpener())
+    with pytest.raises(AdapterError) as exc_fetch_http:
+        web_search_service._fetch_public_url("http://93.184.216.34/bad", pinned_map={("93.184.216.34", 80): "93.184.216.34"})
+    assert exc_fetch_http.value.code == "FETCH_FAILED"
+
+    monkeypatch.setattr(web_search_service.urllib.request, "build_opener", lambda *_a: _BoomOpener())
+    with pytest.raises(AdapterError) as exc_post_http:
+        web_search_service._post_deepseek_json(
+            "https://api.deepseek.com/v1/tools/search",
+            {"query": "test"},
+            api_key="sk-secret-http-err",
+            timeout_sec=5.0,
+        )
+    assert exc_post_http.value.code == "FETCH_FAILED"
+    assert "sk-secret-http-err" not in str(exc_post_http.value)
+
+    # 5. Unsafe/non-text codecs rejected in _decode_bytes without raising TypeError/UnicodeError
+    for unsafe_codec in ("idna", "punycode", "rot_13", "base64", "hex", "bz2", "zlib", "uu", "quopri", "raw_unicode_escape"):
+        decoded = web_search_service._decode_bytes(b"Hello World", f"text/plain; charset={unsafe_codec}")
+        assert decoded == "Hello World"
+
+    # 6. Malformed HTML: <script> or <svg> inside <title> must NOT swallow <body>
+    title1, body1 = web_search_service._extract_html_text(
+        "<title>Hello <script>x</title><body>Real Body</body>"
+    )
+    assert body1 == "Real Body"
+    assert "Hello" in title1
+
+    title2, body2 = web_search_service._extract_html_text(
+        "<title>Hello <svg>x</title><body>Real Body</body>"
+    )
+    assert body2 == "Real Body"
+    assert "Hello" in title2
+
+
+def test_engram_memory_redacts_tokens_on_stdout_and_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_script = tmp_path / "engram-erp-mcp.mjs"
+    fake_script.write_text("// fake\n", encoding="utf-8")
+    monkeypatch.setenv("ENGRAM_ERP_MCP_SCRIPT", str(fake_script))
+    cfg = tmp_path / "erp-agent-config.json"
+    cfg.write_text(json.dumps({"features": {"memory": True}}), encoding="utf-8")
+    monkeypatch.setenv("DWS_AGENT_CONFIG", str(cfg))
+
+    admin_tok = "eng-admin-secret-xyz-123"
+    eng_tok = "eng-bearer-secret-abc-456"
+    monkeypatch.setenv("ENG_PERM_ADMIN_TOKEN", admin_tok)
+    monkeypatch.setenv("ENGRAM_TOKEN", eng_tok)
+
+    res = engram_memory_service.handle_request(
+        {
+            "action": "engram_memory",
+            "caller": {"contact_id": "dws:u_real"},
+            "arguments": {"action": "search", "q": "bom"},
+        },
+        runner=lambda _c, _e, _t: (0, f"leaked {admin_tok} and {eng_tok}", ""),
+    )
+    assert res["ok"] is True
+    assert admin_tok not in res["text"]
+    assert eng_tok not in res["text"]
+    assert "<redacted>" in res["text"]
+
+    with pytest.raises(AdapterError) as exc_err:
+        engram_memory_service.handle_request(
+            {
+                "action": "engram_memory",
+                "caller": {"contact_id": "dws:u_real"},
+                "arguments": {"action": "search", "q": "bom"},
+            },
+            runner=lambda _c, _e, _t: (1, "", f"stderr boom {admin_tok} / {eng_tok}"),
+        )
+    assert admin_tok not in str(exc_err.value)
+    assert eng_tok not in str(exc_err.value)
+    assert "<redacted>" in str(exc_err.value)
 
 
 # ---------------------------------------------------------------------------

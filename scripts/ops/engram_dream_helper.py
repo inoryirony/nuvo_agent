@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import posixpath
 import re
 import secrets
 import sqlite3
@@ -98,14 +99,46 @@ def load_admin_token(cfg: dict[str, Any]) -> str:
     toml_path = cfg.get("engram_toml")
     if not toml_path:
         return ""
-    p = pathlib.Path(toml_path).expanduser()
-    if not p.is_file():
-        return ""
-    try:
-        data = tomllib.loads(p.read_text(encoding="utf-8"))
-        return str(data.get("perm", {}).get("admin_token") or "").strip()
-    except Exception:
-        return ""
+    base_p = pathlib.Path(toml_path).expanduser()
+    candidates: list[pathlib.Path] = []
+    local_p = base_p.with_name("engram.local.toml")
+    if local_p != base_p:
+        candidates.append(local_p)
+    candidates.append(base_p)
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            data = tomllib.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, tomllib.TOMLDecodeError, ValueError):
+            data = {}
+        for section_key in ("perm", "permissions"):
+            sec = data.get(section_key)
+            if isinstance(sec, dict):
+                tok = str(sec.get("admin_token") or "").strip()
+                if tok:
+                    return tok
+    return ""
+
+
+class _RedirectBlockedError(Exception):
+    def __init__(self, code: int, location: str) -> None:
+        super().__init__(f"redirect_blocked: HTTP {code}")
+        self.code = code
+        self.location = location
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise _RedirectBlockedError(int(code), str(newurl or ""))
 
 
 def http_json(
@@ -117,22 +150,30 @@ def http_json(
     admin_token: str = "",
     timeout: float = 20.0,
 ) -> tuple[int, Any]:
-    url = base_url.rstrip("/") + path
+    path_str = str(path or "")
+    if not path_str.startswith("/") or ".." in path_str or "://" in path_str:
+        return 0, {"error": f"invalid_path: {path_str!r}"}
+    parsed_path = urllib.parse.urlsplit(path_str).path
+    norm_path = posixpath.normpath(parsed_path)
+    url = base_url.rstrip("/") + path_str
     headers: dict[str, str] = {"Accept": "application/json"}
     data: bytes | None = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    if admin_token:
+    if admin_token and norm_path.startswith("/admin/") and ".." not in path_str and "://" not in path_str:
         headers["X-Admin-Token"] = admin_token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 return resp.status, json.loads(raw)
             except json.JSONDecodeError:
                 return resp.status, raw
+    except _RedirectBlockedError as exc:
+        return exc.code, {"error": f"redirect_blocked: HTTP {exc.code}"}
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         try:
@@ -1067,7 +1108,7 @@ def cmd_write(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": "backup_failed_before_mutation", "detail": b_res}, ensure_ascii=False))
             return 1
 
-    st, res = http_json(cfg["engram_url"], "/draft", method="POST", payload=draft_req, admin_token=load_admin_token(cfg))
+    st, res = http_json(cfg["engram_url"], "/draft", method="POST", payload=draft_req)
     if st == 409:
         print(json.dumps({
             "ok": False,

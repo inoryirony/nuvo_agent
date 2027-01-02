@@ -520,3 +520,50 @@ def test_shell_guard_and_deliver_file_permissions_ssot_and_fallback(tmp_path: Pa
     assert _run_dl("dws:999999") == "[pushed] dws:999999"
     for bad_perm in (bad_json, bad_schema, empty_perm):
         assert _run_dl("dws:200001", {"DWS_PERMISSIONS_FILE": str(bad_perm)}) == "[pushed] dws:200001"
+
+
+def test_engram_erp_lib_attaches_x_admin_token_on_admin_paths(tmp_path: Path) -> None:
+    lib_mjs = REPO_ROOT / "services" / "sksoft_erp" / "engram-erp-lib.mjs"
+    home_dir = tmp_path / "engram_home"
+    home_dir.mkdir()
+    (home_dir / "engram.toml").write_text('[perm]\nadmin_token = "base_tok"\n', encoding="utf-8")
+    (home_dir / "engram.local.toml").write_text('[perm]\nadmin_token = "local_tok"\n', encoding="utf-8")
+
+    driver = (
+        f"const mod = await import({json.dumps(lib_mjs.as_uri())});"
+        "const calls = [];"
+        "globalThis.fetch = async (url, opts) => {"
+        "  calls.push({ url, headers: opts?.headers || {} });"
+        "  return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };"
+        "};"
+        "await mod.api('POST', '/admin/principals', { id: 'u:test' });"
+        "await mod.api('POST', '/admin/lifecycle', { action: 'retire' });"
+        "await mod.api('GET', '/search?q=bom');"
+        "console.log(JSON.stringify(calls));"
+    )
+
+    # 1. local.toml overrides engram.toml when env var is unset
+    proc_local = _run_node(["--input-type=module", "-e", driver], env={"ENGRAM_ERP_HOME": str(home_dir)})
+    assert proc_local.returncode == 0, proc_local.stderr
+    calls_local = json.loads(proc_local.stdout)
+    assert calls_local[0]["headers"].get("X-Admin-Token") == "local_tok"
+    assert calls_local[1]["headers"].get("X-Admin-Token") == "local_tok"
+    assert "X-Admin-Token" not in calls_local[2]["headers"]
+
+    # 2. ENG_PERM_ADMIN_TOKEN takes top priority
+    proc_env = _run_node(
+        ["--input-type=module", "-e", driver],
+        env={"ENGRAM_ERP_HOME": str(home_dir), "ENG_PERM_ADMIN_TOKEN": "env_tok"},
+    )
+    assert proc_env.returncode == 0, proc_env.stderr
+    calls_env = json.loads(proc_env.stdout)
+    assert calls_env[0]["headers"].get("X-Admin-Token") == "env_tok"
+    assert "X-Admin-Token" not in calls_env[2]["headers"]
+
+    # 3. Falls back to engram.toml when engram.local.toml is absent
+    (home_dir / "engram.local.toml").unlink()
+    proc_base = _run_node(["--input-type=module", "-e", driver], env={"ENGRAM_ERP_HOME": str(home_dir)})
+    assert proc_base.returncode == 0, proc_base.stderr
+    calls_base = json.loads(proc_base.stdout)
+    assert calls_base[0]["headers"].get("X-Admin-Token") == "base_tok"
+

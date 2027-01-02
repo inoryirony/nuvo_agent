@@ -102,6 +102,230 @@ def test_launcher_singleton_lock(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_engram_load_admin_token_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    edh = _load_ops_module("engram_dream_helper")
+    monkeypatch.delenv("ENG_PERM_ADMIN_TOKEN", raising=False)
+
+    base_toml = tmp_path / "engram.toml"
+    local_toml = tmp_path / "engram.local.toml"
+    base_toml.write_text('[perm]\nadmin_token = "from-base-toml"\n', encoding="utf-8")
+    cfg = {"engram_toml": str(base_toml)}
+
+    # 1. Base engram.toml when neither env nor engram.local.toml exists
+    assert edh.load_admin_token(cfg) == "from-base-toml"
+
+    # 2. Sibling engram.local.toml overrides engram.toml
+    local_toml.write_text('[perm]\nadmin_token = "from-local-toml"\n', encoding="utf-8-sig")
+    assert edh.load_admin_token(cfg) == "from-local-toml"
+
+    # 3. ENG_PERM_ADMIN_TOKEN overrides both files
+    monkeypatch.setenv("ENG_PERM_ADMIN_TOKEN", "from-env-token")
+    assert edh.load_admin_token(cfg) == "from-env-token"
+
+    # 4. Fallback to [permissions] when [perm] is absent or non-dict
+    monkeypatch.delenv("ENG_PERM_ADMIN_TOKEN", raising=False)
+    perm_fallback_dir = tmp_path / "perm_fallback"
+    perm_fallback_dir.mkdir()
+    fb_toml = perm_fallback_dir / "engram.toml"
+    fb_toml.write_text('[permissions]\nadmin_token = "from-permissions-section"\n', encoding="utf-8")
+    assert edh.load_admin_token({"engram_toml": str(fb_toml)}) == "from-permissions-section"
+
+    # [perm] takes precedence over [permissions]
+    fb_toml.write_text(
+        'perm = "not-a-dict"\n[permissions]\nadmin_token = "still-from-permissions"\n',
+        encoding="utf-8",
+    )
+    assert edh.load_admin_token({"engram_toml": str(fb_toml)}) == "still-from-permissions"
+
+    fb_toml.write_text(
+        '[perm]\nadmin_token = "from-perm-wins"\n[permissions]\nadmin_token = "from-permissions-loses"\n',
+        encoding="utf-8",
+    )
+    assert edh.load_admin_token({"engram_toml": str(fb_toml)}) == "from-perm-wins"
+
+    # 5. Missing files & env returns empty string
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    assert edh.load_admin_token({"engram_toml": str(empty_dir / "missing.toml")}) == ""
+
+
+def test_engram_http_json_token_scope_no_redirect_and_draft_no_admin_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import http.server
+    import threading
+
+    edh = _load_ops_module("engram_dream_helper")
+    seen_requests: list[tuple[str, dict[str, str]]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "/admin/steal")
+                self.end_headers()
+                return
+            body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            seen_requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            body = json.dumps({"slug": "draft-ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # Non-admin path MUST NOT receive X-Admin-Token even if admin_token passed
+        st, _ = edh.http_json(base_url, "/draft", method="POST", payload={"a": 1}, admin_token="secret-adm")
+        assert st == 200
+        assert "x-admin-token" not in seen_requests[-1][1]
+
+        # /admin/ path receives X-Admin-Token
+        st_adm, _ = edh.http_json(base_url, "/admin/verify", method="GET", admin_token="secret-adm")
+        assert st_adm == 200
+        assert seen_requests[-1][1].get("x-admin-token") == "secret-adm"
+
+        # Path traversal and scheme injection rejected before network call
+        for bad_path in ("/admin/../draft", "/../secret", "http://evil.test/admin/x"):
+            st_bad, res_bad = edh.http_json(base_url, bad_path, method="GET", admin_token="secret-adm")
+            assert st_bad == 0
+            assert "invalid_path" in str(res_bad)
+
+        # Redirects MUST be blocked (no auto-follow)
+        st_redir, res_redir = edh.http_json(base_url, "/redir", method="GET", admin_token="secret-adm")
+        assert st_redir == 302
+        assert "redirect_blocked" in str(res_redir)
+
+        # cmd_write calling POST /draft MUST NOT pass admin_token
+        spec_file = tmp_path / "draft_spec.json"
+        spec_file.write_text(
+            json.dumps(
+                {
+                    "slug": "clean-draft-node",
+                    "title": "Clean draft",
+                    "summary": "Summary",
+                    "body": "Body without secrets.",
+                    "scope": "global",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = {
+            "state_file": str(tmp_path / "state.json"),
+            "engram_url": base_url,
+            "engram_version": 6,
+            "host_id": "test",
+            "allowed_scope_prefixes": ["global"],
+            "caps": {"max_write_per_run": 6, "max_retire_per_run": 8},
+        }
+        monkeypatch.setattr(edh, "ensure_backup", lambda _c, _st: (True, "ok"))
+        monkeypatch.setenv("ENG_PERM_ADMIN_TOKEN", "must-not-hit-draft")
+        rc = edh.cmd_write(cfg, argparse.Namespace(json_file=str(spec_file), dry_run=False, confirm_new=True))
+        _ = capsys.readouterr()
+        assert rc == 0
+        assert seen_requests[-1][0] == "/draft"
+        assert "x-admin-token" not in seen_requests[-1][1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_engram_erp_lib_mjs_permissions_fallback_and_redirect_error(tmp_path: Path) -> None:
+    import http.server
+    import shutil
+    import subprocess
+    import threading
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    lib_path = REPO_ROOT / "services" / "sksoft_erp" / "engram-erp-lib.mjs"
+    home_dir = tmp_path / "engram_home"
+    home_dir.mkdir()
+    (home_dir / "engram.toml").write_text('[permissions]\nadmin_token = "mjs-perm-fallback"\n', encoding="utf-8")
+
+    class _RedirHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/admin/redir":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1/elsewhere")
+                self.end_headers()
+                return
+            body = json.dumps({"token": self.headers.get("X-Admin-Token") or ""}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        script = f"""
+import assert from 'node:assert/strict';
+import {{ parseTomlAdminToken, loadAdminToken, api }} from {json.dumps(lib_path.as_uri())};
+
+assert.equal(parseTomlAdminToken('[permissions]\\nadmin_token = "p1"\\n'), 'p1');
+assert.equal(parseTomlAdminToken('[perm]\\nadmin_token = "p0"\\n[permissions]\\nadmin_token = "p1"\\n'), 'p0');
+assert.equal(loadAdminToken(), 'mjs-perm-fallback');
+
+const okAdmin = await api('GET', '/admin/check');
+assert.equal(okAdmin.token, 'mjs-perm-fallback');
+
+const okPublic = await api('GET', '/draft');
+assert.equal(okPublic.token, '');
+
+for (const badPath of ['/admin/../draft', 'http://evil.test/admin/x', 'relative']) {{
+  await assert.rejects(() => api('GET', badPath), /invalid api path/);
+}}
+
+await assert.rejects(() => api('GET', '/admin/redir'));
+console.log('MJS_OK');
+"""
+        env = dict(os.environ)
+        env.pop("ENG_PERM_ADMIN_TOKEN", None)
+        env["ENGRAM_ERP_HOME"] = str(home_dir)
+        env["ENGRAM_CORE_URL"] = base_url
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"node failed: {proc.stdout}\n{proc.stderr}"
+        assert "MJS_OK" in proc.stdout
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+
 def test_engram_load_state_fail_closed(tmp_path: Path) -> None:
     edh = _load_ops_module("engram_dream_helper")
     state_file = tmp_path / "state.json"

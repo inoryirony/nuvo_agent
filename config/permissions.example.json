@@ -118,6 +118,23 @@
     }
   },
   "locks": {
+    "erp": {
+      "description": "Core ERP read queries, kit shortage check, and local QX permission request/binding tool (upstream xt_yhqx & admin ACL enforced live per operator)",
+      "tools": [
+        "mcp__erp__erp_query",
+        "mcp__erp__erp_kit_check",
+        "mcp__erp__erp_perm"
+      ],
+      "allow": [
+        "owner",
+        "role:erp_reader",
+        "role:erp_admin"
+      ],
+      "allow_groups": [
+        "*"
+      ],
+      "allow_synthetic": true
+    },
     "erp_read": {
       "description": "Read-only ERP queries (inventory, BOM, orders) via caller's own ERP account",
       "tools": [
@@ -134,6 +151,26 @@
         "*"
       ],
       "allow_synthetic": true
+    },
+    "erp_write": {
+      "description": "ERP Draft-Only business draft tools (DM-only; role-gated — never wildcard; upstream xt_yhqx enforced live per operator)",
+      "tools": [
+        "mcp__erp__erp_stock_pick",
+        "mcp__erp__erp_po",
+        "mcp__erp__erp_purchase_inbound"
+      ],
+      "confirm_tools": [],
+      "allow": [
+        "owner",
+        "role:erp_stock_draft",
+        "role:erp_stock_out",
+        "role:erp_plan_draft",
+        "role:erp_po_confirm",
+        "role:erp_mrp_compile",
+        "role:erp_admin"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
     },
     "erp_stock_out": {
       "description": "ERP 2001 finished-goods stock-out draft (DM-only, manual confirmation via adapter two-phase preview_token; always creates unapproved status='新单')",
@@ -176,6 +213,19 @@
       "allow_groups": [],
       "allow_synthetic": false
     },
+    "erp_cg_plan_draft": {
+      "description": "ERP 010701 采购计划单 (kc_cgjh) Draft-Only write (DM-only; two-phase preview_token; always unapproved status='新单'; upstream xt_yhqx 010701 enforced live per operator)",
+      "tools": [
+        "mcp__erp__erp_cg_plan_draft"
+      ],
+      "confirm_tools": [],
+      "allow": [
+        "owner",
+        "role:erp_plan_draft"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
+    },
     "erp_po_confirm": {
       "description": "ERP 采购订单两阶段批量确认（010707 新单->采购员确认；010708 采购员确认->已确认；仅私聊、双阶段 preview_token 确认、实时核验 ERP 菜单权限）",
       "tools": [
@@ -202,6 +252,23 @@
       "allow_groups": [],
       "allow_synthetic": false
     },
+    "qms": {
+      "description": "Read-only QMS general queries via caller's own QMS account",
+      "tools": [
+        "mcp__qms__qms_query"
+      ],
+      "allow": [
+        "owner",
+        "role:qms_reader",
+        "role:qms_qa_write",
+        "role:qms_tracking_write",
+        "role:qms_process_write"
+      ],
+      "allow_groups": [
+        "*"
+      ],
+      "allow_synthetic": true
+    },
     "qms_read": {
       "description": "Read-only QMS QA inspection, material tracking, and process inspection queries",
       "tools": [
@@ -222,6 +289,21 @@
         "*"
       ],
       "allow_synthetic": true
+    },
+    "qms_write": {
+      "description": "QMS IQC draft entry (DM-only; role-gated — never wildcard; upstream QMS pilot & account ACL enforced live)",
+      "tools": [
+        "mcp__qms__qms_iqc_create"
+      ],
+      "confirm_tools": [],
+      "allow": [
+        "owner",
+        "role:qms_qa_write",
+        "role:qms_process_write",
+        "role:qms_tracking_write"
+      ],
+      "allow_groups": [],
+      "allow_synthetic": false
     },
     "qms_qa_write": {
       "description": "QMS QA final inspection draft, template import, unaudited draft update, and real-name audit (DM-only, two-phase preview_token)",
@@ -407,6 +489,59 @@
         "role:mail_user"
       ],
       "allow_groups": [],
+      "allow_synthetic": false
+    },
+    "web_search": {
+      "description": "Public web search (DeepSeek API) and keyless direct public URL fetch (fail-closed DNS + multi-hop SSRF guarded)",
+      "tools": [
+        "mcp__web_search__web_search",
+        "mcp__web_search__web_fetch"
+      ],
+      "allow": [
+        "*"
+      ],
+      "allow_groups": [
+        "*"
+      ],
+      "allow_synthetic": true
+    },
+    "engram_memory": {
+      "description": "Three-layer Engram experience memory service (caller identity pinned from trusted session; transient permission writes blocked)",
+      "tools": [
+        "mcp__engram_memory__engram_memory"
+      ],
+      "allow": [
+        "*"
+      ],
+      "allow_groups": [
+        "*"
+      ],
+      "allow_synthetic": true
+    },
+    "deliver_file": {
+      "description": "Safe chat file delivery for lane/export artifacts via export_deliver.mjs",
+      "tools": [
+        "mcp__deliver_file__deliver_file"
+      ],
+      "allow": [
+        "*"
+      ],
+      "allow_groups": [
+        "*"
+      ],
+      "allow_synthetic": false
+    },
+    "audio_transcribe": {
+      "description": "Local Qwen3-ASR audio transcription confined to caller lane_dir",
+      "tools": [
+        "mcp__audio_transcribe__audio_transcribe"
+      ],
+      "allow": [
+        "*"
+      ],
+      "allow_groups": [
+        "*"
+      ],
       "allow_synthetic": false
     },
     "lane_python": {

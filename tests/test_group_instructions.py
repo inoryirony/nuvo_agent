@@ -128,16 +128,25 @@ SHARED_PROMPT = REPO_ROOT / "prompts" / "host" / "dws" / "00-shared.md"
 GROUPS_DIR = REPO_ROOT / "prompts" / "groups"
 GATEWAY_EXAMPLE = REPO_ROOT / "config" / "tool-gateway.example.json"
 
+EXPECTED_DIRECT_SERVICES = {
+    "audio_transcribe",
+    "deliver_file",
+    "engram_memory",
+    "sandbox",
+    "web_search",
+}
+
 EXPECTED_GROUPS = {
     "admin_access",
     "browser",
     "dingtalk_office",
-    "erp_write",
+    "erp",
     "hardware",
+    "lan_share",
     "mail",
     "oa_print",
     "office",
-    "qms_write",
+    "qms",
 }
 
 
@@ -220,7 +229,8 @@ def test_partition_visible_tools_deduplicates_multi_service_group_instructions(
         public_names,
         all_locks,
     )
-    assert len(direct_tools) == 7
+    assert len(direct_tools) == 5
+    assert {t["name"].removesuffix("_sample_tool") for t in direct_tools} == EXPECTED_DIRECT_SERVICES
     assert set(deferred_groups.keys()) == EXPECTED_GROUPS
 
     for gname in EXPECTED_GROUPS:
@@ -230,6 +240,72 @@ def test_partition_visible_tools_deduplicates_multi_service_group_instructions(
         assert len(bucket["instructions"]) == 1, f"group {gname!r} instructions not deduplicated"
         expected_text = (GROUPS_DIR / f"{gname}.md").read_text(encoding="utf-8-sig").strip()
         assert bucket["instructions"][0] == expected_text
+
+
+def test_gateway_two_tier_topology_and_permissions_locks() -> None:
+    cfg = _load_gateway_example()
+    services = cfg["services"]
+    direct_svcs = {k for k, v in services.items() if v.get("exposure") == "direct"}
+    deferred_groups = {v.get("group") for v in services.values() if v.get("exposure") == "deferred"}
+    assert direct_svcs == EXPECTED_DIRECT_SERVICES
+    assert deferred_groups == EXPECTED_GROUPS
+    for svc_name in ("erp", "qms", "lan_share", "dws_workspace"):
+        assert services[svc_name]["exposure"] == "deferred"
+        assert not services[svc_name].get("direct_tools")
+    assert services["dws_workspace"]["group"] == "dingtalk_office"
+    assert services["printer"]["group"] == "oa_print"
+
+    perms = json.loads((REPO_ROOT / "config" / "permissions.example.json").read_text(encoding="utf-8"))
+    locks = perms["locks"]
+    for foundation_lock in ("web_search", "engram_memory", "deliver_file", "audio_transcribe", "lane_python"):
+        assert foundation_lock in locks, f"missing foundation lock {foundation_lock}"
+    for open_lock in ("web_search", "engram_memory"):
+        assert locks[open_lock]["allow"] == ["*"]
+        assert locks[open_lock]["allow_groups"] == ["*"]
+        assert locks[open_lock]["allow_synthetic"] is True
+    for write_lock in ("erp_write", "qms_write", "erp_cg_plan_draft"):
+        assert write_lock in locks
+        assert "*" not in (locks[write_lock].get("allow") or [])
+        assert locks[write_lock]["allow_groups"] == []
+        assert locks[write_lock]["allow_synthetic"] is False
+    assert "mcp__erp__erp_cg_plan_draft" not in locks["erp_write"]["tools"]
+    assert "mcp__erp__erp_perm" not in locks["erp_write"]["tools"]
+    assert locks["erp_cg_plan_draft"]["tools"] == ["mcp__erp__erp_cg_plan_draft"]
+    assert "mcp__erp__erp_perm" in locks["erp"]["tools"]
+    assert "mcp__qms__qms_query" in locks["qms"]["tools"]
+
+
+def test_group_instructions_preserve_domain_procedural_anchors() -> None:
+    erp_txt = (GROUPS_DIR / "erp.md").read_text(encoding="utf-8")
+    assert 'action="request"' not in erp_txt
+    assert 'action="status"' not in erp_txt
+    for anchor in (
+        "apply",
+        "list",
+        "whois",
+        "bind",
+        "decide",
+        "QX-",
+        'task_write(status="waiting", waiting_on="@YYYY-MM-DD HH:MM")',
+        "每天最多跟进 1 次",
+        "po_lines",
+        'erp_stock_pick(action="plan_lines", exact_order=true, limit=2000)',
+    ):
+        assert anchor in erp_txt, f"missing ERP anchor: {anchor!r}"
+
+    qms_txt = (GROUPS_DIR / "qms.md").read_text(encoding="utf-8")
+    for anchor in ("lookup", "item_notes", "ok"):
+        assert anchor in qms_txt, f"missing QMS anchor: {anchor!r}"
+
+    dt_txt = (GROUPS_DIR / "dingtalk_office.md").read_text(encoding="utf-8")
+    assert "dws sheet/doc/todo/contact" in dt_txt
+    assert "--params" in dt_txt
+    assert "MSYS_NO_PATHCONV=1" in dt_txt
+    assert "/v1.0/storage/" in dt_txt
+    assert "/v1.0/drive/spaces/.../files" in dt_txt
+    assert "topapi/chat/get" in dt_txt
+    # Must NOT recommend `dws contact` as a valid command
+    assert "查用户/部门详情：`dws contact`" not in dt_txt
 
 
 def test_shared_prompt_size_pure_crlf_and_safety_redlines() -> None:
