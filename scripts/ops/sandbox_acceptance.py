@@ -1,10 +1,10 @@
-"""NuVo sandbox & production acceptance suite (S01-S14, SB01-SB04, LR01-LR06, PF01-PF06).
+"""NuVo sandbox & production acceptance suite (S01-S14, SB01-SB04, LR01-LR06, PF01-PF07).
 
 Modes:
 - ``offline``: pure local unit/contract/static regressions using temp dirs (zero network, zero secrets, zero prod writes).
 - ``sandbox``: spins up an isolated temp ``tool-gateway`` on a free localhost port with a strict minimal env allowlist and temp empty dirs for all prod paths, verifying real HTTP MCP deferral, RO denial reason, and zero sentinel secret leaks.
 - ``live-ro``: read-only checks against running NuVo production services (``8700/8824/8826/8860/8891/18924``), live ``tool-gateway.json`` topology & ``tools/list`` budget, strict ``GROUP_NOT_FOUND_OR_LOCKED`` RO isolation, representative read-only calls, and ``check_prod_drift.py``.
-- ``preflight``: non-intrusive pre-release isolated verification gate (``PF01``-``PF06``) checking dual-repo cleanliness + drift allowlist, QMS Python ``pytds`` read-only smoke (with ``[ALERT:QMS_PS1_FALLBACK]`` redline), ERP ``newnuvo`` read-only smoke via canonical ``_erp_pipe``, isolated 4/4 sandbox gateway, ``check_watched_tasks.py --dry-run``, and zero-pollution snapshot of ``pilot_dir``.
+- ``preflight``: non-intrusive pre-release isolated verification gate (``PF01``-``PF07``) checking dual-repo cleanliness + drift allowlist, QMS Python ``pytds`` read-only smoke (with ``[ALERT:QMS_PS1_FALLBACK]`` redline), ERP ``newnuvo`` read-only smoke via canonical ``_erp_pipe``, isolated 4/4 sandbox gateway, ``check_watched_tasks.py --dry-run``, zero-pollution snapshot of ``pilot_dir``, and ``pi_extension_smoke`` (live ``:8891`` tool-collision + ``pi --mode rpc --no-session --offline`` load smoke).
 """
 
 from __future__ import annotations
@@ -1023,7 +1023,7 @@ def _run_live_ro_suite(
 
 
 # ---------------------------------------------------------------------------
-# Preflight mode (non-intrusive pre-release isolated gate PF01-PF06)
+# Preflight mode (non-intrusive pre-release isolated gate PF01-PF07)
 # ---------------------------------------------------------------------------
 
 
@@ -1227,6 +1227,230 @@ def _validate_sandbox_dir(sandbox_dir: Path | str) -> Path:
     return Path(raw)
 
 
+def _redact_text_secrets(text: str, *secrets: str) -> str:
+    out = str(text or "")
+    for sec in secrets:
+        if sec:
+            out = out.replace(sec, "<redacted>")
+    return out
+
+
+def _redact_obj_secrets(obj: Any, *secrets: str) -> Any:
+    if isinstance(obj, str):
+        return _redact_text_secrets(obj, *secrets)
+    if isinstance(obj, dict):
+        return {
+            _redact_obj_secrets(k, *secrets): _redact_obj_secrets(v, *secrets)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_obj_secrets(item, *secrets) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_obj_secrets(item, *secrets) for item in obj)
+    return obj
+
+
+def _sanitize_pi_smoke_result(
+    raw_res: dict[str, Any],
+    *secrets: str,
+) -> dict[str, Any]:
+    """Redact secrets from every field of a pi_smoke result dict that can reach output/assertions."""
+    sanitized = _redact_obj_secrets(raw_res, *secrets)
+    assert isinstance(sanitized, dict)
+    for field in ("stage", "error", "stderr"):
+        val = sanitized.get(field)
+        if val is not None and not isinstance(val, str):
+            sanitized[field] = _redact_text_secrets(str(val), *secrets)
+    raw_collisions = sanitized.get("collisions")
+    if isinstance(raw_collisions, list):
+        clean_collisions: list[Any] = []
+        for item in raw_collisions:
+            if isinstance(item, dict):
+                clean_item = dict(item)
+                for key in ("tool_name", "kind"):
+                    if key in clean_item and clean_item[key] is not None:
+                        clean_item[key] = _redact_text_secrets(str(clean_item[key]), *secrets)
+                if isinstance(clean_item.get("sources"), list):
+                    clean_item["sources"] = [
+                        _redact_text_secrets(str(s), *secrets)
+                        for s in clean_item["sources"]
+                    ]
+                clean_collisions.append(clean_item)
+            else:
+                clean_collisions.append(_redact_text_secrets(str(item), *secrets))
+        sanitized["collisions"] = clean_collisions
+    elif raw_collisions is not None and not isinstance(raw_collisions, str):
+        sanitized["collisions"] = _redact_text_secrets(str(raw_collisions), *secrets)
+    return sanitized
+
+
+def _resolve_pilot_active_extensions(
+    pilot_dir: Path,
+    parse_fn: Callable[..., list[Path]],
+) -> list[Path]:
+    """Resolve active Pi extensions via a BOM-free, secret-free temporary env JSON.
+
+    Reads ``pilot-env.json`` in memory with ``utf-8-sig`` (Win11 BOM compatible),
+    extracts ONLY ``PULSAR_PI_EXTENSIONS`` (or nested ``env.PULSAR_PI_EXTENSIONS``),
+    and passes a minimal single-key (or ``{}``) UTF-8 JSON inside a TemporaryDirectory
+    to ``parse_fn`` so no production signing key or credential is ever written to %TEMP%.
+    """
+    _ensure_repo_imports()
+    from adapters._pilot_env import load_pilot_env
+
+    env_path = pilot_dir / "pilot-env.json"
+    if not env_path.is_file():
+        candidates = sorted(p for p in pilot_dir.glob("*-env.json") if p.is_file())
+        for cand in candidates:
+            cand_data = load_pilot_env(cand, default={}, ignore_errors=True)
+            if "PULSAR_PI_EXTENSIONS" in cand_data or (
+                isinstance(cand_data.get("env"), dict)
+                and "PULSAR_PI_EXTENSIONS" in cand_data["env"]
+            ):
+                env_path = cand
+                break
+        else:
+            if candidates:
+                env_path = candidates[0]
+
+    minimal_payload: dict[str, Any] = {}
+    if env_path.is_file():
+        env_data = load_pilot_env(env_path, default={}, missing_ok=False, strict_root=True)
+        raw_exts = env_data.get("PULSAR_PI_EXTENSIONS")
+        if raw_exts is None and isinstance(env_data.get("env"), dict):
+            raw_exts = env_data["env"].get("PULSAR_PI_EXTENSIONS")
+        if raw_exts is not None:
+            minimal_payload["PULSAR_PI_EXTENSIONS"] = raw_exts
+
+    with tempfile.TemporaryDirectory(prefix="nuvo-pi-env-") as td:
+        sanitized_env = Path(td) / "pilot-env.sanitized.json"
+        sanitized_env.write_text(
+            json.dumps(minimal_payload, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return parse_fn(pilot_dir, pilot_env_path=sanitized_env)
+
+
+def _collect_preflight_smoke_locks(pilot_dir: Path) -> list[str]:
+    gw_path = pilot_dir / "tool-gateway.json"
+    locks: set[str] = {
+        "erp_read",
+        "qms_read",
+        "coremail_read",
+        "web_search",
+        "engram_memory",
+        "audio_transcribe",
+        "deliver_file",
+        "lane_python",
+    }
+    if gw_path.is_file():
+        gw = json.loads(gw_path.read_text(encoding="utf-8-sig"))
+        svcs = gw.get("services") if isinstance(gw, dict) else {}
+        if isinstance(svcs, dict):
+            for cfg in svcs.values():
+                if isinstance(cfg, dict):
+                    lock_name = str(cfg.get("lock") or "").strip()
+                    if lock_name:
+                        locks.add(lock_name)
+    return sorted(locks)
+
+
+def _default_pi_extension_smoke(
+    pulsar_repo: Path,
+    pilot_dir: Path,
+    *,
+    gateway_url: str = "",
+    timeout_sec: float = 15.0,
+    pi_bin: str = "",
+    smoke_runner: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run Pulsar `pi_smoke` against the active extensions actually loaded by `pilot_dir`."""
+    _ensure_repo_imports()
+    from adapters._pilot_env import load_pilot_env
+
+    _attach_pulsar_paths(pulsar_repo)
+    from workflows.aide.harnesses.pi_smoke import (
+        parse_start_pilot_active_extensions,
+        smoke_check_pi_rpc_extensions,
+    )
+
+    signing_key = ""
+    cap_token = ""
+    try:
+        env_path = pilot_dir / "pilot-env.json"
+        env_data = load_pilot_env(env_path, default={})
+        signing_key = str(
+            env_data.get("PULSAR_GATEWAY_SIGNING_KEY")
+            or os.environ.get("PULSAR_GATEWAY_SIGNING_KEY")
+            or ""
+        ).strip()
+        if not signing_key:
+            raise RuntimeError(f"missing PULSAR_GATEWAY_SIGNING_KEY in {env_path}")
+
+        gw_url = (
+            str(gateway_url or env_data.get("PULSAR_TOOL_GATEWAY_URL") or "http://127.0.0.1:8891").strip()
+            or "http://127.0.0.1:8891"
+        )
+        all_locks = _collect_preflight_smoke_locks(pilot_dir)
+        cap_token = _mint_cap_token(
+            signing_key=signing_key,
+            run_id="preflight-pi-smoke",
+            principal="PREFLIGHT_PI_SMOKE",
+            unlocked_locks=all_locks,
+            roles=["preflight_ro"],
+        )
+        ext_paths = _resolve_pilot_active_extensions(pilot_dir, parse_start_pilot_active_extensions)
+        runner = smoke_runner or smoke_check_pi_rpc_extensions
+        raw_res = runner(
+            gateway_url=gw_url,
+            cap_token=cap_token,
+            extension_paths=ext_paths,
+            pi_agent_dir=pilot_dir / "agent-home",
+            pi_bin=pi_bin,
+            timeout_sec=timeout_sec,
+        )
+        if not isinstance(raw_res, dict):
+            raise TypeError(f"pi_extension_smoke returned non-dict result: {type(raw_res).__name__}")
+        return _sanitize_pi_smoke_result(raw_res, cap_token, signing_key)
+    except Exception as exc:  # noqa: BLE001 — force-redact cap_token & signing_key on any failure path
+        safe_msg = _redact_text_secrets(f"{type(exc).__name__}: {exc}", cap_token, signing_key)
+        raise RuntimeError(safe_msg) from None
+
+
+def _evaluate_pi_smoke_result(res: dict[str, Any]) -> str:
+    if not isinstance(res, dict):
+        raise TypeError(f"pi_extension_smoke returned invalid result: {type(res).__name__}")
+    stage = str(res.get("stage") or "unknown")
+    collisions = res.get("collisions") or []
+    exts = res.get("extensions_loaded") or []
+    direct_tools = res.get("gateway_direct_tools") or []
+    error = str(res.get("error") or "").strip()
+    stderr = str(res.get("stderr") or "").strip()
+
+    if collisions:
+        details: list[str] = []
+        for item in collisions:
+            if isinstance(item, dict):
+                tname = str(item.get("tool_name") or "?")
+                kind = str(item.get("kind") or "collision")
+                sources = ", ".join(str(s) for s in (item.get("sources") or []))
+                details.append(f"{tname}({kind}: {sources})")
+            else:
+                details.append(str(item))
+        raise AssertionError(
+            f"pi_extension_smoke tool collision(s) [stage={stage}]: {'; '.join(details)}"
+        )
+
+    if res.get("ok") is not True:
+        reason = error or stderr or "unknown failure"
+        raise AssertionError(f"pi_extension_smoke failed [stage={stage}]: {reason}")
+
+    return (
+        f"stage={stage} extensions={len(exts)} "
+        f"gateway_direct_tools={len(direct_tools)} collisions=0"
+    )
+
+
 def _run_preflight_suite(
     *,
     pulsar_repo: Path | None,
@@ -1243,6 +1467,7 @@ def _run_preflight_suite(
     erp_probe_fn: Callable[[], dict[str, Any]] | None = None,
     sandbox_fn: Callable[[Path, Path], list[CaseResult]] | None = None,
     watched_tasks_fn: Callable[[Path, Path], tuple[int, str, str]] | None = None,
+    pi_smoke_fn: Callable[[Path, Path], dict[str, Any]] | None = None,
 ) -> list[CaseResult]:
     sandbox_dir = _validate_sandbox_dir(sandbox_dir)
     pre_snapshot = _snapshot_pilot_files(pilot_dir)
@@ -1432,14 +1657,25 @@ def _run_preflight_suite(
         existing = sum(1 for meta in pre_snapshot.values() if meta["exists"])
         return f"unchanged={len(pre_snapshot)}/{len(pre_snapshot)} existing={existing}"
 
-    return [
-        _run_case("PF01", "Dual-repo clean & prod drift allowlist", "preflight", _pf01_repos_and_drift),
-        _run_case("PF02", "QMS Python pytds RO smoke (no .ps1 fallback)", "preflight", _pf02_qms_pytds_ro),
-        _run_case("PF03", "ERP newnuvo RO smoke via canonical _erp_pipe", "preflight", _pf03_erp_ro_smoke),
-        _run_case("PF04", "Isolated sandbox gateway 4/4 safety gate", "preflight", _pf04_isolated_sandbox),
-        _run_case("PF05", "check_watched_tasks --dry-run smoke", "preflight", _pf05_watched_tasks_dry_run),
-        _run_case("PF06", "Production pilot_dir zero-pollution snapshot", "preflight", _pf06_pilot_zero_pollution),
-    ]
+    def _pf07_pi_extension_smoke() -> str:
+        if pulsar_repo is None:
+            raise RuntimeError("PULSAR_REPO not found")
+        if pi_smoke_fn is not None:
+            res = pi_smoke_fn(pulsar_repo, pilot_dir)
+        else:
+            res = _default_pi_extension_smoke(pulsar_repo, pilot_dir)
+        return _evaluate_pi_smoke_result(res)
+
+    pf01_res = _run_case("PF01", "Dual-repo clean & prod drift allowlist", "preflight", _pf01_repos_and_drift)
+    pf02_res = _run_case("PF02", "QMS Python pytds RO smoke (no .ps1 fallback)", "preflight", _pf02_qms_pytds_ro)
+    pf03_res = _run_case("PF03", "ERP newnuvo RO smoke via canonical _erp_pipe", "preflight", _pf03_erp_ro_smoke)
+    pf04_res = _run_case("PF04", "Isolated sandbox gateway 4/4 safety gate", "preflight", _pf04_isolated_sandbox)
+    pf05_res = _run_case("PF05", "check_watched_tasks --dry-run smoke", "preflight", _pf05_watched_tasks_dry_run)
+    # Run PF07 before PF06 post-snapshot so any pilot_dir mutation caused by real `pi --mode rpc`
+    # loading is detected by PF06, while preserving PF01..PF07 display ordering.
+    pf07_res = _run_case("PF07", "pi_extension_smoke (gateway collisions & pi rpc load)", "preflight", _pf07_pi_extension_smoke)
+    pf06_res = _run_case("PF06", "Production pilot_dir zero-pollution snapshot", "preflight", _pf06_pilot_zero_pollution)
+    return [pf01_res, pf02_res, pf03_res, pf04_res, pf05_res, pf06_res, pf07_res]
 
 
 def run_acceptance(

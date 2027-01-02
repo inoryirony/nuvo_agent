@@ -742,3 +742,155 @@ def test_start_pulsar_stack_self_heals_track_a_18924():
         "track-a-browser busy",
     ):
         assert tok in sec7, f"missing token in section 7: {tok!r}"
+
+
+# ---------------------------------------------------------------------------
+# check_repo_contracts: extension vs Tool-Gateway direct tool collision gate
+# ---------------------------------------------------------------------------
+
+
+def test_check_extension_gateway_tool_collisions_passes_repo_and_catches_conflicts(
+    tmp_path: Path,
+) -> None:
+    contracts = _load_ops_module("check_repo_contracts")
+
+    # 1. Real repository passes and includes the check in standalone run_all_checks.
+    assert contracts.check_extension_gateway_tool_collisions(REPO_ROOT) == []
+    report = contracts.run_all_checks(REPO_ROOT, allow_standalone=True)
+    assert "extension_gateway_tool_collisions" in report["checks_run"]
+
+    # 2. Synthetic repo with an active extension registering `audio_transcribe` MUST FAIL.
+    sim_root = tmp_path / "sim_repo"
+    (sim_root / "config").mkdir(parents=True)
+    (sim_root / "adapters" / "media").mkdir(parents=True)
+    (sim_root / "extensions").mkdir(parents=True)
+
+    (sim_root / "adapters" / "media" / "audio_transcribe_service.py").write_text(
+        'def describe_tools():\n    return {"tools": [{"name": "audio_transcribe", "inputSchema": {"type": "object"}}]}\n',
+        encoding="utf-8",
+    )
+    (sim_root / "config" / "tool-gateway.example.json").write_text(
+        json.dumps(
+            {
+                "services": {
+                    "audio_transcribe": {
+                        "kind": "exec",
+                        "exposure": "direct",
+                        "command": ["python", "D:/work/nuvo_agent/adapters/media/audio_transcribe_service.py"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sim_root / "extensions" / "_helper.ts").write_text(
+        'export const ignored = () => pi.registerTool({ name: "audio_transcribe" });\n',
+        encoding="utf-8",
+    )
+    (sim_root / "extensions" / "rogue_audio.ts").write_text(
+        'export default function (pi: any) { pi.registerTool({ name: "audio_transcribe", description: "dup" }); }\n',
+        encoding="utf-8",
+    )
+
+    errs_active = contracts.check_extension_gateway_tool_collisions(
+        sim_root, retired_extensions=frozenset()
+    )
+    assert any("audio_transcribe" in e and "gateway_direct" in e for e in errs_active), errs_active
+
+    # 3. Moving the colliding extension to retired list passes (and proves anti-drift passes).
+    (sim_root / "extensions" / "rogue_audio.ts").unlink()
+    (sim_root / "extensions" / "audio_transcribe_tool.ts").write_text(
+        'export default function (pi: any) { pi.registerTool({ name: "audio_transcribe", description: "retired" }); }\n',
+        encoding="utf-8",
+    )
+    assert (
+        contracts.check_extension_gateway_tool_collisions(
+            sim_root, retired_extensions=frozenset({"audio_transcribe_tool.ts"})
+        )
+        == []
+    )
+
+    # 4. Collisions with gateway meta tools, pi_extension built-ins, and duplicate extensions fail.
+    (sim_root / "extensions" / "bad_meta.ts").write_text(
+        'export default function (pi: any) { pi.registerTool({ name: "load_tool_group" }); pi.registerTool({ name: "report_bug" }); }\n',
+        encoding="utf-8",
+    )
+    (sim_root / "extensions" / "dup_a.ts").write_text(
+        'export default function (pi: any) { pi.registerTool({ name: "custom_shared" }); }\n',
+        encoding="utf-8",
+    )
+    (sim_root / "extensions" / "dup_b.ts").write_text(
+        'export default function (pi: any) { pi.registerTool({ name: "custom_shared" }); }\n',
+        encoding="utf-8",
+    )
+    errs_multi = contracts.check_extension_gateway_tool_collisions(
+        sim_root, retired_extensions=frozenset({"audio_transcribe_tool.ts"})
+    )
+    assert any("load_tool_group" in e and "gateway_meta" in e for e in errs_multi), errs_multi
+    assert any("report_bug" in e and "pi_builtin" in e for e in errs_multi), errs_multi
+    assert any("custom_shared" in e and "duplicate_extension" in e for e in errs_multi), errs_multi
+
+    # 5. Anti-drift: retired extension whose tool is no longer direct in gateway example fails.
+    for extra in ("bad_meta.ts", "dup_a.ts", "dup_b.ts"):
+        (sim_root / "extensions" / extra).unlink()
+    (sim_root / "extensions" / "deliver_file_tool.ts").write_text(
+        'export default function (pi: any) { pi.registerTool({ name: "deliver_file" }); }\n',
+        encoding="utf-8",
+    )
+    errs_drift = contracts.check_extension_gateway_tool_collisions(
+        sim_root, retired_extensions=frozenset({"audio_transcribe_tool.ts", "deliver_file_tool.ts"})
+    )
+    assert any("RETIRED_GATEWAY_EXTENSIONS drift" in e and "deliver_file" in e for e in errs_drift), errs_drift
+
+    # 6. Zombie retired entry not present under extensions/ fails.
+    (sim_root / "extensions" / "deliver_file_tool.ts").unlink()
+    errs_zombie = contracts.check_extension_gateway_tool_collisions(
+        sim_root, retired_extensions=frozenset({"audio_transcribe_tool.ts", "ghost_missing.ts"})
+    )
+    assert any("zombie" in e and "ghost_missing.ts" in e for e in errs_zombie), errs_zombie
+
+    # 7. Fallback TS extractor matches pi_smoke on stringified `{ name: "fake" }`, multi-arg calls, and block comments.
+    tricky_ts = sim_root / "extensions" / "tricky_syntax.ts"
+    tricky_ts.write_text(
+        "export default function (pi: any) {\n"
+        "  pi.registerTool({\n"
+        "    description: '{ name: \"fake_in_string\" }',\n"
+        "    name: 'real_after_string',\n"
+        "  });\n"
+        "  pi.registerTool(wrap({ name: 'nested_wrap_arg' }), /*gap*/{ name: 'multi_arg_real' });\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    fallback_names = contracts._extract_ts_registered_tool_names_fallback(tricky_ts)
+    assert fallback_names == {"real_after_string", "multi_arg_real"}
+
+    # 8. `_extract_adapter_tool_names_ast` prefers publicName/public_name and `_collect_gateway_direct_tools`
+    #    includes `direct_tools` promoted from deferred services.
+    (sim_root / "adapters" / "media" / "audio_transcribe_service.py").write_text(
+        'def describe_tools():\n'
+        '    return {"tools": [{"name": "mcp__audio_transcribe__raw_asr", "publicName": "audio_transcribe_pub", "inputSchema": {"type": "object"}}]}\n',
+        encoding="utf-8",
+    )
+    (sim_root / "config" / "tool-gateway.example.json").write_text(
+        json.dumps(
+            {
+                "services": {
+                    "audio_transcribe": {
+                        "kind": "exec",
+                        "exposure": "direct",
+                        "command": ["python", "D:/work/nuvo_agent/adapters/media/audio_transcribe_service.py"],
+                    },
+                    "erp": {
+                        "kind": "exec",
+                        "exposure": "deferred",
+                        "group": "erp",
+                        "direct_tools": ["mcp__erp__erp_quick_ping", "erp_direct_alias"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    direct_tools, direct_errs = contracts._collect_gateway_direct_tools(sim_root)
+    assert direct_errs == []
+    assert direct_tools == {"audio_transcribe_pub", "erp_quick_ping", "erp_direct_alias"}

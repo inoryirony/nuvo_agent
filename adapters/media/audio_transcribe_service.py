@@ -14,9 +14,14 @@ Migrated from `extensions/audio_transcribe_tool.ts`:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,17 +33,170 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from adapters._two_phase import AdapterError, run_exec_cli  # noqa: E402
+try:
+    from adapters._two_phase import AdapterError, run_exec_cli
+except ImportError:  # pragma: no cover - standalone `--no-pulsar` fallback
+
+    class AdapterError(Exception):  # type: ignore[no-redef]
+        """Minimal standalone AdapterError when Pulsar preview_token helper is absent."""
+
+        def __init__(self, code: str, message: str, *, details: Any = None) -> None:
+            super().__init__(message)
+            self.code = code
+            self.message = message
+            self.details = details
+
+    def run_exec_cli(  # type: ignore[no-redef]
+        describe_fn: Any,
+        handle_fn: Any,
+        *,
+        error_cls: tuple[type[BaseException], ...] = (AdapterError,),
+    ) -> int:
+        if len(sys.argv) >= 2 and sys.argv[1] == "--describe":
+            print(json.dumps(describe_fn(), ensure_ascii=False))
+            return 0
+        raw = sys.stdin.read()
+        try:
+            req = json.loads(raw) if raw.strip() else {}
+            res = handle_fn(req)
+        except error_cls as exc:
+            code = getattr(exc, "code", "ADAPTER_ERROR")
+            print(json.dumps({"ok": False, "error": code, "message": str(exc)}, ensure_ascii=False))
+            return 0
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
 
 SERVICE_NAME = "audio_transcribe"
 LOCK_NAME = "audio_transcribe"
 DEFAULT_ASR_URL = "http://127.0.0.1:8826/api/local/transcribe"
+DEFAULT_SCOPE_TTL_SEC = 120
+SIGNING_KEY_FILENAME = ".meeting_signing_key"
 TIMEOUT_SEC = 125.0
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _FILE_TOO_LARGE_HINT = (
     "该音频超过单聊快速转写上限（25MB），请引导同事打开会议助手网页端上传（支持最大 500MB 长录音并自动生成会议纪要），不要反复重试 audio_transcribe。"
 )
 _STRIP_PREFIXES: tuple[str, ...] = ("mcp__audio_transcribe__",)
+
+
+def _try_import_web_ingest() -> Any | None:
+    try:
+        from packages.meeting import web_ingest  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return web_ingest
+
+
+def _load_meeting_signing_key() -> str:
+    """Read-only load of the shared `:8826` meeting signing key.
+
+    Order:
+    1. `PULSAR_MEETING_SIGNING_KEY` environment variable (non-empty).
+    2. `<PULSAR_MEETING_STATE_DIR>/.meeting_signing_key` read-only.
+
+    Never creates or mutates `.meeting_signing_key`; fails closed with
+    `CONFIG_ERROR` when absent or empty so we can never silently mint an
+    unmatched key that `:8826` would reject.
+    """
+    explicit = str(os.environ.get("PULSAR_MEETING_SIGNING_KEY") or "").strip()
+    if explicit:
+        return explicit
+
+    state_dir_raw = str(os.environ.get("PULSAR_MEETING_STATE_DIR") or "").strip()
+    if not state_dir_raw:
+        raise AdapterError(
+            "CONFIG_ERROR",
+            "Missing PULSAR_MEETING_SIGNING_KEY and PULSAR_MEETING_STATE_DIR for local ASR authentication.",
+        )
+
+    key_path = Path(state_dir_raw) / SIGNING_KEY_FILENAME
+    if not key_path.is_file():
+        raise AdapterError(
+            "CONFIG_ERROR",
+            f"Meeting signing key file not found at {key_path}; "
+            "ensure meeting ingest (:8826) is initialized or set PULSAR_MEETING_SIGNING_KEY.",
+        )
+    try:
+        key = key_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise AdapterError(
+            "CONFIG_ERROR",
+            f"Failed to read meeting signing key file {key_path}: {exc}",
+        ) from exc
+    if not key:
+        raise AdapterError(
+            "CONFIG_ERROR",
+            f"Meeting signing key file is empty: {key_path}",
+        )
+    return key
+
+
+def _derive_local_transcribe_key_stdlib(signing_key: str) -> str:
+    key = str(signing_key or "").strip()
+    if not key:
+        raise AdapterError("CONFIG_ERROR", "Meeting signing key must be non-empty.")
+    return hmac.new(key.encode("utf-8"), b"local-transcribe", hashlib.sha256).hexdigest()
+
+
+def _derive_local_transcribe_key(signing_key: str) -> str:
+    web_ingest = _try_import_web_ingest()
+    if web_ingest is not None and hasattr(web_ingest, "local_transcribe_key_for"):
+        return str(web_ingest.local_transcribe_key_for(signing_key))
+    return _derive_local_transcribe_key_stdlib(signing_key)
+
+
+def _mint_scope_token_stdlib(
+    signing_key: str,
+    *,
+    lane_dir: str,
+    caller_id: str,
+    ttl_sec: int = DEFAULT_SCOPE_TTL_SEC,
+) -> str:
+    key = str(signing_key or "").strip()
+    lane_s = str(lane_dir or "").strip()
+    caller_s = str(caller_id or "").strip()
+    if not key or not lane_s or not caller_s:
+        raise AdapterError("CONFIG_ERROR", "Invalid inputs for local ASR scope token.")
+    exp_ms = int(time.time() * 1000) + max(60, int(ttl_sec)) * 1000
+    payload = json.dumps(
+        {"lane_dir": lane_s, "caller_id": caller_s, "exp_ms": exp_ms},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+    sig = hmac.new(
+        key.encode("utf-8"),
+        f"local-asr-scope:{payload_b64}".encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload_b64}.{sig}"
+
+
+def _mint_scope_token(
+    signing_key: str,
+    *,
+    lane_dir: str,
+    caller_id: str,
+    ttl_sec: int = DEFAULT_SCOPE_TTL_SEC,
+) -> str:
+    web_ingest = _try_import_web_ingest()
+    if web_ingest is not None and hasattr(web_ingest, "mint_local_asr_scope_token"):
+        return str(
+            web_ingest.mint_local_asr_scope_token(
+                signing_key,
+                lane_dir=lane_dir,
+                caller_id=caller_id,
+                ttl_sec=ttl_sec,
+            )
+        )
+    return _mint_scope_token_stdlib(
+        signing_key,
+        lane_dir=lane_dir,
+        caller_id=caller_id,
+        ttl_sec=ttl_sec,
+    )
 
 
 def _strip_service_prefix(raw: Any) -> str:
@@ -52,7 +210,18 @@ def _strip_service_prefix(raw: Any) -> str:
 def _is_owner(caller: Mapping[str, Any]) -> bool:
     principal = str(caller.get("principal") or "").strip().lower()
     role = str(caller.get("speaker_role") or "").strip().lower()
-    return principal == "owner" or role == "owner" or caller.get("is_owner") is True
+    raw_roles = caller.get("roles")
+    roles = (
+        {str(r).strip().lower() for r in raw_roles}
+        if isinstance(raw_roles, (list, tuple, set, frozenset))
+        else set()
+    )
+    return (
+        principal == "owner"
+        or role == "owner"
+        or "owner" in roles
+        or caller.get("is_owner") is True
+    )
 
 
 def _resolve_asr_url() -> str:
@@ -189,19 +358,43 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
     if owner:
         if asr_key:
             headers["X-Local-Transcribe-Key"] = asr_key
+        else:
+            signing_key = _load_meeting_signing_key()
+            derived_key = _derive_local_transcribe_key(signing_key)
+            headers["X-Local-Transcribe-Key"] = derived_key
+            secrets = (*secrets, signing_key, derived_key)
     else:
         contact_id = str(caller.get("conversation_id") or caller.get("contact_id") or caller.get("speaker_id") or "").strip()
         channel = str(caller.get("channel") or "").strip()
-        if not contact_id and not asr_token:
-            return {"ok": False, "error": "missing_caller_context"}
+        principal = str(caller.get("principal") or "").strip()
         lane_dir = str(caller.get("lane_dir") or "").strip()
+        if not contact_id and not asr_token and not lane_dir:
+            return {"ok": False, "error": "missing_caller_context"}
         safe_path = _assert_inside_lane_dir(audio_path, lane_dir)
+        real_lane_dir = os.path.realpath(lane_dir)
         body["path"] = safe_path
-        body["lane_dir"] = os.path.realpath(lane_dir)
-        if contact_id:
-            body["caller_id"] = f"{channel}:{contact_id}" if (channel and ":" not in contact_id) else contact_id
+        body["lane_dir"] = real_lane_dir
+        caller_id = (
+            (f"{channel}:{contact_id}" if (channel and ":" not in contact_id) else contact_id)
+            if contact_id
+            else principal
+        )
+        if caller_id:
+            body["caller_id"] = caller_id
         if asr_token:
             headers["X-Local-Transcribe-Scope"] = asr_token
+        else:
+            if not caller_id:
+                return {"ok": False, "error": "missing_caller_context"}
+            signing_key = _load_meeting_signing_key()
+            scope_token = _mint_scope_token(
+                signing_key,
+                lane_dir=real_lane_dir,
+                caller_id=caller_id,
+                ttl_sec=DEFAULT_SCOPE_TTL_SEC,
+            )
+            headers["X-Local-Transcribe-Scope"] = scope_token
+            secrets = (*secrets, signing_key, scope_token)
 
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     http_req = urllib.request.Request(url, data=data, headers=headers, method="POST")
@@ -216,9 +409,9 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
         status = int(exc.code)
         try:
             raw_text = exc.read(4096).decode("utf-8", errors="replace")
-        except Exception:
+        except (OSError, ValueError):
             raw_text = ""
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         safe_err = _redact_secrets(f"{type(exc).__name__}: {exc}", secrets)[:300]
         return {
             "ok": False,

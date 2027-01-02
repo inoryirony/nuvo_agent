@@ -881,6 +881,448 @@ def check_no_duplicate_primitives(root: Path) -> list[str]:
     return errors
 
 
+# ---------------------------------------------------------------------------
+# 11. Extension vs Tool-Gateway direct tool name collision gate
+# ---------------------------------------------------------------------------
+
+# Legacy extensions migrated to Tool Gateway `exposure: "direct"` services.
+# They MUST NOT be loaded alongside active pi extensions (otherwise pi fails
+# with duplicate tool name registration at startup).
+RETIRED_GATEWAY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "audio_transcribe_tool.ts",
+        "deliver_file_tool.ts",
+        "engram_memory_tool.ts",
+        "web_search_tool.ts",
+    }
+)
+
+_PI_EXTENSION_BUILTIN_TOOLS_FALLBACK: frozenset[str] = frozenset(
+    {
+        "report",
+        "chat_history",
+        "send_message",
+        "task_read",
+        "task_write",
+        "workflow_manage",
+        "approval_manage",
+        "meeting_link",
+        "report_bug",
+    }
+)
+
+_GATEWAY_META_TOOLS_FALLBACK: frozenset[str] = frozenset({"load_tool_group", "tool_invoke"})
+
+_TS_COMMENT_OR_STRING_RE_FALLBACK = re.compile(
+    r"""(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|/\*[\s\S]*?\*/|//[^\r\n]*"""
+)
+_TS_TOOL_CALL_RE_FALLBACK = re.compile(r"\b(?:defineTool|registerTool)\s*\(")
+_TS_NAME_PROP_RE_FALLBACK = re.compile(
+    r"""(?:name|["']name["'])\s*:\s*["']([A-Za-z_][A-Za-z0-9_-]*)["']"""
+)
+_TS_TOOL_SEARCH_RE_FALLBACK = re.compile(r"\bcreateToolSearchToolDefinition\b")
+_TS_RELATIVE_IMPORT_RE_FALLBACK = re.compile(
+    r"""\b(?:import|export)\s+(?:type\s+)?[\w$,*\s{}]+?\bfrom\s*["'](\.[^"']+)["']"""
+)
+
+
+def _strip_ts_comments_fallback(source: str) -> str:
+    """Remove `/* ... */` and `// ...` comments while keeping string/template literals intact (matches pi_smoke.py)."""
+    return _TS_COMMENT_OR_STRING_RE_FALLBACK.sub(lambda m: m.group("str") or " ", source)
+
+
+def _find_matching_brace_fallback(text: str, open_idx: int) -> int:
+    """Return index of `}` matching `{` at `open_idx`, or -1 if unmatched."""
+    depth = 0
+    in_quote = ""
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _skip_quoted_literal_fallback(text: str, start: int) -> int:
+    """Return index right after the quoted literal starting at `start`."""
+    quote = text[start]
+    idx = start + 1
+    escaped = False
+    while idx < len(text):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == quote:
+            return idx + 1
+        idx += 1
+    return idx
+
+
+def _extract_top_level_name_values_fallback(obj_text: str) -> set[str]:
+    """Extract depth-1 `name: "..."` property values from an object literal, outside strings."""
+    names: set[str] = set()
+    depth = 0
+    at_prop_start = False
+    idx = 0
+    n = len(obj_text)
+    while idx < n:
+        ch = obj_text[idx]
+        if depth == 1 and at_prop_start and not ch.isspace():
+            matched = _TS_NAME_PROP_RE_FALLBACK.match(obj_text, idx)
+            at_prop_start = False
+            if matched:
+                names.add(matched.group(1))
+                idx = matched.end()
+                continue
+        if ch in ("'", '"', "`"):
+            idx = _skip_quoted_literal_fallback(obj_text, idx)
+        elif ch in ("{", "[", "("):
+            depth += 1
+            at_prop_start = depth == 1
+            idx += 1
+        elif ch in ("}", "]", ")"):
+            depth = max(0, depth - 1)
+            idx += 1
+        else:
+            if depth == 1 and ch == ",":
+                at_prop_start = True
+            idx += 1
+    return names
+
+
+def _extract_names_from_tool_calls_fallback(stripped: str) -> set[str]:
+    names: set[str] = set()
+    for match in _TS_TOOL_CALL_RE_FALLBACK.finditer(stripped):
+        pos = match.end()
+        paren_depth = 1
+        in_quote = ""
+        escaped = False
+        while pos < len(stripped) and paren_depth > 0:
+            ch = stripped[pos]
+            if in_quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = ""
+                pos += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_quote = ch
+            elif ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            elif ch == "{" and paren_depth == 1:
+                end_brace = _find_matching_brace_fallback(stripped, pos)
+                if end_brace == -1:
+                    break
+                names.update(_extract_top_level_name_values_fallback(stripped[pos : end_brace + 1]))
+                pos = end_brace
+            pos += 1
+    return names
+
+
+def _resolve_relative_ts_import_fallback(base_file: Path, specifier: str) -> Path | None:
+    normalized = specifier.replace("\\", "/")
+    raw = (base_file.parent / normalized).resolve()
+    candidates = [raw]
+    if raw.suffix == ".js":
+        candidates.append(raw.with_suffix(".ts"))
+    elif not raw.suffix:
+        candidates.append(raw.with_suffix(".ts"))
+        candidates.append(raw / "index.ts")
+    for cand in candidates:
+        if cand.is_file() and cand.suffix == ".ts":
+            return cand
+    return None
+
+
+def _collect_ts_tool_names_fallback(path: Path, visited: set[Path]) -> set[str]:
+    resolved = path.resolve()
+    if resolved in visited or not resolved.is_file():
+        return set()
+    visited.add(resolved)
+    try:
+        src = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    stripped = _strip_ts_comments_fallback(src)
+    found = _extract_names_from_tool_calls_fallback(stripped)
+    if _TS_TOOL_SEARCH_RE_FALLBACK.search(stripped):
+        found.add("tool_search")
+    for imp_match in _TS_RELATIVE_IMPORT_RE_FALLBACK.finditer(stripped):
+        dep = _resolve_relative_ts_import_fallback(resolved, imp_match.group(1))
+        if dep is not None:
+            found.update(_collect_ts_tool_names_fallback(dep, visited))
+    return found
+
+
+def _extract_ts_registered_tool_names_fallback(path: Path) -> set[str]:
+    return _collect_ts_tool_names_fallback(Path(path), set())
+
+
+def _detect_extension_gateway_tool_collisions_fallback(
+    extension_paths: list[Path],
+    gateway_direct_tools: set[str],
+) -> list[dict[str, Any]]:
+    direct_set = {str(t).strip() for t in gateway_direct_tools if str(t).strip()}
+    gateway_all = direct_set | _GATEWAY_META_TOOLS_FALLBACK
+    by_tool_ext: dict[str, list[str]] = {}
+    for ext_path in extension_paths:
+        p = Path(ext_path)
+        source_label = str(p)
+        for tool_name in sorted(_extract_ts_registered_tool_names_fallback(p)):
+            bucket = by_tool_ext.setdefault(tool_name, [])
+            if source_label not in bucket:
+                bucket.append(source_label)
+
+    collisions: list[dict[str, Any]] = []
+    for tool_name in sorted(by_tool_ext):
+        ext_sources = by_tool_ext[tool_name]
+        if tool_name in gateway_all:
+            origin = "gateway_direct" if tool_name in direct_set else "gateway_meta"
+            collisions.append(
+                {
+                    "tool_name": tool_name,
+                    "kind": "gateway_direct",
+                    "sources": [origin, *ext_sources],
+                }
+            )
+        if tool_name in _PI_EXTENSION_BUILTIN_TOOLS_FALLBACK:
+            collisions.append(
+                {
+                    "tool_name": tool_name,
+                    "kind": "pi_builtin",
+                    "sources": ["pi_extension", *ext_sources],
+                }
+            )
+        if len(ext_sources) > 1:
+            collisions.append(
+                {
+                    "tool_name": tool_name,
+                    "kind": "duplicate_extension",
+                    "sources": list(ext_sources),
+                }
+            )
+    return collisions
+
+
+def _load_pi_smoke_collision_helpers() -> tuple[Any, Any]:
+    """Use Pulsar's canonical `pi_smoke` helpers when importable; pure-stdlib fallback otherwise."""
+    try:
+        from workflows.aide.harnesses.pi_smoke import (  # type: ignore[import-not-found]
+            detect_extension_gateway_tool_collisions,
+            extract_ts_registered_tool_names,
+        )
+    except ImportError:
+        return (
+            _extract_ts_registered_tool_names_fallback,
+            _detect_extension_gateway_tool_collisions_fallback,
+        )
+    return extract_ts_registered_tool_names, detect_extension_gateway_tool_collisions
+
+
+def _resolve_adapter_script_from_command(root: Path, command: Any) -> Path | None:
+    if not isinstance(command, list):
+        return None
+    for item in command:
+        raw = str(item or "").strip().replace("\\", "/")
+        if not raw.endswith(".py"):
+            continue
+        direct = root / raw
+        if direct.is_file():
+            return direct
+        marker = "/adapters/"
+        idx = raw.find(marker)
+        if idx >= 0:
+            candidate = root / raw[idx + 1 :]
+            if candidate.is_file():
+                return candidate
+        if raw.startswith("adapters/"):
+            candidate = root / raw
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _extract_adapter_tool_names_ast(script_path: Path, svc_name: str) -> list[str]:
+    """Extract declared public tool names from an adapter's `describe_tools()` without importing Pulsar."""
+    tree = ast.parse(script_path.read_text(encoding="utf-8-sig"), filename=str(script_path))
+    prefix = f"mcp__{svc_name}__"
+    names: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "describe_tools":
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Dict):
+                    continue
+                kv = {
+                    k.value: v
+                    for k, v in zip(sub.keys, sub.values, strict=False)
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                }
+                if "inputSchema" not in kv:
+                    continue
+                raw_name = ""
+                for key_name in ("publicName", "public_name", "name"):
+                    candidate_node = kv.get(key_name)
+                    if isinstance(candidate_node, ast.Constant) and isinstance(candidate_node.value, str):
+                        candidate = candidate_node.value.strip()
+                        if candidate:
+                            raw_name = candidate
+                            break
+                if raw_name:
+                    if raw_name.startswith(prefix):
+                        raw_name = raw_name[len(prefix) :]
+                    if raw_name:
+                        names.append(raw_name)
+    return names
+
+
+def _collect_gateway_direct_tools(root: Path) -> tuple[set[str], list[str]]:
+    """Return `(direct_public_tool_names, errors)` from `config/tool-gateway.example.json`."""
+    errors: list[str] = []
+    cfg_path = root / "config" / "tool-gateway.example.json"
+    if not cfg_path.is_file():
+        return set(), ["config/tool-gateway.example.json missing"]
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return set(), [f"config/tool-gateway.example.json unreadable: {exc}"]
+    services = cfg.get("services")
+    if not isinstance(services, dict):
+        return set(), ["config/tool-gateway.example.json missing services object"]
+
+    direct_tools: set[str] = set()
+    for svc_name, svc_cfg in sorted(services.items()):
+        if not isinstance(svc_cfg, dict):
+            continue
+        exposure = str(svc_cfg.get("exposure") or "direct").strip().lower()
+        prefix = f"mcp__{svc_name}__"
+        if exposure != "direct":
+            raw_direct = svc_cfg.get("direct_tools")
+            if isinstance(raw_direct, list):
+                for item in raw_direct:
+                    if not isinstance(item, str):
+                        continue
+                    tname = item.strip()
+                    if tname.startswith(prefix):
+                        tname = tname[len(prefix) :]
+                    if tname:
+                        direct_tools.add(tname)
+            continue
+        script_path = _resolve_adapter_script_from_command(root, svc_cfg.get("command"))
+        if script_path is None:
+            errors.append(
+                f"direct gateway service {svc_name!r} has no resolvable adapter script in command"
+            )
+            continue
+        try:
+            declared = _extract_adapter_tool_names_ast(script_path, str(svc_name))
+        except (OSError, SyntaxError) as exc:
+            errors.append(f"failed to parse direct adapter {script_path}: {exc}")
+            continue
+        if not declared:
+            errors.append(
+                f"direct gateway service {svc_name!r} ({script_path.relative_to(root).as_posix()}) "
+                "declared 0 tools in describe_tools()"
+            )
+            continue
+        direct_tools.update(declared)
+    return direct_tools, errors
+
+
+def check_extension_gateway_tool_collisions(
+    root: Path = REPO_ROOT,
+    *,
+    retired_extensions: frozenset[str] = RETIRED_GATEWAY_EXTENSIONS,
+) -> list[str]:
+    """Static collision gate between active `extensions/*.ts` and Tool Gateway direct tools.
+
+    Checks:
+    1. Anti-drift: every existing retired extension in `RETIRED_GATEWAY_EXTENSIONS`
+       must correspond to actual direct gateway tool(s) in `config/tool-gateway.example.json`.
+    2. Collision check: active `extensions/*.ts` (excluding `_`-prefixed helpers and
+       `RETIRED_GATEWAY_EXTENSIONS`) must not collide with gateway direct tool `publicName`s,
+       gateway meta tools (`load_tool_group`/`tool_invoke`), `pi_extension.ts` built-ins,
+       or each other.
+    """
+    extract_names, detect_collisions = _load_pi_smoke_collision_helpers()
+    direct_tools, errors = _collect_gateway_direct_tools(root)
+
+    ext_dir = root / "extensions"
+    if not ext_dir.is_dir():
+        return [*errors, "extensions/ directory missing"]
+
+    all_ts = sorted(p for p in ext_dir.glob("*.ts") if p.is_file())
+    active_exts: list[Path] = []
+    seen_retired: set[str] = set()
+
+    for ts_path in all_ts:
+        name = ts_path.name
+        if name.startswith("_"):
+            continue
+        if name in retired_extensions:
+            seen_retired.add(name)
+            retired_tools = extract_names(ts_path)
+            if not retired_tools:
+                errors.append(
+                    f"retired extension extensions/{name} registers no tools; "
+                    "remove it or update RETIRED_GATEWAY_EXTENSIONS"
+                )
+            else:
+                missing_direct = sorted(t for t in retired_tools if t not in direct_tools)
+                if missing_direct:
+                    errors.append(
+                        f"RETIRED_GATEWAY_EXTENSIONS drift: extensions/{name} registers "
+                        f"{missing_direct} which are not direct tools in config/tool-gateway.example.json"
+                    )
+            continue
+        active_exts.append(ts_path)
+
+    missing_retired = sorted(retired_extensions - seen_retired)
+    if missing_retired:
+        errors.append(
+            f"RETIRED_GATEWAY_EXTENSIONS zombie entries not found under extensions/: {missing_retired}"
+        )
+
+    collisions = detect_collisions(active_exts, direct_tools)
+    for col in collisions:
+        tool_name = str(col.get("tool_name") or "")
+        kind = str(col.get("kind") or "collision")
+        raw_sources = col.get("sources") or []
+        formatted_sources: list[str] = []
+        for src in raw_sources:
+            src_str = str(src)
+            try:
+                rel = Path(src_str).resolve().relative_to(root.resolve()).as_posix()
+                formatted_sources.append(rel)
+            except ValueError:
+                formatted_sources.append(src_str)
+        errors.append(
+            f"tool name collision {tool_name!r} ({kind}): {', '.join(formatted_sources)}"
+        )
+
+    return errors
+
+
 def _pulsar_helpers_available() -> bool:
     try:
         return importlib.util.find_spec("workflows.aide.helpers.preview_token") is not None
@@ -903,6 +1345,7 @@ def run_all_checks(
         "ps1_encoding": check_ps1_encoding(root),
         "dws_prompts_drift_registered": check_dws_prompts_drift_registered(root),
         "no_duplicate_primitives": check_no_duplicate_primitives(root),
+        "extension_gateway_tool_collisions": check_extension_gateway_tool_collisions(root),
     }
 
     tool_count = 0
